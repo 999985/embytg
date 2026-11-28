@@ -173,6 +173,64 @@ def probe_file(fid, size=None, timeout=PROBE_TIMEOUT, retries=PROBE_RETRIES, ext
 STATE_FILE = os.path.join(HERE, "logs", "td_bad_state.json")
 
 
+def failure_kind(detail):
+    """探测失败的定性：只有「容器结构确定缺失」才算坏件。
+
+    2026-11-29 根因（`--sweep --quarantine` 把超时当成坏件）：
+    `probe_file()` 的 False 有两种含义 ——
+      ① `mp4_index_missing` / 截断 box：文件真的坏了，重试一万次也不会好；
+      ② `TimeoutError` / `HTTP 5xx` / tail 读失败：**只是这次没测出来**。
+    而 TG 后端冷读常态是 30-150 kB/s（PROBE_TIMEOUT=25s、3 次尝试），
+    所以 ② 在一轮 1200 个文件的体检里必然出现（实测今日 7 个全是 TimeoutError）。
+    旧代码对所有 False 一律计数，连续 2 次就把文件改名 `.bad` —— Emby 里等于
+    少一集，且不会自愈。项目口径：读不动只记 unknown，不许判坏
+    （docs/ERRORS.md E217「默认信任频道转发的字节」）。
+
+    → 只有确定坏才返回 "dead"；其余一律 "unknown"（不计数、不清零、不隔离）。
+    """
+    err = str((detail or {}).get("err") or "")
+    return "dead" if err.startswith("mp4_index_missing") else "unknown"
+
+
+def register_failure(fid, detail, src=""):
+    """按「连续两次**确定坏**才隔离」维护 td_bad_state，返回 item["quarantined"] 文案。
+
+    unknown：不动计数（既不加也不清）—— 一次超时不该抹掉「已确认坏」的证据，
+             也不该累积成「疑似坏」。
+    dead   ：计数 +1，第 2 次才改名 `.bad`（改名后从库里摘掉，不可自愈）。
+    """
+    st = _load_state()
+    kind = failure_kind(detail)
+    if kind != "dead":
+        return "unknown(%s)" % (str((detail or {}).get("err") or "")[:40] or "no_err")
+    n = int(st.get(fid, 0)) + 1
+    st[fid] = n
+    _save_state(st)
+    if n < 2:
+        return "pending(第 %d 次失败，需连续 2 次)" % n
+    if not src:
+        return "no_src"
+    dst = src + ".bad"
+    try:
+        if os.path.exists(src):
+            os.rename(src, dst)          # rclone 挂载内 = 元数据操作，不搬字节
+            st.pop(fid, None)
+            _save_state(st)
+            return dst
+        return "mount_path_missing"
+    except Exception as e:               # noqa: BLE001
+        return "rename_fail:%s" % str(e)[:50]
+
+
+def clear_state(fid):
+    """读得出来 = 以前那次失败是抖动：计数清零（`成功一次即清零` 原来只在
+    `--quarantine` 关闭的分支里实现，生产路径反而永远不清）。"""
+    st = _load_state()
+    if fid in st:
+        st.pop(fid, None)
+        _save_state(st)
+
+
 def _load_state():
     try:
         return json.load(open(STATE_FILE, encoding="utf-8"))
@@ -278,37 +336,22 @@ def main():
         for line in rows:
             fid, rel = line.split("|", 1)
             fid = fid.strip()
+            if rel.rstrip("/").rsplit("/", 1)[-1].endswith(".bad"):
+                # 已隔离的不要再探：它们必然读不出来（实测 7 个 × ~84s = 每轮白烧 10 分钟）
+                continue
             ok, d = probe_file(fid, ext=os.path.splitext(rel)[1])
             tag = "OK " if ok else "BAD"
             print("  %-3s %s" % (tag, rel[:100]), flush=True)
             if ok:
+                if a.quarantine:
+                    clear_state(fid)
                 continue
             item = {"id": fid, "rel": rel, **d}
             if a.quarantine:
-                # 2026-11-13：隔离是不可逆的（改名后 Emby 就不认这个条目了），
-                # 所以**必须连续两轮体检都失败**才动手 —— 单轮可能只是 TG 侧抖动
-                # 或限流。状态记在 logs/td_bad_state.json，成功一次即清零。
-                st = _load_state()
-                n = int(st.get(fid, 0)) + 1
-                st[fid] = n
-                _save_state(st)
-                if n < 2:
-                    item["quarantined"] = "pending(第 %d 次失败，需连续 2 次)" % n
-                    print("       -> 首次失败，暂不隔离（下次体检再确认）", flush=True)
-                else:
-                    src = os.path.join("/opt/embytg/mnt/embytg", rel.lstrip("/"))
-                    dst = src + ".bad"
-                    try:
-                        if os.path.exists(src):
-                            os.rename(src, dst)      # rclone 挂载内 = 元数据操作，不搬字节
-                            item["quarantined"] = dst
-                            st.pop(fid, None)
-                            _save_state(st)
-                            print("       -> 连续 2 次失败，已隔离为 .bad", flush=True)
-                        else:
-                            item["quarantined"] = "mount_path_missing"
-                    except Exception as e:           # noqa: BLE001
-                        item["quarantined"] = "rename_fail:%s" % str(e)[:50]
+                item["quarantined"] = register_failure(
+                    fid, d,
+                    src=os.path.join("/opt/embytg/mnt/embytg", rel.lstrip("/")))
+                print("       -> %s" % item["quarantined"], flush=True)
             else:
                 st = _load_state()
                 st.pop(fid, None)

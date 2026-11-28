@@ -510,15 +510,29 @@ def _ep_get(g, st, path):
         # 2026-11-28（E228）：ParentId 两级可用就直接走它，别再撞两个已知失败的端点。
         if cap.get("shows_bad") and cap.get("series_ok") == 0 \
                 and int(cap.get("parent_ok") or 0) != -1:
-            d4 = _ep_by_parent(g, st, key[0], path, cap)
+            try:
+                d4 = _ep_by_parent(g, st, key[0], path, cap)
+            except Exception as _e4:                            # noqa: BLE001
+                # 2026-11-29：只有**端点级**失败（400/404）才是源级事实。
+                # 网络/超时/429 只说明这次没取到，写 -1 会把源判死 7 天。
+                if any(s in str(_e4) for s in ("400", "404")):
+                    _cap_put(key[0], parent_ok=-1)
+                raise
             if d4 is not None:
                 _cap_put(key[0], parent_ok=1)
                 rec = (now, d4)
                 _EP_CACHE[key] = rec
                 _ep_l2_put(k, rec)
                 return d4
-            # 源**答了**但没有季/集：这才是「ParentId 也不可用」的确定结论。
-            _cap_put(key[0], parent_ok=-1)
+            # 2026-11-29 根因：**「这部剧没有可列的季」是 per-show 事实，
+            # 不是「这个源的 ParentId 不可用」。** 旧代码在这里写 parent_ok=-1，
+            # 于是随便一部特典/无季剧就能把整源摘掉：lite 实测 shows_bad=1 +
+            # series_ok=0 + parent_ok=-1 → `_cap_dead` 恒真 → 1050 条队列条目
+            # （new 队 35%）每 29 分钟空转、0 次源请求、new 可扫量掉到 43/3000。
+            # 判据：季列表为空 ≠ 端点不支持；只有阶段「取季」本身报 400/404 才算。
+            _ep_err_put(k, RuntimeError("该剧无可列季（per-show）"))
+            raise RuntimeError("源 %s 的这部剧没有 IndexNumber>0 的季（per-show，不记源级账）"
+                               % key[0])
         if cap.get("shows_bad") and cap.get("series_ok") == 0:
             raise RuntimeError("源 %s 列集能力不可用（/Shows 400，/Items 忽略 SeriesId，"
                                "ParentId 也取不到），跳过（能力记忆 %dd）"
@@ -598,16 +612,23 @@ def _ep_get(g, st, path):
             if data is None:
                 # ③ 2026-11-28（E228）：ParentId 两级。前两种端点都失败时，
                 # 这个源仍可能「按季列得出集」（lite 实测 14 季 / 每季 81 集）。
-                d4 = _ep_by_parent(g, st, key[0], path, cap)
+                try:
+                    d4 = _ep_by_parent(g, st, key[0], path, cap)
+                except Exception as _e4:                        # noqa: BLE001
+                    if any(s in str(_e4) for s in ("400", "404")):
+                        _cap_put(key[0], parent_ok=-1)
+                    raise
                 if d4 is not None:
                     _cap_put(key[0], parent_ok=1)
                     data = d4
                 elif _ignore_sid:
-                    # 源明确「忽略 SeriesId」且 ParentId 也取不到集 → 确定的不可用。
-                    # 只在这条确定路径上写 -1；网络异常在 _ep_by_parent 里就上抛了。
-                    _cap_put(key[0], parent_ok=-1)
+                    # 2026-11-29：与上面同一根因 ——「这部剧没季」不能写成
+                    # 「这个源列不了集」。只拒这一条路径（10 分钟负缓存），
+                    # 不写源级 parent_ok=-1。
+                    _ep_err_put(k, RuntimeError("该剧无可列季（per-show）"))
                     raise RuntimeError("源 %s 的 /Items 忽略 SeriesId 过滤（返回他剧），"
-                                       "且 ParentId 也取不到集，拒收" % st.label)
+                                       "且这部剧没有可列季（per-show，不记源级账）"
+                                       % st.label)
                 elif alt is None:
                     raise
                 elif last is not None:
