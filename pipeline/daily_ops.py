@@ -1272,14 +1272,16 @@ select count(*) from tree
                 _h2 = (_v2[0].get("Height") if _v2 else 0) or 0
                 if not _w2 and not _h2:
                     continue
+                # 档位必须与 4.5 的 _real() 完全一致：以前这里是「非 1080p 即 720p」，
+                # 而 4.5 是 w<1200/h<700 即 SD（无对应标签）→ 同一份 848x464 文件
+                # 在 4.5 永远 FAIL、在 6.6 又要求写成 720p，两边打架。
                 _act2 = ("2160p" if (_w2 >= 3000 or _h2 >= 1800)
-                         else ("1080p" if (_w2 >= 1700 or _h2 >= 1000) else "720p"))
+                         else "1080p" if (_w2 >= 1700 or _h2 >= 1000)
+                         else "720p" if (_w2 >= 1200 or _h2 >= 700) else "480p")
                 _m2 = re.search(r"- ?(2160p|1080p|720p|480p)\b", _it2.get("Path") or "", re.I)
                 if not _m2:
                     continue
                 _nm2 = _m2.group(1).lower()
-                if _nm2 == "480p":
-                    _nm2 = "720p"
                 if _nm2 != _act2:
                     _bad2.append("%s 名=%s 实=%sx%s" % ((_it2.get("Name") or "")[:22],
                                                         _m2.group(1), _w2, _h2))

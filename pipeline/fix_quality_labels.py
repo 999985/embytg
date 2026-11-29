@@ -59,7 +59,8 @@ def real_quality(w, h):
         return "1080p"
     if w >= 1200 or h >= 700:
         return "720p"
-    return "SD"
+    # 与 daily_ops 4.5 / 6.6 同口径：文件名只有 480p 档，没有 "SD" 这个标签。
+    return "480p"
 
 
 def tagged_quality(name):
