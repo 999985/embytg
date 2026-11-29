@@ -21,6 +21,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -172,16 +173,35 @@ def main():
     except Exception as _e:                                  # noqa: BLE001
         print("  Emby 清理跳过: %s" % str(_e)[:50])
 
-    # ⑤ VFS
-    try:
-        import json as _j
-        import urllib.request as _ur
-        _req = _ur.Request("http://127.0.0.1:5572/vfs/forget", method="POST",
-                           data=_j.dumps({"dir": os.path.join(MNT, os.path.dirname(rel))}).encode(),
-                           headers={"Content-Type": "application/json"})
-        _ur.urlopen(_req, timeout=5).read()
-    except Exception:                                        # noqa: BLE001
-        pass
+    # ⑤ VFS：rclone rc 的 dir 必须是**挂载内相对路径**。以前传绝对路径
+    # /opt/embytg/mnt/embytg/TV/... ，rclone 会当成 <mount>/opt/embytg/... 找不到，
+    # 异常又被 except pass 吞掉 = 假清理。实测 dir-cache-time=10m：目录缓存不刷，
+    # 紧接着跑的 resource_state --scan 会把刚删的文件按陈旧列表写回台账（0x0 幽灵行），
+    # 于是 dedupe/对账又看见它，天天重复处理。
+    _vdir = os.path.dirname(rel).replace("\\", "/")
+    _rc = {"forget": False, "refresh": False}
+    for _ep in ("vfs/forget", "vfs/refresh"):
+        try:
+            import json as _j
+            import urllib.request as _ur
+            _body = {"dir": _vdir}
+            if _ep == "vfs/refresh":
+                _body["recursive"] = "false"
+            _req = _ur.Request("http://127.0.0.1:5572/" + _ep, method="POST",
+                               data=_j.dumps(_body).encode(),
+                               headers={"Content-Type": "application/json"})
+            _ur.urlopen(_req, timeout=8).read()
+            _rc[_ep.split("/")[1]] = True
+        except Exception as _e:                              # noqa: BLE001
+            print("  ⚠ %s 失败：%s" % (_ep, str(_e)[:80]))
+    if not (_rc["forget"] or _rc["refresh"]):
+        print("  ⚠ rclone rc 不可用，目录缓存未清（10 分钟内 --scan 可能写回幽灵行）")
+    for _ in range(20):
+        if not os.path.exists(os.path.join(MNT, rel)):
+            break
+        time.sleep(1)
+    else:
+        print("  ⚠ 挂载上仍可见（缓存未过期），10 分钟内别跑 resource_state --scan")
     print("  已删除 %s（原 %dMB）" % (name, my_mb))
     return 0
 

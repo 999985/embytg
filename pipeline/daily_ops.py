@@ -473,7 +473,9 @@ def main():
                 return "1080p"
             if w >= 1200 or h >= 700:
                 return "720p"
-            return "SD"
+            # 文件名只有 2160p/1080p/720p/480p 四档；以前这里返回 "SD" 永不等于任何
+            # 标签 → 850x464 这类文件永远判 FAIL，改名也没用（6.6 又把 480p 当成 720p）。
+            return "480p"
 
         _bad = []
         for _rel, _w, _h in _rows:
@@ -481,7 +483,7 @@ def main():
                 continue                     # 还没探测到分辨率，不参与判定
             _nm = _rel.split("/")[-1]
             _tag = ("2160p" if "2160p" in _nm else "1080p" if "1080p" in _nm
-                    else "720p" if "720p" in _nm else None)
+                    else "720p" if "720p" in _nm else "480p" if "480p" in _nm else None)
             if _tag and _tag != _real(_w, _h):
                 _bad.append("%s(标%s实%s)" % (_nm[:20], _tag, _real(_w, _h)))
         _info = ("源站虚标 %d 条" % n24) if n24 else "源站无虚标"
