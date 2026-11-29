@@ -2021,6 +2021,27 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                          int(_st_stats.get("errors") or 0), int(_st_stats.get("sources") or 0)),
                       file=sys.stderr, flush=True)
                 continue
+            # 2026-11-28（E234）：**「列集成功但候选被过滤」≠「源说没有这一集」。**
+            # resolve_candidates 现在回报 listed/empty：
+            #   listed == empty  → 每个答过话的源都说没这一集（真缺片，冷 6h）
+            #   listed >  empty  → 有源列过这一集，只是候选 size=0 被 E132b 过滤
+            #                      （下一轮可能就正常，冷 6h 等于白等半天）
+            _listed_n = int(_st_stats.get("listed") or 0)
+            _empty_n = int(_st_stats.get("empty") or 0)
+            _partial = _listed_n > _empty_n
+            if (str(why2 or "").startswith("no_valid_source") and _partial
+                    and not _is_policy_skip):
+                _k3p = ep_cool_key(item, _season, ep)
+                if _k3p:
+                    try:
+                        mark_new_done(_k3p, days=(30.0 / 1440.0),
+                                      reason="fill_partial_listing:%s" % str(why2)[:50])
+                    except Exception:                   # noqa: BLE001
+                        pass
+                print("fill: 源列过集但候选被过滤，按 30 分钟重试 %s S%dE%d（listed=%d empty=%d）"
+                      % (item.get("series"), _season, ep, _listed_n, _empty_n),
+                      file=sys.stderr, flush=True)
+                continue
             if why2 and str(why2) != "no_target" and not _is_policy_skip:
                 _k3 = ep_cool_key(item, _season, ep)
                 if _k3:
@@ -2158,16 +2179,24 @@ def try_upgrade(item, available_labels, leased, min_bytes, max_bytes, run_id,
     if not allowed:
         return None
     g = SG.Guard(verbose=False)
+    # E234：upgrade 侧同样接 stats，才能分清「源说没有」与「这次没取到」。
+    # 以前这里 0 产出的请求在报表里只有一句 no_target，无法归因。
+    _st_stats = {}
     try:
         with contextlib.redirect_stdout(sys.stderr):
             cands = SP.resolve_candidates(
                 g, item["series"], int(item["season"]), int(item["ep"]),
                 exclude=HARD_EXCLUDE, max_hosts=3, year=item.get("year", 0),
-                order_labels=allowed)
+                order_labels=allowed, stats=_st_stats)
     finally:
         GS.charge_guard(g)
         chosen, why = upgrade_target(item, cands, min_bytes, max_bytes)
     if not chosen:
+        print("upgrade: 无候选 %s E%s（%s）listed=%s empty=%s errors=%s/%s"
+              % (str(item.get("series"))[:20], item.get("ep"), str(why)[:30],
+                 _st_stats.get("listed"), _st_stats.get("empty"),
+                 _st_stats.get("errors"), _st_stats.get("sources")),
+              file=sys.stderr, flush=True)
         return None
     target, c = chosen
     pre_dup = os.path.abspath(target) == os.path.abspath(old_abs)

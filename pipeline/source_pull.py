@@ -957,6 +957,12 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
     out = []
     _hosts_with_hit = 0          # E132：真正「贡献了候选」的源数
     _errs = 0                    # 搜索/列集抛异常的源数（坏应答、超时、401…）
+    # 2026-11-28（E234）：**「源说没有」和「这次没取到」必须分开。**
+    # 实测 955 次 0 产出请求里，一部分是源真的没这一集（该冷 6h），
+    # 另一部分是「列集成功了但候选被 size=0 过滤掉」（下一轮就能出片，
+    # 冷 6h 等于白等半天）。加两个计数给上层判据。
+    _listed = 0                  # 列集成功的源数（答过话）
+    _empty = 0                   # 列集成功但这一集没命中的源数
     for st in order:
         try:
             items = search_series(g, st, series)
@@ -983,8 +989,10 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
         except Exception:                                          # noqa: BLE001
             _errs += 1
             continue
+        _listed += 1
         hit = [x for x in eps if x.get("IndexNumber") == ep]
         if not hit:
+            _empty += 1
             continue
         e = hit[0]
         quality = quality_of(e)
@@ -1016,6 +1024,8 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
         try:
             stats["sources"] = len(order)
             stats["errors"] = _errs
+            stats["listed"] = _listed
+            stats["empty"] = _empty
         except Exception:                                      # noqa: BLE001
             pass
     return out

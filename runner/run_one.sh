@@ -408,6 +408,19 @@ fi
 SELECTED=0
 BUDGET_PAUSE=0
 BUDGET_WAIT=600
+# 2026-11-29（E235）：**慢号别领活。**
+# 实测 upload 失败 15/16 是 ETA_TOO_SLOW，全落 slot1（0.03MB/s）：领一集、
+# 传 20 分钟、按实测剩余 280MB 要 8453s > 预算 6000s → 放弃。
+# 放弃没错，但这一集本该落到能跑的号上。判据见 slow_slot.py：
+# 本号 < 0.08MB/s 且别的号 ≥ 0.30MB/s 才让路（都慢时照常领，避免全停）。
+if [ "${TG_SLOW_SLOT_GATE:-1}" != "0" ]; then
+  SLOW_VERDICT="$("$VENV" "$BASE/slow_slot.py" "$SLOT" 2>>"$BASE/logs/slow_slot.err" | head -1)"
+  if [ "$SLOW_VERDICT" = "skip" ]; then
+    log "SLOW_SLOT_SKIP slot=$SLOT（本号实测过慢，让给快号；180s 后重试）"
+    sleep 180
+    exit 0
+  fi
+fi
 for L in $LANES_ORDER; do
   RUN_KEY="$(date -u +%Y%m%d_%H%M%S)-slot${SLOT}-${L}-$(openssl rand -hex 3)"
   RUN_KEYS+=("$RUN_KEY")
