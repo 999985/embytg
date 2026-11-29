@@ -2418,23 +2418,71 @@ def lane_rate_mbps(slot, path=None, max_age_sec=3 * 3600, now=None):
     return mb
 
 
-def rate_limited_max_gb(base_gb, mbps, budget_sec=None, floor_gb=0.5):
-    """E174：单集上限再按「该号实测吞吐 × 上传墙钟预算」压一次。
+UPLOAD_BUDGET_MARGIN = float(os.getenv("EMBYTG_UPLOAD_BUDGET_MARGIN", "0.8"))
+MIN_VIABLE_JOB_GB = float(os.getenv("EMBYTG_MIN_VIABLE_JOB_GB", "0.25"))
+SLOW_COOL_SEC = float(os.getenv("EMBYTG_SLOW_COOL_SEC", "1800"))
+
+
+def rate_limited_max_gb(base_gb, mbps, budget_sec=None, floor_gb=None):
+    """E174 + E234：单集上限 = min(车道上限, 实测吞吐 × 预算 × 安全系数)。
 
     事故（2026-11-18，E171/E173 的源头）：本机 four lane 各自绑定一个账号（单会话），
     实测 0.06 / 2.62 / 0.96 / 0.21 MB/s，而 `effective_max_gb()` 只看车道与时段。
     于是 0.06 MB/s 的 lane 反复领 3.5–5.4GB 的集：上传数学上跑不完 `timeout 9000`，
     11-17 17:24 起每小时失败一次（11 次）= 11 小时墙钟 + 11 集源站配额白烧。
 
-    判据：`mbps × budget ÷ 1000`（GB）与车道上限取小；mbps<=0（未测量）不设限。
-    floor_gb 防止慢号彻底断粮（低于它的集照领，用于回血与测速）。
+    2026-11-29（E234，08:05「整单失败×44」）：旧版 `max(floor_gb, cap)` 有两处判据错——
+      · 0.033MB/s 的号 cap≈0.20GB，被 0.5GB 地板**抬高**回 0.5 → 每轮领一个
+        「物理上传不完」的集，白跑 11 分钟 + 一次整片源站下载，再记一条整单失败；
+      · cap 用 100% 预算，卡在边界的集一抖动就 ETA_TOO_SLOW。
+    现在地板不许抬高物理上限：cap 低于最小可干量（MIN_VIABLE_JOB_GB）时返回 0.0，
+    调用方据此**不领片**（session_too_slow）并冷却该号；否则按 80% 预算留抖动余量。
+    mbps<=0（未测量）不设限 —— 这是慢号恢复后唯一的重测入口。
     """
     if mbps is None or float(mbps) <= 0:
         return base_gb
     b = float(budget_sec if budget_sec is not None
               else os.getenv("EMBYTG_LANE_UPLOAD_BUDGET_SEC", "6000"))
-    cap = float(mbps) * max(60.0, b) / 1000.0
-    return round(min(float(base_gb), max(float(floor_gb), cap)), 3)
+    cap = float(mbps) * max(60.0, b) * UPLOAD_BUDGET_MARGIN / 1000.0
+    if cap < MIN_VIABLE_JOB_GB:
+        return 0.0
+    return round(min(float(base_gb), cap), 3)
+
+
+def cool_pool_slot(slot, sec=None):
+    """把一个「实测跑不动」的号放进池子冷却（跨进程安全，E234）。
+
+    不刷新 `updated` 是故意的：3 小时后 lane_rate_mbps 会把陈旧样本当未知，
+    放它试一次真实上传 —— Telegram 限速解除后自动回池，冷却不会变成永久废号。
+    池子文件的写者（pc_upload 各进程）不用同一把锁，但这里是整读整写 + os.replace，
+    最坏情况是丢掉一次速度样本，不会写坏文件。
+    """
+    sec = float(sec if sec is not None else SLOW_COOL_SEC)
+    p = os.getenv("EMBYTG_TG_POOL", "/opt/embytg-runner/config/tg_pool.json")
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p + ".lock", "a+") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    d = json.load(fh)
+            except Exception:                              # noqa: BLE001
+                d = {}
+            if not isinstance(d, dict):
+                d = {}
+            nodes = d.get("nodes") if isinstance(d.get("nodes"), dict) else {}
+            e = nodes.get(str(int(slot)))
+            if not isinstance(e, dict):
+                return False
+            e["cooldown_until"] = time.time() + sec
+            e["last_err"] = "session_too_slow"
+            tmp = "%s.%d.tmp" % (p, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(d, fh, ensure_ascii=False, indent=1)
+            os.replace(tmp, p)
+            return True
+    except Exception:                                      # noqa: BLE001
+        return False
 
 
 def main():
@@ -2802,6 +2850,23 @@ def main():
     if not _size_explicit:
         _mb = lane_rate_mbps(slot)
         _lim = rate_limited_max_gb(a.max_size_gb, _mb)
+        if _lim <= 0:
+            # E234（2026-11-29 08:05「整单失败×44」）：这个号现在连最小一集都传不完——
+            # 领片只会白跑 11 分钟 + 一次整片源站下载，然后记一条整单失败。
+            # 所以不领片、不下载、不记失败：租约交回、号进冷却，lane 空转等好号。
+            hold_lease(slot, _rid)
+            _cooled = cool_pool_slot(slot)
+            print("  slot%d 实测 %.3fMB/s：%ss 预算内跑不完任何条目（<%.2fGB）"
+                  " → 不领片，冷却%s"
+                  % (slot, _mb, os.getenv("EMBYTG_LANE_UPLOAD_BUDGET_SEC", "6000"),
+                     MIN_VIABLE_JOB_GB, "已记" if _cooled else "写入失败"),
+                  file=sys.stderr, flush=True)
+            emit({"ok": False, "reason": "session_too_slow", "lane": a.lane,
+                  "detail": "slot%d %.3fMB/s × %ss 预算 < 最小可领 %.2fGB"
+                            % (slot, _mb,
+                               os.getenv("EMBYTG_LANE_UPLOAD_BUDGET_SEC", "6000"),
+                               MIN_VIABLE_JOB_GB)})
+            return 0
         if _lim < a.max_size_gb:
             print("  单集上限 %.2fGB → %.2fGB（slot%s 实测 %.2fMB/s × %ss 上传预算）"
                   % (a.max_size_gb, _lim, slot, _mb,

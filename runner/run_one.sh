@@ -545,6 +545,11 @@ for L in $LANES_ORDER; do
     no_job)
       log "NOJOB lane=$L reason=$REASON"
       ;;
+    session_too_slow)
+      # E234（2026-11-29 08:05「整单失败×44」）：号被限速到连最小一集都传不完。
+      # 不领片是**正确行为**，不是错误（旧版让它领片 → 白跑 11 分钟 + 整片下载）。
+      log "NOJOB lane=$L reason=$REASON"
+      ;;
     *)
       log "NOJOB lane=$L reason=$REASON"
       ERRORS=1
@@ -574,6 +579,10 @@ if [ "$SELECTED" != "1" ]; then
     # 真正的"没活可干"（no_job / 队列空）才值得睡久一点。
     if [ "$CAPACITY" = "1" ]; then
       sleep 20
+    elif [ "$REASON" = "session_too_slow" ]; then
+      # E234：号进池冷却（默认 30 分钟）期间不烧任何配额；5 分钟后来看有没有
+      # 别的号空出来。别用 180/900 —— 好号随时可能释放租约。
+      sleep 300
     elif [ "$REASON" = "source_budget" ]; then
       # 2026-11-14：**必须加抖动**。
       # 原来固定 sleep 60，而节流器的槽位周期也是整数分钟 ——
