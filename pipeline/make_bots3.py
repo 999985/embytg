@@ -237,11 +237,121 @@ async def main(a):
     return 0
 
 
+async def bot_list(c):
+    """/mybots 的完整清单（翻页）。"""
+    r = await send(c, "/mybots", 3.0)
+    names, rounds = [], 0
+    while r and r.buttons and rounds < 6:
+        more = None
+        for row in r.buttons:
+            for b in row:
+                t = (b.text or "").strip()
+                if t in ("»", "Next"):
+                    more = b
+                elif t.startswith("@"):
+                    names.append(t)
+        if not more:
+            break
+        await more.click()
+        r = await last_msg(c, 2.0)
+        rounds += 1
+    return names
+
+
+async def rename_one(c, old, new):
+    """BotFather /setusername：选 bot → 发新用户名。"""
+    r = await send(c, "/setusername", 2.5)
+    rounds = 0
+    target = None
+    while r and r.buttons and rounds < 6:
+        more = None
+        for row in r.buttons:
+            for b in row:
+                t = (b.text or "").strip()
+                if t.lstrip("@").lower() == old.lstrip("@").lower():
+                    target = b
+                elif t in ("»", "Next"):
+                    more = b
+        if target:
+            break
+        if not more:
+            break
+        await more.click()
+        r = await last_msg(c, 2.0)
+        rounds += 1
+    if not target:
+        return None, "该账号名下没有 %s" % old
+    await target.click()
+    r = await last_msg(c, 2.0)
+    body = (r.message if r else "") or ""
+    if "username" not in body.lower():
+        return None, "未进入输入用户名步骤: %s" % body[:60]
+    r = await send(c, new, 3.0)
+    body = (r.message if r else "") or ""
+    low = body.lower()
+    if "sorry" in low or "taken" in low or "invalid" in low:
+        return None, "不可用: %s" % body[:60]
+    if "success" not in low and new.lstrip("@").lower() not in low:
+        return None, "结果不明: %s" % body[:70]
+    return new, None
+
+
+async def main_rename(pairs):
+    e = env()
+    out = []
+    for old, new in pairs:
+        done = False
+        for slot in (1, 2, 3, 4):
+            s = sess(e, slot)
+            if not s:
+                continue
+            c = TelegramClient(StringSession(s), int(e["TG_API_ID"]), e["TG_API_HASH"])
+            await c.connect()
+            try:
+                names = await bot_list(c)
+                if not any(n.lstrip("@").lower() == old.lstrip("@").lower() for n in names):
+                    continue
+                print("  [slot%d] %s → %s" % (slot, old, new), flush=True)
+                got, err = await rename_one(c, old, new)
+                if got:
+                    print("    ✔ 已改名", flush=True)
+                    out.append((old, new))
+                    done = True
+                else:
+                    print("    ✘ %s" % err, flush=True)
+            except Exception as ex:                            # noqa: BLE001
+                print("    ✘ %s" % str(ex)[:70], flush=True)
+            finally:
+                await c.disconnect()
+            if done:
+                break
+            await asyncio.sleep(2)
+        if not done:
+            print("  ! %s 未改名" % old, flush=True)
+        await asyncio.sleep(2)
+    return out
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--want", default="15,17,19,21")
     ap.add_argument("--recover", action="store_true")
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--apply", action="store_true")
+    # 2026-11-29：改名（BotFather /setusername）。格式 "old=new,old2=new2"
+    ap.add_argument("--rename", default="")
     args = ap.parse_args()
+    if args.rename:
+        pairs = []
+        for part in args.rename.split(","):
+            if "=" in part:
+                o, n = part.split("=", 1)
+                pairs.append((o.strip(), n.strip()))
+        if not pairs:
+            print("  --rename 格式应为 old=new[,old2=new2]")
+            sys.exit(2)
+        done = asyncio.run(main_rename(pairs))
+        for o, n in done:
+            print("  RENAMED %s %s" % (o, n))
+        sys.exit(0 if done else 1)
     sys.exit(asyncio.run(main(args)))
