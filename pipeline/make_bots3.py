@@ -118,15 +118,24 @@ def register(tokens):
     tok = (os.popen("bash /opt/embytg/api.sh 2>/dev/null").read().strip().splitlines() or [""])[-1]
     h = {"Authorization": "Bearer " + tok, "Content-Type": "application/json"}
 
+    # 2026-11-29：teldrive 2.0.x 的写接口**要求 Idempotency-Key 头**，
+    # 缺了会回 400 {"message":"request could not be decoded"}（UI 也是这么发的）。
+    import uuid as _uuid
+
+    def _hdr():
+        hh = dict(h)
+        hh["Idempotency-Key"] = str(_uuid.uuid4())
+        return hh
+
     def post(path):
-        req = urllib.request.Request(API + path, data=b"{}", method="POST", headers=h)
+        req = urllib.request.Request(API + path, data=b"{}", method="POST", headers=_hdr())
         with urllib.request.urlopen(req, timeout=60) as r:
             return r.status
     s1 = None
     try:
         req = urllib.request.Request(API + "/v1/bots",
                                      data=json.dumps({"tokens": tokens}).encode(),
-                                     method="POST", headers=h)
+                                     method="POST", headers=_hdr())
         with urllib.request.urlopen(req, timeout=60) as r:
             s1 = r.status
         s2 = post("/v1/bots/provision")
@@ -158,8 +167,20 @@ async def main(a):
     # 编号 → 账号：14/15 → slot1，16/17 → slot2，18/19 → slot3，20/21 → slot4
     want = [int(x) for x in a.want.split(",") if x.strip()]
     got = []
+    # 2026-11-29：编号 ≥22 时 (idx-14)//2 会算出 slot5+（不存在，sess() 回落到
+    # slot1 → 全压在一个号上）。改成在可用账号里轮转，BotFather 的单号额度也被摊开。
+    _slots = []
+    for _k in e:
+        if _k == "TG_SESSION_STRING":
+            _slots.append(1)
+        elif _k.startswith("TG_SESSION_STRING_"):
+            try:
+                _slots.append(int(_k.rsplit("_", 1)[1]))
+            except ValueError:
+                pass
+    _slots = sorted(set(_slots)) or [1]
     for idx in want:
-        slot = 1 + (idx - 14) // 2
+        slot = _slots[((idx - 14) // 2) % len(_slots)]
         c = TelegramClient(StringSession(sess(e, slot)), int(e["TG_API_ID"]), e["TG_API_HASH"])
         await c.connect()
         user = "embytg_dl_%d_bot" % idx
@@ -182,7 +203,23 @@ async def main(a):
             try:
                 await ensure_admin(c, user)
             except Exception as ex:                          # noqa: BLE001
-                print("    ! 管理员失败: %s" % str(ex)[:60], flush=True)
+                # 2026-11-29：建 bot 的账号不一定是 STORE_CH 的管理员
+                # （slot2 就不是）。这时改用 BOT_ADMIN_SLOT（默认 1）的会话
+                # 去邀请+授权，别让 bot 建出来却用不了。
+                print("    ! 管理员失败（%s），改用 slot%s 重试"
+                      % (str(ex)[:40], os.environ.get("BOT_ADMIN_SLOT", "1")), flush=True)
+                try:
+                    _as = int(os.environ.get("BOT_ADMIN_SLOT", "1"))
+                    _ac = TelegramClient(StringSession(sess(e, _as)),
+                                         int(e["TG_API_ID"]), e["TG_API_HASH"])
+                    await _ac.connect()
+                    try:
+                        await ensure_admin(_ac, user)
+                        print("    ✔ 管理员已授权（slot%d）" % _as, flush=True)
+                    finally:
+                        await _ac.disconnect()
+                except Exception as ex2:                     # noqa: BLE001
+                    print("    ✘ 管理员仍失败: %s" % str(ex2)[:60], flush=True)
             got.append({"username": user, "display_name": disp, "token": tok})
         except Exception as ex:                              # noqa: BLE001
             print("    ✘ %s" % str(ex)[:90], flush=True)
