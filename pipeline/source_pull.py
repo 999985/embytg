@@ -1141,10 +1141,14 @@ def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
                 "Fields": "MediaSources,RunTimeTicks,ProviderIds",
                 "Limit": "10000",
             })
-            eps = _ep_get(g, st, "/Shows/%s/Episodes?%s" % (sid, q)).get("Items", [])
+            _resp = _ep_get(g, st, "/Shows/%s/Episodes?%s" % (sid, q))
+            eps = _resp.get("Items", [])
         except Exception:                                          # noqa: BLE001
             continue
-        if stats is not None:
+        # 只有「应答形状对得上」才算源站给了答复：既没有 Items 也没有
+        # TotalRecordCount 的 200 是畸形应答，不能当「明确没有」处理。
+        _shaped = isinstance(_resp, dict) and ("Items" in _resp or "TotalRecordCount" in _resp)
+        if stats is not None and _shaped:
             stats["listed"] += 1
         rows = []
         for e in eps:
@@ -1174,6 +1178,9 @@ def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
             # 实测每个决策走 3 个源、每次响应 100-300 KB，列集占请求量的 40%。
             if any(int((r.get("quality") or {}).get("rank") or 0) >= 4 for r in rows):
                 break
+        elif stats is not None and _shaped:
+            # 成功列集（200 + 解析得到 0 集）——这是源的明确答复，不是「这次没取到」。
+            stats["empty"] += 1
     return out
 
 

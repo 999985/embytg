@@ -135,6 +135,7 @@ CHARGE_FREE_WHY = {
     "cooldown", "series_active", "no_missing",           # 本地判据即可跳
     "hint_source_busy", "source_budget",                  # 预算/租约/源级熔断
     "hint_source_dead",                                   # 源已被判定列不出集（E228）
+    "hint_no_episodes",                                   # 源成功列集但 0 集（E233）
     "hint_fetch_failed",                                  # 点名源当次取不到（30min 后重试）
 }
 NEW_BUILDER = os.path.join(HERE, "build_three_queues.py")
@@ -1381,10 +1382,14 @@ def item_cool_key(item):
     return fill_item_key(item)
 
 
-def mark_new_done(video_id, days: float = 7, reason=""):
+def mark_new_done(video_id, days: float = 7, reason="", escalate_days: float = 0):
     # 2026-11-15（E128）：**读-改-写必须加 flock。**
     # 五条 lane 并发写同一份 .gha_new_done.json，无锁时「后写覆盖先写」，
     # 刚记的冷却会凭空消失（同 E095 那族静默失效）。锁文件独立，避免动数据文件本身。
+    #
+    # 2026-11-29（E233）：``escalate_days`` —— 同一 reason 连续第二次出现就升级冷却。
+    # 用于「源成功列集但 0 集」：第一次 6 小时后再确认一次，仍是 0 集就按周处理。
+    # 只这一个 reason 用得上，prev 从刚读到的条目里取，不额外读盘。
     days = float(days)
     import fcntl
     lock_path = NEW_DONE + ".lock"
@@ -1395,6 +1400,9 @@ def mark_new_done(video_id, days: float = 7, reason=""):
                 d = json.load(open(NEW_DONE, encoding="utf-8"))
             except Exception:                              # noqa: BLE001
                 d = {}
+            prev = d.get(str(video_id)) or {}
+            if escalate_days and prev.get("reason") == str(reason):
+                days = max(days, float(escalate_days))
             d[str(video_id)] = {"ts": int(time.time()),
                                 "next_check": int(time.time() + float(days) * 86400),
                                 "reason": str(reason or "")[:80]}
@@ -2220,10 +2228,12 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
             # 2026-11-23：3 → 5。新片只比 3 个源，就出现「落到 1080p，
             # 当晚又被 upgrade 成 2160p」（今天 19/19 次升级都是 3 天内新入库的）。
             # 多比两个源的代价是每集多几次搜索，省下的是一整集 3-5GB 的重下。
+            _sstat = {}
             sources = SP.resolve_series_all(
                 g, item["series"], exclude=HARD_EXCLUDE, max_hosts=5,
                 year=item.get("year", 0), order_labels=allowed,
-                hint=(item.get("source_label"), item.get("source_series_id")))
+                hint=(item.get("source_label"), item.get("source_series_id")),
+                stats=_sstat)
     finally:
         GS.charge_guard(g)
     if not sources:
@@ -2251,6 +2261,16 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
                 mark_new_done(item["video_id"], days=random.uniform(2.0, 4.0),
                               reason="hint_source_dead")
                 return None, "hint_source_dead"
+            # 2026-11-29（E233）：**「源说没有」和「这次没取到」必须分开。**
+            # `resolve_series_all` 成功列集（200，解析出 0 集）说明这个 series_id
+            # 在源站目录里就是个没有集的条目（电影被标成 Series / 未上映）。
+            # 这种条目以前也写 hint_fetch_failed → 29 分钟一轮，永远拿不到片：
+            # 实测队列 1017 条这样空转，占 new 队列 1/3，8 点那一小时写了 844 条。
+            # 处理：第一次 6 小时后再确认，仍是 0 集就按周停泊（目录里新集是周级事件）。
+            if int(_sstat.get("empty") or 0) > 0:
+                mark_new_done(item["video_id"], days=0.25, reason="hint_no_episodes",
+                              escalate_days=7)
+                return None, "hint_no_episodes"
             try:
                 _h = (SG._health_load() or {}).get(_lab) or {}
                 _cooling = float(_h.get("cool_until") or 0) > time.time()
