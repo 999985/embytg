@@ -1076,14 +1076,22 @@ def resolve_series_season(g, series, season, exclude=None, max_hosts=0, year=0,
 
 
 def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
-                       order_labels=None, hint=None):
+                       order_labels=None, hint=None, stats=None):
     """Resolve all seasons of a new series in one Episodes request per source.
 
     Emby's ``/Shows/{id}/Episodes`` endpoint returns the show's episodes and
     each row carries ``ParentIndexNumber``.  This avoids one season request per
     season while keeping exactly the same Guard/UA/throttle rules as
     ``resolve_series_season``.
+
+    ``stats``（可选 dict）区分「源成功列集但一部集都没有」与「这次没取到」：
+    前者是**明确结论**（源站目录里的电影/未上映剧），后者才值得 30 分钟后重试。
+    2026-11-29：new 队列 1017 条卡在 hint_fetch_failed 里 29 分钟一轮空转，
+    全是因为这两种情况被写成同一个 reason。
     """
+    if stats is not None:
+        stats.setdefault("listed", 0)          # 成功列集的源数
+        stats.setdefault("empty", 0)           # 列集成功但 0 集（明确没有）
     # 2026-11-14：队列条目带着 source_label + source_series_id（建队列时从源站目录就知道了）。
     # 原来这两个字段只用来分片；解析时丢掉 ID 去按剧名重搜，
     # 搜不到就被判 no_source_probe 冷藏 3 天。实测今日新停泊 255 部全是这个原因，
@@ -1136,6 +1144,8 @@ def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
             eps = _ep_get(g, st, "/Shows/%s/Episodes?%s" % (sid, q)).get("Items", [])
         except Exception:                                          # noqa: BLE001
             continue
+        if stats is not None:
+            stats["listed"] += 1
         rows = []
         for e in eps:
             ep = e.get("IndexNumber")
