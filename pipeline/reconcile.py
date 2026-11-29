@@ -238,6 +238,20 @@ def series_tmdb_index(series):
     return idx
 
 
+def series_path_index(series):
+    """Emby Series 的目录名 → id 索引。
+
+    目录名（`<剧名> (<年>) {tmdb=<id>}`）才是「这部剧在库里有没有条目」的真实判据；
+    tmdb 只是 ProviderIds，可能被 Emby 按真实 TMDB 纠正成另一个 id（E236）。
+    """
+    idx = {}
+    for sid, s in series.items():
+        p = (s.get("path") or "").rstrip("/")
+        if p:
+            idx[os.path.basename(p)] = sid
+    return idx
+
+
 # ---------------------------------------------------------------- 对账
 def reconcile(lib_filter=None):
     td = ledger_teldrive()
@@ -333,6 +347,12 @@ def reconcile(lib_filter=None):
                                      "（scraped_at 有值但盘上没有）")
 
     # 6) 整剧级：挂载目录存在、Emby 无 Series
+    # 2026-11-30（E236）：判据从「tmdb 在 Emby 索引里」改成「有没有 Series 指向这个目录」。
+    #   TODB 对同一部剧可能有多个条目、各带不同 tmdb（法证先锋：254090 与 4114），
+    #   Emby 按真实 TMDB 落 ProviderIds，于是「目录 tmdb」与「Emby tmdb」合法地不一致。
+    #   旧判据把它当成缺剧，永久误报，--repair 每 6 小时对该库发一次库级 refresh ——
+    #   整库 ffprobe，纯烧时间。真实判据只有一条：这个目录有没有对应的 Emby Series。
+    by_path = series_path_index(series)
     sdirs = {}
     for k in td:
         m = re.search(r"\{tmdb=(\d+)\}", k[1])
@@ -341,6 +361,8 @@ def reconcile(lib_filter=None):
         if lib_filter and lib != lib_filter:
             continue
         if not tmdb:
+            continue
+        if sdir in by_path:
             continue
         if tmdb not in by_tmdb:
             smp = ""

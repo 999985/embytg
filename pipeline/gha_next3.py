@@ -1511,18 +1511,117 @@ def job_tmdb_kind(job):
     return "movie" if rel.startswith("Movies/") or "/Movies/" in rel else "tv"
 
 
-def existing_dir(tmdb):
+_IDENT_RE_YEAR = re.compile(r"\s*\((\d{4})\)")
+_IDENT_RE_ANCHOR = re.compile(r"\s*\{tmdb=\d+\}", re.I)
+_IDENT_RE_SEASON = re.compile(
+    r"\s*(?:第[一二三四五六七八九十0-9]+季|Season\s*\d+|S\d{1,2})$", re.I)
+_IDENT_RE_PUNCT = re.compile(r"[\s\-_·:：!！?？.,，'\"“”‘’（）()\[\]【】]+")
+_IDENT_RE_TAILDIGIT = re.compile(r"[0-9]{1,2}$")
+_IDENT_IDX = None
+_IDENT_IDX_AT = 0.0
+
+
+def series_identity(name):
+    """剧名 → (归一 key, 年份字符串)。tmdb id 不参与身份判定。
+
+    2026-11-30：TODB 对同一部剧可能有多个条目，各自带不同 tmdb
+    （法证先锋：TODB 1171 → tmdb 254090 六季；TODB 58094 → tmdb 4114 只有一季）。
+    以前按 tmdb 精确查目录，查不到就新建 → 同一部剧劈成两个目录，Emby 里出现
+    两个同名 Series、各只有一半集，fill 还会以为另一半不存在。身份必须是
+    「剧名 + 年份」，tmdb 只是别名之一。
+    """
+    s = str(name or "")
+    m = _IDENT_RE_YEAR.search(s)
+    y = m.group(1) if m else ""
+    s = _IDENT_RE_YEAR.sub("", s)
+    s = _IDENT_RE_ANCHOR.sub("", s)
+    s = _IDENT_RE_SEASON.sub("", s)
+    s = _IDENT_RE_PUNCT.sub("", s).lower()
+    return s, y
+
+
+def series_identity_loose(name):
+    """剧名的宽松身份：再剥掉结尾 1–2 位裸数字。
+
+    TODB 里同一部剧的别名常用「剧名+季号」当标题（法证先锋 / 法证先锋1）。
+    裸数字结尾的标题当独立剧名的概率极低，但为防误并，调用方只在
+    「精确身份查不到 + 年份相同」时才用宽松键，且精确命中优先。
+    """
+    key, y = series_identity(name)
+    if len(key) > 2:
+        key = _IDENT_RE_TAILDIGIT.sub("", key)
+    return key, y
+
+
+def _identity_index():
+    """已入库剧的 (身份 key, 年, lib, 目录名, tmdb) 索引，进程内 10 分钟缓存。
+
+    只取每个目录一行（group by），规模 = 剧数（~1.4k），与集数无关；
+    200k 集时仍是千行级，符合 SCALING.md「不按集遍历全库」。
+    """
+    global _IDENT_IDX, _IDENT_IDX_AT
+    now = time.time()
+    if _IDENT_IDX is not None and now - _IDENT_IDX_AT < 600:
+        return _IDENT_IDX
+    idx = []
     try:
         con = sqlite3.connect("file:%s?mode=ro" % A.TGDB, uri=True, timeout=30)
-        row = con.execute(
-            "select lib,title from resource_state where tmdb=? and kind='episode' "
-            "and title is not null limit 1", (int(tmdb),)).fetchone()
-        con.close()
-        if row:
-            return strip_lib(row[0]), row[1]
+        try:
+            rows = con.execute(
+                "select lib,title,tmdb from resource_state where kind='episode' "
+                "and title is not null and tmdb is not null group by tmdb,lib,title"
+            ).fetchall()
+        finally:
+            con.close()
+        for lib, title, t in rows:
+            k, y = series_identity(title)
+            if k:
+                idx.append((k, y, strip_lib(lib), title, int(t or 0)))
     except Exception:                                      # noqa: BLE001
-        pass
-    return None, None
+        idx = []
+    _IDENT_IDX, _IDENT_IDX_AT = idx, now
+    return idx
+
+
+def existing_dir(tmdb, series_name=None, year=0):
+    """返回 (lib, 目录名, 规范 tmdb)。找不到返回 (None, None, tmdb)。
+
+    先按 tmdb 精确命中（最快、最常见）；未命中再按「剧名+年份」找同一部剧的
+    既有目录，并把 tmdb 归一到该目录的 id —— 否则调用方会以别名为 id
+    新建第二个目录并写出 {tmdb=<别名>} 的 state_key，导致重复下载。
+    """
+    tmdb = int(tmdb or 0)
+    if tmdb:
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % A.TGDB, uri=True, timeout=30)
+            try:
+                row = con.execute(
+                    "select lib,title,tmdb from resource_state where tmdb=? "
+                    "and kind='episode' and title is not null limit 1",
+                    (tmdb,)).fetchone()
+            finally:
+                con.close()
+            if row:
+                return strip_lib(row[0]), row[1], int(row[2] or tmdb)
+        except Exception:                                  # noqa: BLE001
+            pass
+    key, y_in = series_identity(series_name)
+    if key:
+        try:
+            year = int(year or 0)
+        except (TypeError, ValueError):
+            year = 0
+        idx = _identity_index()
+        loose, _ly = series_identity_loose(series_name)
+        # 两轮：精确身份优先，全部落空才用「剥结尾数字」的宽松身份。
+        for want in ([key] if loose == key else [key, loose]):
+            for k, y_dir, lib, title, t in idx:
+                if k != want:
+                    continue
+                if year and y_dir and year != int(y_dir):
+                    continue
+                return lib, title, (t or tmdb)
+    return None, None, tmdb
 
 
 def pick_new_episode(item, sources, min_bytes, max_bytes):
@@ -1549,7 +1648,11 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
         return None, None, "no_tmdb"
     series_name = (provider_src or {}).get("series_name") or item["series"]
     year = int((provider_src or {}).get("year") or item.get("year") or 0)
-    lib, old_dir = existing_dir(tmdb)
+    lib, old_dir, canon_tmdb = existing_dir(tmdb, series_name, year or item.get("year") or 0)
+    if canon_tmdb and int(canon_tmdb) != tmdb:
+        # 同一部剧的另一个 TODB/TMDB 条目（别名）：并入已存在目录，
+        # 后续 state_key / 判重 / TODB 查集标题统一用规范 id，否则会重复下载。
+        tmdb = int(canon_tmdb)
     dirname = old_dir or ("%s (%s) {tmdb=%d}" % (
         series_name, year or item.get("year") or "未知", tmdb))
     item2 = {
