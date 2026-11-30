@@ -943,7 +943,7 @@ def resolve_all(g, series, season, ep, host_pref=None):
 
 
 def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
-                       order_labels=None, stats=None):
+                         order_labels=None, stats=None, skip_pairs=None, tmdb=0):
     """Return candidate episodes with real quality, capped by source count.
 
     This is for the upgrade/new lanes, which must compare quality.  Fill uses
@@ -963,7 +963,13 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
     # 冷 6h 等于白等半天）。加两个计数给上层判据。
     _listed = 0                  # 列集成功的源数（答过话）
     _empty = 0                   # 列集成功但这一集没命中的源数
+    _parked = 0                  # E239：因 (剧, 源) 负缓存直接跳过的源数
     for st in order:
+        # 2026-11-30（E239）：这个源对这一部剧已明确"没有集"（E233 停泊过），
+        # 到期前不必再搜一次 —— 零请求跳过。
+        if skip_pairs and tmdb and (str(tmdb), str(getattr(st, "label", ""))) in skip_pairs:
+            _parked += 1
+            continue
         try:
             items = search_series(g, st, series)
         except Exception as e:                                     # noqa: BLE001
@@ -1026,6 +1032,7 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
             stats["errors"] = _errs
             stats["listed"] = _listed
             stats["empty"] = _empty
+            stats["parked_skip"] = _parked
         except Exception:                                      # noqa: BLE001
             pass
     return out

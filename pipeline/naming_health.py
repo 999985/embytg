@@ -224,18 +224,48 @@ def audit_extras():
             if m:
                 tm.setdefault(m.group(1), []).append("%s/%s" % (lib, s))
     out["dup_tmdb"] = {k: v for k, v in tm.items() if len(v) > 1}
-    for lib in TV_LIBS:
-        D = os.path.join(MNT, "TV", lib)
-        for root, _, fs in os.walk(D):
-            names = set(fs)
-            for f in fs:
-                if not f.endswith(".nfo") or f == "tvshow.nfo":
-                    continue
-                base = f[:-4]
-                if base.endswith(".dup"):
-                    continue          # fix_naming 的 .dup 副本，配套 NFO 允许保留
-                if not any(base + e in names for e in VIDEO_EXT):
-                    out["orphan_nfo"] += 1
+    # 2026-11-30（E244）：**孤儿 NFO 改读 teldrive files 表，不再 os.walk 全库。**
+    # 实测 20 万集在 FUSE 上走一遍要 20 分钟，而且 teldrive content 偶发挂起会把
+    # 整个体检拖死（周检"5.4k 集标题缓存未跑完"就是被这一步连累的）。
+    # 目录树在 PG 里就是 parent_id 关系，一条 recursive CTE 0.3 秒出结果。
+    # DB 不可用时才退回 os.walk，绝不因为监控坏掉就放弃体检。
+    _n = None
+    try:
+        import subprocess as _sp
+        _q = ("with recursive t as ("
+              " select id,name,parent_id,name as path,kind,status from files where parent_id is null"
+              " union all"
+              " select f.id,f.name,f.parent_id,t.path||'/'||f.name,f.kind,f.status"
+              " from files f join t on f.parent_id=t.id)"
+              " select count(*) from t n where n.kind='file' and n.status='active'"
+              " and n.name like '%.nfo' and n.name<>'tvshow.nfo' and n.path like '%/TV/%'"
+              " and not exists (select 1 from t v where v.parent_id=n.parent_id"
+              "   and v.kind='file' and v.status='active'"
+              "   and regexp_replace(v.name,'\\.[^.]+$','')=left(n.name,length(n.name)-4))")
+        _r = _sp.run(["docker", "exec", "teldrive-postgres", "psql", "-U", "teldrive",
+                      "-d", "teldrive", "-t", "-A", "-c", _q],
+                     capture_output=True, text=True, timeout=120)
+        if _r.returncode == 0 and _r.stdout.strip().isdigit():
+            _n = int(_r.stdout.strip())
+    except Exception:                                       # noqa: BLE001
+        _n = None
+    if _n is not None:
+        out["orphan_nfo"] = _n
+        out["orphan_nfo_src"] = "tgdrive-db"
+    else:
+        for lib in TV_LIBS:
+            D = os.path.join(MNT, "TV", lib)
+            for root, _, fs in os.walk(D):
+                names = set(fs)
+                for f in fs:
+                    if not f.endswith(".nfo") or f == "tvshow.nfo":
+                        continue
+                    base = f[:-4]
+                    if base.endswith(".dup"):
+                        continue      # fix_naming 的 .dup 副本，配套 NFO 允许保留
+                    if not any(base + e in names for e in VIDEO_EXT):
+                        out["orphan_nfo"] += 1
+        out["orphan_nfo_src"] = "os.walk"
     try:
         lat = json.load(open("/opt/embytg/backup/LATEST.json"))
         ts = lat.get("created") or ""

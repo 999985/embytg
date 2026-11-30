@@ -124,14 +124,78 @@ def status(c):
     print(f"list_page cursor: {cur[0] if cur else 0}")
 
 
+
+
+def _clean_title(t):
+    """把库里的目录名还原成纯剧名：'海绵宝宝 (1999) {tmdb=387}' → '海绵宝宝'。"""
+    import re as _re
+    return _re.sub(r"\s*\(\d{4}\).*$", "", str(t or "")).strip()
+
+
+def backfill_tmdb(c, apply=False, limit=0):
+    """2026-11-30（E243）：**入库收尾回填 todb_video.tmdb_id。**
+
+    这条指标三周停在 5035 没动过：todb 目录是我们"待抓/已抓"的全量清单，
+    而 tmdb_id 只在极少几条上有值，于是覆盖率的"TODB 缓存命中"一直是失真的。
+
+    判据只用**我们有把握的部分**：库里已入库的剧（resource_state 有 tmdb），
+    按「剧名 + 年份 ±1」回填到 todb_video 的对应行；`origin_title` 也认，
+    因为 todb 的 title 有时是原名、有时是中文名。
+    只填空值，绝不覆盖已有 tmdb_id —— 目录侧可能有更权威的来源。
+    """
+    # resource_state 没有 year 列 —— 年份从目录名里解析（'剧名 (1999) {tmdb=…}'）
+    import re as _re
+    rows = c.execute(
+        "SELECT DISTINCT tmdb, title FROM resource_state "
+        "WHERE kind='episode' AND tmdb>0").fetchall()
+    def _year_of(t):
+        m = _re.search(r"\((\d{4})\)", str(t))
+        return int(m.group(1)) if m else 0
+
+    rows = [(t, ti, _year_of(ti)) for t, ti in rows]
+    done = skipped = 0
+    for tmdb, title, year in rows:
+        name = _clean_title(title)
+        if not name:
+            continue
+        # 年份 ±1 兜底：目录与 TMDB 的首播年经常差一年（跨年番）
+        sql = ("UPDATE todb_video SET tmdb_id=? "
+               "WHERE (tmdb_id IS NULL OR tmdb_id<=0) "
+               "AND (title=? OR origin_title=?) "
+               "AND (?<=0 OR year IS NULL OR year=0 OR abs(year-?)<=1)")
+        if apply:
+            cur = c.execute(sql, (int(tmdb), name, name, int(year or 0), int(year or 0)))
+            done += cur.rowcount
+        else:
+            n = c.execute(
+                "SELECT count(*) FROM todb_video WHERE (tmdb_id IS NULL OR tmdb_id<=0) "
+                "AND (title=? OR origin_title=?) "
+                "AND (?<=0 OR year IS NULL OR year=0 OR abs(year-?)<=1)",
+                (name, name, int(year or 0), int(year or 0))).fetchone()[0]
+            done += n
+        skipped += 1
+        if limit and skipped >= limit:
+            break
+    if apply:
+        c.commit()
+    total = c.execute("SELECT count(*) FROM todb_video WHERE tmdb_id>0").fetchone()[0]
+    print("  %s：处理 %d 部库内剧，%s %d 行；todb_video 有 tmdb_id 的行数 %d"
+          % ("APPLY" if apply else "DRY", skipped, "更新" if apply else "将更新", done, total))
+    return done
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--pages", type=int, default=0)
     ap.add_argument("--detail", type=int)
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--backfill-tmdb", action="store_true",
+                    help="把库内已入库剧的 tmdb_id 回填到 todb_video（默认 dry-run）")
+    ap.add_argument("--apply", action="store_true")
     a = ap.parse_args()
     c = db()
-    if a.status:
+    if a.backfill_tmdb:
+        backfill_tmdb(c, apply=a.apply)
+    elif a.status:
         status(c)
     elif a.detail:
         sync_detail(c, a.detail)

@@ -136,6 +136,7 @@ CHARGE_FREE_WHY = {
     "hint_source_busy", "source_budget",                  # 预算/租约/源级熔断
     "hint_source_dead",                                   # 源已被判定列不出集（E228）
     "hint_no_episodes",                                   # 源成功列集但 0 集（E233）
+    "hint_parked_source",                                 # 该源对这部剧已明确无集（E239）
     "hint_fetch_failed",                                  # 点名源当次取不到（30min 后重试）
 }
 NEW_BUILDER = os.path.join(HERE, "build_three_queues.py")
@@ -1382,7 +1383,52 @@ def item_cool_key(item):
     return fill_item_key(item)
 
 
-def mark_new_done(video_id, days: float = 7, reason="", escalate_days: float = 0):
+_PARKED_REASONS = ("hint_no_episodes", "hint_not_found", "no_source_probe")
+
+
+def parked_pairs(now=None):
+    """(tmdb, 源标签) 的负缓存集合 —— 只在还没到期时返回。
+
+    2026-11-30（E239）：E233 的 hint_no_episodes 按 video_id 停泊，而 video_id
+    是 crc32(源|series_id)，同一部剧换个源换条窗口就绕过了冷却。实测停泊 1058 条
+    之后，同一部剧仍会被另一个源重新搜一遍（每部剧 11~26 次请求的大头之一）。
+    这里按 (tmdb, 源) 给出"这个源对这部剧已明确没有集"的集合，
+    fill/upgrade 解析前零成本跳过。
+    """
+    now = time.time() if now is None else now
+    out = set()
+    try:
+        d = json.load(open(NEW_DONE, encoding="utf-8"))
+    except Exception:                                       # noqa: BLE001
+        return out
+    for rec in d.values():
+        if not isinstance(rec, dict):
+            continue
+        if now >= float(rec.get("next_check") or 0):
+            continue
+        if not str(rec.get("reason") or "").startswith(_PARKED_REASONS):
+            continue
+        t = rec.get("tmdb")
+        s = rec.get("source")
+        if t and s:
+            out.add((str(t), str(s)))
+    return out
+
+
+_PARK_CACHE = {"ts": 0.0, "pairs": set()}
+
+
+def parked_pairs_cached(ttl=60.0):
+    """进程内缓存 60s：一份 run 通常只领一单，但一次解析会问很多次。"""
+    now = time.time()
+    if now - float(_PARK_CACHE["ts"]) > ttl:
+        _PARK_CACHE["pairs"] = parked_pairs(now)
+        _PARK_CACHE["ts"] = now
+    return _PARK_CACHE["pairs"]
+
+
+def mark_new_done(video_id, days: float = 7, reason="", escalate_days: float = 0,
+                  tmdb=None, source=None):
     # 2026-11-15（E128）：**读-改-写必须加 flock。**
     # 五条 lane 并发写同一份 .gha_new_done.json，无锁时「后写覆盖先写」，
     # 刚记的冷却会凭空消失（同 E095 那族静默失效）。锁文件独立，避免动数据文件本身。
@@ -1403,9 +1449,19 @@ def mark_new_done(video_id, days: float = 7, reason="", escalate_days: float = 0
             prev = d.get(str(video_id)) or {}
             if escalate_days and prev.get("reason") == str(reason):
                 days = max(days, float(escalate_days))
-            d[str(video_id)] = {"ts": int(time.time()),
-                                "next_check": int(time.time() + float(days) * 86400),
-                                "reason": str(reason or "")[:80]}
+            _rec = {"ts": int(time.time()),
+                    "next_check": int(time.time() + float(days) * 86400),
+                    "reason": str(reason or "")[:80]}
+            # 2026-11-30（E239）：**负缓存要能按 (剧, 源) 查。**
+            # 同一个 video_id 只属于队列里的那一条（crc32(源|series_id)），
+            # 同一部剧换个源就是另一个 id —— 于是 hint_no_episodes 停泊了
+            # 1058 条，同一部剧仍会从别的源、别的窗口再进队重搜。
+            # 记下 tmdb + 源标签，fill/upgrade 解析前就能零成本跳过。
+            if tmdb not in (None, "", 0, "0"):
+                _rec["tmdb"] = str(tmdb)
+            if source:
+                _rec["source"] = str(source)[:64]
+            d[str(video_id)] = _rec
             tmp = NEW_DONE + ".tmp.%d" % os.getpid()
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(d, f, ensure_ascii=False, indent=1)
@@ -2088,9 +2144,15 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                 cands = SP.resolve_candidates(
                     g, item["series"], int(item["season"]), ep,
                     exclude=HARD_EXCLUDE, max_hosts=2, year=item.get("year", 0),
-                    order_labels=allowed, stats=_st_stats)
+                    order_labels=allowed, stats=_st_stats,
+                    skip_pairs=parked_pairs_cached(), tmdb=item.get("tmdb") or 0)
         finally:
             GS.charge_guard(g)
+        if int(_st_stats.get("parked_skip") or 0) > 0:
+            print("fill: 负缓存跳过 %d 个源 %s S%dE%d"
+                  % (int(_st_stats.get("parked_skip") or 0),
+                     item.get("series"), _season, ep),
+                  file=sys.stderr, flush=True)
         chosen, why2 = fill_target(item, ep, cands, min_bytes, max_bytes)
         _is_policy_skip = False
         if not chosen:
@@ -2290,7 +2352,8 @@ def try_upgrade(item, available_labels, leased, min_bytes, max_bytes, run_id,
             cands = SP.resolve_candidates(
                 g, item["series"], int(item["season"]), int(item["ep"]),
                 exclude=HARD_EXCLUDE, max_hosts=3, year=item.get("year", 0),
-                order_labels=allowed, stats=_st_stats)
+                order_labels=allowed, stats=_st_stats,
+                skip_pairs=parked_pairs_cached(), tmdb=item.get("tmdb") or 0)
     finally:
         GS.charge_guard(g)
         chosen, why = upgrade_target(item, cands, min_bytes, max_bytes)
@@ -2350,6 +2413,15 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
     _hint_label = item.get("source_label")
     if _hint_label and _hint_label not in set(allowed):
         return None, "hint_source_busy"
+    # 2026-11-30（E239）：这个源对这部剧已明确"没有集"（E233 停泊过）。
+    # E233 的停泊键是 video_id（= crc32(源|series_id)），同一部剧换个源就是
+    # 另一个 id，于是会绕开冷却再搜一次。这里按 (tmdb, 源) 再挡一层，零请求。
+    if _hint_label and item.get("tmdb"):
+        try:
+            if (str(item.get("tmdb")), str(_hint_label)) in parked_pairs_cached():
+                return None, "hint_parked_source"
+        except Exception:                                   # noqa: BLE001
+            pass
     g = SG.Guard(verbose=False)
     try:
         with contextlib.redirect_stdout(sys.stderr):
@@ -2401,7 +2473,8 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
             # 处理：第一次 6 小时后再确认，仍是 0 集就按周停泊（目录里新集是周级事件）。
             if int(_sstat.get("empty") or 0) > 0:
                 mark_new_done(item["video_id"], days=0.25, reason="hint_no_episodes",
-                              escalate_days=7)
+                              escalate_days=7, tmdb=item.get("tmdb"),
+                              source=item.get("source_label"))
                 return None, "hint_no_episodes"
             try:
                 _h = (SG._health_load() or {}).get(_lab) or {}

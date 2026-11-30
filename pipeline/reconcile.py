@@ -485,6 +485,27 @@ def heal_mount_cache(paths, limit=20, _exists=None, _forget=None, _sleep=None):
     return visible, healed
 
 
+def dup_clean_candidates(gaps, st, now, cool, min_age_min=30):
+    """本轮可清的 dup_path 组：冷却按 **路径** 记，不是全局一个键。
+
+    2026-11-30（E241）：原来用全局 `dup_path_clean` + 12h 冷却，后果是「清过一次之后，
+    新冒出来的同 Path 重复最多要挂 12 小时」。实测 08:53 手工清过一组，
+    09:31 新建的重复组（同志亦凡人 S02E03：177467/168645）到 10:00 仍 age 36min 未愈，
+    status_now 一直报条目级差异 —— 自愈代码在，但被一个与路径无关的冷却键挡住。
+    现在每路径一个键：同一路径不会每 15 分钟反复停 Emby，但不同路径的重复立刻能清。
+    """
+    out = []
+    for g in gaps:
+        if g.get("kind") != "dup_path" or not g.get("path"):
+            continue
+        if float(g.get("age_min") or 0) < min_age_min:
+            continue
+        if now - float(st.get("dup_path:" + g["path"]) or 0) < cool:
+            continue
+        out.append(g)
+    return out
+
+
 def repair(gaps, only=None, cooldown_h=12):
     """只做有界、可逆的修补。每库/每剧每 cooldown_h 小时最多一次。"""
     st = load_state()
@@ -601,9 +622,10 @@ def repair(gaps, only=None, cooldown_h=12):
     # 有界：只动「已存在 ≥30 分钟」的组（正在写入的扫描不抢），每次最多 50 组，
     # 与其它类共用 cooldown；清理走 library.db 行删除（不碰文件、不走 API DELETE）。
     if not only or "dup_path" in only:
-        todo = [g for g in gaps if g.get("kind") == "dup_path" and g.get("path")
-                and float(g.get("age_min") or 0) >= 30]
-        if todo and allow("dup_path_clean"):
+        todo = dup_clean_candidates(gaps, st, now, cool)
+        if todo:
+            for _g in todo:
+                st["dup_path:" + _g["path"]] = now
             try:
                 import clean_dup_items as _cdi
                 r = _cdi.apply_for_paths([g["path"] for g in todo][:50])
@@ -614,8 +636,6 @@ def repair(gaps, only=None, cooldown_h=12):
                          "（%s）" % r.get("skipped", "")))
             except Exception as e:                          # noqa: BLE001
                 print("  ✗ 同 Path 重复清理失败：%s" % str(e)[:120])
-        elif todo:
-            print("  · 同 Path 重复 %d 组在冷却期内，跳过" % len(todo))
 
     # no_nfo 自愈（2026-11-24）：侧车 .nfo 不在 teldrive 树上时按剧补一次，
     # 再把 NFO 标题同步成 Emby Name（否则 post_ingest 抽样会报 name_mismatch）。

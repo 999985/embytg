@@ -285,6 +285,49 @@ def fetch_tv(it):
         return it, {"err": str(e)[:80]}
 
 
+
+
+def backfill_missing_genres(apply=False, limit=0):
+    """2026-11-30（E245）：给"有 TMDB id 但 Emby 无 genres"的电影补 NFO。
+
+    周检把 224 部（报告口径 141，之后又入库了）分成两类：
+      · 有 TMDB id  → **可修**：按 id 取元数据重写 NFO（复用 fetch_movie）
+      · 没有 TMDB id → **不可修**：只能靠人工/改名搜索，单独列出，不假装能修
+    只重写 NFO，不动媒体文件；写完由调用方决定是否送扫。
+    """
+    import json as _json
+    import urllib.parse as _up
+    import urllib.request as _ur
+    import embytg_conf as _C
+    T = _C.cfg("emby_api_key") or _C.cfg("emby_token") or ""
+    BASE = (_C.cfg("emby_url", "http://127.0.0.1:8096") or "").rstrip("/")
+    MNT = (_C.cfg("mount", "/opt/embytg/mnt/embytg") or "").rstrip("/")
+    qs = _up.urlencode({"IncludeItemTypes": "Movie", "Recursive": "true",
+                        "Fields": "Genres,ProviderIds,Path", "Limit": "8000", "api_key": T})
+    data = _json.load(_ur.urlopen(BASE + "/Items?" + qs, timeout=240))
+    items = [i for i in (data.get("Items") or []) if not (i.get("Genres") or [])]
+    fixable = [i for i in items if (i.get("ProviderIds") or {}).get("Tmdb")]
+    unfixable = [i for i in items if not (i.get("ProviderIds") or {}).get("Tmdb")]
+    print("  无 genres: %d 部；可修（有 TMDB id）%d；不可修（无 id）%d"
+          % (len(items), len(fixable), len(unfixable)))
+    for i in unfixable[:10]:
+        print("     不可修: %s" % str(i.get("Name"))[:30])
+    done = 0
+    for it in (fixable[:limit] if limit else fixable):
+        path = str(it.get("Path") or "")
+        host = MNT + path[len("/mnt/embytg"):] if path.startswith("/mnt/embytg") else path
+        if not os.path.exists(host):
+            continue
+        if not apply:
+            done += 1
+            continue
+        _, res = fetch_movie({"id": str((it.get("ProviderIds") or {}).get("Tmdb")), "media": host})
+        if res and res.get("nfo"):
+            done += 1
+    print("  %s：%s %d 部" % ("APPLY" if apply else "DRY", "已补" if apply else "将补", done))
+    return done
+
+
 def main():
     a = sys.argv[1:]
     scan_only = "--scan" in a
@@ -297,6 +340,9 @@ def main():
         if x == "--kind" and i + 1 < len(a):
             kind = a[i + 1]
     movies, series = scan()
+    if "--genres-only" in a:
+        backfill_missing_genres(apply="--apply" in a)
+        return
     if kind == "movie":
         series = []
     elif kind == "tv":
