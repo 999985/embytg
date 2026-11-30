@@ -17,9 +17,11 @@
   python3 naming_health.py --no-name       # 跳过 Name 比对（快，省 2 分钟）
 """
 import argparse
+import concurrent.futures
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import urllib.parse
@@ -30,11 +32,86 @@ T = c["emby_token"]
 B = c.get("emby_url", "http://127.0.0.1:8096").rstrip("/")
 MNT = "/opt/embytg/mnt/embytg"
 CTR = "/mnt/embytg"
+TGDB = "/opt/embytg/pipeline/tg.db"
 MOVIE_LIBS = ["剧情片", "喜剧片", "动作片", "惊悚片", "犯罪片", "科幻片",
               "动画片", "纪录片", "战争片", "其他片"]
 TV_LIBS = ["国产剧", "日韩剧", "欧美剧", "港台剧", "国漫", "日漫", "综艺"]
 VIDEO_EXT = (".mp4", ".mkv", ".ts", ".m4v", ".mov", ".avi", ".wmv")
 TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
+
+
+def _cache_con():
+    con = sqlite3.connect(TGDB, timeout=30)
+    con.execute("CREATE TABLE IF NOT EXISTS nfo_title_cache("
+                "path TEXT PRIMARY KEY, mtime REAL, size INTEGER, title TEXT, ts INTEGER)")
+    return con
+
+
+def _read_title(np):
+    """返回 (title, err)。title='' 表示文件在但没 <title>；err=True 表示读不到。"""
+    try:
+        with open(np, encoding="utf-8", errors="ignore") as f:
+            m = TITLE_RE.search(f.read())
+        return (m.group(1) if m else ""), False
+    except OSError:
+        return "", True
+
+
+def load_nfo_titles(paths):
+    """path -> title / None（文件不存在）。只用 (mtime,size) 变化时才重读。
+
+    读 NFO 走 rclone FUSE，单次约 0.25s（2026-11-30 实测 498 条 125.6s）；
+    18400 集全读 = 75min，20 万集 = 14h。缓存后稳态只剩 os.stat（~0.08ms/条）。
+    """
+    out, stale = {}, []
+    try:
+        con = _cache_con()
+        cache = {r[0]: (r[1], r[2], r[3]) for r in
+                 con.execute("select path,mtime,size,title from nfo_title_cache")}
+    except sqlite3.Error:
+        con, cache = None, {}
+    for np in paths:
+        if np in out:
+            continue
+        try:
+            st = os.stat(np)
+        except OSError:
+            out[np] = None
+            continue
+        hit = cache.get(np)
+        if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+            out[np] = hit[2]
+        else:
+            stale.append((np, st.st_mtime, st.st_size))
+    if stale:
+        workers = int(os.environ.get("NFO_READ_WORKERS", "6") or 6)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(_read_title, np): (np, mt, sz) for np, mt, sz in stale}
+            for fu in concurrent.futures.as_completed(futs):
+                np, mt, sz = futs[fu]
+                title, err = fu.result()
+                if err:
+                    out[np] = None
+                    continue
+                out[np] = title
+                if con is not None:
+                    try:
+                        con.execute("INSERT OR REPLACE INTO nfo_title_cache"
+                                    "(path,mtime,size,title,ts) VALUES(?,?,?,?,?)",
+                                    (np, mt, sz, title, int(time.time())))
+                    except sqlite3.Error:
+                        pass
+        if con is not None:
+            try:
+                con.commit()
+            except sqlite3.Error:
+                pass
+    if con is not None:
+        try:
+            con.close()
+        except sqlite3.Error:
+            pass
+    return out
 
 
 def api(path, **q):
@@ -192,17 +269,15 @@ def main():
                     if not os.path.exists((e.get("Path") or "").replace(CTR, MNT)))
         ok = nonfo = 0
         if not a.no_name:
-            for e in eps:
-                p = (e.get("Path") or "").replace(CTR, MNT)
-                np = os.path.splitext(p)[0] + ".nfo"
-                if not os.path.exists(np):
+            npairs = [(e, os.path.splitext((e.get("Path") or "").replace(CTR, MNT))[0] + ".nfo")
+                      for e in eps]
+            titles = load_nfo_titles([np for _, np in npairs])
+            for e, np in npairs:
+                t = titles.get(np)
+                if t is None:
                     nonfo += 1
                     continue
-                try:
-                    m = TITLE_RE.search(open(np, encoding="utf-8", errors="ignore").read())
-                except OSError:
-                    m = None
-                if m and (e.get("Name") or "").strip() == m.group(1).strip():
+                if t and (e.get("Name") or "").strip() == t.strip():
                     ok += 1
         print("   %-6s %-7d %-9d %-9s %-7d %-7d %s"
               % (name, d, nfo, "%.1f%%" % (100.0 * nfo / d if d else 0),
