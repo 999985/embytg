@@ -140,9 +140,15 @@ for _n in ["renumber_todb.py", "tgstore.py", "migrate_to_sqlite.py",
     BACKUP_FILES.append((os.path.join(PIPE, _n), "scripts/" + _n))
 for _n in ["api.sh", "rebind-emby.sh"]:
     BACKUP_FILES.append((os.path.join(ROOT, _n), "scripts/" + _n))
-for _n in ["tg_state.json", "tg_pending.json", "tg_meta_cache.json",
+for _n in ["tg_state.json", "tg_meta_cache.json",
            "lib_opts_before_nfo.json"]:
     BACKUP_FILES.append((os.path.join(PIPE, _n), "state/" + _n))
+# tg_pending.json 是 `scan --queue` 生成、`apply --from-queue` 消费后即删的临时队列，
+# 平时不存在。以前写死在名单里 → 每个备份包都恒报 `files_missing: state/tg_pending.json`，
+# 把真正的缺失盖住（2026-11-30 周检）。存在才入包，缺了不算异常。
+_q = os.path.join(PIPE, "tg_pending.json")
+if os.path.exists(_q):
+    BACKUP_FILES.append((_q, "state/tg_pending.json"))
 # 2026-11-09 21:56 补齐当前态文档：迁移风险 / TODB 网关 / 共享行动日志
 # （2026-11-13：旧 Mission 报告/工单已按用户要求清除，不再入包）
 # 2026-11-14：OPS_JOURNAL 已归档到 docs/archive/（旧的 docs/ 路径恒缺失，会在

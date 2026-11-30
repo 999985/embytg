@@ -413,7 +413,12 @@ def _gate_eval(lane="new"):
             return None
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)                            # 只读库，不写 state
-        d = m.evaluate(lane)
+        # budget_gate.evaluate() 会 print "# 日额度自动：…"（给人看的）；
+        # 混进 stdout 会让 `runner_report.py --json` 不再是合法 JSON（2026-11-30 实测
+        # 外层解析直接 JSONDecodeError）。报告自己的 stdout 只留结果，说明文字走 stderr。
+        import contextlib
+        with contextlib.redirect_stdout(sys.stderr):
+            d = m.evaluate(lane)
         return d if isinstance(d, dict) and d.get("daily_gb") else None
     except Exception:                                          # noqa: BLE001
         return None
@@ -752,8 +757,9 @@ def main():
     cold, total = new_done_cold_count()
     rep["queue_new_cold"] = cold
     rep["queue_new_scannable"] = max(0, total - cold)
-    print("  [queue] new 队列 %d 条，其中 %d 条在 new_done 冷却中（7 天内不再扫），实际待扫 %d 条"
-          % (total, cold, max(0, total - cold)))
+    if not a.json:
+        print("  [queue] new 队列 %d 条，其中 %d 条在 new_done 冷却中（7 天内不再扫），实际待扫 %d 条"
+              % (total, cold, max(0, total - cold)))
     if rep["stale_claims"]:
         problems.append("%d 个 claim 超过 %d 分钟待核对（年龄不是卡单证据；先查对应远端 job/manifest，不自动清理）"
                         % (len(rep["stale_claims"]), STALE_CLAIM_MIN))
