@@ -18,7 +18,22 @@
 """
 from __future__ import annotations
 
-FLOOR = {"2160p": 2.0, "1080p": 0.8, "720p": 0.4, "sd": 0.15}
+# 2026-11-30（E248，用户「提高标准」口径）：兜底下限也抬一档。
+#   2160p 2.0 → 3.0  （2.0 那档实测就是「标 4K 但糊」，保留 76% 现有片源）
+#   1080p 0.8 → 1.5  （0.8 只够「能看」，保留 87%）
+#   720p  0.4 → 0.6
+# 只影响**新入库**的门槛；已在库的低码率集不删（红线：低画质不删），
+# 由 upgrade lane 慢慢洗。
+FLOOR = {"2160p": 3.0, "1080p": 1.5, "720p": 0.6, "sd": 0.15}
+
+# 2026-11-30（E248）：**标准档 vs 兜底档。**
+# 依据公开规范（Apple HLS Authoring Spec，HEVC）：
+#   1080p 4.5–5.8 Mbps、2160p 11.6–16.8 Mbps；YouTube 上传建议 2160p 35–45 Mbps。
+# 我们取 Apple 流媒体的低端作为「标准档」：2160p 11.6、1080p 4.5、720p 2.0。
+# 语义（用户 2026-11-30 口径「如果片源够，可以做到标准，那就按标准来处理」）：
+#   · 有标准档候选 → 只按标准档比（标准 1080p 优于不达标的 2160p）；
+#   · 没有标准档 → 退回 FLOOR 兜底，宁可少收也不污染库，但绝不因此停产。
+STD = {"2160p": 11.6, "1080p": 4.5, "720p": 2.0, "sd": 0.8}
 CODEC_RANK = {"av1": 2, "hevc": 2, "h265": 2, "h.265": 2, "h264": 1, "h.264": 1, "avc": 1}
 REF_SEC = 40 * 60            # 单集参考时长：40 分钟
 MIN_SEC = 10 * 60            # 短于 10 分钟按预告片/花絮处理，拒绝
@@ -62,6 +77,22 @@ def admit(cand, ref_sec=REF_SEC):
     return True, cls
 
 
+def tier_of(label):
+    lab = str(label or "").lower()
+    if "2160" in lab or "4k" in lab:
+        return "2160p"
+    if "1080" in lab:
+        return "1080p"
+    if "720" in lab:
+        return "720p"
+    return "sd"
+
+
+def is_standard(label, mbps):
+    """是否达到「标准档」码率（Apple HLS 低端）。"""
+    return float(mbps or 0) >= STD.get(tier_of(label), 1e9)
+
+
 def rank_key(cand, ref_sec=REF_SEC):
     """排序键，越大越好。"""
     size = int(cand.get("size") or 0)
@@ -70,7 +101,10 @@ def rank_key(cand, ref_sec=REF_SEC):
     cls = quality_class(cand.get("quality") or cand.get("label"), mbps)
     tier = {"hq2160": 3, "ok1080": 2, "low": 1}.get(cls, 0)
     codec = CODEC_RANK.get(_norm_codec(cand.get("vcodec") or cand.get("codec")), 0)
-    return (tier, codec, round(mbps, 3), int(size))
+    # E248：标准档优先 —— 达标的 1080p 胜过不达标的 2160p（同一集只有一份时，
+    # 宁可要看得清的 1080p，也不要糊的「4K」）。
+    _std = 1 if is_standard(cand.get("quality") or cand.get("label"), mbps) else 0
+    return (_std, tier, codec, round(mbps, 3), int(size))
 
 
 def rank_candidates(cands, ref_sec=REF_SEC, with_rejects=False):

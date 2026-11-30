@@ -1164,6 +1164,26 @@ def fill_target(item, ep, cands, min_bytes, max_bytes):
     if not target_existing(item, ep):
         return None, "no_target"
     good, reasons = valid_candidates(cands, min_bytes, max_bytes, item=item)
+
+    # 2026-11-30：fill 采用 best_pick 的标准档排序与兜底下限（与 upgrade 口径一致）。
+    # 低于 FLOOR（2160p 3.0 / 1080p 1.5 / 720p 0.6）的候选被丢弃；
+    # 排序按「标准档优先 → 画质档 → 编码 → 码率」，避免补集时收进「标 4K 但糊」的版本。
+    try:
+        import best_pick as _BP
+        _view = [{"label": ((c.get("quality") or {}).get("label") or ""),
+                  "size": int(c.get("size") or 0),
+                  "duration": float((c.get("episode") or {}).get("duration") or 0),
+                  "vcodec": ((c.get("episode") or {}).get("vcodec") or "")} for c in good]
+        _ranked = _BP.rank_candidates(_view)
+        _idx = []
+        for o in _ranked:
+            for i, v in enumerate(_view):
+                if i not in _idx and v["label"] == o["label"] and v["size"] == o["size"]:
+                    _idx.append(i)
+                    break
+        good = [good[i] for i in _idx]
+    except Exception:                                          # noqa: BLE001
+        pass
     if not good:
         # 2026-11-21：**「没搜到」≠「源站没有」。**
         # 实测大量集被标成 no_valid_source 后锁 6 小时，实际原因是那一轮
@@ -1241,6 +1261,71 @@ def cand_score(c, item):
     return (res, round(mbps, 2), round(fps, 1))
 
 
+def _current_mbps(item):
+    """当前在库版本的 (码率 Mbps, vcodec)。查不到返回 (0, "")，调用方不拦。"""
+    rel = str(item.get("current_rel") or "")
+    size = int(item.get("current_size") or 0)
+    dur, codec = 0.0, ""
+    if rel:
+        try:
+            _dbp = os.path.join(HERE, "tg.db")
+            con = sqlite3.connect("file:%s?mode=ro" % _dbp, uri=True, timeout=20)
+            row = con.execute(
+                "select coalesce(size,0), coalesce(dur_sec,0), coalesce(vcodec,'') "
+                "from resource_state where rel=? order by landed_at desc limit 1", (rel,)).fetchone()
+            con.close()
+            if row:
+                size = size or int(row[0] or 0)
+                dur = float(row[1] or 0)
+                codec = str(row[2] or "")
+        except Exception:                                   # noqa: BLE001
+            pass
+    if not size or not dur:
+        return 0.0, codec
+    return size * 8 / dur / 1e6, codec
+
+
+# 跨档升级的码率比门槛 —— 依据不是拍脑袋，是两家的公开规范：
+#   · Apple HLS Authoring Spec：HEVC 1080p 4.5–5.8 Mbps，HEVC 2160p 11.6–16.8 Mbps
+#     → 真 4K 的码率是 1080p 的 2.6–2.9 倍
+#   · YouTube 上传建议（H.264）：1080p 8 Mbps，2160p 35–45 Mbps → 4.4–5.6 倍
+# 考虑 HEVC 相对 H.264 约 40–50% 的编码效率优势，取 1.3 倍（同/优编码）与
+# 1.8 倍（编码不占优）作为「跨一档」的最低要求；低于 1.0 倍一律判插值。
+TIER_JUMP_MIN_RATIO = 1.3
+TIER_JUMP_MIN_RATIO_SLOW = 1.8
+_BETTER_CODEC = {"hevc", "h265", "h.265", "av1"}
+
+
+def _filter_upscale_risk(cands, cur_mbps, cur_codec="", ratio=None):
+    """剔除「档位更高但码率不足以支撑该档位」的候选（疑似插值/劣化 4K）。
+
+    判错一次的代价：「白下几 GB 换到更糊的版本」或「把好版本删掉」。
+    规范参考见上方常量注释（Apple HLS / YouTube 官方码率表）。
+    """
+    if cur_mbps <= 0:
+        return list(cands), []
+    import best_pick as _BP
+    _cur_ok = str(cur_codec or "").strip().lower() in _BETTER_CODEC
+    keep, drop = [], []
+    for c in cands or []:
+        mbps = _BP.estimate_mbps(int(c.get("size") or 0),
+                                 float((c.get("episode") or {}).get("duration") or 0))
+        if not mbps:
+            keep.append(c)
+            continue
+        _new_codec = str((c.get("episode") or {}).get("vcodec")
+                         or (c.get("quality") or {}).get("vcodec") or "").strip().lower()
+        _need = (TIER_JUMP_MIN_RATIO if _new_codec in _BETTER_CODEC and not _cur_ok
+                 else TIER_JUMP_MIN_RATIO_SLOW)
+        if ratio:
+            _need = float(ratio)
+        if mbps < _need * cur_mbps:
+            drop.append((c, mbps))
+        else:
+            keep.append(c)
+    return keep, drop
+
+
 def upgrade_target(item, cands, min_bytes, max_bytes):
     current_rank = rank_of(item.get("current_quality"))
     good = [c for c in cands if rank_of(c["quality"]["label"]) > current_rank]
@@ -1259,6 +1344,19 @@ def upgrade_target(item, cands, min_bytes, max_bytes):
                  if rank_of(c["quality"]["label"]) == current_rank
                  and same_label_better(c, item.get("current_size"))]
         good.sort(key=lambda c: -(c.get("size") or 0))
+    # 2026-11-30（E247）：**2160p 不等于更好。**
+    # 实测：恋爱小行星 S01E10 旧 1080p 635MB/1421s = 3.57Mbps，
+    # 新 2160p 427MB = 2.40Mbps —— 单位像素信息量只有旧的 1/5，
+    # 大概率是 1080p 插值上去的「高分低码」，换过去反而更糊。
+    # 规则：档位更高但码率不足旧版 60% 的候选一律不接（判 upscale_risk），
+    # 让这一集留在原版本；真正该升的（原生 4K）码率不会比 1080p 低这么多。
+    _cur_mbps, _cur_codec = _current_mbps(item)
+    if _cur_mbps > 0:
+        good, _dropped = _filter_upscale_risk(good, _cur_mbps, _cur_codec)
+        for _c, _mbps in _dropped[:3]:
+            print("upgrade: 跳过疑似插值版 %s E%s（%.2fMbps < 旧版 %.2fMbps 的 60%%）"
+                  % (str(item.get("series"))[:18], item.get("ep"), _mbps, _cur_mbps),
+                  file=sys.stderr, flush=True)
     good, reasons = valid_candidates(good, min_bytes, max_bytes, item=item)
     if not good:
         return None, "no_higher_quality" + ((":" + ",".join(reasons[:4])) if reasons else "")

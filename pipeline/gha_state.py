@@ -337,13 +337,31 @@ def release_item(key, worker=None):
     con = _claim_db()
     try:
         def _body(c):
-            if worker:
-                return c.execute("delete from job_claim where key=? and worker=?",
-                                 (key, worker)).rowcount
-            return c.execute("delete from job_claim where key=?", (key,)).rowcount
+            return release_item_sql(c, key, worker)
         return _write(con, _body)
     finally:
         con.close()
+
+
+def release_item_sql(c, key, worker=None):
+    """按 key 归还 claim，兼容 `…|1080p` 与 `…|S1E9` 两种历史写法（E249）。
+
+    抽成独立函数是为了能用临时库测 —— 这条 SQL 写错一次就是 claim 泄漏。
+    """
+    if not key:
+        return 0
+    if worker:
+        return c.execute(
+            "delete from job_claim where worker=? and (key=? or key like ?)",
+            (worker, key, key + "|%")).rowcount
+    return c.execute(
+        "delete from job_claim where key=? or key like ?",
+        (key, key + "|%")).rowcount
+
+
+def _release_item_unused(c):
+    """占位：历史遗留块已并入 release_item_sql（E249），保留函数名避免外部引用报错。"""
+    return 0
 
 
 def reap_items():

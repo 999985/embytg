@@ -355,8 +355,14 @@ def main():
         d, clips = disk_stats(os.path.join(MNT, "TV", name))
         nfo = sum(1 for p in clips if os.path.exists(os.path.splitext(p)[0] + ".nfo"))
         eps = episodes(lid)
-        ghost = sum(1 for e in eps
-                    if not os.path.exists((e.get("Path") or "").replace(CTR, MNT)))
+        _ghosts = [e for e in eps
+                   if not os.path.exists((e.get("Path") or "").replace(CTR, MNT))]
+        ghost = len(_ghosts)
+        # 2026-11-30（E246）：只报数字没法处置。把幽灵条目点名打出来，
+        # 下一个人（或下一个 agent）不用再全库反查一遍。
+        for _g in _ghosts[:5]:
+            print("      ✘ 幽灵条目: %s  ← %s"
+                  % (str(_g.get("Name"))[:28], str(_g.get("Path"))[-60:]))
         ok = nonfo = 0
         if not a.no_name:
             npairs = [(e, os.path.splitext((e.get("Path") or "").replace(CTR, MNT))[0] + ".nfo")
