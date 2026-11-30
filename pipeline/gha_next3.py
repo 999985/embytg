@@ -1778,6 +1778,39 @@ def existing_dir(tmdb, series_name=None, year=0):
     return None, None, tmdb
 
 
+def _order_by_standard(good):
+    """首收就取最好：new/fill 的候选也按 best_pick 的标准档优先排。
+
+    2026-11-30（E259，用户原话「不要现在上传了一遍到时候又升级一遍」）：
+    new 的排序原来是 (qg_admit, rank, score)，标准档不参与比较 ——
+    于是「5Mbps 的 2160p」和「11Mbps 的 1080p」同时存在时可能先收 4K 那份，
+    过一阵又按画质标准把它洗掉，等于同一集下载两次、上传两次。
+    排序沿用 best_pick.rank_key：达标 1080p 优先于不达标 4K，同档再看编码/码率。
+    """
+    try:
+        import best_pick as _BP
+        view = [{"label": ((c.get("quality") or {}).get("label") or ""),
+                 "size": int(c.get("size") or 0),
+                 "duration": float((c.get("episode") or {}).get("duration") or 0),
+                 "vcodec": ((c.get("episode") or {}).get("vcodec") or "")}
+                for c in good]
+        ranked = _BP.rank_candidates(view)
+        if not ranked:
+            return good
+        out, used = [], set()
+        for o in ranked:
+            for i, v in enumerate(view):
+                if i in used:
+                    continue
+                if v["label"] == o["label"] and v["size"] == o["size"]:
+                    used.add(i)
+                    out.append(good[i])
+                    break
+        return out or good
+    except Exception:                                      # noqa: BLE001
+        return good
+
+
 def _classify_unpickable(bad_quality, bad_size):
     """整部剧一个候选都选不出时，判这是「源只有低画质」还是「尺寸/时长异常」。
 
@@ -1924,7 +1957,8 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
                 "st": s["st"], "episode": row["episode"], "size": row["size"],
                 "quality": row["quality"],
             })
-        good, _why = valid_candidates(cands, min_bytes, max_bytes)
+        _good0, _why = valid_candidates(cands, min_bytes, max_bytes)
+        good = _order_by_standard(_good0)
         if not good:
             for _w in (_why or []):
                 if "fake_4k" in _w or "mbps" in _w or "low" in _w:

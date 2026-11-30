@@ -37,10 +37,11 @@ SEQUENCE = tuple(os.getenv("EMBYTG_LANE_SEQUENCE", "fill,upgrade,fill,new").spli
 #
 # 排序只能决定「同一次尝试里先试谁」，决定不了份额：只要有活，第一条永远成功，
 # 后面的永远轮不到。份额必须显式写在调度里。
-# 口径变更（2026-11-30，用户「质量优先、提高标准、数量靠时间慢慢填」）：
-#   旧 new 55% / fill 40% / upgrade 5% —— upgrade 等于永久趴着，
-#   而全库 14,165 集（78%）低于新标准档，只靠 5% 产能永远洗不完。
-#   新 new 45% / fill 35% / upgrade 20%：新片仍是大头，洗版拿到真实产能。
+# 口径（2026-11-30 二次调整，用户原话「升级不急 主要是 fill 和 new
+# 并且我希望不要靠升级 不要现在上传了一遍到时候又升级一遍」）：
+#   new 50% / fill 40% / upgrade 10%。
+# 关键在于**首收就要取对**（best_pick 标准档优先），而不是先收一个凑合的、
+# 以后再洗一遍 —— 洗一遍 = 再下一次 + 再传一次，成本比首收时多挑几个源贵得多。
 # 可用 EMBYTG_LANE_WHEEL="9,7,4" 覆盖（new,fill,upgrade）。
 def _wheel_from_env():
     raw = (os.getenv("EMBYTG_LANE_WHEEL") or "").strip()
@@ -55,7 +56,7 @@ def _wheel_from_env():
     return ("new",) * a + ("fill",) * b + ("upgrade",) * c
 
 
-TARGET_WHEEL = _wheel_from_env() or (("new",) * 9 + ("fill",) * 7 + ("upgrade",) * 4)
+TARGET_WHEEL = _wheel_from_env() or (("new",) * 10 + ("fill",) * 8 + ("upgrade",) * 2)
 
 PIPELINE = os.getenv("EMBYTG_PIPELINE", "/opt/embytg/pipeline")
 QUEUE_FILE = {
