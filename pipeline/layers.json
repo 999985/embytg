@@ -129,6 +129,7 @@
   "movie_catalog_sync.py",
   "movie_category_audit.py",
   "movie_quality_debt.py",
+  "movie_source_probe.py",
   "movie_tmdb_match.py",
   "moviewatch.py",
   "nfo_episodes.py",

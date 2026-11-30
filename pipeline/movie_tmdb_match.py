@@ -56,6 +56,39 @@ def _db():
     return sqlite3.connect(DB, timeout=30)
 
 
+def write_nfo(rel, tmdb_id):
+    """按 id 重写电影 NFO（完整元数据 + <tmdbid>），让 id 与简介/海报一起落地。
+
+    只补 id 不写 NFO 的话：Emby 里还是「只有标题+年份」的裸条目，
+    海报/简介/类型永远缺；而 NFO 里的 <tmdbid> 又是台账重建时的兜底来源。
+    """
+    try:
+        import nfo_gen as NG
+    except Exception:                                      # noqa: BLE001
+        return "no_nfo_gen"
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+    try:
+        row = con.execute("select path from resource_state where rel=?", (rel,)).fetchone()
+    finally:
+        con.close()
+    if not row:
+        return "no_path"
+    media = row[0]
+    nfo = os.path.splitext(media)[0] + ".nfo"
+    try:
+        if os.path.exists(nfo):
+            head = open(nfo, encoding="utf-8", errors="ignore").read(4096)
+            if "<tmdbid>" in head and "<plot>" in head:
+                return "ok_exists"
+    except OSError:
+        pass
+    try:
+        _it, res = NG.fetch_movie({"id": int(tmdb_id), "media": media})
+    except Exception as e:                                 # noqa: BLE001
+        return "err:%s" % str(e)[:40]
+    return "written" if (res or {}).get("nfo") else "failed"
+
+
 def save_ids(pairs):
     """把 (rel, tmdb) 落两处：台账 + 映射表。
 
@@ -217,6 +250,9 @@ def main():
     ap.add_argument("--json", default="")
     ap.add_argument("--sleep", type=float, default=1.2)
     ap.add_argument("--recheck", default="", help="对已有清单做片长复核并落库")
+    ap.add_argument("--rel", default="", help="只处理这一条（调试用）")
+    ap.add_argument("--nfo", action="store_true", help="按 id 重写完整 NFO（简介/海报/类型）")
+    ap.add_argument("--nfo-limit", type=int, default=50, help="本次最多补多少部 NFO")
     a = ap.parse_args()
 
     if a.recheck:
@@ -224,6 +260,8 @@ def main():
         return
 
     rows = find_missing()
+    if a.rel:
+        rows = [r for r in rows if r[0] == a.rel]
     print("  台账缺 tmdb 的电影: %d 部" % len(rows))
     out, n_auto, n_review = [], 0, 0
     for rel, _ in rows:
@@ -238,6 +276,20 @@ def main():
             got = TP.tmdb_search("movie", title, year)
             # 中文片名常见「双名并列」（细骨旅店 小骨头旅馆 / 谋杀干预组第一案 命中第一案），
             # 整串搜不到时按分隔符拆开逐个试；仍找不到才判 none。
+            # 年份错了也会「查无此片」：去年圣诞 被源站标成 (2026)，
+            # 而 TMDB 里是 2019 年的片（id 549053）→ 带 2026 去查必然 0 结果。
+            # 所以年份查不到时**去掉年份再查一次**，片名全等才继续，
+            # 再用片长（±10%）佐证 —— 片名全等 + 片长接近，才允许落库。
+            _relaxed = False
+            if not got:
+                _g2 = TP.tmdb_search("movie", title, 0)
+                time.sleep(a.sleep * 0.5)
+                if _g2 and TP.norm_title(_g2.get("name")) == TP.norm_title(title):
+                    _local = dur_of(rel)
+                    _rt = runtime_of(_g2.get("id"))
+                    if _local and _rt and abs(_local - _rt) <= max(3.0, 0.10 * _rt):
+                        got = _g2
+                        _relaxed = True
             if not got:
                 for _part in re.split(r"[\s，,、:：/]+", title):
                     _part = _part.strip()
@@ -249,6 +301,11 @@ def main():
                         break
             if got and not got.get("err"):
                 lvl, why = confidence(got.get("name"), got.get("year"), title, year)
+                if _relaxed:
+                    # 片名全等 + 片长吻合，年份是源站写错的 → 采信 TMDB 的年份
+                    lvl = "auto"
+                    why = ("源站年份错（标 %s，TMDB %s）+ 片长吻合"
+                           % (year or "?", got.get("year")))
                 fixed = {"id": got.get("id"), "name": got.get("name"),
                          "year": got.get("year"), "conf": lvl, "why": why,
                          "want": title, "want_year": year}
@@ -273,6 +330,35 @@ def main():
         n, nm = save_ids([(x["rel"], x["id"]) for x in out
                           if x["conf"] == "auto" and x.get("id")])
         print("  已落库 %d 条（只写空值）+ 映射表 %d 条" % (n, nm))
+
+    if a.nfo:
+        # 独立扫一遍：所有「有 id 但 NFO 还是裸的」电影都补齐，
+        # 不只是本轮新认出来的（历史上补的 id 也一直没写 NFO）。
+        n_ok = n_try = 0
+        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+        cand = con.execute(
+            "select rel, tmdb from resource_state where kind='movie' "
+            "and coalesce(tmdb,0)>0 order by landed_at desc").fetchall()
+        con.close()
+        for rel, tid in cand:
+            con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+            row = con.execute("select path from resource_state where rel=?", (rel,)).fetchone()
+            con.close()
+            if not row:
+                continue
+            nfo = os.path.splitext(row[0])[0] + ".nfo"
+            try:
+                head = open(nfo, encoding="utf-8", errors="ignore").read(4096) if os.path.exists(nfo) else ""
+            except OSError:
+                head = ""
+            if "<tmdbid>" in head:
+                continue
+            n_try += 1
+            if n_try > a.nfo_limit:
+                break
+            if write_nfo(rel, tid) in ("written", "ok_exists"):
+                n_ok += 1
+        print("  NFO 补齐：扫描 %d 部裸 NFO，成功 %d 部" % (n_try, n_ok))
 
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:

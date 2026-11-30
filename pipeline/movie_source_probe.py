@@ -118,14 +118,48 @@ def search_movie(src, title, year):
         ticks = int(it.get("RunTimeTicks") or ms.get("RunTimeTicks") or 0)
         dur = ticks / 1e7 if ticks else 0
         mbps = (size * 8 / dur / 1e6) if (size and dur) else 0.0
-        w, h = int(ms.get("Width") or it.get("Width") or 0), int(ms.get("Height") or it.get("Height") or 0)
+        # 分辨率在 MediaStreams 里的视频流上，不在 MediaSources 顶层
+        # （实测 aaa.yusen6 的列表只给 Size/RunTimeTicks，Width/Height 全空，
+        #  于是 34Mbps 的 1080p Remux 被当成 SD）。
+        _vs = next((x for x in (ms.get("MediaStreams") or [])
+                    if str(x.get("Type") or "").lower() == "video"), {})
+        w = int(ms.get("Width") or it.get("Width") or _vs.get("Width") or 0)
+        h = int(ms.get("Height") or it.get("Height") or _vs.get("Height") or 0)
         out.append({
             "source": src.get("label"), "id": it.get("Id"), "name": it.get("Name"),
             "year": py, "size": size, "dur_sec": dur, "mbps": round(mbps, 2),
-            "tier": TP.parse_quality(w, h, ""), "codec": ms.get("VideoCodec") or "",
+            "tier": TP.parse_quality(w, h, str(it.get("Path") or "")),
+            "codec": _vs.get("Codec") or ms.get("VideoCodec") or "",
+            "width": w, "height": h,
+            "container": str(it.get("Container") or ms.get("Container") or "").lower(),
             "url": "%s/Items/%s/Download" % (base, it.get("Id")),
         })
     return out
+
+
+def detail_of(src, item_id):
+    """取单个条目的真实分辨率/容器 —— 列表接口常不返回 Width/Height。
+
+    2026-11-30：没有这一步，34Mbps 的 1080p 会被标成 SD（实测），
+    换片后文件名会变成 "- SD.mkv"，比原来还糟。
+    """
+    s = _login(src)
+    if not s:
+        return {}
+    base, tok = s
+    q = urllib.parse.urlencode({"Fields": "Width,Height,MediaSources,Path,Container"})
+    code, raw = _get("%s/Items/%s?%s" % (base, item_id, q), tok)
+    if code != 200:
+        return {}
+    try:
+        d = json.loads(raw)
+    except Exception:                                      # noqa: BLE001
+        return {}
+    ms = (d.get("MediaSources") or [{}])[0]
+    return {"width": int(ms.get("Width") or d.get("Width") or 0),
+            "height": int(ms.get("Height") or d.get("Height") or 0),
+            "container": (d.get("Container") or ms.get("Container") or "").lower(),
+            "path": d.get("Path") or ""}
 
 
 def better_than(cur_mbps, cand):
