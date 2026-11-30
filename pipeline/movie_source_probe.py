@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""movie_source_probe.py —— 电影换片前的「供给探测」：源站到底有没有更好的版本？
+
+为什么先探测（2026-11-30，E255）：
+    全库 4,188 部电影里 3,922 部低于标准档、445 部低于兜底线，但**没人知道源站
+    有没有更好的拷贝**。没有这个测量就动手建自动洗版通道，可能是空转。
+
+判据（与剧集同一套）：
+    码率 = MediaSources[0].Size / RunTimeTicks；档位按宽度优先（tgpipe.parse_quality）
+    只有 新码率 ≥ 旧码率 × 1.3（同/优编码）或 × 1.8（编码不占优）才算「值得换」
+
+用法：
+    python3 movie_source_probe.py --limit 10                # 探最差的 10 部
+    python3 movie_source_probe.py --rel "Movies/…/x.mkv"    # 只探一部
+    python3 movie_source_probe.py --limit 10 --json out.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import time
+import urllib.parse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import best_pick as BP      # noqa: E402
+import tgpipe as TP         # noqa: E402
+
+DB = os.path.join(HERE, "tg.db")
+SRC_CFG = os.path.join(HERE, "config", "sources.json")
+UA = "Hills Windows/1.5.1 (windows; 19041.vb_release.191206-1406)"
+_SESS = {}
+
+
+def sources():
+    try:
+        return json.load(open(SRC_CFG, encoding="utf-8"))
+    except Exception:                                      # noqa: BLE001
+        return []
+
+
+def _login(src):
+    """每个源只登一次；返回 (base, token) 或 None。"""
+    lab = src.get("label")
+    if lab in _SESS:
+        return _SESS[lab]
+    base = (src.get("urls") or [""])[0].rstrip("/")
+    tok = src.get("token") or ""
+    if not tok and src.get("user"):
+        body = json.dumps({"Username": src["user"], "Pw": src["pw"]}).encode()
+        code, raw = _post(base + "/Users/AuthenticateByName", body)
+        try:
+            tok = json.loads(raw).get("AccessToken") or ""
+        except Exception:                                  # noqa: BLE001
+            tok = ""
+    _SESS[lab] = (base, tok) if tok else None
+    return _SESS[lab]
+
+
+def _post(url, body):
+    import urllib.request
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Content-Type": "application/json", "User-Agent": UA,
+        "X-Emby-Authorization": 'MediaBrowser Client="embytg", Device="probe", '
+                                'DeviceId="probe", Version="1.0"',
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            return r.status, r.read().decode("utf-8", "ignore")
+    except Exception as e:                                 # noqa: BLE001
+        return 0, str(e)[:80]
+
+
+def _get(url, token):
+    import urllib.request
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA, "X-Emby-Token": token,
+        "X-Emby-Authorization": 'MediaBrowser Client="embytg", Device="probe", '
+                                'DeviceId="probe", Version="1.0", Token="%s"' % token,
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return r.status, r.read().decode("utf-8", "ignore")
+    except Exception as e:                                 # noqa: BLE001
+        return 0, str(e)[:80]
+
+
+def search_movie(src, title, year):
+    """在一个源里按片名搜电影，返回候选列表（已算码率）。"""
+    s = _login(src)
+    if not s:
+        return []
+    base, tok = s
+    q = urllib.parse.urlencode({
+        "SearchTerm": title, "IncludeItemTypes": "Movie", "Recursive": "true",
+        "Fields": "Path,MediaSources,Width,Height,ProductionYear",
+        "Limit": "20",
+    })
+    code, raw = _get(base + "/Items?" + q, tok)
+    if code != 200:
+        return []
+    try:
+        items = json.loads(raw).get("Items") or []
+    except Exception:                                      # noqa: BLE001
+        return []
+    out = []
+    for it in items:
+        py = int(it.get("ProductionYear") or 0)
+        if year and py and abs(py - int(year)) > 1:
+            continue
+        ms = (it.get("MediaSources") or [{}])[0]
+        size = int(ms.get("Size") or 0)
+        ticks = int(it.get("RunTimeTicks") or ms.get("RunTimeTicks") or 0)
+        dur = ticks / 1e7 if ticks else 0
+        mbps = (size * 8 / dur / 1e6) if (size and dur) else 0.0
+        w, h = int(ms.get("Width") or it.get("Width") or 0), int(ms.get("Height") or it.get("Height") or 0)
+        out.append({
+            "source": src.get("label"), "id": it.get("Id"), "name": it.get("Name"),
+            "year": py, "size": size, "dur_sec": dur, "mbps": round(mbps, 2),
+            "tier": TP.parse_quality(w, h, ""), "codec": ms.get("VideoCodec") or "",
+            "url": "%s/Items/%s/Download" % (base, it.get("Id")),
+        })
+    return out
+
+
+def better_than(cur_mbps, cand):
+    """新候选是否值得换（比例门槛，与 E247 同口径）。"""
+    if not cand.get("mbps") or not cur_mbps:
+        return False
+    better_codec = str(cand.get("codec") or "").lower() in ("hevc", "h265", "av1")
+    need = 1.3 if better_codec else 1.8
+    return cand["mbps"] >= need * cur_mbps
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--limit", type=int, default=10)
+    ap.add_argument("--rel", default="")
+    ap.add_argument("--json", default="")
+    ap.add_argument("--sleep", type=float, default=1.6)
+    a = ap.parse_args()
+
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+    if a.rel:
+        rows = con.execute("select rel,size,dur_sec from resource_state where rel=?",
+                           (a.rel,)).fetchall()
+    else:
+        rows = con.execute(
+            "select rel,size,dur_sec from resource_state where kind='movie' "
+            "and coalesce(dur_sec,0)>0 and coalesce(size,0)>0 "
+            "order by (size*8.0/dur_sec) asc limit ?", (a.limit,)).fetchall()
+    con.close()
+
+    srcs = [s for s in sources() if not s.get("disabled")]
+    print("  探测 %d 部电影 × %d 个源" % (len(rows), len(srcs)))
+    results = []
+    for rel, size, dur in rows:
+        cur = size * 8 / dur / 1e6
+        base = os.path.basename(rel)
+        title, year = base, 0
+        import re
+        m = re.search(r"\((\d{4})\)", base)
+        if m:
+            year = int(m.group(1))
+            title = base[:m.start()].strip()
+        cands = []
+        for s in srcs:
+            cands += search_movie(s, title, year)
+            time.sleep(a.sleep)
+        good = [c for c in cands if better_than(cur, c)]
+        good.sort(key=lambda c: -c["mbps"])
+        results.append({"rel": rel, "cur_mbps": round(cur, 2), "title": title,
+                        "year": year, "candidates": len(cands), "better": good[:3]})
+        print("    %-40s 现 %.2fMbps | 找到 %d | 值得换 %d %s" % (
+            title[:40], cur, len(cands), len(good),
+            ("→ %.2fMbps %s" % (good[0]["mbps"], good[0]["source"])) if good else ""))
+    have = sum(1 for x in results if x["better"])
+    print("  有更好拷贝的电影: %d / %d" % (have, len(results)))
+    if a.json:
+        json.dump({"generated_at": int(time.time()), "items": results},
+                  open(a.json, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        print("  已写入 %s" % a.json)
+
+
+if __name__ == "__main__":
+    main()
