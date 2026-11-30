@@ -33,6 +33,7 @@ import time
 import urllib.parse
 import urllib.request
 import gate_history
+import gha_state as GS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = json.load(open("/opt/embytg/config.json", encoding="utf-8"))
@@ -615,16 +616,32 @@ def main():
     # slot 并行（fill 同时跑 slot2/slot5 是常态）。唯一可信的判据是「没有活进程」。
     for c in claims:
         c["live"] = claim_live(c.get("run_id"))
+        try:
+            c["hb"] = GS.hb_state(c.get("run_id") or "")
+        except Exception:                                      # noqa: BLE001
+            c["hb"] = "missing"
     # 3.0) 孤儿 claim：同一 runner lane 上已有更新 claim **且本机已无活进程**。
     # 不能按物理 slot 分组：不同云电脑会重复使用 slot3。
+    # 2026-11-30：**判据必须和 claim_reap 用同一个阈值、同一套证据。**
+    # 原来这里 90 分钟就报「疑似孤儿」并判 FAIL，而唯一能动手的 claim_reap
+    # 要到 150 分钟才回收 —— 同一条 claim 必然有 60 分钟「红着但谁也动不了」，
+    # 每次外部节点掉线都白报一次。现在：
+    #   · 心跳 stale（文件在但 30 分钟没更新）→ 可证明已死，立刻算孤儿；
+    #   · 没有心跳文件 → 只有超过 claim_reap 的回收阈值才算，因为那时它真的会被回收。
+    SAFE_AGE_MIN = 150
+    try:
+        from claim_reap import SAFE_AGE_MIN as _SAFE      # 单一真源
+        SAFE_AGE_MIN = _SAFE
+    except Exception:                                      # noqa: BLE001
+        pass
     newest = {}
     for c in claims:
         if c["lane"] and c["ts"] > newest.get(c["lane"], 0):
             newest[c["lane"]] = c["ts"]
-    rep["orphan_claims"] = [c for c in claims
-                            if c["lane"] and c["age_min"] > ORPHAN_CLAIM_MIN
-                            and not c["live"]
-                            and c["ts"] < newest.get(c["lane"], 0)]
+    rep["orphan_claims"] = [c for c in claims if c["lane"] and not c["live"]
+                            and not c.get("hb") == "fresh"
+                            and (c.get("hb") == "stale"
+                                 or c["age_min"] > SAFE_AGE_MIN)]
     # Oracle cannot directly inspect every runner's work directory. Age alone is
     # not proof of a stale job, so report candidates for remote job/manifest review.
     old = [c for c in claims if c["age_min"] > STALE_CLAIM_MIN and not c["live"]]
@@ -748,7 +765,7 @@ def main():
                         % (dup_3h, rep["done_3h"], dup_n,
                            ", ".join("%s×%d" % (s, n) for s, n in dup_top) or "-"))
     if rep["orphan_claims"]:
-        problems.append("%d 个疑似孤儿 claim（同一 lane 有更新任务，需核对对应远端 job/manifest）：%s"
+        problems.append("%d 个已确认孤儿 claim（心跳 stale 或无心跳且超回收阈值，claim_reap 15 分钟内释放）：%s"
                         % (len(rep["orphan_claims"]),
                            ", ".join("%s/%s(%s,%.0fmin)" % (c["file"], c["lane"],
                                                               c["series"] or "-", c["age_min"])

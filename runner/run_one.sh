@@ -432,6 +432,11 @@ for L in $LANES_ORDER; do
     kill "$RUN_HB_PID" 2>/dev/null || true
     rm -f "$BASE/run/${RUN_HB_KEY:-}.hb" 2>/dev/null || true
   fi
+  # 外部心跳循环同理：不收掉它，之前那条 run 的心跳会被一直续命成「活着」。
+  if [ -n "${RUN_HB_REMOTE_PID:-}" ]; then
+    kill "$RUN_HB_REMOTE_PID" 2>/dev/null || true
+    RUN_HB_REMOTE_PID=""
+  fi
   RUN_HB_KEY="$RUN_KEY"
   # 心跳：上传进程 argv 里没有 run_id，判活只能靠它（gha_state._hb_fresh）
   mkdir -p "$BASE/run"
@@ -449,6 +454,19 @@ for L in $LANES_ORDER; do
       sleep 30
     done; rm -f "$BASE/run/$RUN_KEY.hb" 2>/dev/null ) &
   RUN_HB_PID=$!
+  # 2026-11-30：**外部执行方（个人 PC / 将来的云盒）必须把心跳写到控制面。**
+  # 控制面只认 /opt/embytg-runner/run/<run_id>.hb；外部机器的本地心跳控制面看不见，
+  # 于是「这台机器还活着吗」永远无解：claim 只能等 150 分钟硬超时才回收（一集被锁 2.5h），
+  # 而真在跑的外部任务在第 150 分钟又会被误杀（白烧一次下载+上传）。
+  # 实测 2026-11-30 slot5（个人 PC）领走国色芳华 S02E14 后掉线，控制面无任何存活证据。
+  # 口径统一成「谁跑谁往控制面写」：本机控制面直写（上面那个循环），外部走 ssh_o。
+  if [ "${EMBYTG_LOCAL_CONTROL:-0}" != "1" ]; then
+    ( while kill -0 $$ 2>/dev/null; do
+        ssh_o "mkdir -p /opt/embytg-runner/run && date +%s > /opt/embytg-runner/run/$RUN_KEY.hb" >/dev/null 2>&1
+        sleep 60
+      done ) &
+    RUN_HB_REMOTE_PID=$!
+  fi
   RUN_HB_PIDS+=("$RUN_HB_PID")
   WORK="$BASE/work/$RUN_KEY"
   JOB="$WORK/job.json"

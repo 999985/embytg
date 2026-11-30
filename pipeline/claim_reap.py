@@ -304,6 +304,10 @@ def main():
           % (",".join(sorted(_LOCAL_SLOTS)) or "?（systemctl 查询失败，只按时间判）"))
 
     limit = a.age_min or (AGGRESSIVE_AGE_MIN if a.aggressive else SAFE_AGE_MIN)
+    try:
+        import gha_state as GS
+    except Exception:                                        # noqa: BLE001
+        GS = None
     reaped = 0
     checked = 0
     for f in sorted(glob.glob(os.path.join(CLAIMS, "*.json"))):
@@ -334,18 +338,37 @@ def main():
         # 「真失败」的特征是没人管、一直在；一个还在上传的 claim 只是慢。
         live = "有进程引用" in ev
         should = too_old and not live and (not a.aggressive or not ev)
+        # 2026-11-30：**心跳是跨机器唯一可信的存活证据，权限高于年龄。**
+        # 两种错法都来自「控制面看不见外部执行方的进程」：
+        #   ① 活的被误杀：外部任务跑到第 150 分钟，本机查无进程/无 work 目录 →
+        #      被判超时回收，gha_cancel 直接砍掉正在上传的几个 G。
+        #   ② 死的白锁：持有者掉线后没有任何可查证据，那一集被锁满 150 分钟
+        #      （实测 slot5 国色芳华 S02E14：21:47 领走，控制面零痕迹）。
+        hb = "missing"
+        rid = d.get("run_id") or d.get("job_id") or ""
+        if GS is not None:
+            try:
+                hb = GS.hb_state(rid)
+            except Exception:                                # noqa: BLE001
+                hb = "missing"
+        if hb == "fresh":
+            should = False                 # 心跳新鲜 = 真的在跑，多慢都算活
+        elif hb == "stale" and age > _empty_age:
+            should = True                  # 心跳文件在但 30 分钟没更新 = 持有者已死
+
         # 2026-11-14：空壳 claim（无 work 目录）不受时间阈值保护 ——
         # 它从来没开跑过，占着 session 槽位只是阻塞别人。
-        if empty and age > _empty_age:
+        if hb != "fresh" and empty and age > _empty_age:
             should = True
         # 2026-11-14（E082）：claim 活着但进程全没了 → 立刻回收，不等 150 分钟
-        if orphan and age > _orphan_age:
+        if hb != "fresh" and orphan and age > _orphan_age:
             should = True
-        print("  %s age=%.0fmin 阈值=%.0f %s%s%s %s"
+        print("  %s age=%.0fmin 阈值=%.0f %s%s%s hb=%s %s"
               % (tag, age, limit,
                  ("证据:" + ev) if ev else "无下载痕迹",
                  " [无 work 目录]" if empty else "",
                  " [无进程]" if orphan else "",
+                 hb,
                  "→ 回收" if should else "→ 保留"))
 
         if should:
@@ -356,7 +379,10 @@ def main():
             # 但空壳/无进程回收时 age 往往只有 5–13 分钟，日志变成
             # 「超时 13min > 150min」这种自相矛盾的记录，事后没法用它判根因。
             # 现在文案必须说清**是哪条判据触发的**。
-            if too_old:
+            if hb == "stale":
+                why = "心跳文件超过 %d 分钟未更新（持有者已死，age %.0fmin）" % (
+                    GS.HB_DEAD_MIN if GS is not None else 30, age)
+            elif too_old:
                 why = "超时 %.0fmin > %.0fmin（服务上限 120min）" % (age, limit)
             elif orphan:
                 why = "无 runner 进程存活（age %.0fmin）" % age

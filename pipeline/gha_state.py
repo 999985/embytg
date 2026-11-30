@@ -1464,6 +1464,32 @@ def _orphan_evidence(run_id):
 
 HB_DIR = "/opt/embytg-runner/run"
 
+HB_DEAD_MIN = 30            # 心跳文件存在但 30 分钟没更新 → 持有者已死（run_one 每 30/60s 写一次）
+
+
+def hb_state(run_id):
+    """心跳的三种状态，跨机器唯一可信的存活证据（2026-11-30）。
+
+    返回 'fresh'（≤180s）/ 'stale'（文件在但超过 HB_DEAD_MIN）/ 'missing'（没有文件）。
+
+    为什么要分三态：控制面能看见 /opt/embytg-runner/run 里本机 runner 的心跳，
+    外部执行方（个人 PC / 未来云盒）原来只写自己机器的 run/，控制面完全看不见 →
+    「这台机器还活着吗」无解，只能等 150 分钟硬超时：活的任务会被误杀，
+    死的任务白锁一集 2.5 小时（2026-11-30 slot5 国色芳华 S02E14 实测）。
+    run_one.sh 现在外部执行方也会把心跳写到控制面，于是三态对任何机器都成立。
+    """
+    rid = str(run_id or "")
+    if not rid:
+        return "missing"
+    pth = os.path.join(HB_DIR, "%s.hb" % rid)
+    try:
+        age = time.time() - os.path.getmtime(pth)
+    except OSError:
+        return "missing"
+    if age <= 180:
+        return "fresh"
+    return "stale" if age > HB_DEAD_MIN * 60 else "missing"
+
 
 def _hb_fresh(run_id, max_age=180):
     """心跳文件判活：run_one.sh 每 30 秒写一次，最可靠（2026-11-23）。
