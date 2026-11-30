@@ -154,10 +154,49 @@ def claim_path(lane):
 ITEM_TTL = int(os.environ.get("JOB_CLAIM_TTL") or 14400)
 
 
+def _is_locked(e):
+    s = str(e).lower()
+    return ("database is locked" in s or "database is busy" in s
+            or "database table is locked" in s)
+
+
+def _write(con, body, tries=8):
+    """**IMMEDIATE** 写事务 + 遇锁退避重试（与 tgstore._write_tx 同一修法）。
+
+    2026-11-30（E237）真因：DEFERRED 事务先拿读快照、写入时才升级写锁；
+    并发写者在自己读快照之后提交过，SQLite 立刻返回 SQLITE_BUSY_SNAPSHOT，
+    busy_timeout 不生效 → claim_item 瞬间 'database is locked'，
+    lane 整单失败（08:24–09:19 连续 11 单）。IMMEDIATE 从一开始就排队，
+    busy_timeout 才真正等待，再叠加有界重试。
+    """
+    delay = 0.05
+    for i in range(tries):
+        try:
+            con.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as e:
+            if not _is_locked(e) or i == tries - 1:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 2.0)
+            continue
+        try:
+            out = body(con)
+            con.commit()
+            return out
+        except BaseException:
+            try:
+                con.rollback()
+            except Exception:                                   # noqa: BLE001
+                pass
+            raise
+
+
 def _claim_db():
-    con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=30)
-    con.execute("create table if not exists job_claim("
-                "key text primary key, worker text, ts integer, ttl integer)")
+    con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=60)
+    con.execute("PRAGMA busy_timeout=60000")
+    _write(con, lambda c: c.execute(
+        "create table if not exists job_claim("
+        "key text primary key, worker text, ts integer, ttl integer)"))
     return con
 
 
@@ -195,23 +234,27 @@ def record_outcome(run_id, ok=True, reason=None, explicit=None):
         w = worker_id(run_id, explicit)
         kind = "ok" if ok else classify_failure(reason)
         con = _claim_db()
-        con.execute("create table if not exists worker_stat("
-                    "worker text primary key, ok integer default 0, "
-                    "fail_worker integer default 0, fail_source integer default 0, "
-                    "fail_auth integer default 0, consec_fail integer default 0, "
-                    "last_ts integer, last_reason text)")
-        con.execute("insert or ignore into worker_stat(worker) values(?)", (w,))
-        if kind == "ok":
-            con.execute("update worker_stat set ok=ok+1, consec_fail=0, "
-                        "last_ts=?, last_reason='' where worker=?", (int(time.time()), w))
-        else:
-            # 只有 worker 类失败累计「连续失败」；源站无资源/风控不连坐，
-            # 否则一个坏源就能把健康机器踢出产能。
-            _consec = "consec_fail=consec_fail+1, " if kind == "worker" else ""
-            con.execute("update worker_stat set fail_%s=fail_%s+1, %slast_ts=?, "
-                        "last_reason=? where worker=?" % (kind, kind, _consec),
-                        (int(time.time()), str(reason)[:80], w))
-        con.commit()
+        try:
+            def _body(c):
+                c.execute("create table if not exists worker_stat("
+                          "worker text primary key, ok integer default 0, "
+                          "fail_worker integer default 0, fail_source integer default 0, "
+                          "fail_auth integer default 0, consec_fail integer default 0, "
+                          "last_ts integer, last_reason text)")
+                c.execute("insert or ignore into worker_stat(worker) values(?)", (w,))
+                if kind == "ok":
+                    c.execute("update worker_stat set ok=ok+1, consec_fail=0, "
+                              "last_ts=?, last_reason='' where worker=?", (int(time.time()), w))
+                else:
+                    # 只有 worker 类失败累计「连续失败」；源站无资源/风控不连坐，
+                    # 否则一个坏源就能把健康机器踢出产能。
+                    _consec = "consec_fail=consec_fail+1, " if kind == "worker" else ""
+                    c.execute("update worker_stat set fail_%s=fail_%s+1, %slast_ts=?, "
+                              "last_reason=? where worker=?" % (kind, kind, _consec),
+                              (int(time.time()), str(reason)[:80], w))
+            _write(con, _body)
+        finally:
+            con.close()
         return kind
     except Exception:                                          # noqa: BLE001
         return None
@@ -274,14 +317,16 @@ def claim_item(key, worker, ttl=None):
     now = int(time.time())
     con = _claim_db()
     try:
-        con.execute("delete from job_claim where ts + ttl < ?", (now,))
-        cur = con.execute("insert or ignore into job_claim(key, worker, ts, ttl) "
-                          "values(?,?,?,?)", (key, worker, now, ttl))
-        con.commit()
-        if cur.rowcount:
-            return True
-        row = con.execute("select worker from job_claim where key=?", (key,)).fetchone()
-        return bool(row and row[0] == worker)
+        def _body(c):
+            c.execute("delete from job_claim where ts + ttl < ?", (now,))
+            cur = c.execute("insert or ignore into job_claim(key, worker, ts, ttl) "
+                            "values(?,?,?,?)", (key, worker, now, ttl))
+            if cur.rowcount:
+                return True
+            row = c.execute("select worker from job_claim where key=?",
+                            (key,)).fetchone()
+            return bool(row and row[0] == worker)
+        return _write(con, _body)
     finally:
         con.close()
 
@@ -291,13 +336,12 @@ def release_item(key, worker=None):
         return 0
     con = _claim_db()
     try:
-        if worker:
-            n = con.execute("delete from job_claim where key=? and worker=?",
-                            (key, worker)).rowcount
-        else:
-            n = con.execute("delete from job_claim where key=?", (key,)).rowcount
-        con.commit()
-        return n
+        def _body(c):
+            if worker:
+                return c.execute("delete from job_claim where key=? and worker=?",
+                                 (key, worker)).rowcount
+            return c.execute("delete from job_claim where key=?", (key,)).rowcount
+        return _write(con, _body)
     finally:
         con.close()
 
@@ -305,10 +349,9 @@ def release_item(key, worker=None):
 def reap_items():
     con = _claim_db()
     try:
-        n = con.execute("delete from job_claim where ts + ttl < ?",
-                        (int(time.time()),)).rowcount
-        con.commit()
-        return n
+        return _write(con, lambda c: c.execute(
+            "delete from job_claim where ts + ttl < ?",
+            (int(time.time()),)).rowcount)
     finally:
         con.close()
 

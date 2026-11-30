@@ -36,8 +36,13 @@ import json
 import os
 import sqlite3
 import threading
+import time
 
 DB_PATH = os.environ.get("EMBYTG_DB", "/opt/embytg/pipeline/tg.db")
+# 2026-11-30（E237）：写锁等待预算。4 条 lane + reconcile + resource_state --scan
+# 并发写 tg.db，5s 不够（resource_state 一次事务插最多 5000 行）。60s 覆盖最坏情况。
+DB_TIMEOUT = float(os.environ.get("EMBYTG_DB_TIMEOUT", "60"))
+_WRITE_TRIES = int(os.environ.get("EMBYTG_DB_WRITE_TRIES", "8"))
 
 # --------------------------------------------------------------------------
 # 底层连接管理：进程内单连接（线程锁），WAL + synchronous=NORMAL（SCALING 可扩展）
@@ -49,12 +54,62 @@ _lock = threading.Lock()
 def _get_conn():
     global _conn
     if _conn is None:
-        _conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        _conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=DB_TIMEOUT)
         _conn.execute("PRAGMA journal_mode=WAL")
         _conn.execute("PRAGMA synchronous=NORMAL")
-        _conn.execute("PRAGMA busy_timeout=5000")
+        _conn.execute("PRAGMA busy_timeout=%d" % int(DB_TIMEOUT * 1000))
+        # WAL 高水位回收：不设上限时，一次大事务能把它撑到 200MB 且永不回落，
+        # 之后每个读者/写者都要拖着一份 200MB 的 -wal 做快照（实测 196MB）。
+        _conn.execute("PRAGMA journal_size_limit=67108864")
         _init_schema(_conn)
     return _conn
+
+
+def _is_locked(e):
+    s = str(e).lower()
+    return ("database is locked" in s or "database is busy" in s
+            or "database table is locked" in s)
+
+
+def _write_tx(c, body):
+    """在一个 **IMMEDIATE** 写事务里执行 body(c)，遇锁按指数退避重试。
+
+    2026-11-30（E237，08:05「整单失败×11」+ 08:27 resume_give_up 的真因）：
+    旧代码用 `BEGIN`（DEFERRED）。DEFERRED 事务的第一条语句先拿**读**快照，
+    到 INSERT 时才升级写锁；若这中间别的进程提交过，SQLite 直接返回
+    SQLITE_BUSY_SNAPSHOT —— 表现就是瞬间 'database is locked'，
+    **busy_timeout 完全不生效**（已用两个连接复现：30s 超时也是 0.000s 失败）。
+    并发四个上传 lane + 对账 + 台账重建时，这不是偶发而是必然。
+    IMMEDIATE 一开始就排队拿写锁，busy_timeout 才会真正等待；再加上有界重试，
+    短暂争用不再让整单失败。
+    """
+    delay = 0.05
+    for i in range(_WRITE_TRIES):
+        # 同一连接上若还挂着（读）事务，BEGIN IMMEDIATE 会当成「升级写锁」直接
+        # BUSY_SNAPSHOT —— 重试多少次都不会变。先收尾，再排队拿写锁。
+        if c.in_transaction:
+            try:
+                c.rollback()
+            except Exception:                                   # noqa: BLE001
+                pass
+        try:
+            c.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as e:
+            if not _is_locked(e) or i == _WRITE_TRIES - 1:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 2.0)
+            continue
+        try:
+            out = body(c)
+            c.commit()
+            return out
+        except BaseException:
+            try:
+                c.rollback()
+            except Exception:                                   # noqa: BLE001
+                pass
+            raise
 
 
 def _init_schema(c):
@@ -142,24 +197,24 @@ class StateStore:
     def save(self, st=None):
         """只 upsert 脏行。st 可选：若非 StateStore 实例（旧 dict），按旧路径全量 diff。"""
         c = _get_conn()
+
+        def _body(cc):
+            for name in list(self._dirty_ch):
+                for ch, val in (self.channels.get(name) or {}).items():
+                    cc.execute("INSERT INTO state_ch(name,ch,val) VALUES(?,?,?) "
+                               "ON CONFLICT(name,ch) DO UPDATE SET val=excluded.val",
+                               (name, ch, json.dumps(val, ensure_ascii=False)))
+            for k in list(self._dirty_key):
+                cc.execute("INSERT INTO state_key(k,val) VALUES(?,?) "
+                           "ON CONFLICT(k) DO UPDATE SET val=excluded.val",
+                           (k, json.dumps(self.keys[k], ensure_ascii=False)))
+
         with _lock:
-            c.execute("BEGIN")
-            try:
-                for name in list(self._dirty_ch):
-                    for ch, val in (self.channels.get(name) or {}).items():
-                        c.execute("INSERT INTO state_ch(name,ch,val) VALUES(?,?,?) "
-                                  "ON CONFLICT(name,ch) DO UPDATE SET val=excluded.val",
-                                  (name, ch, json.dumps(val, ensure_ascii=False)))
-                    self._dirty_ch.discard(name)
-                for k in list(self._dirty_key):
-                    c.execute("INSERT INTO state_key(k,val) VALUES(?,?) "
-                              "ON CONFLICT(k) DO UPDATE SET val=excluded.val",
-                              (k, json.dumps(self.keys[k], ensure_ascii=False)))
-                    self._dirty_key.discard(k)
-                c.commit()
-            except Exception:
-                c.rollback()
-                raise
+            _write_tx(c, _body)
+            # 提交成功后才清脏标记。旧代码在 execute 后就 discard，commit 失败
+            # （或被回滚）时这些行会被静默遗漏 —— 下一次 save 就不会再写它们。
+            self._dirty_ch.clear()
+            self._dirty_key.clear()
 
 
 _store_state = None  # 进程内单例
@@ -258,63 +313,66 @@ def save_json(path, obj):
     """整体写（事务内 DELETE+INSERT）。仅迁移脚本 / 队列重建用，常驻循环不调用。"""
     name = os.path.basename(path)
     c = _get_conn()
+
+    def _body(cc):
+        if "pending" in name:
+            cc.execute("DELETE FROM pending")
+            cc.execute("DELETE FROM meta WHERE k IN ('cursor','ts','channels','kinds')")
+            for it in obj.get("items", []):
+                cc.execute("INSERT INTO pending(ch,prio,msg,payload) VALUES(?,?,?,?)",
+                           (it.get("ch"), it.get("prio"), it.get("msg"),
+                            json.dumps(it, ensure_ascii=False)))
+            for k in ("cursor", "ts", "channels", "kinds"):
+                if k in obj:
+                    cc.execute("INSERT INTO meta(k,v) VALUES(?,?) "
+                               "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                               (k, json.dumps(obj[k], ensure_ascii=False)))
+        elif "meta_cache" in name:
+            cc.execute("DELETE FROM meta_cache")
+            for k, v in obj.items():
+                cc.execute("INSERT INTO meta_cache(k,val) VALUES(?,?)",
+                           (k, json.dumps(v, ensure_ascii=False)))
+        elif "scan_raw" in name:
+            cc.execute("DELETE FROM scan_raw")
+            for it in obj:
+                cc.execute("INSERT INTO scan_raw(payload) VALUES(?)",
+                           (json.dumps(it, ensure_ascii=False),))
+        elif "state" in name:
+            cc.execute("DELETE FROM state_ch")
+            cc.execute("DELETE FROM state_key")
+            for name2, d in (obj.get("channels") or {}).items():
+                for ch, v in d.items():
+                    cc.execute("INSERT INTO state_ch(name,ch,val) VALUES(?,?,?)",
+                               (name2, ch, json.dumps(v, ensure_ascii=False)))
+            for k, v in (obj.get("keys") or {}).items():
+                cc.execute("INSERT INTO state_key(k,val) VALUES(?,?)",
+                           (k, json.dumps(v, ensure_ascii=False)))
+
     with _lock:
-        c.execute("BEGIN")
-        try:
-            if "pending" in name:
-                c.execute("DELETE FROM pending")
-                c.execute("DELETE FROM meta WHERE k IN ('cursor','ts','channels','kinds')")
-                for it in obj.get("items", []):
-                    c.execute("INSERT INTO pending(ch,prio,msg,payload) VALUES(?,?,?,?)",
-                              (it.get("ch"), it.get("prio"), it.get("msg"),
-                               json.dumps(it, ensure_ascii=False)))
-                for k in ("cursor", "ts", "channels", "kinds"):
-                    if k in obj:
-                        c.execute("INSERT INTO meta(k,v) VALUES(?,?) "
-                                  "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                                  (k, json.dumps(obj[k], ensure_ascii=False)))
-            elif "meta_cache" in name:
-                c.execute("DELETE FROM meta_cache")
-                for k, v in obj.items():
-                    c.execute("INSERT INTO meta_cache(k,val) VALUES(?,?)",
-                              (k, json.dumps(v, ensure_ascii=False)))
-            elif "scan_raw" in name:
-                c.execute("DELETE FROM scan_raw")
-                for it in obj:
-                    c.execute("INSERT INTO scan_raw(payload) VALUES(?)",
-                              (json.dumps(it, ensure_ascii=False),))
-            elif "state" in name:
-                c.execute("DELETE FROM state_ch")
-                c.execute("DELETE FROM state_key")
-                for name2, d in (obj.get("channels") or {}).items():
-                    for ch, v in d.items():
-                        c.execute("INSERT INTO state_ch(name,ch,val) VALUES(?,?,?)",
-                                  (name2, ch, json.dumps(v, ensure_ascii=False)))
-                for k, v in (obj.get("keys") or {}).items():
-                    c.execute("INSERT INTO state_key(k,val) VALUES(?,?)",
-                              (k, json.dumps(v, ensure_ascii=False)))
-            c.commit()
-        except Exception:
-            c.rollback()
-            raise
+        _write_tx(c, _body)
 
 
 def set_pending_cursor(cursor, total=None):
     """增量更新 pending 游标：只写 meta.cursor 一行，不重插 items（常驻循环热路径）。"""
     c = _get_conn()
     with _lock:
-        c.execute("INSERT INTO meta(k,v) VALUES('cursor',?) "
-                  "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                  (json.dumps(cursor),))
+        _write_tx(c, lambda cc: cc.execute(
+            "INSERT INTO meta(k,v) VALUES('cursor',?) "
+            "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            (json.dumps(cursor),)))
 
 
 def mark_pending_done(rowids):
     """按 rowid 标记已处理（done=1）。tgpipe 常驻循环用它替代 q['items'][i]['done']=1 + 全量重写。"""
     c = _get_conn()
-    with _lock:
+
+    def _body(cc):
         for rid in rowids:
-            c.execute("UPDATE pending SET payload=json_set(payload,'$.done',1) WHERE rowid=?",
-                      (rid,))
+            cc.execute("UPDATE pending SET payload=json_set(payload,'$.done',1) WHERE rowid=?",
+                       (rid,))
+
+    with _lock:
+        _write_tx(c, _body)
 
 
 # --------------------------------------------------------------------------

@@ -414,7 +414,10 @@ def scan(c):
                    probed, scraped, poster, emby_at, item, w, h, dur,
                    vcodec, acodec, subs, stage, ""))
         cnt += 1
-        if cnt % 5000 == 0:
+        # 2026-11-30（E237）：5000 行一个事务在 4 条 lane 并发收尾时把 tg.db 写锁
+        # 按住数秒，其他写者（claim_item / 台账登记）就整单失败。影子表没人读，
+        # 分小批提交不破坏「换表前读者看到完整旧快照」的语义，锁持有时间降到亚秒级。
+        if cnt % 500 == 0:
             c.commit()
             print("  %d 条 %.0fs" % (cnt, time.time() - t0), flush=True)
     _stage_swap(c)
