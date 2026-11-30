@@ -88,10 +88,21 @@ def main():
         print("  拒绝：该集没有更大的版本，删了会空集（%s）" % rel)
         return 2
 
-    # ① TG 消息
-    r = _psql("select pp.message_id from files f join file_parts pp on pp.file_id=f.id "
-              "where f.name=%s and f.deleted_at is null" % ("'" + name.replace("'", "''") + "'"))
-    msgs = [int(x) for x in (r.stdout or "").strip().splitlines() if x.strip().isdigit()]
+    # ① TG 消息（媒体 + 同名侧车）
+    # 2026-11-30：洗版删旧画质时没删侧车 → teldrive 里留下 55 个「有 .nfo 没视频」的孤儿，
+    # naming_health「无孤儿NFO」一直 FAIL。侧车与视频同 stem，一起删才干净。
+    _stem = os.path.splitext(name)[0]
+    _side = [_stem + e for e in (".nfo", "-poster.jpg", ".jpg", "-thumb.jpg")]
+
+    def _msgs_for(names):
+        out = []
+        for n in names:
+            r = _psql("select pp.message_id from files f join file_parts pp on pp.file_id=f.id "
+                      "where f.name=%s and f.deleted_at is null" % ("'" + n.replace("'", "''") + "'"))
+            out += [int(x) for x in (r.stdout or "").strip().splitlines() if x.strip().isdigit()]
+        return out
+
+    msgs = _msgs_for([name]) + _msgs_for(_side)
     if msgs:
         try:
             import asyncio
@@ -119,11 +130,12 @@ def main():
         except Exception as e:                               # noqa: BLE001
             print("  TG 删除失败（继续清台账）: %s" % str(e)[:60])
 
-    # ② teldrive 行
-    _psql("delete from file_parts where file_id in (select id from files where name=%s);"
-          "delete from files where name=%s;" % ("'" + name.replace("'", "''") + "'",
-                                                "'" + name.replace("'", "''") + "'"))
-    print("  teldrive 行已删")
+    # ② teldrive 行（媒体 + 侧车）
+    for _n in [name] + _side:
+        _q = "'" + _n.replace("'", "''") + "'"
+        _psql("delete from file_parts where file_id in (select id from files where name=%s);"
+              "delete from files where name=%s;" % (_q, _q))
+    print("  teldrive 行已删（含侧车 %d 个候选）" % len(_side))
 
     # ③ 台账 + state_key
     con = sqlite3.connect(DB, timeout=30)

@@ -89,7 +89,10 @@ def nfo_title(path):
     m = TITLE_RE.search(s)
     if not m or not m.group(1).strip():
         return None, "no_title"
-    return m.group(1).strip(), "ok"
+    # NFO 是 XML：`&quot;` / `&amp;` 必须还原，否则会把原始实体写进 Emby Name。
+    # 2026-11-30 实测 5 条 Episode Name 里带 &quot;/&amp;（周检「Name==NFO」才发现）。
+    import html as _html
+    return _html.unescape(m.group(1)).strip(), "ok"
 
 
 def fix_one(uid, e, apply):

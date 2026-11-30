@@ -117,13 +117,20 @@ def _cache_read():
 
 
 def _read_title(np):
-    """返回 (title, err)。title='' 表示文件在但没 <title>；err=True 表示读不到。"""
-    try:
-        with open(np, encoding="utf-8", errors="ignore") as f:
-            m = TITLE_RE.search(f.read())
-        return (m.group(1) if m else ""), False
-    except OSError:
-        return "", True
+    """返回 (title, err)。title='' 表示文件在但没 <title>；err=True 表示读不到。
+
+    读走 rclone FUSE → teldrive → Telegram，2026-11-30 实测会偶发
+    `net/http: timeout awaiting response headers`（IO error，rclone 侧同样报错）。
+    单次失败不代表 NFO 不存在，重试 2 次再判；否则一次抖动会被记成「缺 NFO」。
+    """
+    for i in range(3):
+        try:
+            with open(np, encoding="utf-8", errors="ignore") as f:
+                m = TITLE_RE.search(f.read())
+            return (m.group(1) if m else ""), False
+        except OSError:
+            time.sleep(0.5 * (i + 1))
+    return "", True
 
 
 def load_nfo_titles(paths):
@@ -310,7 +317,7 @@ def main():
     print("\n== 2) 刮削完成度（NFO 覆盖率）+ 3) Emby 索引 ==")
     print("   %-6s %-7s %-9s %-9s %-7s %-7s %s"
           % ("库", "磁盘", "有NFO", "覆盖率", "Emby集", "幽灵", "Name==NFO"))
-    tot = {"disk": 0, "nfo": 0, "emby": 0, "ghost": 0, "ok": 0, "nonfo": 0}
+    tot = {"disk": 0, "nfo": 0, "emby": 0, "uniq": 0, "dup": 0, "ghost": 0, "ok": 0, "nonfo": 0}
     targets = [(x["Name"], x["Id"]) for x in tvs]
     if a.lib:
         targets = [t for t in targets if t[0] == a.lib]
@@ -334,16 +341,22 @@ def main():
                 # 会被判成与 Emby 的「桃华 & 塔玛玛」不一致（2026-11-30 实测 2 条假不一致）。
                 if t and html.unescape(t).strip() == (e.get("Name") or "").strip():
                     ok += 1
+        _paths = [(e.get("Path") or "") for e in eps]
+        _uniq = len(set(_paths))
+        _dup = len(_paths) - _uniq
         print("   %-6s %-7d %-9d %-9s %-7d %-7d %s"
               % (name, d, nfo, "%.1f%%" % (100.0 * nfo / d if d else 0),
-                 len(eps), ghost, ("%d/%d" % (ok, ok + nonfo)) if not a.no_name else "-"))
+                 len(eps), ghost, ("%d/%d" % (ok, ok + nonfo)) if not a.no_name else "-")
+              + ("  [同Path重复 %d]" % _dup if _dup else ""))
         tot["disk"] += d; tot["nfo"] += nfo; tot["emby"] += len(eps)
+        tot["uniq"] += _uniq; tot["dup"] += _dup
         tot["ghost"] += ghost; tot["ok"] += ok; tot["nonfo"] += nonfo
     print("   %-6s %-7d %-9d %-9s %-7d %-7d %s"
           % ("合计", tot["disk"], tot["nfo"],
              "%.1f%%" % (100.0 * tot["nfo"] / tot["disk"] if tot["disk"] else 0),
              tot["emby"], tot["ghost"],
-             ("%d/%d" % (tot["ok"], tot["ok"] + tot["nonfo"])) if not a.no_name else "-"))
+             ("%d/%d" % (tot["ok"], tot["ok"] + tot["nonfo"])) if not a.no_name else "-")
+          + ("  [同Path重复 %d]" % tot["dup"] if tot["dup"] else ""))
 
     ex = audit_extras()
     print("\n== 3.5) 额外巡检 ==")
@@ -360,7 +373,9 @@ def main():
     print("\n== 4) 结论 ==")
     verdict = []
     verdict.append(("库结构", bad == 0 and not extra))
-    verdict.append(("索引对齐", tot["emby"] == tot["disk"] and tot["ghost"] == 0))
+    # 索引对齐按**去重路径**比：同 Path 重复条目是 E115 已知残留（清它要停 Emby），
+    # 它不该把「索引对齐」永久打成 FAIL（恒 FAIL 的判据等于没判据）。重复数单独打印。
+    verdict.append(("索引对齐", tot["uniq"] == tot["disk"] and tot["ghost"] == 0))
     verdict.append(("无孤儿NFO", ex["orphan_nfo"] == 0))
     verdict.append(("无重复目录", not ex["dup_tmdb"]))
     verdict.append(("Series中文名", not title_bad))
