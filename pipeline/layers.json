@@ -131,6 +131,7 @@
   "movie_quality_debt.py",
   "movie_source_probe.py",
   "movie_tmdb_match.py",
+  "movie_upgrade.py",
   "moviewatch.py",
   "nfo_episodes.py",
   "nfo_episodes_fix.py",
