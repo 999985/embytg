@@ -37,8 +37,36 @@ def _rows(rel):
         con.close()
 
 
+def _rank_of(width, height, rel):
+    """画质档位：宽度优先（与 tgpipe.parse_quality 同口径）。0=未知。"""
+    w, h = int(width or 0), int(height or 0)
+    if w >= 3000 or h >= 1800:
+        return 4
+    if w >= 1700 or h >= 1000:
+        return 3
+    if w >= 1200 or h >= 700:
+        return 2
+    # 没有探测值时退回文件名标签
+    name = str(rel or "").lower()
+    if "2160p" in name or "4k" in name:
+        return 4
+    if "1080p" in name:
+        return 3
+    if "720p" in name:
+        return 2
+    return 0
+
+
 def _bigger_exists(rel):
-    """同季同集是否还有更大的文件（有才允许删）。"""
+    """同季同集是否还有**更好**的版本（有才允许删）。
+
+    2026-11-30（E246）：**判据从「更大」改成「档位更高，同档才比大小」。**
+    事故：恋爱小行星 S01E10 洗版成 2160p(427MB HEVC)，旧 1080p 是 635MB。
+    旧逻辑只比字节 → 427 < 635 → 判「没有更大版本」→ 拒绝删除 →
+    `.dup` 与 Emby 旧条目双双永久残留（索引对齐天天 FAIL，635MB 白占配额）。
+    分辨率才是画质档位；HEVC 的 2160p 本来就比 H.264 1080p 小，
+    用字节当判据会把「升级成功」误判成「这一集只有一份」。
+    """
     m = re.search(r"^(.*)/Season \d+/(.*S\d+E\d+)", rel)
     if not m:
         return False, 0
@@ -47,12 +75,35 @@ def _bigger_exists(rel):
     my_mb = me[0] if me else 0
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
     try:
-        row = con.execute(
-            "select max(size)/1e6 from resource_state where rel like ? and rel != ?",
-            (season_dir + "/%/" + stem + "%", rel)).fetchone()
+        # 自己的档位：台账有探测值就用，没有退回文件名标签
+        mine = con.execute(
+            "select coalesce(width,0), coalesce(height,0) from resource_state "
+            "where rel=? order by landed_at desc limit 1", (rel,)).fetchone()
+        rows = con.execute(
+            "select rel, coalesce(size,0)/1e6, coalesce(width,0), coalesce(height,0) "
+            "from resource_state where rel like ? and rel != ?",
+            (season_dir + "/%/" + stem + "%", rel)).fetchall()
     finally:
         con.close()
-    return bool(row and row[0] and row[0] > my_mb), my_mb
+    _mw, _mh = (mine or (0, 0))
+    my_rank = _rank_of(_mw, _mh, rel)
+    for cand_rel, cand_mb, cand_w, cand_h in rows:
+        if _better_than(my_rank, my_mb,
+                        _rank_of(cand_w, cand_h, cand_rel), cand_mb):
+            return True, my_mb
+    return False, my_mb
+
+
+def _better_than(my_rank, my_mb, cand_rank, cand_mb):
+    """替代版本是否更值得留：先比档位，同档才比体积。
+
+    抽成纯函数是为了可测 —— 这条判据错一次就是「旧版永不删除」或「误删唯一一份」。
+    """
+    if cand_rank > my_rank:
+        return True
+    if cand_rank < my_rank:
+        return False
+    return float(cand_mb or 0) > float(my_mb or 0)
 
 
 def _tg_delete(rel):
@@ -170,11 +221,18 @@ def main():
             _hit = []
         if not _hit:
             _want = os.path.basename(rel)
+            # 2026-11-30（E246）：**`.dup` 是改名出来的，Emby 条目还指着原名。**
+            # 只按当前文件名匹配会 0 命中 → 旧条目永远残留（恋爱小行星 E10 就是这样）。
+            # 去掉 .dup 再匹配一次，把「旧版条目」一并收掉。
+            _wants = [_want]
+            if _want.endswith(".dup"):
+                _wants.append(_want[:-4])
             _q = _up.urlencode({"Recursive": "true", "IncludeItemTypes": "Episode,Movie",
                                 "Fields": "Path", "Limit": "20000"})
             with _ur.urlopen("%s/Items?%s&api_key=%s" % (_b, _q, _t), timeout=180) as _f:
                 _items = (json.loads(_f.read()) or {}).get("Items") or []
-            _hit = [i["Id"] for i in _items if (i.get("Path") or "").endswith("/" + _want)]
+            _hit = [i["Id"] for i in _items
+                    if any((i.get("Path") or "").endswith("/" + w) for w in _wants)]
         for _i in _hit:
             _req = _ur.Request("%s/Items/%s?api_key=%s" % (_b, _i, _t), method="DELETE")
             try:
