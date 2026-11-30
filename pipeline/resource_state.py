@@ -226,6 +226,49 @@ def pick_streams(streams):
 
 
 
+_RE_TMDB_DIR = re.compile(r"\{tmdb=(\d+)\}")
+_RE_TMDB_NFO = re.compile(
+    r"<tmdbid>\s*(\d+)\s*</tmdbid>|<uniqueid[^>]*type=[\"']tmdb[\"'][^>]*>\s*(\d+)\s*</uniqueid>",
+    re.I)
+
+
+def _tmdb_of(full):
+    """tmdb id 的唯一解析口：先看目录名 `{tmdb=N}`，再退回同名 NFO。
+
+    2026-11-30（E253）：原来只看目录名，于是「直接 UPDATE resource_state.tmdb」
+    的补齐会被下一次台账重建整个抹掉（实测 25 条补完 15 分钟就变回 NULL）。
+    NFO 里的 `<tmdbid>` 是 Emby 本来就要读的字段，作为持久源最合适。
+    """
+    m = _RE_TMDB_DIR.search(full)
+    if m:
+        return int(m.group(1))
+    base, ext = os.path.splitext(full)
+    if ext.lower() in (".mkv", ".mp4", ".avi", ".ts", ".m4v", ".mov", ".wmv"):
+        for cand in (base + ".nfo", full + ".nfo", os.path.join(os.path.dirname(full), "movie.nfo")):
+            try:
+                with open(cand, "r", encoding="utf-8", errors="ignore") as f:
+                    head = f.read(4096)
+            except OSError:
+                continue
+            mm = _RE_TMDB_NFO.search(head)
+            if mm:
+                return int(mm.group(1) or mm.group(2))
+    # 最后兜底：人工/脚本补齐的映射表（不动 NFO、不改目录名，重建也不会被抹）。
+    # 目录名 {tmdb=} 与 NFO 仍是首选口径，映射表只补「两者都没有」的存量。
+    try:
+        import json as _json
+        _here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(_here, "cache", "movie_tmdb_map.json"),
+                  "r", encoding="utf-8") as f:
+            _m = _json.load(f)
+        v = _m.get(full) or _m.get(os.path.basename(full))
+        if v:
+            return int(v)
+    except Exception:                                      # noqa: BLE001
+        pass
+    return None
+
+
 def _stage_reset(c):
     """建立/清空影子表 resource_state_new（结构与索引与真表完全一致）。
 
@@ -378,8 +421,7 @@ def scan(c):
                 w, h, vcodec, acodec, subs = pick_streams(e["streams"])
                 if w and h:
                     probed = emby_at
-        m = re.search(r"\{tmdb=(\d+)\}", full)
-        tmdb = int(m.group(1)) if m else None
+        tmdb = _tmdb_of(full)
         title = os.path.basename(d)
         if kind == "episode":
             title = os.path.basename(os.path.dirname(d)) or title

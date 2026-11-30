@@ -49,8 +49,44 @@ def parse_rel(rel):
     return title, year
 
 
+MAP_PATH = os.path.join(HERE, "cache", "movie_tmdb_map.json")
+
+
 def _db():
     return sqlite3.connect(DB, timeout=30)
+
+
+def save_ids(pairs):
+    """把 (rel, tmdb) 落两处：台账 + 映射表。
+
+    只写台账没用：台账每次重建都从目录名 `{tmdb=}` 重算，直接 UPDATE 会被抹掉
+    （实测 25 条 15 分钟变回 NULL）。映射表是重建时的兜底来源，见
+    resource_state._tmdb_of()。
+    """
+    if not pairs:
+        return 0, 0
+    os.makedirs(os.path.dirname(MAP_PATH), exist_ok=True)
+    try:
+        mp = json.load(open(MAP_PATH, encoding="utf-8"))
+    except Exception:                                      # noqa: BLE001
+        mp = {}
+    con = _db()
+    n_db = n_map = 0
+    try:
+        for rel, tid in pairs:
+            row = con.execute("select path from resource_state where rel=?", (rel,)).fetchone()
+            n_db += con.execute(
+                "update resource_state set tmdb=? where rel=? and coalesce(tmdb,0)=0",
+                (int(tid), rel)).rowcount
+            if row and row[0]:
+                mp[row[0]] = int(tid)
+                n_map += 1
+        con.commit()
+    finally:
+        con.close()
+    with open(MAP_PATH, "w", encoding="utf-8") as f:
+        json.dump(mp, f, ensure_ascii=False, indent=0)
+    return n_db, n_map
 
 
 def find_missing():
@@ -73,7 +109,106 @@ def confidence(got_name, got_year, want_title, want_year):
         return "auto", "片名全等、年份差 %d" % dy
     if same:
         return "review", "片名全等但年份差 %d 年" % dy
+    # 「译名加长/缩短」是中文片名的常态：星河战队3：掠夺者 ↔ 星舰战将3：掠夺者、
+    # 毒液2 ↔ 毒液2：屠杀开始、异形1 ↔ 异形。一方包含另一方 + 年份相符即采信。
+    _a, _b = TP.norm_title(want_title), TP.norm_title(got_name)
+    # 中文片名两字很常见（异形 / 力王），门槛放到 2 字；年份必须对得上才算。
+    if dy <= 1 and len(min(_a, _b, key=len)) >= 2 and (min(_a, _b) in max(_a, _b)):
+        return "auto", "片名包含关系（%s / %s）、年份差 %d" % (want_title, got_name, dy)
     return "review", "片名不一致"
+
+
+def runtime_of(movie_id):
+    """TMDB 片长（分钟）。取不到返回 0。"""
+    try:
+        d = TP.http_json("%s/movie/%s?language=zh-CN" % (TP.TMDB_API, int(movie_id)), TP.TMDB_TK)
+        return int(d.get("runtime") or 0)
+    except Exception:                                      # noqa: BLE001
+        return 0
+
+
+def dur_of(rel):
+    """本地文件时长（分钟）。"""
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+    try:
+        row = con.execute("select dur_sec from resource_state where rel=?", (rel,)).fetchone()
+        return float((row or [0])[0] or 0) / 60.0
+    finally:
+        con.close()
+
+
+def id_in_use(tmdb_id, rel):
+    """这个 tmdb id 是否已经被库里**另一部**片占用？
+
+    2026-11-30 教训：把《海绵宝宝：皮老板大电影》认成《深海大冒险》时，
+    深海大冒险其实已经在库里 —— 同一个 id 挂到两个文件上，一眼能查出来。
+    认片前先查这个，能挡住「同系列不同片」的大半误判。
+    """
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+    try:
+        row = con.execute(
+            "select count(*) from resource_state where coalesce(tmdb,0)=? and rel<>?",
+            (int(tmdb_id), rel)).fetchone()
+        return bool(row and row[0])
+    finally:
+        con.close()
+
+
+def runtime_ok(local_min, tmdb_min, want_year, got_year, tol=3.0):
+    """片长复核：年份必须完全一致，片长只做排除（±3 分钟）。"""
+    if not local_min or not tmdb_min:
+        return False
+    if want_year and got_year and int(want_year) != int(got_year):
+        return False
+    return abs(local_min - tmdb_min) <= tol
+
+
+def recheck(path, apply=False, tol=3):
+    """对 review 候选做「片长吻合」复核：译名可以不同，片长骗不了人。
+
+    TMDB runtime 与本地 dur 差 ≤ tol 分钟 → 判 auto。
+    这条能救回一批「中文译名完全不同」的正确匹配（黄飞鸿2：男儿当自强 ↔ 黄飞鸿2），
+    也能挡掉「同名不同片」（暗杀教室 2026 ↔ 斗破苍穹）。
+    """
+    items = json.load(open(path, encoding="utf-8"))["items"]
+    fixed = 0
+    for x in items:
+        if x.get("conf") == "auto" or not x.get("id"):
+            continue
+        local = dur_of(x["rel"])
+        rt = runtime_of(x["id"])
+        if not local or not rt:
+            continue
+        # 只靠片长不够：系列片长常年都在同一区间（蜡笔小新 2025 ↔ 2024 都是 ~105 分钟），
+        # 必须再加「年份完全一致」，否则会把同系列的另一部认成这一部。
+        _wy = int(x.get("want_year") or 0)
+        _gy = int(x.get("year") or 0)
+        if _wy and _gy and _wy != _gy:
+            continue
+        # 回到严格 ±3 分钟（2026-11-30 教训）：试过放宽到 12%，结果把
+        # 《海绵宝宝：皮老板大电影》认成《海绵宝宝：深海大冒险》、
+        # 《暗杀教室》认成《斗破苍穹剧场版》——同系列同年的片长本就接近，
+        # 片长永远只能当「排除法」，不能当「确认法」。
+        # 真正需要放宽的个案（毒液3 97 vs 109 分钟）走人工确认，不靠公式猜。
+        if not runtime_ok(local, rt, _wy, _gy, tol):
+            continue
+        if id_in_use(x["id"], x["rel"]):
+            x["why"] = "该 tmdb id 已被库内另一部片占用，跳过"
+            continue
+        if abs(local - rt) <= tol:
+            x["conf"] = "auto"
+            x["why"] = "片长吻合（TMDB %d 分钟 / 本地 %.0f 分钟）" % (rt, local)
+            fixed += 1
+            print("    ✔ %-40s → %s (%s) %s" % (os.path.basename(x["rel"])[:40],
+                                                 x.get("name"), x.get("year"), x["why"]))
+    print("  片长复核又确认 %d 部" % fixed)
+    if apply:
+        n, nm = save_ids([(x["rel"], x["id"]) for x in items
+                          if x.get("conf") == "auto" and x.get("id")])
+        print("  已落库 %d 条 + 映射表 %d 条" % (n, nm))
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"generated_at": int(time.time()), "items": items},
+                  f, ensure_ascii=False, indent=1)
 
 
 def main():
@@ -81,7 +216,12 @@ def main():
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--json", default="")
     ap.add_argument("--sleep", type=float, default=1.2)
+    ap.add_argument("--recheck", default="", help="对已有清单做片长复核并落库")
     a = ap.parse_args()
+
+    if a.recheck:
+        recheck(a.recheck, apply=a.apply)
+        return
 
     rows = find_missing()
     print("  台账缺 tmdb 的电影: %d 部" % len(rows))
@@ -130,19 +270,9 @@ def main():
     print("  可自动落库 %d 部 / 需人工确认 %d 部" % (n_auto, n_review))
 
     if a.apply and n_auto:
-        con = _db()
-        try:
-            n = 0
-            for x in out:
-                if x["conf"] != "auto" or not x.get("id"):
-                    continue
-                n += con.execute(
-                    "update resource_state set tmdb=? where rel=? and coalesce(tmdb,0)=0",
-                    (int(x["id"]), x["rel"])).rowcount
-            con.commit()
-            print("  已落库 %d 条（只写空值，不覆盖）" % n)
-        finally:
-            con.close()
+        n, nm = save_ids([(x["rel"], x["id"]) for x in out
+                          if x["conf"] == "auto" and x.get("id")])
+        print("  已落库 %d 条（只写空值）+ 映射表 %d 条" % (n, nm))
 
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:
