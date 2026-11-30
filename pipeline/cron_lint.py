@@ -91,9 +91,13 @@ def main():
             # （那是要求 agent 补回归测试的正确指引），却被判 missing_script ——
             # 判据只查 HERE/s，而测试文件本来就在 HERE/tests/ 下。
             # 一个检查如果会把「写对了的指引」判成故障，错的是检查。
+            # 2026-11-30（E258）：runner 是**另一个仓库**（/opt/embytg-runner），
+            # 定时器里合法地会引用 pc_upload.py / gha_upload.py 这类脚本。
+            # 只在 pipeline 里找会把「写对了的绝对路径」判成 missing_script。
             _cands = [os.path.join(HERE, s),
                       os.path.join(HERE, "tests", s),
-                      os.path.join(os.path.dirname(HERE), s)]
+                      os.path.join(os.path.dirname(HERE), s),
+                      os.path.join("/opt/embytg-runner", s)]
             if not any(os.path.exists(x) for x in _cands):
                 problems.append({"job": name, "kind": "missing_script", "detail": s})
         # 2) cron 合法
@@ -128,10 +132,19 @@ def main():
         rows[-1]["enabled"] = bool(j.get("enabled", True))
 
     # 5) systemd / cron.d 引用的脚本
+    #
+    # 2026-11-30（E258）：runner 是**另一个仓库**（/opt/embytg-runner），
+    # 定时器合法地会引用 pc_upload.py / gha_upload.py。原判据只查 pipeline/，
+    # 于是把我自己写对的绝对路径判成 missing_script —— 检查错了，不是配置错了。
     for unit in glob.glob("/etc/systemd/system/embytg-*.service") + glob.glob("/etc/cron.d/embytg_*"):
         txt = open(unit, encoding="utf-8", errors="ignore").read()
         for s in set(SCRIPT_RE.findall(txt)):
-            if not os.path.exists(os.path.join(HERE, s)):
+            _cands = [os.path.join(HERE, s),
+                      os.path.join(HERE, "tests", s),
+                      os.path.join(os.path.dirname(HERE), s),
+                      os.path.join("/opt/embytg-runner", s),
+                      os.path.join("/opt/embytg-runner/venv/bin", s)]
+            if not any(os.path.exists(x) for x in _cands):
                 problems.append({"job": os.path.basename(unit), "kind": "missing_script", "detail": s})
 
     # 6) 同刻同会话
