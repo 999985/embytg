@@ -1778,6 +1778,18 @@ def existing_dir(tmdb, series_name=None, year=0):
     return None, None, tmdb
 
 
+def _classify_unpickable(bad_quality, bad_size):
+    """整部剧一个候选都选不出时，判这是「源只有低画质」还是「尺寸/时长异常」。
+
+    quality_floor = 源站给的版本全部低于画质门槛 → 短期内不会再变好，
+                    冷却 24h（可环境变量覆盖），别每 3 小时去问一次；
+    no_candidate = 尺寸/时长之类的异常，源站补档后可能自愈 → 保持 3h。
+    """
+    if bad_quality and not bad_size:
+        return "quality_floor"
+    return "no_candidate"
+
+
 def pick_new_episode(item, sources, min_bytes, max_bytes):
     # 2026-11-14：**不要只看源站的 ProviderIds**。
     #
@@ -1891,6 +1903,12 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
         # 真正的判据只有一条：by_ep 只保留「确认库里没有的集」。
         by_ep = {k: by_ep[k] for k in _real_miss}
 
+    # 2026-11-30（E251）：记录「为什么这集没法收」。
+    # 以前所有情况都落 no_candidate，3 小时后再去问一遍源站 ——
+    # 但「源站只有不达标的版本」这件事 3 小时不会变，白烧请求；
+    # 而「尺寸/时长异常」才是可能自愈的。两者必须分开。
+    _bad_quality = 0
+    _bad_size = 0
     for (season, ep) in sorted(by_ep):
         hits, _ = episode_anywhere(item2, season, ep)
         if probe_failed(hits):
@@ -1906,12 +1924,18 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
                 "st": s["st"], "episode": row["episode"], "size": row["size"],
                 "quality": row["quality"],
             })
-        good, _ = valid_candidates(cands, min_bytes, max_bytes)
+        good, _why = valid_candidates(cands, min_bytes, max_bytes)
         if not good:
+            for _w in (_why or []):
+                if "fake_4k" in _w or "mbps" in _w or "low" in _w:
+                    _bad_quality += 1
+                else:
+                    _bad_size += 1
             continue
         c = good[0]
         q = c["quality"]["label"]
         if rank_of(q) < 2:
+            _bad_quality += 1
             continue
         if not c.get("qg_admit"):
             # 2026-11-25：new 车道漏记兜底账 —— fill/upgrade 早就写了，new 没写，
@@ -1942,7 +1966,7 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
         # 这一支以前落到 no_candidate 不落 new_done → 每 5 分钟把同样 N 条 duplicate 重写一遍
         # （娘道 14 分钟 2 轮）。给短冷却等源站补集。
         return item2, None, "series_partial_done"
-    return item2, None, "no_candidate"
+    return item2, None, _classify_unpickable(_bad_quality, _bad_size)
 
 
 def _lane_gated(path):
@@ -2614,6 +2638,16 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
             except Exception:                              # noqa: BLE001
                 _h = 3.0
             mark_new_done(item["video_id"], days=_h / 24.0, reason="no_candidate")
+        elif why == "quality_floor":
+            # 2026-11-30（E251）：源站只给了低于画质门槛的版本。
+            # 这不是「暂时没扫到」，3 小时后再问一遍源站也是同一批文件；
+            # 按 24h 冷却（QUALITY_FLOOR_COOLDOWN_H 可覆盖），
+            # 并单独记 reason，方便统计「被标准挡掉多少」——不许静悄悄消失。
+            try:
+                _h = float(os.environ.get("QUALITY_FLOOR_COOLDOWN_H", "24"))
+            except Exception:                              # noqa: BLE001
+                _h = 24.0
+            mark_new_done(item["video_id"], days=_h / 24.0, reason="quality_floor")
         elif why in ("no_tmdb", "bad_tmdb"):
             # 2026-11-14：3 天 → 30 天。源站没给 tmdb 的条目**不会自己变好**，
             # 而实测一轮 30 次尝试里有 16 次花在这类条目上（排序后它们被顶到最前）。

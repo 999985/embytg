@@ -120,6 +120,7 @@
   "gha_run_now.py",
   "gha_transport_run.py",
   "ingest_sop.sh",
+  "intro_sheet.py",
   "make_bots.py",
   "make_bots2.py",
   "make_bots3.py",
@@ -127,6 +128,7 @@
   "migrate_to_sqlite.py",
   "movie_catalog_sync.py",
   "movie_category_audit.py",
+  "movie_quality_debt.py",
   "moviewatch.py",
   "nfo_episodes.py",
   "nfo_episodes_fix.py",
@@ -156,10 +158,11 @@
   "provision_pending_bots.py",
   "purge_dups.py",
   "quality_gate.py",
+  "quarantine_broken.py",
   "quota_history.py",
   "r2_backup.py",
-  "refetch_meta_from_nfo.py",
   "recover_parts.py",
+  "refetch_meta_from_nfo.py",
   "refresh_series.py",
   "relabel_series.py",
   "renumber_decide.py",
@@ -195,8 +198,6 @@
   "upgrade_episodes.py",
   "upgrade_from_channels.py",
   "watch_lanes.py",
-  "web_lookup.py",
-  "intro_sheet.py",
-  "quarantine_broken.py"
+  "web_lookup.py"
  ]
 }

@@ -1125,6 +1125,24 @@ select count(*) from tree
         line(None, "NFO 内容完整性", str(e)[:60])
 
     # 4.8) 阈值自适应（磁盘按 7 天斜率重算；claim 阈值固定并写明原因）
+    sec("4.74) 电影画质欠账")
+    # 2026-11-30（E252）：周报里「308 部 <700MB 的电影」是尺寸经验值，
+    # 把「短片体积小」和「正片码率低」混在一起。改按码率档位统计：
+    # 优先换片 = 低于兜底线；低于标准档 = 有更好源再洗。
+    try:
+        import movie_quality_debt as _MQD
+        _items = _MQD.scan()
+        _c = {}
+        for _x in _items:
+            _c[_x["state"]] = _c.get(_x["state"], 0) + 1
+        line(True, "电影画质欠账",
+             "优先换片 %d 部 / 低于标准档 %d 部 / 已达标 %d 部 / 短片 %d 部"
+             "（口径：码率档位，不再用 <700MB）"
+             % (_c.get("floor_bad", 0), _c.get("substandard", 0),
+                _c.get("ok", 0), _c.get("short", 0)))
+    except Exception as _e:                                  # noqa: BLE001
+        line(None, "电影画质欠账", "扫描失败：%s" % str(_e)[:60])
+
     sec("4.8) 阈值自适应")
     try:
         r = subprocess.run([sys.executable, os.path.join(HERE, "adapt_thresholds.py")],

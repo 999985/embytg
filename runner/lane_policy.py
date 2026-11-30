@@ -37,8 +37,25 @@ SEQUENCE = tuple(os.getenv("EMBYTG_LANE_SEQUENCE", "fill,upgrade,fill,new").spli
 #
 # 排序只能决定「同一次尝试里先试谁」，决定不了份额：只要有活，第一条永远成功，
 # 后面的永远轮不到。份额必须显式写在调度里。
-# 口径（用户 11-23：重点是 new 和 fill，upgrade 降权）：new 55% / fill 40% / upgrade 5%。
-TARGET_WHEEL = ("new",) * 11 + ("fill",) * 8 + ("upgrade",) * 1
+# 口径变更（2026-11-30，用户「质量优先、提高标准、数量靠时间慢慢填」）：
+#   旧 new 55% / fill 40% / upgrade 5% —— upgrade 等于永久趴着，
+#   而全库 14,165 集（78%）低于新标准档，只靠 5% 产能永远洗不完。
+#   新 new 45% / fill 35% / upgrade 20%：新片仍是大头，洗版拿到真实产能。
+# 可用 EMBYTG_LANE_WHEEL="9,7,4" 覆盖（new,fill,upgrade）。
+def _wheel_from_env():
+    raw = (os.getenv("EMBYTG_LANE_WHEEL") or "").strip()
+    if not raw:
+        return None
+    try:
+        a, b, c = [max(0, int(x)) for x in raw.split(",")[:3]]
+    except Exception:                                      # noqa: BLE001
+        return None
+    if a + b + c <= 0:
+        return None
+    return ("new",) * a + ("fill",) * b + ("upgrade",) * c
+
+
+TARGET_WHEEL = _wheel_from_env() or (("new",) * 9 + ("fill",) * 7 + ("upgrade",) * 4)
 
 PIPELINE = os.getenv("EMBYTG_PIPELINE", "/opt/embytg/pipeline")
 QUEUE_FILE = {
