@@ -346,6 +346,19 @@ def _stage_swap(c):
         c.rollback()
         raise
 
+def episode_scraped_ts(nfos, rel):
+    """剧集侧车的归属判据：只认**本集同名** `.nfo` 的 mtime。
+
+    Series 根目录的 `tvshow.nfo` 证明的是「这剧有 NFO」，不是「这一集有」。
+    2026-12-01 之前 scan 把父目录 NFO 的 mtime 也算进每集 scraped_at，于是
+    同季里只要一集有 NFO，其余全被标成已刮削 —— 碰撞搜查线 S01E05 盘上没有
+    .nfo，scraped_at 却等于兄弟集的 mtime，post_ingest 与修补链路全跳过它，
+    只有 reconcile 5b 查 teldrive 树才发现。
+    """
+    stem = os.path.splitext(os.path.basename(rel))[0]
+    return max([t for b, t in nfos if os.path.splitext(b)[0] == stem], default=0)
+
+
 def scan(c):
     print("=== 1/3 teldrive 文件树 ===")
     t0 = time.time()
@@ -397,11 +410,11 @@ def scan(c):
         arts = dir_art.get(d) or []
         kind = "episode" if "/TV/" in full else "movie"
         if kind == "episode":
-            # 剧集 NFO 在 Series 根目录（Season XX 的父），不在 Season 目录里
+            # 侧车归属：只认本集同名 .nfo（见 episode_scraped_ts 的注释）。
             parent = os.path.dirname(d)
-            nfos = (dir_nfo.get(parent) or []) + nfos
             arts = (dir_art.get(parent) or []) + arts
-        scraped = max([t for _, t in nfos], default=0)
+        scraped = (episode_scraped_ts(nfos, rel) if kind == "episode"
+                   else max([t for _, t in nfos], default=0))
         poster = max([t for _, t in arts], default=0)
         e = em.get(full)
         w = h = subs = 0

@@ -248,13 +248,32 @@ def nfo_paths(it):
     return os.path.join(it["dir"], "tvshow.nfo"), os.path.join(it["dir"], "poster.jpg")
 
 
+def _nfo_ok(p):
+    """NFO 是否写过：**存在且非空**即可，不按字节数猜、也不读内容。
+
+    2026-12-01：旧判据 `getsize(nfo) > 200` 把法证先锋的 tvshow.nfo（180B，
+    title/year/uniqueid=4114 的最小身份锚点；目录 `{tmdb=254090}` 那个 id 在
+    TMDB 已 404）判成「没写过」，于是每个 nfo_gen 进程都去 TMDB 拉 254090 →
+    固定 fail 1 条，把真正的失败淹掉（E143 告警疲劳的同一课）。
+
+    为什么不读内容确认 `<title>`：挂载是 TG 后端，open() 要真取文件；全库
+    476 个 <200B 的 NFO，每轮开一遍就是几分钟的冷读。内容是否正确由
+    post_ingest ④ 验收与 nfo_src_audit 负责（它们只看本次入库的少量文件），
+    nfo_gen 只回答「有没有写过」。
+    """
+    try:
+        return os.path.exists(p) and os.path.getsize(p) > 0
+    except OSError:
+        return False
+
+
 def already_done(it):
     """E012 增量判据：NFO 与 poster 都已存在且非空 → 跳过，避免每次全量重写
     4577 个文件把 vfs cache 写爆（teldrive 每个小文件上传要发一条 TG 消息，
     1.3s/个，9147 个积压要 50-90 分钟，且下次重启会卡在 cache 恢复阶段）。"""
     nfo, poster = nfo_paths(it)
     try:
-        if not (os.path.exists(nfo) and os.path.getsize(nfo) > 200):
+        if not _nfo_ok(nfo):
             return False
         if not (os.path.exists(poster) and os.path.getsize(poster) > 1000):
             return False
