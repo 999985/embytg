@@ -316,6 +316,45 @@ def main():
     except Exception as e:                                          # noqa: BLE001
         line(False, "tg.db", str(e)[:50])
 
+    # 2.1) tg.db 写锁可获取（2026-11-30）：常驻写锁会把所有写者打成
+    #      "database is locked" —— pc_register rc=1 → claim failed → 文件 unregistered。
+    #      实测：naming_health 把 INSERT 攒在事务里、commit 拖到 1.8 万条 NFO
+    #      （FUSE 0.25s/条）读完，写锁被占 30+ 分钟，无人察觉。
+    #      这里 15 分钟内就能看见「谁占着锁」，不必等入库失败才复盘。
+    def _tgdb_lock_holder():
+        try:
+            ino = os.stat(os.path.join(HERE, "tg.db-shm")).st_ino
+        except OSError:
+            return None
+        try:
+            with open("/proc/locks", encoding="utf-8") as f:
+                for ln in f:
+                    p = ln.split()
+                    if (len(p) >= 6 and p[3] == "WRITE"
+                            and p[5].endswith(":%d" % ino)):
+                        return "pid=%s" % p[4]
+        except OSError:
+            return None
+        return None
+
+    _locked = None
+    for _ in range(3):
+        try:
+            _c = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=2)
+            try:
+                _c.execute("BEGIN IMMEDIATE")
+                _c.rollback()
+                _locked = None
+                break
+            finally:
+                _c.close()
+        except sqlite3.Error as e:                                  # noqa: BLE001
+            _locked = str(e)
+            time.sleep(2)
+    line(_locked is None, "tg.db 写锁",
+         "可获取（≤2s）" if _locked is None
+         else "%s；持有者 %s" % (_locked, _tgdb_lock_holder() or "未知"))
+
     # 3) Emby
     sec("3) Emby")
     try:

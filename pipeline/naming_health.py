@@ -18,6 +18,7 @@
 """
 import argparse
 import concurrent.futures
+import html
 import json
 import os
 import re
@@ -40,11 +41,79 @@ VIDEO_EXT = (".mp4", ".mkv", ".ts", ".m4v", ".mov", ".avi", ".wmv")
 TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
 
 
-def _cache_con():
-    con = sqlite3.connect(TGDB, timeout=30)
-    con.execute("CREATE TABLE IF NOT EXISTS nfo_title_cache("
-                "path TEXT PRIMARY KEY, mtime REAL, size INTEGER, title TEXT, ts INTEGER)")
-    return con
+CACHE_BATCH = int(os.environ.get("NFO_CACHE_BATCH", "200") or 200)
+# 2026-11-30：缓存搬到独立库，命名体检对 tg.db 只读不写。
+# 生产账本 tg.db 的写锁只能由入库/对账这类短事务持有，任何「读 1.8 万条 NFO」的
+# 长任务都不该碰它的写锁（旧实现让 pc_register 全部 rc=1）。
+NFO_CACHE_DB = os.environ.get("NFO_CACHE_DB") or os.path.join(
+    os.path.dirname(TGDB), "cache", "nfo_title_cache.db")
+_CACHE_DDL = ("CREATE TABLE IF NOT EXISTS nfo_title_cache("
+              "path TEXT PRIMARY KEY, mtime REAL, size INTEGER, title TEXT, ts INTEGER)")
+
+
+def _cache_write(rows, create=False):
+    """写独立缓存库：短事务，单次持锁毫秒级。
+
+    2026-11-30 P1 根因：旧实现在读取循环里逐条 INSERT，却把 commit 留到
+    全部 NFO 读完才做 —— 读 NFO 走 rclone FUSE（0.25s/条，1.8 万条 75min），
+    整个窗口持有 tg.db WAL 写锁。「只读体检」因此在生产上锁死所有写者：
+    pc_register rc=1 → claim failed → 文件 unregistered（实测 3 单 + 4 条），
+    claim_reaper / reconcile 写 gap 全部 database is locked。
+    修法：缓存落在自己的库里，写只发生在独立连接的短事务里，tg.db 不再被写。
+    """
+    if not rows and not create:
+        return
+    try:
+        os.makedirs(os.path.dirname(NFO_CACHE_DB), exist_ok=True)
+        con = sqlite3.connect(NFO_CACHE_DB, timeout=10)
+    except (sqlite3.Error, OSError):
+        return
+    try:
+        con.execute("PRAGMA busy_timeout=5000")
+        con.execute(_CACHE_DDL)
+        if rows:
+            con.executemany("INSERT OR REPLACE INTO nfo_title_cache"
+                            "(path,mtime,size,title,ts) VALUES(?,?,?,?,?)", rows)
+        con.commit()
+    except sqlite3.Error:
+        pass
+    finally:
+        try:
+            con.close()
+        except sqlite3.Error:
+            pass
+
+
+def _cache_migrate():
+    """一次性把旧位置（tg.db.nfo_title_cache）的缓存搬到独立库，避免重读全部 NFO。
+
+    对 tg.db 只开只读连接（mode=ro），不可能造成写锁。
+    """
+    try:
+        src = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=10)
+        try:
+            rows = src.execute("select path,mtime,size,title,ts from nfo_title_cache"
+                               ).fetchall()
+        finally:
+            src.close()
+    except sqlite3.Error:
+        rows = []
+    _cache_write(rows, create=True)
+
+
+def _cache_read():
+    """读缓存用独立连接，读完立刻关 —— 绝不在慢 I/O 期间持有连接。"""
+    if not os.path.exists(NFO_CACHE_DB):
+        _cache_migrate()
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % NFO_CACHE_DB, uri=True, timeout=10)
+        try:
+            return {r[0]: (r[1], r[2], r[3]) for r in
+                    con.execute("select path,mtime,size,title from nfo_title_cache")}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
 
 
 def _read_title(np):
@@ -64,12 +133,8 @@ def load_nfo_titles(paths):
     18400 集全读 = 75min，20 万集 = 14h。缓存后稳态只剩 os.stat（~0.08ms/条）。
     """
     out, stale = {}, []
-    try:
-        con = _cache_con()
-        cache = {r[0]: (r[1], r[2], r[3]) for r in
-                 con.execute("select path,mtime,size,title from nfo_title_cache")}
-    except sqlite3.Error:
-        con, cache = None, {}
+    cache = _cache_read()
+    pending = []
     for np in paths:
         if np in out:
             continue
@@ -94,23 +159,11 @@ def load_nfo_titles(paths):
                     out[np] = None
                     continue
                 out[np] = title
-                if con is not None:
-                    try:
-                        con.execute("INSERT OR REPLACE INTO nfo_title_cache"
-                                    "(path,mtime,size,title,ts) VALUES(?,?,?,?,?)",
-                                    (np, mt, sz, title, int(time.time())))
-                    except sqlite3.Error:
-                        pass
-        if con is not None:
-            try:
-                con.commit()
-            except sqlite3.Error:
-                pass
-    if con is not None:
-        try:
-            con.close()
-        except sqlite3.Error:
-            pass
+                pending.append((np, mt, sz, title, int(time.time())))
+                if len(pending) >= CACHE_BATCH:
+                    _cache_write(pending)
+                    pending = []
+    _cache_write(pending)
     return out
 
 
@@ -277,7 +330,9 @@ def main():
                 if t is None:
                     nonfo += 1
                     continue
-                if t and (e.get("Name") or "").strip() == t.strip():
+                # NFO 是 XML：`&amp;` / `&quot;` 必须还原再比，否则「桃华 &amp; 塔玛玛」
+                # 会被判成与 Emby 的「桃华 & 塔玛玛」不一致（2026-11-30 实测 2 条假不一致）。
+                if t and html.unescape(t).strip() == (e.get("Name") or "").strip():
                     ok += 1
         print("   %-6s %-7d %-9d %-9s %-7d %-7d %s"
               % (name, d, nfo, "%.1f%%" % (100.0 * nfo / d if d else 0),

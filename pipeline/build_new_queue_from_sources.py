@@ -129,8 +129,8 @@ def existing_library():
     return tmdb, titles
 
 
-def list_source(guard, label):
-    """列一个源的 Series 目录。
+def list_source(guard, label, start=0):
+    """列一个源的 Series 目录（从 StartIndex=start 起，单次最多 QUEUE_PAGE_MAX 条）。
 
     2026-11-14：`Limit` 不能硬编码 10000。实测 `lite.cn2gias.uk` 对
     `Limit=10000/1000` 返回 HTTP 400，对 **500 及以下**完全正常 ——
@@ -139,12 +139,14 @@ def list_source(guard, label):
     监控不报错，只是那个源的所有内容都不会进队列。
 
     降级阶梯 10000 -> 1000 -> 500 -> 200，任一档成功即用。
+
+    2026-11-30（E238）：加 `start`。目录池靠它**轮转窗口**才能覆盖全目录。
     """
     st = guard.states[label]
     base = SG.ITEMS_PREFIX.get(label, "")
     last = None
     for lim in ("10000", "1000", "500", "200"):
-        q = urllib.parse.urlencode({
+        qs = {
             "Recursive": "true",
             "IncludeItemTypes": "Series",
             "Limit": lim,
@@ -152,7 +154,10 @@ def list_source(guard, label):
                 "ProviderIds,ProductionYear,Path,OriginalLanguage,"
                 "ProductionLocations,Genres,ChildCount,RecursiveItemCount"
             ),
-        })
+        }
+        if start:
+            qs["StartIndex"] = str(int(start))
+        q = urllib.parse.urlencode(qs)
         try:
             data = guard.get(st, base + "/Items?" + q, search=False, timeout=60)
         except Exception as e:                              # noqa: BLE001
@@ -181,12 +186,12 @@ def list_source(guard, label):
         page_max = int(os.environ.get("QUEUE_PAGE_MAX", "3000"))
         deadline = time.time() + float(os.environ.get("QUEUE_PAGE_BUDGET_S", "240"))
         seen = {str(x.get("Id")) for x in items}
-        start = len(items)
-        while total and start < total and len(items) < page_max and time.time() < deadline:
+        nxt = int(start) + len(items)
+        while total and nxt < total and len(items) < page_max and time.time() < deadline:
             q2 = urllib.parse.urlencode({
                 "Recursive": "true",
                 "IncludeItemTypes": "Series",
-                "StartIndex": str(start),
+                "StartIndex": str(nxt),
                 "Limit": str(page_lim),
                 "Fields": (
                     "ProviderIds,ProductionYear,Path,OriginalLanguage,"
@@ -213,6 +218,109 @@ def list_source(guard, label):
             start += len(batch)
         return items, total
     raise last if last else RuntimeError("list_source failed: " + label)
+
+
+# ------------------------------------------------------------------ 目录池（E238）
+
+CATALOG_DIR = os.path.join(HERE, "cache", "source_catalog")
+# 池子已覆盖全目录时，隔多久重新全列一次。目录是慢变量（新剧按天出现），12h 够用；
+# 原来每 2 小时把 11 个小源（27~2898 部）整份重列一遍，一天白烧 ~400 次请求。
+CATALOG_TTL = float(os.environ.get("QUEUE_CATALOG_TTL_H") or 12) * 3600
+# 单源池上限。20 万集按每源 3 万目录算 ≈ 45 万条、压缩后几十 MB，可控。
+CATALOG_MAX = int(os.environ.get("QUEUE_CATALOG_MAX") or 60000)
+
+
+def _catalog_path(label):
+    return os.path.join(CATALOG_DIR, re.sub(r"[^\w.\-]+", "_", label) + ".json.z")
+
+
+def _catalog_load(label):
+    """读目录池。坏文件/缺文件一律当空池 —— 缓存不能成为故障源。"""
+    try:
+        with open(_catalog_path(label), "rb") as fh:
+            d = json.loads(zlib.decompress(fh.read()).decode("utf-8"))
+        items = d.get("items")
+        if not isinstance(items, dict):
+            items = {}
+        return {"items": {str(k): v for k, v in items.items() if isinstance(v, dict)},
+                "ts": float(d.get("ts") or 0),
+                "cursor": int(d.get("cursor") or 0),
+                "total": int(d.get("total") or 0)}
+    except Exception:                                      # noqa: BLE001
+        return {"items": {}, "ts": 0.0, "cursor": 0, "total": 0}
+
+
+def _catalog_save(label, pool):
+    try:
+        os.makedirs(CATALOG_DIR, exist_ok=True)
+        tmp = _catalog_path(label) + ".%d.tmp" % os.getpid()
+        with open(tmp, "wb") as fh:
+            fh.write(zlib.compress(
+                json.dumps(pool, ensure_ascii=False).encode("utf-8"), 6))
+        os.replace(tmp, _catalog_path(label))
+    except Exception as exc:                               # noqa: BLE001
+        print("  ! 目录池写入失败 %s: %s" % (label, str(exc)[:80]))
+
+
+def _catalog_merge(pool, items):
+    """把一轮窗口并进池子。只留决策要用的字段，超上限时丢最早进池的条目。"""
+    bag = pool["items"]
+    for it in items:
+        sid = str(it.get("Id") or "")
+        if not sid:
+            continue
+        bag[sid] = {
+            "Id": sid,
+            "Name": str(it.get("Name") or ""),
+            "ProductionYear": it.get("ProductionYear") or 0,
+            "RecursiveItemCount": it.get("RecursiveItemCount") or 0,
+            "ChildCount": it.get("ChildCount") or 0,
+            "OriginalLanguage": it.get("OriginalLanguage") or "",
+            "ProductionLocations": it.get("ProductionLocations") or [],
+            "Genres": it.get("Genres") or [],
+            "ProviderIds": it.get("ProviderIds") or {},
+            "Path": it.get("Path") or "",
+        }
+    if len(bag) > CATALOG_MAX:
+        for sid in list(bag)[: len(bag) - CATALOG_MAX]:
+            bag.pop(sid, None)
+
+
+def source_catalog(guard, label):
+    """取一个源的目录：池子 + 本轮窗口，返回 (items, stats)。
+
+    E238 的两个病一起治：
+    ① **只读前 3000 条**：lite 28753 部、每次重建都从第 0 页开始，85% 的目录
+       **永远进不了队列**（E223 修了翻页，翻页上限又把它变成固定切片）。
+       现在每轮推进一个窗口、cursor 轮转，几轮覆盖全目录，请求量不增加。
+    ② **小源每 2 小时重列一遍**：11 个源 27~2898 部，12 次/天全是同一份数据。
+       池子覆盖全目录后按 QUEUE_CATALOG_TTL_H（默认 12h）刷新。
+    顺带：抓取失败退回旧池 —— 以前一次 504 就让整个源从队列里消失。
+    """
+    pool = _catalog_load(label)
+    have = len(pool["items"])
+    covers = have > 0 and bool(pool["total"]) and have >= int(pool["total"])
+    st = {"pool": have, "total": pool["total"], "cached": True}
+    if covers and (time.time() - pool["ts"]) < CATALOG_TTL:
+        return list(pool["items"].values()), st
+    start = 0 if covers else int(pool["cursor"])
+    st["cached"] = False
+    try:
+        items, total = list_source(guard, label, start=start)
+    except Exception as exc:                               # noqa: BLE001
+        if pool["items"]:
+            st.update({"cached": True, "stale": True, "error": str(exc)[:120]})
+            return list(pool["items"].values()), st
+        raise
+    _catalog_merge(pool, items)
+    nxt = int(start) + len(items)
+    if not items or (total and nxt >= total):
+        nxt = 0                    # 窗口走到末尾 → 下轮从第 0 条重新开始
+    pool.update({"ts": time.time(), "cursor": nxt, "total": total or pool["total"]})
+    _catalog_save(label, pool)
+    st.update({"pool": len(pool["items"]), "window": len(items), "next": nxt,
+               "total": pool["total"]})
+    return list(pool["items"].values()), st
 
 
 # 2026-11-14（E077）：单源最多占队列的这个比例，防止大源垄断。
@@ -300,11 +408,11 @@ def build(limit=2000, apply=False):
                 stats[label] = {"disabled": True}
                 continue
             try:
-                items, total = list_source(guard, label)
+                items, _cat = source_catalog(guard, label)
             except Exception as exc:  # noqa: BLE001
                 stats[label] = {"error": str(exc)[:160]}
                 continue
-            stats[label] = {"listed": len(items), "total": total, "new": 0}
+            stats[label] = dict(_cat, listed=len(items), new=0)
             for item in items:
                 name = str(item.get("Name") or "").strip()
                 if not name:
