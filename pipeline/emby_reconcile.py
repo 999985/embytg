@@ -24,6 +24,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -75,7 +76,8 @@ def rel_of(p):
 VIDEO_EXT = (".mp4", ".mkv", ".ts", ".mov", ".m4v")
 
 
-def classify(ledger, emby_paths, exists):
+def classify(ledger, emby_paths, exists, fresh=None):
+    """fresh(rel) 为真表示「文件刚落地，台账重建还没轮到」，不算缺口。"""
     """纯函数：给定台账、Emby 路径、文件存在性判断，分出三类。
 
     抽出来的原因：这段判定曾经写错一次（按台账判幽灵），导致「删条目 → 送扫
@@ -96,7 +98,8 @@ def classify(ledger, emby_paths, exists):
         if rel in ledger:
             continue
         if exists(rel):
-            ledger_gap.append(rel)
+            if not (fresh and fresh(rel)):
+                ledger_gap.append(rel)
         else:
             ghosts.append((rel, iid, p))
     for rel in ledger:
@@ -114,8 +117,17 @@ def main():
 
     led = ledger_paths()
     items = emby_items()
+    def _fresh(rel):
+        # 在连载剧集边下边上，台账 30 分钟重建一次，永远会有一条「文件在、台账无」。
+        # 用文件 mtime 判在途：1 小时内落盘的不算缺口（2026-12-01 实测
+        # 航海王 S01E132→S01E133 每轮换一条，全是正在入库的那一集）。
+        try:
+            return (time.time() - os.path.getmtime(os.path.join(ROOT, rel))) < 3600
+        except OSError:
+            return False
+
     ghosts, ledger_gap, missing = classify(
-        led, items, lambda rel: os.path.exists(os.path.join(ROOT, rel)))
+        led, items, lambda rel: os.path.exists(os.path.join(ROOT, rel)), _fresh)
 
     print("  幽灵条目（条目在、文件没了）: %d" % len(ghosts))
     if ledger_gap:

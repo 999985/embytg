@@ -1302,6 +1302,23 @@ select count(*) from tree
     except Exception as _e:                                        # noqa: BLE001
         line(False, "读回自救", "统计失败：%s" % str(_e)[:60])
 
+    sec("4.797) 新入库产出质量（入库闸是否真的挡住假 4K）")
+    # 只看「最近 7 天落盘」的，历史那批（3,188 部虚高）由夜班改名慢慢消化。
+    # 这条要回答的是：**现在的产线还产不产假 4K**。
+    try:
+        _r = subprocess.run([sys.executable, os.path.join(HERE, "output_quality.py"),
+                             "--days", "7"], capture_output=True, text=True, timeout=180)
+        _ln = [l.strip() for l in (_r.stdout or "").splitlines() if l.strip()]
+        _n = next((l for l in _ln if "入库" in l), "")
+        _bad = next((l for l in _ln if "名实不符" in l), "")
+        _low = next((l for l in _ln if "码率底线" in l), "")
+        _ok = "0 条" in _bad and "0 条" in _low
+        line(_ok, "新入库质量", "%s；%s；%s" % (
+            _n.replace("最近 7 天入库 ", "近 7 天 "), _bad.split(":")[-1].strip(),
+            _low.split(":")[-1].strip()))
+    except Exception as _e:                                        # noqa: BLE001
+        line(False, "新入库质量", "统计失败：%s" % str(_e)[:60])
+
     sec("4.8) 阈值自适应")
     try:
         r = subprocess.run([sys.executable, os.path.join(HERE, "adapt_thresholds.py")],

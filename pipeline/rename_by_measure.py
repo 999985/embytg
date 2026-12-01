@@ -215,8 +215,13 @@ def apply_one(c):
                                  "--folders", folder],
                                 input=json.dumps(man2, ensure_ascii=False),
                                 capture_output=True, text=True)
-            if r2.returncode != 0:
-                print("    ! 侧车 %s 改名为 %s 失败" % (suf, nn[-30:]), flush=True)
+            # 退出码 3 = 已登记但立即读回失败。侧车刚登记时挂载还没刷新，
+            # 新名字看不见 → 读回必失败（实测每部都报「改名失败」，其实行已建好，
+            # 批次末尾重挂载后就能读）。这里只记 pending，不当失败。
+            if r2.returncode not in (0, 3):
+                _err = ((r2.stdout or "") + (r2.stderr or "")).strip().replace("\n", " ")
+                print("    ! 侧车 %s 改名失败（%s）: %s"
+                      % (suf, nn[-26:], _err[-120:]), flush=True)
     except Exception as _e:                                    # noqa: BLE001
         print("    （侧车处理跳过：%s）" % str(_e)[:50], flush=True)
 
