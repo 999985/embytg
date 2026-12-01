@@ -1196,6 +1196,23 @@ select count(*) from tree
     except Exception as _e:                                  # noqa: BLE001
         line(None, "电影画质欠账", "扫描失败：%s" % str(_e)[:60])
 
+    sec("4.75) 电影片长校验（拼接/残缺）")
+    # 2026-12-01（用户实测）：上下两部发的片子，只转存一部 → 文件只有一半；
+    # 两部拼一起 → 两倍长且播不了。两种都能入库，只能靠片长发现。
+    try:
+        import movie_runtime_guard as _MRG
+        _n, _bad = _MRG.scan()
+        _k = {}
+        for _x in _bad:
+            _k[_x["kind"]] = _k.get(_x["kind"], 0) + 1
+        # 已知无法自动修复（要么重下整片、要么拆文件），用 warn 而不是 ✘：
+        # 让它一直可见，但别把整张体检表长期染红。
+        line(None, "电影片长校验",
+             "拼接 %d 部 / 残缺 %d 部 / 其它偏差 %d 部（共校验 %d 部）"
+             % (_k.get("merged", 0), _k.get("partial", 0), _k.get("odd", 0), _n))
+    except Exception as _e:                                  # noqa: BLE001
+        line(None, "电影片长校验", "扫描失败：%s" % str(_e)[:60])
+
     sec("4.8) 阈值自适应")
     try:
         r = subprocess.run([sys.executable, os.path.join(HERE, "adapt_thresholds.py")],
