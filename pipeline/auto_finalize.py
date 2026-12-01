@@ -84,6 +84,21 @@ RCLONE_LOG = os.path.join(ROOT, "cache", "rclone-mount.log")
 EP_TARGET = int(os.environ.get("EP_TARGET", "13826"))
 AUDIT_BAD_MAX = int(os.environ.get("AUDIT_BAD_MAX", "20"))   # 容忍 9 条 TODB-only + 少量 TVDB 无果
 SAMPLE_GAP = int(os.environ.get("SAMPLE_GAP", "60"))
+# 2026-12-01（月度恢复演练 FAIL 复盘）：常驻进程吃不到已提交的修复。
+# 实测：11-23 09:16 起的 --loop 在 11-30 修掉「tg_pending 假缺失」后，仍按
+# 启动时构造的 BACKUP_FILES 打包 —— 12-01 09:42 产出的新包照旧把
+# state/tg_pending.json 写进 files_missing，09:20 的恢复演练因此 FAIL。
+# 仓库里修好 ≠ 线上修好：进程不重启，修复等于不存在。
+# 机制：每轮比对自身文件 mtime，变了就退出，由 systemd Restart=always 拉新进程。
+_BOOT_MTIME = os.path.getmtime(os.path.abspath(__file__))
+
+
+def code_updated():
+    """磁盘上的本脚本是否比启动时新（即当前进程在跑旧代码）。"""
+    try:
+        return os.path.getmtime(os.path.abspath(__file__)) > _BOOT_MTIME
+    except OSError:
+        return False
 STABLE_ROUNDS = int(os.environ.get("STABLE_ROUNDS", "2"))
 MAX_REFRESH = 2
 # 2026-11-13 灾备改造：DONE 不再永久待机。包龄到点或集数涨够就重打，
@@ -958,6 +973,10 @@ def main():
         % (SAMPLE_GAP, EP_TARGET, AUDIT_BAD_MAX, s["stage"]))
     while True:
         try:
+            if code_updated():
+                log("检测到 auto_finalize.py 已更新（磁盘 mtime 晚于启动），"
+                    "退出并由 systemd 重启加载新代码")
+                return
             s = step(s)
             if s["stage"] == "DONE":
                 # DONE 后降频，仍定期确认包完整

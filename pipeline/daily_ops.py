@@ -71,6 +71,51 @@ def line(ok, name, detail=""):
     print("  %s %-26s %s" % ("✔" if ok is True else ("✘" if ok is False else "•"), name, detail))
 
 
+def stale_code_procs(root="/opt/embytg", min_age_s=300, now=None, proc="/proc"):
+    """常驻 python 进程是否在跑「比自己更旧」的脚本。
+
+    2026-12-01 事故：月度恢复演练 FAIL 的根因不在备份代码，而在 11-23 起的
+    `auto_finalize --loop` 一直用启动时构造的 BACKUP_FILES 打包 —— 11-30 的
+    「去假缺失」修复提交进了仓库、进程没重启，12-01 09:42 的新包照旧把
+    state/tg_pending.json 记进 files_missing。**改了代码 ≠ 代码生效**，
+    体检必须能看见后者，否则同一个坑会以「修完还在报」的形式反复出现。
+
+    返回 [(pid, script, 进程已运行 h, 落后 h)]，只算运行超过 min_age_s 的进程。
+    """
+    now = time.time() if now is None else now
+    hz = os.sysconf("SC_CLK_TCK")
+    try:
+        with open(os.path.join(proc, "stat"), encoding="utf-8") as f:
+            btime = next(int(ln.split()[1]) for ln in f if ln.startswith("btime"))
+    except Exception:                                              # noqa: BLE001
+        return []
+    out = []
+    for d in sorted(os.listdir(proc)):
+        if not d.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc, d, "cmdline"), "rb") as f:
+                argv = [x.decode("utf-8", "ignore") for x in f.read().split(b"\0") if x]
+            with open(os.path.join(proc, d, "stat"), encoding="utf-8") as f:
+                start = int(f.read().rsplit(")", 1)[1].split()[19]) / hz + btime
+        except Exception:                                          # noqa: BLE001
+            continue
+        age = now - start
+        if age < min_age_s:
+            continue
+        for s in argv[:4]:                                         # python3 -u X.py --loop
+            if not (s.endswith(".py") and s.startswith(root)):
+                continue
+            try:
+                mt = os.path.getmtime(s)
+            except OSError:
+                continue
+            if mt > start + 1:
+                out.append((int(d), s, age / 3600.0, (mt - start) / 3600.0))
+            break
+    return out
+
+
 # ── 新入库码率达标（E210：低于线 ≠ 失控，要分「兜底已记账」与「闸门漏网」）──
 _EP_SE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,4})")
 
@@ -305,6 +350,14 @@ def main():
     du = shutil.disk_usage("/")
     free_g = du.free / 1024 ** 3
     line(free_g > 15, "磁盘余量", "%.0f GB 可用" % free_g)
+    # 改了代码 ≠ 代码生效：常驻 python 进程若比它加载的脚本旧，就是在跑旧逻辑
+    # （2026-12-01 恢复演练 FAIL 的直接原因：11-23 起的 --loop 用启动时的
+    #  BACKUP_FILES 打包，11-30 的修复进仓库后从未被执行）。
+    _stale = stale_code_procs()
+    line(not _stale, "常驻进程代码新鲜度",
+         ("%d 个进程在跑旧代码：%s" % (len(_stale), "；".join(
+             "%s(pid %d 旧 %.0fh)" % (os.path.basename(s), p, d)
+             for p, s, _a, d in _stale[:4]))) if _stale else "已加载最新脚本")
 
     # 2) 数据库
     sec("2) 数据库")
