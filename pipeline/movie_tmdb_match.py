@@ -249,8 +249,14 @@ def tmdb_by_crew(person_id, year, want_min=0, tol=3):
                                 **({"primary_release_year": int(year)} if year else {}),
                                 "language": "zh-CN", "sort_by": "popularity.desc"})
     d = TP.http_json("%s/discover/movie?%s" % (TP.TMDB_API, q), TP.TMDB_TK)
+    _all = (d.get("results") or [])
+    # 该导演这一年只要有 **不止一部** 作品，就不许按「导演+片长」自动认：
+    # 园子温 2011 有《恋之罪》和《冰冷热带鱼》，片长都在 ±3 分钟内，
+    # 只看片长会稳定地认错（实测两次）。
+    if len(_all) > 1:
+        return None
     hits = []
-    for r in (d.get("results") or [])[:10]:
+    for r in _all:
         mid = int(r.get("id") or 0)
         rt = runtime_of(mid)
         if want_min and rt and abs(rt - want_min) <= tol:

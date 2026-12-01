@@ -85,6 +85,22 @@ def scan():
     return out
 
 
+def dup_groups():
+    """同一 tmdb id 存了多份的电影组数（有了 id 才看得见的重复）。
+
+    2026-12-01：认回 tmdb id 之后立刻发现 7 组重复（力王/毒液3/G20/海绵宝宝/
+    一击2/空枪/营救夜莺）——「没有 id 就无法判重」不是理论风险，是已经发生的。
+    """
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+    try:
+        rows = con.execute(
+            "select tmdb, count(*) from resource_state where kind='movie' "
+            "and coalesce(tmdb,0)>0 group by tmdb having count(*)>1").fetchall()
+        return len(rows), sum(n - 1 for _t, n in rows)
+    finally:
+        con.close()
+
+
 def summarize(items):
     import collections
     c = collections.Counter(x["state"] for x in items)
@@ -99,6 +115,8 @@ def summarize(items):
         print("    %-30s %5d" % (label, c.get(k, 0)))
     need = c.get("floor_bad", 0) + c.get("substandard", 0)
     print("  需要换片合计: %d 部（其中优先 %d）" % (need, c.get("floor_bad", 0)))
+    g, extra = dup_groups()
+    print("  重复影片（同 tmdb id 多份）: %d 组 / 多出 %d 个文件" % (g, extra))
     return c
 
 

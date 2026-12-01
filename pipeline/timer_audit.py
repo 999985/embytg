@@ -73,14 +73,41 @@ def journal_cursor(unit):
     return m.group(1) if m else ""
 
 
-def _failure_lines(txt):
-    """返回 (失败次数, 最后一条原因)。失败计数只看 systemd 的 result 行。"""
-    fails = FAIL_RE.findall(txt)
+def _unit_fail_re(unit):
+    """只认 systemd 自己写的失败行：行首 `<unit>: Failed with result …`，
+    或默认格式里的 `… systemd[1]: <unit>: Failed with result …`。
+
+    2026-12-01（E264）：巡检把「别的单元的失败原因」打印进自己的 journal，
+    下一轮扫 embytg-logaudit 时，那条**报告文本**里含有
+    `embytg-tgpipe.service: Failed with result 'exit-code'.`，被旧判据
+    当成 logaudit 自己的失败（window_fails=1）。判据要回答的是
+    「这个单元有没有失败」，不是「这个单元的日志里有没有出现过这句话」。
+    报告行前面是 `| `，既不匹配行首也不匹配 `systemd[pid]: ` → 不计。
+    """
+    return re.compile(r"(?:^|systemd\[\d+\]: )%s: Failed with result '([^']+)'"
+                      % re.escape(unit))
+
+
+def _failure_lines(txt, unit=None):
+    """返回 (失败次数, 最后一条原因)。失败计数只看 systemd 的 result 行。
+
+    unit 给了就只数该单元自己的失败行 —— 防止把引用/转述的失败算到自己头上
+    （E264：巡检报告里的 `| embytg-x.service: Failed with result …` 是文本，
+    不是该单元真的失败）。
+    """
+    pat = _unit_fail_re(unit) if unit else FAIL_RE
+    fails = []
     last = ""
-    for line in reversed(txt.splitlines()):
-        if "Failed with result" in line or "error" in line.lower():
+    for line in txt.splitlines():
+        m = pat.search(line)
+        if m:
+            fails.append(m.group(1))
             last = line.strip()[:160]
-            break
+    if not last:
+        for line in reversed(txt.splitlines()):
+            if "error" in line.lower():
+                last = line.strip()[:160]
+                break
     return len(fails), last
 
 
@@ -102,7 +129,7 @@ def service_failures(hours=24, cursors=None, since_ts=None):
     for u in units:
         window = _sh("journalctl -u %s --since '-%dh' --no-pager -o cat"
                      % (shlex.quote(u), hours), timeout=30)
-        window_fails, last = _failure_lines(window)
+        window_fails, last = _failure_lines(window, u)
 
         new_txt, mode = "", "window"
         cur = cursors.get(u)
@@ -122,7 +149,7 @@ def service_failures(hours=24, cursors=None, since_ts=None):
         if mode == "window":
             new_fails, last_new = window_fails, last
         else:
-            new_fails, last_new = _failure_lines(new_txt)
+            new_fails, last_new = _failure_lines(new_txt, u)
 
         new_cursors[u] = journal_cursor(u) or cursors.get(u, "")
 
@@ -339,7 +366,10 @@ def main():
             if not x["fails"]:
                 continue
             print("   %-32s %3d 次 (窗口 %d) | %s"
-                  % (x["unit"], x["fails"], x["window_fails"], x["last"][:70]))
+                  % (x["unit"], x["fails"], x["window_fails"],
+                     # E264：报告文本会进自己的 journal，别再原样带出
+                     # `Failed with result` —— 下一轮扫本单位时会被当失败行。
+                     x["last"].replace("Failed with result", "Failed[result]")[:70]))
         print("== runner 退出与原因 ==")
         print("   24h 整单 rc=0 %d | rc=1 %d（其中空手 %d，不计失败）| 失败占比 %.0f%%"
               % (rc0, rc1, int(run.get("idle_exit_rc1") or 0), bad_ratio * 100))
