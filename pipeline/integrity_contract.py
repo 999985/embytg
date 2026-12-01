@@ -264,14 +264,28 @@ def main():
         known = {r[0] for r in con.execute(
             "select rel from resource_state where note like '%bytes_lost%'")}
         unknown = [f for f in fails if f[0] not in known]
+        # FUSE 挂死是瞬时的：台账里 fail_at 挂着，但很多片子现在读得出来
+        # （2026-12-02 十二国记 S01E01 05:39 超时、06:47 读 1KB 正常）。
+        # 不实测就报红，真坏片会被假红淹没 —— 探一次再定性。
+        transient = []
+        if unknown:
+            try:
+                from rv_liveness import split as _rv_split
+                alive, _dead = _rv_split([u[0] for u in unknown])
+                transient = [a[0] for a in alive]
+                unknown = [u for u in unknown if u[0] not in set(transient)]
+            except Exception:                                  # noqa: BLE001
+                transient = []
         n_known = sum(1 for f in
                       con.execute("select path from read_verify where fail_at>ok_at")
                       if f[0] in known)
     except sqlite3.OperationalError:
         rv = okv = badv = 0
         fails, unknown, n_known = [], [], 0
+        transient = []
     res["C5"] = {"verified": rv, "ok": okv, "failed": badv,
                  "known_debt": n_known, "unaccounted": len(unknown),
+                 "transient": len(transient),
                  "coverage": round(100.0 * okv / len(led), 1) if led else 0.0,
                  "sample": unknown[:20]}
 
@@ -333,6 +347,9 @@ def main():
     if a.json:
         print(json.dumps({"pass": res["pass"], "verdict": verdict,
                           "C5_coverage": res["C5"]["coverage"],
+                          "C5": {k: res["C5"][k] for k in
+                                 ("verified", "ok", "failed", "known_debt",
+                                  "unaccounted", "transient")},
                           "C1": {k: v for k, v in c1.items() if k.startswith("n_")},
                           "C2_bad": len(res["C2"]["bad"]),
                           "C3_bad": len(bad3), "C4_missing": len(missing_nfo),

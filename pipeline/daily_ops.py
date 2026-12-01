@@ -1256,11 +1256,13 @@ select count(*) from tree
                     pass
         if _o:
             line(_o.get("pass"), "完整性契约",
-                 "三方集合 %s / 分片异常 %s / 尺寸异常 %s / 缺 NFO %s / 重复 影%s 集%s / 读回覆盖 %.0f%%"
+                 "三方集合 %s / 分片异常 %s / 尺寸异常 %s / 缺 NFO %s / 重复 影%s 集%s / 读回覆盖 %.0f%%（待处理 %s / 瞬时 %s）"
                  % ("OK" if not any(_o.get("C1", {}).values()) else _o.get("C1"),
                     _o.get("C2_bad"), _o.get("C3_bad"), _o.get("C4_missing"),
                     (_o.get("C6") or [0, 0])[0], (_o.get("C6") or [0, 0])[1],
-                    _o.get("C5_coverage") or 0.0))
+                    _o.get("C5_coverage") or 0.0,
+                    (_o.get("C5") or {}).get("unaccounted", "-"),
+                    (_o.get("C5") or {}).get("transient", "-")))
         else:
             line(False, "完整性契约", "输出无法解析：%s" % ((_r.stdout or _r.stderr or "")[:60]))
     except Exception as _e:                                        # noqa: BLE001
@@ -1271,14 +1273,36 @@ select count(*) from tree
     # 队列由 embytg-repair.timer 每天 02:20 跑（--limit 6），这里只报数。
     try:
         _con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=20)
-        _tot = _con.execute("select count(*) from read_verify").fetchone()[0]
-        _ok = _con.execute("select count(*) from read_verify where ok_at>fail_at").fetchone()[0]
+        # 只统计视频：侧车（.nfo/-poster.jpg）读不出来是挂载刷新滞后的正常现象，
+        # 混进来会让「待处理」失去意义（2026-12-02 实测：全部 117 条里 110 条是 .nfo，
+        # 视频只有 7 条）。read_verify.py 的 targets()/stats() 与 integrity_contract C5
+        # 早就是这个口径，这里漏了同一层过滤 → 每天把小问题报成 P0。
+        _vid_cols = ("path like '%.mp4' or path like '%.mkv' or path like '%.ts' "
+                     "or path like '%.mov' or path like '%.m4v'")
+        _vid = "(" + _vid_cols + ")"
+        _vidv = "(" + _vid_cols.replace("path ", "v.path ") + ")"
+        _tot = _con.execute("select count(*) from read_verify where " + _vid).fetchone()[0]
+        _ok = _con.execute("select count(*) from read_verify where ok_at>fail_at and "
+                           + _vid).fetchone()[0]
         _known = _con.execute(
             "select count(*) from read_verify v join resource_state r on r.rel=v.path "
-            "where v.fail_at>v.ok_at and coalesce(r.note,'') like '%bytes_lost%'").fetchone()[0]
-        _bad = _con.execute("select count(*) from read_verify where fail_at>ok_at").fetchone()[0]
+            "where v.fail_at>v.ok_at and " + _vidv +
+            " and coalesce(r.note,'') like '%bytes_lost%'").fetchone()[0]
+        _bad = _con.execute("select count(*) from read_verify where fail_at>ok_at and "
+                            + _vid).fetchone()[0]
+        # 未记账的失败条目：现在到底能不能读，只有实测才算数（FUSE 挂死是瞬时的）。
+        _un = [r[0] for r in _con.execute(
+            "select path from read_verify where fail_at>ok_at and " + _vid +
+            " and path not in (select rel from resource_state"
+            " where note like '%bytes_lost%') order by fail_at desc")]
         _con.close()
-        _unknown = _bad - _known
+        _alive, _dead = ([], [])
+        try:
+            from rv_liveness import split as _rv_split
+            _alive, _dead = _rv_split(_un)
+        except Exception:                                          # noqa: BLE001
+            _dead = [(p, "探针不可用") for p in _un]
+        _unknown = len(_dead)
         # 判据只看「未记账」的：bytes_lost 是已确认不可恢复并挂账的，
         # 天天报它等于让真新闻淹在旧消息里（它由契约 C5 单列 known_debt）。
         # 待处理的如果正在被修（repair 进程在跑），就别染红：那是进行中，不是新问题
@@ -1297,8 +1321,9 @@ select count(*) from tree
         except Exception:                                          # noqa: BLE001
             pass
         line(_unknown == 0 or _busy, "读回自救",
-             "已验 %d / 读不出 %d = 已知欠账 %d + 待处理 %d%s"
-             % (_tot, _bad, _known, _unknown, "（修复进行中）" if _busy and _unknown else ""))
+             "已验 %d / 读不出 %d = 已知欠账 %d + 待处理 %d + 瞬时已复读 %d%s"
+             % (_tot, _bad, _known, _unknown, len(_alive),
+                "（修复进行中）" if _busy and _unknown else ""))
     except Exception as _e:                                        # noqa: BLE001
         line(False, "读回自救", "统计失败：%s" % str(_e)[:60])
 
