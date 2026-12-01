@@ -327,10 +327,21 @@ def _stage_swap(c):
             " AND sql LIKE '%resource_state%'").fetchall()}
         for n in views:
             c.execute("DROP VIEW IF EXISTS %s" % n)
+        # 换表前把人工/流程写的 note 抓下来：影子表是从磁盘重新扫出来的，
+        # 新建行的 note 恒为空，ON CONFLICT 的 coalesce 只挡得住「同一次重建里
+        # 重复插入」，挡不住「跨重建整体覆盖」（2026-12-01 实测：22 条
+        # incomplete:* 与 bytes_lost 标记在一次 --scan 后全没了）。
+        old_notes = {p: n for p, n in c.execute(
+            "SELECT path, note FROM resource_state WHERE coalesce(note,'')<>''").fetchall()}
         c.execute("DROP TABLE IF EXISTS resource_state_old")
         c.execute("ALTER TABLE resource_state RENAME TO resource_state_old")
         c.execute("ALTER TABLE resource_state_new RENAME TO resource_state")
         c.execute("DROP TABLE resource_state_old")
+        # 把换表前抓到的 note 还回去（新表里为空才写，避免覆盖本次扫描新写的）
+        if old_notes:
+            c.executemany("UPDATE resource_state SET note=? WHERE path=? "
+                          "AND coalesce(note,'')=''",
+                          [(n, p) for p, n in old_notes.items()])
         # 索引名改回规范名（旧的 idx_rs_* 已随 old 表一起消失）
         for nm, col in (("idx_rs_stage", "stage"), ("idx_rs_lib", "lib"),
                         ("idx_rs_tmdb", "tmdb"), ("idx_rs_scraped", "scraped_at"),

@@ -184,7 +184,23 @@ def main():
         raise SystemExit("登记失败（本地副本仍在 %s）" % path)
     print("  已登记：%s" % (reg.stdout or "").strip()[-120:], flush=True)
 
-    # 读回验证：修完必须当场证明能读，否则等于没修
+    # 侧车：drop_old 把旧的 .nfo/-poster 一起删了，重传的只有视频。
+    # 不补 NFO 的话，修完的片子在 Emby 里没简介没海报，契约 C4 立刻报缺
+    # （2026-12-01 牢笼鬼魂修好后就是这样缺了一套）。
+    try:
+        sys.path.insert(0, PIPE)
+        import nfo_gen as NG
+        import re as _re
+        mm = _re.search(r"\{tmdb=(\d+)\}", a.name)
+        tid = int(mm.group(1)) if mm else 0
+        media = os.path.join("/opt/embytg/mnt/embytg", rel)
+        _it, _res = NG.fetch_movie({"id": tid, "media": media})
+        print("  侧车：%s" % ("已写 " + os.path.basename((_res or {}).get("nfo") or "") if _res else "缺 TMDB，写最小 NFO"),
+              flush=True)
+    except Exception as _e:                                    # noqa: BLE001
+        print("  侧车跳过：%s" % str(_e)[:50], flush=True)
+
+    # 读回验证：修完必须当场证明能修，否则等于没修
     sys.path.insert(0, PIPE)
     import read_verify as RV
     ok, err, ms = RV.verify(rel)

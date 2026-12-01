@@ -4,6 +4,14 @@
 set -uo pipefail
 cd /opt/embytg/pipeline || exit 1
 
+# 与自救重传互斥：改名结束要重挂载，重挂载会把正在下载/上传的句柄打断。
+# 同一把锁，谁先拿到谁跑；拿不到就跳过（下一夜再来，不急）。
+exec 9>/run/embytg-heavy.lock
+if ! flock -n 9; then
+  echo "$(date -Is) 跳过：有重活在跑（自救重传/上传）"
+  exit 0
+fi
+
 LIMIT=${1:-100}
 echo "=== $(date -Is) 改名批次 limit=$LIMIT ==="
 

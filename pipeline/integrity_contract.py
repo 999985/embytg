@@ -195,12 +195,22 @@ def main():
         badv = con.execute("select count(*) from read_verify where fail_at>ok_at").fetchone()[0]
         fails = [list(x) for x in con.execute(
             "select path, err from read_verify where fail_at>ok_at order by fail_at desc limit 20")]
+        # 已知欠账：台账标了 bytes_lost 的（消息已删，字节确实没了）。
+        # 这类不能算「没有被发现的问题」，因为已经记账了 —— 否则每天的邮件
+        # 永远是同一批已经处理过的条目，真正的新闻会被淹没。
+        known = {r[0] for r in con.execute(
+            "select rel from resource_state where note like '%bytes_lost%'")}
+        unknown = [f for f in fails if f[0] not in known]
+        n_known = sum(1 for f in
+                      con.execute("select path from read_verify where fail_at>ok_at")
+                      if f[0] in known)
     except sqlite3.OperationalError:
         rv = okv = badv = 0
-        fails = []
+        fails, unknown, n_known = [], [], 0
     res["C5"] = {"verified": rv, "ok": okv, "failed": badv,
+                 "known_debt": n_known, "unaccounted": len(unknown),
                  "coverage": round(100.0 * okv / len(led), 1) if led else 0.0,
-                 "sample": fails}
+                 "sample": unknown[:20]}
 
     # C6 重复
     dup_m = [list(x) for x in con.execute(
@@ -224,7 +234,7 @@ def main():
         "C2_分片自洽": len(res["C2"]["bad"]) == 0,
         "C3_尺寸一致": len(bad3) == 0,
         "C4_侧车完备": len(missing_nfo) == 0,
-        "C5_读回失败": badv == 0,
+        "C5_读回失败": len(unknown) == 0,   # 已记账的 bytes_lost 不算新问题
         "C6_无重复": len(dup_m) == 0 and len(dup_e) == 0,
     }
     res["verdict"] = verdict

@@ -216,6 +216,9 @@
   "rename_by_measure.py",
   "rename_batch.sh",
   "recover_by_size.py",
-  "ttfb_sample.py"
+  "ttfb_sample.py",
+  "ttfb_bigpart.py",
+  "dedup_sidecars.py",
+  "check_parts_alive.py"
  ]
 }
