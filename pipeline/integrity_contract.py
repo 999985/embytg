@@ -246,11 +246,18 @@ def main():
 
     # C5 读回
     try:
-        rv = con.execute("select count(*) from read_verify").fetchone()[0]
-        okv = con.execute("select count(*) from read_verify where ok_at>fail_at").fetchone()[0]
-        badv = con.execute("select count(*) from read_verify where fail_at>ok_at").fetchone()[0]
+        # 只统计视频：侧车（.nfo/-poster.jpg）读不出来是正常的（挂载刷新滞后），
+        # 混进来会让「读不出」这个数字失去意义（实测 6 → 32 条）。
+        _vid = ("(path like '%.mp4' or path like '%.mkv' or path like '%.ts' "
+                "or path like '%.mov' or path like '%.m4v')")
+        rv = con.execute("select count(*) from read_verify where " + _vid).fetchone()[0]
+        okv = con.execute("select count(*) from read_verify where ok_at>fail_at and "
+                          + _vid).fetchone()[0]
+        badv = con.execute("select count(*) from read_verify where fail_at>ok_at and "
+                           + _vid).fetchone()[0]
         fails = [list(x) for x in con.execute(
-            "select path, err from read_verify where fail_at>ok_at order by fail_at desc limit 20")]
+            "select path, err from read_verify where fail_at>ok_at and " + _vid +
+            " order by fail_at desc limit 20")]
         # 已知欠账：台账标了 bytes_lost 的（消息已删，字节确实没了）。
         # 这类不能算「没有被发现的问题」，因为已经记账了 —— 否则每天的邮件
         # 永远是同一批已经处理过的条目，真正的新闻会被淹没。

@@ -25,5 +25,25 @@ sleep 20
 # 顺序不能反：改名后挂载还是旧名字，必须重挂载 + 重建台账，对账才有意义
 # （2026-12-01 实测：先对账会 PathNotFound，条目一个都建不出来）。
 /usr/bin/python3 resource_state.py --scan >/dev/null 2>&1
+
+# 复验本轮改过的路径：改名时立刻读回必然失败（挂载未刷新），
+# 不在重挂载后补验，C5 会一直挂着这批假失败。
+if [ -s logs/renamed_this_run.txt ]; then
+  /usr/bin/python3 - <<'PY'
+import sys
+sys.path.insert(0, "/opt/embytg/pipeline")
+import read_verify as RV
+paths = [l.strip() for l in open("/opt/embytg/pipeline/logs/renamed_this_run.txt",
+                                 encoding="utf-8") if l.strip()]
+bad = 0
+for p in paths:
+    ok, err, ms = RV.verify(p)
+    if not ok:
+        bad += 1
+        print("   复验失败：%s | %s" % (p[-46:], err))
+print("  复验 %d 条，失败 %d" % (len(paths), bad))
+PY
+fi
+
 /usr/bin/python3 emby_reconcile.py --apply 2>&1 | tail -4
 echo "=== 完成 $(date -Is) ==="

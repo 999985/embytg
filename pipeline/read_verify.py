@@ -119,8 +119,14 @@ def busy(scan=None):
 
 def targets(c, mode, n):
     if mode == "retry":
-        rows = c.execute("SELECT path FROM read_verify WHERE fail_at>ok_at "
-                         "ORDER BY fail_at DESC LIMIT ?", (n,)).fetchall()
+        # 只重试视频：read_verify 里可能残留侧车（.nfo/-poster.jpg）的记录，
+        # 那些是早先手工验过的；它们读不出来很正常（挂载刷新滞后），
+        # 收进 C5 会让「读不出」这个数字失去意义（实测 6 → 32 条）。
+        rows = c.execute(
+            "SELECT path FROM read_verify WHERE fail_at>ok_at AND ("
+            " path LIKE '%.mp4' OR path LIKE '%.mkv' OR path LIKE '%.ts'"
+            " OR path LIKE '%.mov' OR path LIKE '%.m4v') "
+            "ORDER BY fail_at DESC LIMIT ?", (n,)).fetchall()
         return [r[0] for r in rows]
     # 刚失败过的 6 小时内不再重验：坏文件每条要 25–60 秒（读超时），
     # 不排除的话每 20 分钟一轮都会把它们重新挑出来，200 条的预算全耗在
@@ -143,7 +149,10 @@ def targets(c, mode, n):
 def stats(c):
     total = c.execute("SELECT count(*) FROM read_verify").fetchone()[0]
     ok = c.execute("SELECT count(*) FROM read_verify WHERE ok_at>fail_at").fetchone()[0]
-    bad = c.execute("SELECT count(*) FROM read_verify WHERE fail_at>ok_at").fetchone()[0]
+    bad = c.execute(
+        "SELECT count(*) FROM read_verify WHERE fail_at>ok_at AND ("
+        " path LIKE '%.mp4' OR path LIKE '%.mkv' OR path LIKE '%.ts'"
+        " OR path LIKE '%.mov' OR path LIKE '%.m4v')").fetchone()[0]
     led = c.execute("SELECT count(*) FROM resource_state").fetchone()[0]
     return {"台账": led, "验过": total, "可读": ok, "失败": bad,
             "覆盖": round(100.0 * ok / led, 1) if led else 0.0}
@@ -169,8 +178,11 @@ def main():
         s = stats(c)
         print("  台账 %d / 验过 %d / 可读 %d / 失败 %d / 覆盖 %.1f%%"
               % (s["台账"], s["验过"], s["可读"], s["失败"], s["覆盖"]))
-        for r in c.execute("SELECT path, err FROM read_verify WHERE fail_at>ok_at "
-                           "ORDER BY fail_at DESC LIMIT 20"):
+        for r in c.execute(
+                "SELECT path, err FROM read_verify WHERE fail_at>ok_at AND ("
+                " path LIKE '%.mp4' OR path LIKE '%.mkv' OR path LIKE '%.ts'"
+                " OR path LIKE '%.mov' OR path LIKE '%.m4v') "
+                "ORDER BY fail_at DESC LIMIT 20"):
             print("   ✗ %s | %s" % (r[0][-56:], r[1]))
         c.close()
         return 0

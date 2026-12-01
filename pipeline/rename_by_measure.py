@@ -263,12 +263,19 @@ def main():
         print("（只报告，未改动）→ %s" % OUT)
         return 0
 
+    # 本轮改过的路径落盘：改名后立刻读回必然失败（挂载没刷新），
+    # 批次末尾重挂载之后要按这份清单复验，否则 C5 会一直挂着假失败。
+    _listfile = os.path.join(HERE, "logs", "renamed_this_run.txt")
+    open(_listfile, "w", encoding="utf-8").close()
+
     todo = cand[:a.limit] if a.limit else cand
     ok = bad = 0
     for i, c in enumerate(todo, 1):
         res = apply_one(c)
         if res.startswith("ok"):
             ok += 1
+            with open(_listfile, "a", encoding="utf-8") as lf:
+                lf.write(new_rel(c["rel"], c["name_q"], c["real_q"])[0] + "\n")
         else:
             bad += 1
             print("  ✗ %-40s %s" % (c["rel"][-40:], res), flush=True)
