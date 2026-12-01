@@ -81,6 +81,28 @@ def teldrive_sizes():
     return {r[0]: int(r[1]) for r in rows}
 
 
+def sanity_floors(counts, prev=None, floor=0.90, minimum=1000):
+    """防「空数据也算通过」：所有检查在数据源为空时都会平凡成立。
+
+    2026-12-01：契约里 C1 比较三个集合 —— 如果 psql 挂了、库被清空、
+    Emby 返回空，三个集合都是空集，差异为 0，于是 C1「PASS」。
+    C2 聚合 0 行也 PASS。整张体检表可以在一堆空数据上全绿。
+
+    判据：三方的条数都必须 >= minimum，且不得低于上一轮的 floor 倍
+    （扩容/删库会掉，但要掉得看得见）。
+    """
+    problems = []
+    for name, n in counts.items():
+        if n < minimum:
+            problems.append("%s=%d 低于下限 %d（数据源可能没读到）" % (name, n, minimum))
+    if prev:
+        for name, n in counts.items():
+            old = int(prev.get(name) or 0)
+            if old and n < old * floor:
+                problems.append("%s 从 %d 掉到 %d（跌破 %.0f%%）" % (name, old, n, floor * 100))
+    return problems
+
+
 def size_mismatches(ledger_rows, td_sizes):
     """台账 rel→size 与 teldrive 全路径→size 逐条比。
 
@@ -152,11 +174,20 @@ def main():
     a = ap.parse_args()
 
     res = {}
+    # 故障注入：CONTRACT_FAULT=teldrive|ledger|emby 时把对应数据源清空，
+    # 用来演练「数据源挂了，体检会不会照样全绿」。生产不设这个变量。
+    _fault = os.environ.get("CONTRACT_FAULT", "")
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
 
     # C1 三方集合
     td, newcomer = teldrive_video_paths()
+    if _fault in ("teldrive", "all"):
+        td, newcomer = set(), set()
+        print("  [故障注入] teldrive 数据源清空")
     led_all = {r[0] for r in con.execute("select rel from resource_state")}
+    if _fault in ("ledger", "all"):
+        led_all = set()
+        print("  [故障注入] 台账清空")
     # 台账里刚落地（2h 内）的条目也不参与 NFO/C1 判定
     import time as _t
     _now = _t.time()
@@ -165,12 +196,19 @@ def main():
     led = led_all
     try:
         eb = {norm(p) for p in emby_paths()}
+        if _fault in ("emby", "all"):
+            eb = set()
+            print("  [故障注入] Emby 数据源清空")
     except Exception as e:                                   # noqa: BLE001
         eb = set()
         res["C1_emby_error"] = str(e)[:120]
     only_td = (td - led) - newcomer          # 新上传的给宽限，不算问题
     # Emby 侧同样滞后：文件刚落盘，Emby 已经建了条目，台账还没重建（30min 一轮）
     only_emby = (eb - led) - td              # 有文件在 teldrive 的不算问题
+    # 刚落地（2h 内）的还没被 Emby 扫到，属于在途，不算缺失。
+    # 2026-12-01：缺这条宽限时，四条 lane 每上传一集，下一分钟的契约就报
+    # 「缺Emby 1 条」—— 和当初只对 only_td 加宽限是同一个坑的另一半。
+    missing_emby = (led - eb) - fresh
     # 覆盖分工（2026-12-01 量化）：五账 reconcile 的 key_of 只认 SxxExx，
     # 剧集 18,524 条参与，电影 4,192 条完全不参与 —— 电影只靠本契约的
     # C1/C2/C3/C4/C7 兜。这个数字放进结论，防止把「五账差异 0」当成全库结论。
@@ -181,10 +219,11 @@ def main():
           "reconcile覆盖_剧集": _ep, "reconcile未覆盖_电影": len(_vids) - _ep,
           "宽限跳过": len((td - led) & newcomer),
           "仅teldrive": sorted(only_td)[:10], "仅台账": sorted(led - td)[:10],
-          "仅Emby": sorted(only_emby)[:10], "缺Emby": sorted(led - eb)[:10],
+          "仅Emby": sorted(only_emby)[:10], "缺Emby": sorted(missing_emby)[:10],
           "宽限Emby": len((eb - led) & td),
+          "宽限缺Emby": len(led - eb) - len(missing_emby),
           "n_only_td": len(only_td), "n_only_led": len(led - td),
-          "n_only_emby": len(only_emby), "n_missing_emby": len(led - eb)}
+          "n_only_emby": len(only_emby), "n_missing_emby": len(missing_emby)}
     res["C1"] = c1
 
     # C2 分片
@@ -267,6 +306,18 @@ def main():
         "C6_无重复": len(dup_m) == 0 and len(dup_e) == 0,
         "C7_频道可用": len(unknown_ch) == 0,
     }
+    # C0 数据源可信：防止「三方全空 → 差异 0 → 全绿」
+    prev = {}
+    try:
+        prev = (json.load(open(OUT, encoding="utf-8")).get("populations") or {})
+    except Exception:                                          # noqa: BLE001
+        prev = {}
+    pops = {"teldrive": len(td), "ledger": len(led), "emby": len(eb)}
+    c0_problems = sanity_floors(pops, prev)
+    res["C0"] = {"populations": pops, "prev": prev, "problems": c0_problems}
+    verdict["C0_数据源可信"] = not c0_problems
+
+    res["populations"] = pops
     res["verdict"] = verdict
     res["ts"] = time.time()
     res["pass"] = all(verdict.values())
@@ -281,6 +332,9 @@ def main():
                           "C6": [len(dup_m), len(dup_e)]}, ensure_ascii=False))
     else:
         print("=== 完整性契约 ===")
+        if c0_problems:
+            for _p in c0_problems:
+                print("  ⚠ C0 数据源可疑：%s" % _p)
         print("  C1 三方集合   teldrive %d / 台账 %d / Emby %d" % (len(td), len(led), len(eb)))
         print("     覆盖分工：五账 reconcile 只管剧集 %d 条；电影 %d 条只靠本契约 C1–C4/C7"
               % (c1["reconcile覆盖_剧集"], c1["reconcile未覆盖_电影"]))
