@@ -40,6 +40,21 @@ import autoingest as _AI
 # 2026-11-15（E106）：不再写死，走频道池
 from embytg_conf import store_channel as _store_channel
 CHANNEL_ID = _store_channel()
+
+
+def _norm_ch(ch):
+    """把频道号统一成 teldrive 认识的形式。
+
+    2026-12-01（E267）：file_parts.channel_id 写成 -1004413117262 时，
+    teldrive 读不出来——挂载上任何 read 都返回 EIO（实测 14GB 新片
+    「老江湖」100% 读失败）。teldrive 的 channels 表用的是裸 id
+    4413117262，所以这里一律去掉 -100 前缀。
+    """
+    ch = int(ch)
+    s = str(abs(ch))
+    if s.startswith("100") and len(s) >= 12:
+        return int(s[3:])
+    return ch
 USER_ID = 7582337469
 PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql",
         "-U", "teldrive", "-d", "teldrive", "-Atq", "-v", "ON_ERROR_STOP=1"]
@@ -97,11 +112,11 @@ def parse_tgdb_fields(manifest, folders, a):
     qual = _AI.qual_of(name)
     lib = a.lib or (segments[1] if len(segments) >= 2 else "国产剧")
     parts = sorted(manifest["parts"], key=lambda x: int(x["part_no"]))
-    default_ch = int(manifest.get("channel_id") or CHANNEL_ID)
+    default_ch = _norm_ch(int(manifest.get("channel_id") or CHANNEL_ID or 0))
     return {"tmdb": tmdb, "season": season, "episode": episode, "qual": qual,
             "lib": lib, "name": name, "msg": int(parts[0]["message_id"]),
             "parts": [int(p["message_id"]) for p in parts],
-            "part_channels": [int(p.get("channel_id") or default_ch) for p in parts]}
+            "part_channels": [_norm_ch(int(p.get("channel_id") or default_ch)) for p in parts]}
 
 
 def write_tgdb(manifest, folders, file_id, a):
@@ -132,7 +147,7 @@ def register(manifest, segments, dry=False):
     mime = q(manifest.get("mime_type", "application/octet-stream"))
     parts = sorted(manifest["parts"], key=lambda x: int(x["part_no"]))
     size = sum(int(p["plain_size"]) for p in parts)
-    default_ch = int(manifest.get("channel_id") or CHANNEL_ID)
+    default_ch = _norm_ch(int(manifest.get("channel_id") or CHANNEL_ID or 0))
     rows = ",".join("(%d,%d,%d,%d,%d)" % (
         int(p["part_no"]), int(p.get("channel_id") or default_ch), int(p["message_id"]),
         int(p["plain_size"]), int(p.get("stored_size", p["plain_size"]))) for p in parts)
