@@ -119,6 +119,52 @@ def _egress_gb_since(day_from):
     return total if seen else None
 
 
+_UNIT_GB = {"GiB": 1.073741824, "MiB": 0.001073741824, "KiB": 0.000001073741824}
+_HOUR_ROW = re.compile(r"\s+(\d{1,2}):\d{2}\s+([\d.]+)\s+(GiB|MiB|KiB)\s*\|\s*"
+                       r"([\d.]+)\s+(GiB|MiB|KiB)")
+_DAY_HEAD = re.compile(r"^\s*(\d{4}-\d{2}-\d{2})\s*$")
+
+
+def _parse_hours_tx(text, day):
+    """从 `vnstat -h` 输出里取 day 当天各小时的 tx 之和（GB）。纯函数，便于测试。
+
+    vnstat 的小时表形如：
+        2026-12-01
+             08:00   51.66 GiB |   7.46 GiB |  59.12 GiB |  141.07 Mbit/s
+    日期是独立一行，小时行只写 HH:MM —— 所以必须先记住当前日期段。
+    """
+    total, cur, seen = 0.0, None, False
+    for line in text.splitlines():
+        m = _DAY_HEAD.match(line)
+        if m:
+            cur = m.group(1)
+            continue
+        m = _HOUR_ROW.match(line)
+        if not m or cur != day.isoformat():
+            continue
+        total += float(m.group(4)) * _UNIT_GB[m.group(5)]
+        seen = True
+    return total if seen else None
+
+
+def _egress_gb_today(now):
+    """今天 00:00 起的网卡出站（GB）。读不到返回 None（调用方回退台账）。
+
+    2026-12-01（E260）：**日闸门原来用台账，月闸门用出站 —— 两个口径比同一个预算。**
+    实测今天 09:01：台账 272.7GB（= 日上限 284 的 96%，闸门判满、全线 BUDGET_WAIT），
+    网卡出站只有 195.9GB（实剩 88GB 额度）。差 77GB 不是小数目：按 1.5GB/集
+    等于白停 50 集。根因是日/月两把尺子单位不同，日尺子偏严。
+    现在日与月统一用出站，`used_today_ledger_gb` 仍随输出保留，便于对账。
+    """
+    try:
+        out = subprocess.run(["vnstat", "-i", IFACE, "-h"],
+                             capture_output=True, text=True, timeout=20).stdout
+    except Exception:                                            # noqa: BLE001
+        return None
+    return _parse_hours_tx(out, datetime.date.fromtimestamp(now))
+
+
+
 def _inflight_gb(now):
     """在飞字节：已领 claim、还没落地的下载量（上界）。
 
@@ -184,16 +230,28 @@ def evaluate(lane, now=None):
         t_month = t_day0
 
     out = {"ok": False, "lane": lane, "ts": int(now)}
+    metric = os.environ.get("TG_BUDGET_METRIC", "egress")
     try:
         con = sqlite3.connect("file:%s?mode=ro" % db_path(), uri=True, timeout=10)
         used_today, _ = _sum_between(con, t_day0)
         used_window, _ = _sum_between(con, now - window)
         used_month, _ = _sum_between(con, t_month)
         con.close()
-        if os.environ.get("TG_BUDGET_METRIC", "egress") == "egress":
-            _eg = _egress_gb_since(month_start_date)
-            if _eg is not None:
-                used_month = _eg
+        used_today_ledger = used_today
+        if metric == "egress":
+            # 日与月必须同一把尺子（E260）：月额度按网卡出站计费，
+            # 日额度若按台账落地字节算，就会在「还有 88GB 出站」时判成「只剩 11GB」。
+            # 读不到 vnstat（无行/无命令）→ 保持台账，宁可保守。
+            _eg_today = _egress_gb_today(now)
+            if _eg_today is not None:
+                used_today = _eg_today
+        out["used_today_ledger_gb"] = round(used_today_ledger, 2)
+        out["budget_metric"] = metric
+        if metric == "egress":
+            _eg_m = _egress_gb_since(month_start_date)
+            if _eg_m is not None:
+                used_month = _eg_m
+
     except Exception as e:                                         # noqa: BLE001
         # 读不到账 = 不知道预算 → 不拦（拦了就是全停），但要吼出来
         out.update({"rc": 0, "ok": True, "reason": "budget_unknown:%s" % str(e)[:60]})
@@ -203,6 +261,8 @@ def evaluate(lane, now=None):
     remaining = daily - used_today
     month_left = safety - used_month
     inflight = _inflight_gb(now) if os.environ.get("TG_BUDGET_COUNT_INFLIGHT", "1") != "0" else 0.0
+    # 窗口（最近 60 分钟）仍用台账口径：台账 ≥ 出站（实测比值 1.25~1.4），
+    # 拿台账和出站额度比是**偏保守**的方向（会早停，不会超支），故保留不动。
     used_eff = used_window + inflight
     # 2026-11-16（懒人模式）：**日额度自动跟随月度余额，不再需要人工调参。**
     # 原来日上限是个写死的数（300 / 500），月里前面用得快、后面就白浪费，
