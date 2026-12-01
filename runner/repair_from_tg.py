@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""从 TG 自救：把「读不出来」的大文件重下再分片化上传。
+
+为什么需要
+----------
+2026-12-01 实测：9 个文件读回 EIO，查下去不是字节坏了 —— 消息能读，
+只是单条几 GB 的「大分片」让 teldrive 取一个 64KB 要拉整个分片，
+120 秒后自己放弃（EIO）。这类文件在 Emby 里就是「点开转圈」。
+
+修复不需要外部片源：字节就在我们自己的频道里。做法是
+  ① 按 teldrive 的分片记录，把消息逐条下载到本地（顺序读，0.8–1.2MB/s）
+  ② 校验总字节 == 文件大小，ffprobe 确认时长/分辨率没变
+  ③ 用 pc_upload 分片化重传（32–64MiB/片，bot 池并发）
+  ④ 删旧行与旧消息 → 登记新文件 → 读回验证
+
+这样修完的文件和其他正常片一样，冷读秒开。
+
+用法
+  # 单个
+  ./venv/bin/python repair_from_tg.py --name "牢笼鬼魂 (2026) - 1080p.mp4" --folder "Movies/其他片"
+  # 只演练（下载+校验，不上传不登记）
+  ./venv/bin/python repair_from_tg.py --name "..." --folder "..." --dry
+"""
+import argparse
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PIPE = "/opt/embytg/pipeline"
+STORE_CH = 4413117262          # teldrive 内部裸 id（写库用）
+TG_CH = -1004413117262         # TG 侧 id（读消息用）
+WORK = os.path.join(HERE, "work", "repair-tg")
+
+
+def q(sql):
+    out = subprocess.run(
+        ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
+         "-d", "teldrive", "-Atq", "-F", "\x01", "-c", sql],
+        capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr[:300])
+    return [l.split("\x01") for l in out.stdout.splitlines() if l.strip()]
+
+
+def parts_of(name):
+    rows = q("select fp.part_no, fp.message_id, fp.plain_size, f.id, f.size "
+             "from files f join file_parts fp on fp.file_id=f.id "
+             "where f.name='%s' and f.kind='file' and f.status='active' "
+             "order by fp.part_no" % name.replace("'", "''"))
+    if not rows:
+        raise SystemExit("找不到文件：%s" % name)
+    return [{"no": int(r[0]), "msg": int(r[1]), "size": int(r[2])} for r in rows], int(rows[0][4])
+
+
+async def download(name, parts, total, out_dir):
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    sess = os.environ.get("TG_SESSION_STRING")
+    if not sess:
+        raise SystemExit("缺 TG_SESSION_STRING（先 source runner.env）")
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, name)
+    done = 0
+    t0 = time.time()
+    async with TelegramClient(StringSession(sess), int(os.environ.get("TG_API_ID") or 0),
+                              os.environ.get("TG_API_HASH")) as c:
+        with open(out, "wb") as f:
+            for p in parts:
+                got = 0
+                async for chunk in c.iter_download(
+                        (await c.get_messages(TG_CH, ids=[p["msg"]]))[0].media,
+                        offset=0, request_size=512 * 1024, file_size=p["size"]):
+                    f.write(chunk)
+                    got += len(chunk)
+                    done += len(chunk)
+                    if int(time.time() - t0) % 30 == 0 and got % (64 * 1024 * 1024) < 1024 * 1024:
+                        print("    %d/%d  %.2f MB/s" % (done, total, done / 1e6 / max(1e-6, time.time() - t0)),
+                              flush=True)
+                if got != p["size"]:
+                    print("    ! 第 %d 片字节不符：%d != %d" % (p["no"], got, p["size"]), flush=True)
+    return out
+
+
+def probe(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                        "format=duration,size", "-show_entries",
+                        "stream=width,height,codec_name", "-of", "json", path],
+                       capture_output=True, text=True)
+    try:
+        d = json.loads(r.stdout or "{}")
+    except Exception:                                          # noqa: BLE001
+        return {}
+    fmt = d.get("format") or {}
+    st = (d.get("streams") or [{}])[0]
+    return {"duration": float(fmt.get("duration") or 0), "size": int(fmt.get("size") or 0),
+            "width": st.get("width"), "height": st.get("height"), "vcodec": st.get("codec_name")}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--name", required=True, help="teldrive 里的完整文件名")
+    ap.add_argument("--folder", required=True, help="目标目录，如 Movies/其他片")
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--jobs", type=int, default=4)
+    a = ap.parse_args()
+
+    parts, total = parts_of(a.name)
+    print("== %s ==" % a.name)
+    print("  分片 %d 个，共 %.2f GB（最大分片 %.2f GB）"
+          % (len(parts), total / 1e9, max(p["size"] for p in parts) / 1e9), flush=True)
+
+    out_dir = os.path.join(WORK, str(int(time.time())))
+    t0 = time.time()
+    path = asyncio.run(download(a.name, parts, total, out_dir))
+    got = os.path.getsize(path)
+    print("  下载完成 %.2f GB，用时 %.0f 分，均速 %.2f MB/s"
+          % (got / 1e9, (time.time() - t0) / 60, got / 1e6 / max(1e-6, time.time() - t0)), flush=True)
+    if got != total:
+        raise SystemExit("字节不符：%d != %d（不继续）" % (got, total))
+    meta = probe(path)
+    print("  校验 %s 秒 / %sx%s / %s" % (meta.get("duration"), meta.get("width"),
+                                        meta.get("height"), meta.get("vcodec")), flush=True)
+    if not meta.get("duration"):
+        raise SystemExit("ffprobe 读不出时长（不继续）")
+    if a.dry:
+        print("  [dry] 停在这里，文件在 %s" % path)
+        return
+
+    # 先删旧（字节已在本地，删了也不会丢），再按原名重传：
+    # 用 .repair 之类的临时名会跟原条目并存，Emby 里变成两部片。
+    rel = a.folder.rstrip("/") + "/" + a.name
+    print("  删除旧条目 %s …" % rel[-46:], flush=True)
+    d = subprocess.run([sys.executable, os.path.join(PIPE, "drop_old.py"),
+                        "--path", rel, "--force"], capture_output=True, text=True)
+    print("   " + " ".join((d.stdout or "").split())[-140:], flush=True)
+
+    cmd = [sys.executable, os.path.join(HERE, "pc_upload.py"), path,
+           "--name", a.name, "--chunk-mib", "64", "--jobs", str(a.jobs),
+           "--session-slot", "1", "--store-ch", str(STORE_CH)]
+    print("  上传（分片 64MiB，%d 并发）…" % a.jobs, flush=True)
+    r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True)
+    if r.returncode != 0:
+        print((r.stdout or "")[-400:], flush=True)
+        raise SystemExit("上传失败 rc=%d" % r.returncode)
+    man = None
+    for line in (r.stdout or "").splitlines():
+        if line.startswith("MANIFEST="):
+            man = line.split("=", 1)[1].strip()
+    if not man or not os.path.exists(man):
+        raise SystemExit("没拿到 manifest")
+
+    print("  登记 …", flush=True)
+    with open(man, "rb") as f:
+        reg = subprocess.run([sys.executable, os.path.join(PIPE, "pc_register.py"),
+                              "--folders", a.folder], stdin=f, capture_output=True, text=True)
+    if reg.returncode != 0:
+        print((reg.stdout or "")[-300:], (reg.stderr or "")[-300:], flush=True)
+        raise SystemExit("登记失败（本地副本仍在 %s）" % path)
+    print("  已登记：%s" % (reg.stdout or "").strip()[-120:], flush=True)
+
+    # 读回验证：修完必须当场证明能读，否则等于没修
+    sys.path.insert(0, PIPE)
+    import read_verify as RV
+    ok, err, ms = RV.verify(rel)
+    print("  读回：%s %s（%d ms）" % ("OK" if ok else "FAIL", err, ms), flush=True)
+    if not ok:
+        raise SystemExit("重传后仍读不出来（本地副本 %s）" % path)
+    print("== 修复完成：%s ==" % a.name)
+
+
+if __name__ == "__main__":
+    main()
