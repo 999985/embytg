@@ -359,11 +359,6 @@ def release_item_sql(c, key, worker=None):
         (key, key + "|%")).rowcount
 
 
-def _release_item_unused(c):
-    """占位：历史遗留块已并入 release_item_sql（E249），保留函数名避免外部引用报错。"""
-    return 0
-
-
 def reap_items():
     con = _claim_db()
     try:
