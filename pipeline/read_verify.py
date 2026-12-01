@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -29,6 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "tg.db")
 ROOT = os.path.join(os.path.dirname(HERE), "mnt", "embytg")
 CHUNK = 64 * 1024
+READ_TIMEOUT = int(os.environ.get("READ_VERIFY_TIMEOUT", "25"))
 
 DDL = """
 CREATE TABLE IF NOT EXISTS read_verify(
@@ -58,27 +60,16 @@ def verify(rel, c=None):
     p = os.path.join(ROOT, rel)
     t0 = time.time()
     ok, err = True, ""
+    # 必须用子进程 + 硬超时：FUSE 上的读会永久阻塞，进程内 read() 没法超时，
+    # 线程也救不了（线程卡在内核态）。2026-12-01 窗口审计因此卡死 12 分钟。
+    cmd = [sys.executable, os.path.join(HERE, "_read_probe.py"), p, str(CHUNK)]
     try:
-        size = os.path.getsize(p)
-        if size <= 0:
-            ok, err = False, "size=0"
-        elif not os.path.exists(p):
-            ok, err = False, "幽灵（路径不存在）"
-        else:
-            with open(p, "rb") as f:
-                if not f.read(min(CHUNK, size)):
-                    ok, err = False, "头读为空"
-                elif size > CHUNK * 3:
-                    f.seek(int(size * 0.5))
-                    if not f.read(CHUNK):
-                        ok, err = False, "中段读为空"
-                    f.seek(max(0, size - CHUNK))
-                    if not f.read(CHUNK):
-                        ok, err = False, "尾读为空"
-    except FileNotFoundError:
-        ok, err = False, "幽灵（路径不存在）"
-    except OSError as e:
-        ok, err = False, "IOError: %s" % (str(e)[:60],)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=READ_TIMEOUT)
+        if r.returncode != 0:
+            ok = False
+            err = (r.stderr or "读失败").strip()[:80]
+    except subprocess.TimeoutExpired:
+        ok, err = False, "读超时 >%ds（FUSE 挂死）" % READ_TIMEOUT
     except Exception as e:                                   # noqa: BLE001
         ok, err = False, type(e).__name__ + ": " + str(e)[:50]
     ms = int((time.time() - t0) * 1000)

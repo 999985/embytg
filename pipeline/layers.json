@@ -210,6 +210,8 @@
   "media_read_audit.py",
   "path_drift.py",
   "movie_identity_check.py",
-  "integrity_alert.sh"
+  "integrity_alert.sh",
+  "_read_probe.py",
+  "fix_wrong_tmdb_id.py"
  ]
 }
