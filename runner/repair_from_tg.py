@@ -64,24 +64,37 @@ async def download(name, parts, total, out_dir):
         raise SystemExit("缺 TG_SESSION_STRING（先 source runner.env）")
     os.makedirs(out_dir, exist_ok=True)
     out = os.path.join(out_dir, name)
+    # 断点续传：半路被打断很正常，3.67GB 每次从 0 重来太贵。
+    written = os.path.getsize(out) if os.path.exists(out) else 0
     done = 0
     t0 = time.time()
     async with TelegramClient(StringSession(sess), int(os.environ.get("TG_API_ID") or 0),
                               os.environ.get("TG_API_HASH")) as c:
-        with open(out, "wb") as f:
+        with open(out, "ab" if written else "wb") as f:
+            acc = 0
             for p in parts:
-                got = 0
+                if written >= acc + p["size"]:
+                    acc += p["size"]
+                    continue
+                start_in_part = max(0, written - acc)
+                got = start_in_part
+                last = time.time()
                 async for chunk in c.iter_download(
                         (await c.get_messages(TG_CH, ids=[p["msg"]]))[0].media,
-                        offset=0, request_size=512 * 1024, file_size=p["size"]):
+                        offset=start_in_part, request_size=512 * 1024,
+                        file_size=p["size"]):
                     f.write(chunk)
                     got += len(chunk)
                     done += len(chunk)
-                    if int(time.time() - t0) % 30 == 0 and got % (64 * 1024 * 1024) < 1024 * 1024:
-                        print("    %d/%d  %.2f MB/s" % (done, total, done / 1e6 / max(1e-6, time.time() - t0)),
-                              flush=True)
-                if got != p["size"]:
-                    print("    ! 第 %d 片字节不符：%d != %d" % (p["no"], got, p["size"]), flush=True)
+                    if time.time() - last > 30:
+                        last = time.time()
+                        print("    %d/%d  %.2f MB/s" % (done, total,
+                              done / 1e6 / max(1e-6, time.time() - t0)), flush=True)
+                acc += p["size"]
+                if got < p["size"]:
+                    print("    ! 第 %d 片只拿到 %d/%d（续传点已记录）"
+                          % (p["no"], got, p["size"]), flush=True)
+                    return out
     return out
 
 
@@ -113,7 +126,8 @@ def main():
     print("  分片 %d 个，共 %.2f GB（最大分片 %.2f GB）"
           % (len(parts), total / 1e9, max(p["size"] for p in parts) / 1e9), flush=True)
 
-    out_dir = os.path.join(WORK, str(int(time.time())))
+    # 固定目录：按时间戳建目录会让「续传」永远失效（每次都是新目录、从 0 开始）。
+    out_dir = os.path.join(WORK, "cache")
     t0 = time.time()
     path = asyncio.run(download(a.name, parts, total, out_dir))
     got = os.path.getsize(path)
