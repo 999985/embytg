@@ -298,6 +298,40 @@ def _scan_unmark(paths):
                     pass
 
 
+def delete_items_by_path(paths, dry=False):
+    """按路径删 Emby 条目（只删索引行，不碰磁盘文件）。
+
+    2026-12-01：改名（删行重登记）之后，Emby 里旧路径的条目会变成幽灵
+    —— 点开播不了、搜索结果里还占位。drop_old 里原本内联着这段逻辑，
+    改名也需要，抽出来共用，避免第二份复制品。
+    """
+    import urllib.request as _ur
+    import urllib.parse as _up
+    tok = C.cfg("emby_api_key") or C.cfg("emby_token") or ""
+    base = (C.cfg("emby_url") or "http://127.0.0.1:8096").rstrip("/")
+    hits = []
+    for pth in paths:
+        try:
+            q = _up.urlencode({"Recursive": "true", "IncludeItemTypes": "Episode,Movie",
+                               "Fields": "Path", "Limit": "50",
+                               "Path": to_container_path(pth)})
+            with _ur.urlopen("%s/Items?%s&api_key=%s" % (base, q, tok), timeout=60) as f:
+                hits += [i["Id"] for i in (json.loads(f.read()) or {}).get("Items") or []]
+        except Exception:                                      # noqa: BLE001
+            continue
+    if dry:
+        return hits
+    n = 0
+    for i in hits:
+        try:
+            req = _ur.Request("%s/Items/%s?api_key=%s" % (base, i, tok), method="DELETE")
+            _ur.urlopen(req, timeout=60).read()
+            n += 1
+        except Exception:                                      # noqa: BLE001
+            pass
+    return n
+
+
 def scan_paths(paths, timeout=180):
     """把路径交给 TargetedScan，返回状态计数。
 

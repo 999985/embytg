@@ -1273,14 +1273,32 @@ select count(*) from tree
         _con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=20)
         _tot = _con.execute("select count(*) from read_verify").fetchone()[0]
         _ok = _con.execute("select count(*) from read_verify where ok_at>fail_at").fetchone()[0]
+        _known = _con.execute(
+            "select count(*) from read_verify v join resource_state r on r.rel=v.path "
+            "where v.fail_at>v.ok_at and coalesce(r.note,'') like '%bytes_lost%'").fetchone()[0]
         _bad = _con.execute("select count(*) from read_verify where fail_at>ok_at").fetchone()[0]
         _con.close()
-        _black = "/opt/embytg-runner/work/repair-unrecoverable.txt"
-        _nblack = 0
-        if os.path.exists(_black):
-            _nblack = len([l for l in open(_black, encoding="utf-8") if l.strip()])
-        line(_bad == 0, "读回自救",
-             "已验 %d / 读不出 %d（不可恢复 %d，其余可自救）" % (_tot, _bad, _nblack))
+        _unknown = _bad - _known
+        # 判据只看「未记账」的：bytes_lost 是已确认不可恢复并挂账的，
+        # 天天报它等于让真新闻淹在旧消息里（它由契约 C5 单列 known_debt）。
+        # 待处理的如果正在被修（repair 进程在跑），就别染红：那是进行中，不是新问题
+        _busy = False
+        try:
+            for _pid in os.listdir("/proc"):
+                if not _pid.isdigit():
+                    continue
+                try:
+                    _cmd = open("/proc/%s/cmdline" % _pid, "rb").read().decode("utf-8", "ignore")
+                except OSError:
+                    continue
+                if "repair_from_tg.py" in _cmd or "repair_queue.py" in _cmd:
+                    _busy = True
+                    break
+        except Exception:                                          # noqa: BLE001
+            pass
+        line(_unknown == 0 or _busy, "读回自救",
+             "已验 %d / 读不出 %d = 已知欠账 %d + 待处理 %d%s"
+             % (_tot, _bad, _known, _unknown, "（修复进行中）" if _busy and _unknown else ""))
     except Exception as _e:                                        # noqa: BLE001
         line(False, "读回自救", "统计失败：%s" % str(_e)[:60])
 

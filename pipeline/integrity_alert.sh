@@ -5,6 +5,14 @@
 set -uo pipefail
 cd /opt/embytg/pipeline || exit 1
 
+# 有自救/上传/改名在跑时跳过：那时候库里是中间态（视频已登记、NFO 还没写），
+# 拍下来必然假红。实测一次 C4「缺 1 条」就是牢笼鬼魂修到一半被拍到的。
+exec 9>/run/embytg-heavy.lock
+if ! flock -n 9; then
+  echo "$(date -Is) 跳过：有重活在跑"
+  exit 0
+fi
+
 OUT=$(/usr/bin/python3 integrity_contract.py --json 2>&1 | tail -1)
 RC=$?
 if [ $RC -ne 0 ]; then

@@ -208,6 +208,17 @@ def apply_one(c):
     except Exception as _e:                                    # noqa: BLE001
         print("    （侧车处理跳过：%s）" % str(_e)[:50], flush=True)
 
+    # Emby 里旧路径的条目会变幽灵（点开播不了、搜索还占位）→ 删掉旧条目，
+    # 再对新路径送扫，让 Emby 用新名字重建一条。
+    try:
+        import emby_scan as ES
+        root = os.path.join(os.path.dirname(HERE), "mnt", "embytg")
+        gone = ES.delete_items_by_path([os.path.join(root, old_rel)])
+        ES.scan_paths([os.path.join(root, new_path)])
+        print("    Emby 旧条目清理 %s 条" % gone, flush=True)
+    except Exception as _e:                                    # noqa: BLE001
+        print("    （Emby 清理跳过：%s）" % str(_e)[:44], flush=True)
+
     import read_verify as RV
     ok, err, ms = RV.verify(new_path)
     return ("ok %d ms" % ms) if ok else ("warn 读回失败: %s" % err)

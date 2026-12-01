@@ -17,6 +17,11 @@ def targets():
     con.close()
     out = []
     for rel in rows:
+        # 只修视频。read_verify 里可能残留 .nfo/-poster.jpg 的验证记录
+        # （手工验过侧车时写进去的），照单全收会把海报当电影「修复」一遍
+        # —— 实测真的发生过：让子弹飞 -1080p-poster.jpg 被重传了一次。
+        if not rel.lower().endswith((".mp4", ".mkv", ".ts", ".mov", ".m4v")):
+            continue
         folder, name = rel.rsplit("/", 1)
         out.append((folder, name))
     return out

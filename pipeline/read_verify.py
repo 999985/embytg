@@ -123,7 +123,9 @@ def targets(c, mode, n):
     # 同一批修不好的文件上（实测：连续三轮回合失败数不变，覆盖度却几乎不涨）。
     rows = c.execute(
         "SELECT r.rel FROM resource_state r LEFT JOIN read_verify v ON v.path=r.rel "
-        "WHERE v.path IS NULL OR (v.ok_at=0 AND coalesce(v.fail_at,0) < ?) "
+        "WHERE (r.rel LIKE '%.mp4' OR r.rel LIKE '%.mkv' OR r.rel LIKE '%.ts' "
+        "OR r.rel LIKE '%.mov' OR r.rel LIKE '%.m4v') AND "
+        "(v.path IS NULL OR (v.ok_at=0 AND coalesce(v.fail_at,0) < ?)) "
         "ORDER BY coalesce(v.ok_at,0) ASC LIMIT ?",
         (int(time.time()) - 6 * 3600, n)).fetchall()
     if rows:
