@@ -464,7 +464,11 @@ def scan(c):
               width=excluded.width, height=excluded.height,
               dur_sec=excluded.dur_sec,
               vcodec=excluded.vcodec, acodec=excluded.acodec,
-              subs=excluded.subs, stage=excluded.stage""",
+              subs=excluded.subs, stage=excluded.stage,
+              -- 2026-12-01（E264）：重建不许抹掉人工/流程写入的备注。
+              -- 新建行 note 恒为 ""，直接 note=excluded.note 会把手写的
+              -- "incomplete:partial" 之类的标记清空（实测标记 22 条后立即失效）。
+              note=coalesce(nullif(excluded.note,''), note)""",
                   (full, rel, lib, kind, title, tmdb, node["size"], node["ts"],
                    probed, scraped, poster, emby_at, item, w, h, dur,
                    vcodec, acodec, subs, stage, ""))
