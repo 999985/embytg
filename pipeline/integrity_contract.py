@@ -151,12 +151,15 @@ def main():
         eb = set()
         res["C1_emby_error"] = str(e)[:120]
     only_td = (td - led) - newcomer          # 新上传的给宽限，不算问题
+    # Emby 侧同样滞后：文件刚落盘，Emby 已经建了条目，台账还没重建（30min 一轮）
+    only_emby = (eb - led) - td              # 有文件在 teldrive 的不算问题
     c1 = {"teldrive": len(td), "ledger": len(led), "emby": len(eb),
           "宽限跳过": len((td - led) & newcomer),
           "仅teldrive": sorted(only_td)[:10], "仅台账": sorted(led - td)[:10],
-          "仅Emby": sorted(eb - led)[:10], "缺Emby": sorted(led - eb)[:10],
+          "仅Emby": sorted(only_emby)[:10], "缺Emby": sorted(led - eb)[:10],
+          "宽限Emby": len((eb - led) & td),
           "n_only_td": len(only_td), "n_only_led": len(led - td),
-          "n_only_emby": len(eb - led), "n_missing_emby": len(led - eb)}
+          "n_only_emby": len(only_emby), "n_missing_emby": len(led - eb)}
     res["C1"] = c1
 
     # C2 分片

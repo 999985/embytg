@@ -69,7 +69,9 @@
   "tdprobe.py",
   "tg_common.py",
   "timer_audit.py",
-  "upload_health.py"
+  "upload_health.py",
+  "integrity_contract.py",
+  "read_verify.py"
  ],
  "rule": "prod=systemd/timer/run_one 可达；cron=Hermes cron 点名；tool=有 CLI 入口；legacy=无入口也无人调用",
  "tool": [
@@ -204,6 +206,10 @@
   "upgrade_episodes.py",
   "upgrade_from_channels.py",
   "watch_lanes.py",
-  "web_lookup.py"
+  "web_lookup.py",
+  "media_read_audit.py",
+  "path_drift.py",
+  "movie_identity_check.py",
+  "integrity_alert.sh"
  ]
 }
