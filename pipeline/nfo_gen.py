@@ -97,6 +97,28 @@ def tv_display_title(md, dirpath):
     return tmdb_name or original_name or folder
 
 
+def write_minimal_nfo(path, title="", year=""):
+    """查无此片时的最小 NFO：只有片名/年份。
+
+    2026-12-01：C4 契约要求「每条视频都有同名 .nfo」。TMDB 查不到的片子
+    （中文库没有的冷门片，实测 10 部卡在 其他片/），fetch_movie 返回 nfo=None，
+    调用方误当成功 → 侧车永远缺。这类片子仍然要能被 Emby 认出来，
+    写最小 NFO（133 字节量级）比「没有 NFO」好得多。
+    """
+    base = os.path.splitext(path)[0]
+    nfo = base + ".nfo"
+    if not title:
+        title = os.path.basename(base)
+    rows = ['<?xml version="1.0" encoding="utf-8" standalone="yes"?>',
+            "<movie>",
+            "  <title>%s</title>" % xml_esc(title),
+            "  <year>%s</year>" % (year or ""),
+            "</movie>"]
+    with open(nfo, "w", encoding="utf-8") as f:
+        f.write("\n".join(rows) + "\n")
+    return nfo
+
+
 def write_movie_nfo(path, md):
     """电影 NFO：与媒体文件同名 .nfo。"""
     base = os.path.splitext(path)[0]

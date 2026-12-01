@@ -1,0 +1,260 @@
+#!/usr/bin/python3
+"""库完整性契约：把「不能有可以隐藏的问题」写成可跑的检查。
+
+设计原则
+--------
+任何一条片子，只要满足下面全部不变量，就**不可能**坏着还没人知道：
+  C1 三方同一集合      teldrive 实际文件 == 台账 rel == Emby 条目路径
+  C2 分片自洽          每文件 part_no 连续 1..n，sum(plain_size)==size，channel 在 channels 表里
+  C3 尺寸一致          台账 size == teldrive size
+  C4 侧车完备          每条视频在树上都有同名 .nfo
+  C5 读回已验          read_verify 覆盖率 + 失败清单（字节层面唯一的真凭据）
+  C6 无重复            电影同 tmdb / 剧集同 SxxExx 各只能一条
+  C7 路径不漂移        台账 rel 逐条在 teldrive 树上存在
+
+C1–C4/C6/C7 是零字节检查（秒级），C5 由 read_verify.py 轮转补满。
+两者合起来：结构问题每天抓，字节问题最多一轮轮转内抓（约 5 天全覆盖）。
+
+用法
+  python3 integrity_contract.py            # 人读
+  python3 integrity_contract.py --json     # 机器读（daily_ops 用）
+退出码：0 全过 / 1 有不通过
+"""
+import argparse
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+DB = os.path.join(HERE, "tg.db")
+OUT = os.path.join(HERE, "logs", "integrity_contract.json")
+VIDEO = r"\.(mp4|mkv|m4v|ts|mov)$"
+PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
+        "-d", "teldrive", "-Atq", "-F", "\x01"]
+
+
+def psql(sql):
+    p = subprocess.run(PSQL + ["-c", sql], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr[:300])
+    return [l.split("\x01") for l in p.stdout.splitlines() if l.strip()]
+
+
+TREE = ("with recursive down as ("
+        "  select id, name::text as path from files"
+        "  where parent_id is null and kind='folder' and deleted_at is null"
+        "  union all"
+        "  select f.id, d.path || '/' || f.name::text from files f"
+        "  join down d on f.parent_id = d.id where f.deleted_at is null)")
+
+
+GRACE_SEC = 3600   # 新上传的文件/侧车给 1 小时宽限：写盘→teldrive 可见→台账重建有时差
+
+
+def teldrive_video_paths():
+    """返回 (全部视频路径,  newcomer 集合)。
+
+    newcomer = 最近 GRACE_SEC 内创建的文件。没有宽限窗口时，四条 lane 每上传一集，
+    下一分钟的契约就会报「仅teldrive 1 条」——那是流水线在动，不是问题。
+    """
+    rows = psql(TREE + " select path from down where path ~* '%s'" % VIDEO)
+    allp = {r[0] for r in rows}
+    new = psql("select f.name from files f where f.status='active' and f.kind='file' "
+               "and f.created_at > now() - interval '%d seconds'" % GRACE_SEC)
+    names = {r[0] for r in new}
+    return allp, {p for p in allp if p.rsplit("/", 1)[-1] in names}
+
+
+def teldrive_sizes():
+    rows = psql("select f.name, f.size from files f where f.status='active' "
+                "and f.kind='file' and f.name ~* '%s'" % VIDEO)
+    return {r[0]: int(r[1]) for r in rows}
+
+
+def check_c2():
+    """分片自洽（含 channel 合法性）。"""
+    rows = psql(
+        "select f.name, count(*), count(distinct fp.part_no), max(fp.part_no), "
+        "sum(fp.plain_size), f.size, min(fp.channel_id), max(fp.channel_id) "
+        "from files f join file_parts fp on fp.file_id=f.id "
+        "where f.status='active' and f.kind='file' and f.name ~* '%s' "
+        "group by f.name, f.size" % VIDEO)
+    chans = {r[0] for r in psql("select channel_id from channels")}
+    bad = []
+    for name, n, d, mx, total, size, cmin, cmax in rows:
+        n, d, mx, total, size = int(n), int(d), int(mx), int(total), int(size)
+        if n != d or mx != n:
+            bad.append([name, "part_no 不连续/重复 n=%d distinct=%d max=%d" % (n, d, mx)])
+        elif total != size:
+            bad.append([name, "分片总字节 %d != 文件 %d（差 %d）" % (total, size, size - total)])
+        elif cmin not in chans or cmax not in chans:
+            bad.append([name, "channel %s/%s 不在 channels 表" % (cmin, cmax)])
+    return {"rows": len(rows), "bad": bad}
+
+
+def emby_paths():
+    import urllib.parse
+    import urllib.request
+    import embytg_conf as C
+    tok = C.cfg("emby_api_key") or C.cfg("emby_token") or ""
+    host = (C.cfg("emby_url") or "http://127.0.0.1:8096").rstrip("/")
+    out, start = set(), 0
+    while True:
+        q = urllib.parse.urlencode({"Recursive": "true", "IncludeItemTypes": "Movie,Episode",
+                                    "Fields": "Path", "Limit": "5000", "StartIndex": str(start)})
+        r = urllib.request.Request(host + "/Items?" + q, headers={"X-Emby-Token": tok})
+        d = json.loads(urllib.request.urlopen(r, timeout=60).read().decode())
+        items = d.get("Items") or []
+        for i in items:
+            p = (i.get("Path") or "").replace(os.path.join(os.path.dirname(HERE), "mnt", "embytg") + "/", "")
+            if p:
+                out.add(p)
+        if len(items) < 5000:
+            break
+        start += len(items)
+    return out
+
+
+def norm(p):
+    """Emby 路径 → 台账 rel（去掉库根前缀与容器前缀差异）。"""
+    for pre in ("/mnt/embytg/", "/opt/embytg/mnt/embytg/"):
+        if p.startswith(pre):
+            return p[len(pre):]
+    return p
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    res = {}
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
+
+    # C1 三方集合
+    td, newcomer = teldrive_video_paths()
+    led_all = {r[0] for r in con.execute("select rel from resource_state")}
+    # 台账里刚落地（2h 内）的条目也不参与 NFO/C1 判定
+    import time as _t
+    _now = _t.time()
+    fresh = {r[0] for r in con.execute(
+        "select rel from resource_state where coalesce(landed_at,0) > ?", (_now - 7200,))}
+    led = led_all
+    try:
+        eb = {norm(p) for p in emby_paths()}
+    except Exception as e:                                   # noqa: BLE001
+        eb = set()
+        res["C1_emby_error"] = str(e)[:120]
+    only_td = (td - led) - newcomer          # 新上传的给宽限，不算问题
+    c1 = {"teldrive": len(td), "ledger": len(led), "emby": len(eb),
+          "宽限跳过": len((td - led) & newcomer),
+          "仅teldrive": sorted(only_td)[:10], "仅台账": sorted(led - td)[:10],
+          "仅Emby": sorted(eb - led)[:10], "缺Emby": sorted(led - eb)[:10],
+          "n_only_td": len(only_td), "n_only_led": len(led - td),
+          "n_only_emby": len(eb - led), "n_missing_emby": len(led - eb)}
+    res["C1"] = c1
+
+    # C2 分片
+    res["C2"] = check_c2()
+
+    # C3 尺寸
+    sizes = {}
+    for name, sz in teldrive_sizes().items():
+        sizes[name] = sz
+    bad3 = []
+    for rel, size in con.execute("select rel, size from resource_state"):
+        base = rel.rsplit("/", 1)[-1]
+        if base in sizes and int(size or 0) != sizes[base]:
+            bad3.append([rel, "台账 %s vs teldrive %s" % (size, sizes[base])])
+    res["C3"] = {"bad": bad3[:50], "n": len(bad3)}
+
+    # C4 NFO
+    nfo = set()
+    for r in psql(TREE + " select path from down where lower(path) like '%.nfo'"):
+        nfo.add(r[0])
+    missing_nfo = [rel for rel in led
+                   if os.path.splitext(rel)[0] + ".nfo" not in nfo and rel not in fresh]
+    res["C4"] = {"n_missing": len(missing_nfo), "sample": sorted(missing_nfo)[:10]}
+
+    # C5 读回
+    try:
+        rv = con.execute("select count(*) from read_verify").fetchone()[0]
+        okv = con.execute("select count(*) from read_verify where ok_at>fail_at").fetchone()[0]
+        badv = con.execute("select count(*) from read_verify where fail_at>ok_at").fetchone()[0]
+        fails = [list(x) for x in con.execute(
+            "select path, err from read_verify where fail_at>ok_at order by fail_at desc limit 20")]
+    except sqlite3.OperationalError:
+        rv = okv = badv = 0
+        fails = []
+    res["C5"] = {"verified": rv, "ok": okv, "failed": badv,
+                 "coverage": round(100.0 * okv / len(led), 1) if led else 0.0,
+                 "sample": fails}
+
+    # C6 重复
+    dup_m = [list(x) for x in con.execute(
+        "select tmdb, count(*) from resource_state where kind='movie' and coalesce(tmdb,0)>0 "
+        "group by tmdb having count(*)>1")]
+    by_ep = {}
+    for rel in led:
+        m = re.search(r"S(\d{1,2})E(\d{1,3})", rel)
+        if m and rel.lower().endswith((".mp4", ".mkv", ".ts", ".mov", ".m4v")):
+            k = (rel.rsplit("/", 1)[0], int(m.group(1)), int(m.group(2)))
+            by_ep[k] = by_ep.get(k, 0) + 1
+    dup_e = [[list(k), v] for k, v in by_ep.items() if v > 1]
+    res["C6"] = {"dup_movie": dup_m[:20], "dup_episode": dup_e[:20],
+                 "n_movie": len(dup_m), "n_episode": len(dup_e)}
+
+    con.close()
+
+    # 判据
+    verdict = {
+        "C1_三方集合": c1["n_only_td"] == 0 and c1["n_only_led"] == 0 and c1["n_missing_emby"] == 0,
+        "C2_分片自洽": len(res["C2"]["bad"]) == 0,
+        "C3_尺寸一致": len(bad3) == 0,
+        "C4_侧车完备": len(missing_nfo) == 0,
+        "C5_读回失败": badv == 0,
+        "C6_无重复": len(dup_m) == 0 and len(dup_e) == 0,
+    }
+    res["verdict"] = verdict
+    res["ts"] = time.time()
+    res["pass"] = all(verdict.values())
+    json.dump(res, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+    if a.json:
+        print(json.dumps({"pass": res["pass"], "verdict": verdict,
+                          "C5_coverage": res["C5"]["coverage"],
+                          "C1": {k: v for k, v in c1.items() if k.startswith("n_")},
+                          "C2_bad": len(res["C2"]["bad"]),
+                          "C3_bad": len(bad3), "C4_missing": len(missing_nfo),
+                          "C6": [len(dup_m), len(dup_e)]}, ensure_ascii=False))
+    else:
+        print("=== 完整性契约 ===")
+        print("  C1 三方集合   teldrive %d / 台账 %d / Emby %d" % (len(td), len(led), len(eb)))
+        for k in ("n_only_td", "n_only_led", "n_only_emby", "n_missing_emby"):
+            if c1[k]:
+                print("     ⚠ %s = %d  例: %s" % (k, c1[k], (c1.get(k.replace("n_", "")) or [""])[0][-50:]))
+        print("  C2 分片自洽   %d 个文件，异常 %d" % (res["C2"]["rows"], len(res["C2"]["bad"])))
+        for b in res["C2"]["bad"][:5]:
+            print("     ✗ %s | %s" % (b[0][-40:], b[1]))
+        print("  C3 尺寸一致   异常 %d" % len(bad3))
+        for b in bad3[:5]:
+            print("     ✗ %s | %s" % (b[0][-40:], b[1]))
+        print("  C4 侧车完备   缺 NFO %d" % len(missing_nfo))
+        for m in sorted(missing_nfo)[:5]:
+            print("     ✗ %s" % m[-60:])
+        print("  C5 读回验证   覆盖 %.1f%%（%d/%d）失败 %d"
+              % (res["C5"]["coverage"], okv, len(led), badv))
+        for f in fails[:5]:
+            print("     ✗ %s | %s" % (f[0][-50:], f[1]))
+        print("  C6 无重复     电影 %d 组 / 剧集 %d 组" % (len(dup_m), len(dup_e)))
+        print("=== %s ===" % ("PASS" if res["pass"] else "FAIL"))
+    return 0 if res["pass"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

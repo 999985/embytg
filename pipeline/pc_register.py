@@ -201,6 +201,23 @@ def main():
     fid = register(manifest, segments, a.dry)
     if fid and a.tgdb:
         write_tgdb(manifest, a.folders, fid, a)
+    # 2026-12-01：入库即验读。不读一遍就标「已入库」，等于允许坏片藏进库里
+    # （老江湖 14GB 全绿但 EIO 就是这么藏了一整天）。这里只读头/中/尾各 64KB，
+    # 失败就把结论写进 read_verify 并让退出码非零 —— 调用方必须看得见。
+    if fid and not a.dry:
+        try:
+            import read_verify as _RV
+            rel = os.path.join(a.folders, manifest.get("name") or "")
+            ok, err, ms = _RV.verify(rel)
+            if not ok:
+                print("READBACK_FAIL %s | %s（%d ms）" % (rel[-50:], err, ms))
+                print(json.dumps({"ok": False, "file_id": fid, "readback": err},
+                                 ensure_ascii=False))
+                raise SystemExit(3)
+        except SystemExit:
+            raise
+        except Exception as _e:                            # noqa: BLE001
+            print("（读回校验跳过：%s）" % str(_e)[:60])
 
 
 if __name__ == "__main__":

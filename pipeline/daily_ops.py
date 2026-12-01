@@ -1213,6 +1213,32 @@ select count(*) from tree
     except Exception as _e:                                  # noqa: BLE001
         line(None, "电影片长校验", "扫描失败：%s" % str(_e)[:60])
 
+    sec("4.79) 完整性契约（结构问题当轮抓）")
+    # 2026-12-01：账齐 ≠ 片能播（老江湖 14GB 三方全绿但 EIO 藏了一整天）。
+    # 这里只跑零字节的结构不变量（三方集合/分片自洽/尺寸/NFO/重复），
+    # 字节层面由 embytg-readverify.timer 轮转补满（read_verify 覆盖度）。
+    try:
+        _r = subprocess.run([sys.executable, os.path.join(HERE, "integrity_contract.py"), "--json"],
+                            capture_output=True, text=True, timeout=600)
+        _o = {}
+        for _l in (_r.stdout or "").strip().splitlines():
+            if _l.startswith("{"):
+                try:
+                    _o = json.loads(_l)
+                except Exception:                              # noqa: BLE001
+                    pass
+        if _o:
+            line(_o.get("pass"), "完整性契约",
+                 "三方集合 %s / 分片异常 %s / 尺寸异常 %s / 缺 NFO %s / 重复 影%s 集%s / 读回覆盖 %.0f%%"
+                 % ("OK" if not any(_o.get("C1", {}).values()) else _o.get("C1"),
+                    _o.get("C2_bad"), _o.get("C3_bad"), _o.get("C4_missing"),
+                    (_o.get("C6") or [0, 0])[0], (_o.get("C6") or [0, 0])[1],
+                    _o.get("C5_coverage") or 0.0))
+        else:
+            line(False, "完整性契约", "输出无法解析：%s" % ((_r.stdout or _r.stderr or "")[:60]))
+    except Exception as _e:                                        # noqa: BLE001
+        line(False, "完整性契约", "运行失败：%s" % str(_e)[:60])
+
     sec("4.8) 阈值自适应")
     try:
         r = subprocess.run([sys.executable, os.path.join(HERE, "adapt_thresholds.py")],
