@@ -86,8 +86,12 @@ def write_nfo(rel, tmdb_id):
             break
         except OSError:
             time.sleep(1.5 * (_try + 1))
+    # 已有 NFO 也要核对 id：改成正确 id 之后，旧 NFO 里的 <tmdbid> 还是错的，
+    # 只看「有没有」会把错误元数据一直留着（2026-12-01 罪恶救赎→误杀瞒天记 实测）。
     if "<tmdbid>" in head and "<plot>" in head:
-        return "ok_exists"
+        m = re.search(r"<tmdbid>\s*(\d+)\s*</tmdbid>", head)
+        if m and int(m.group(1)) == int(tmdb_id):
+            return "ok_exists"
     try:
         _it, res = NG.fetch_movie({"id": int(tmdb_id), "media": media})
     except Exception as e:                                 # noqa: BLE001

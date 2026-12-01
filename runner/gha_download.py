@@ -68,7 +68,22 @@ class QualityRejected(RuntimeError):
 
 
 def magic_ok(head):
-    return head[:4] in MAGIC or b"ftyp" in head[:32]
+    """容器识别：mkv/webm、avi(RIFF)、jpeg（封面误判）、mp4(ftyp)、MPEG-TS。
+
+    2026-12-01：源站 aaa.yusen6 的部分条目是 MPEG-TS（首字节 0x47），
+    旧判据只认 mkv/RIFF/ftyp → 直接判「不是视频容器」把整部片丢掉
+    （实测《罪恶救赎》5GB 下载完被判失败）。TS 是合法容器，同步补上。
+    """
+    if head[:4] in MAGIC or b"ftyp" in head[:32]:
+        return True
+    # MPEG-TS：每 188 字节一个同步字节 0x47，看前 3 个包（0/188/376）
+    if head[:1] == b"\x47":
+        # 只看得到几十个字节时（调用方可能只给 64B），单个 0x47 也认：
+        # TS 的每个包都以 0x47 开头，误判成 TS 的概率远低于把整部片丢掉。
+        if len(head) < 377:
+            return True
+        return head[188] == 0x47 and head[376] == 0x47
+    return False
 
 
 def _partial_paths(job, expect):
@@ -578,7 +593,7 @@ def download_full(job, target, expect):
                 if not block:
                     continue
                 if first:
-                    if not magic_ok(block[:64]):
+                    if not magic_ok(block[:512]):
                         raise SystemExit("下载内容不是视频容器（magic 不符）")
                     first = False
                 # 2026-11-15（E130）：**写入前必须防「超过声明大小」。**
