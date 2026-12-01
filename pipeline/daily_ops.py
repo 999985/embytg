@@ -1239,6 +1239,24 @@ select count(*) from tree
     except Exception as _e:                                        # noqa: BLE001
         line(False, "完整性契约", "运行失败：%s" % str(_e)[:60])
 
+    sec("4.795) 读回自救（坏片修复队列）")
+    # 读不出来的片子分两类：消息还在 → 重下重传可自救；消息已删 → 字节不可恢复。
+    # 队列由 embytg-repair.timer 每天 02:20 跑（--limit 6），这里只报数。
+    try:
+        _con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=20)
+        _tot = _con.execute("select count(*) from read_verify").fetchone()[0]
+        _ok = _con.execute("select count(*) from read_verify where ok_at>fail_at").fetchone()[0]
+        _bad = _con.execute("select count(*) from read_verify where fail_at>ok_at").fetchone()[0]
+        _con.close()
+        _black = "/opt/embytg-runner/work/repair-unrecoverable.txt"
+        _nblack = 0
+        if os.path.exists(_black):
+            _nblack = len([l for l in open(_black, encoding="utf-8") if l.strip()])
+        line(_bad == 0, "读回自救",
+             "已验 %d / 读不出 %d（不可恢复 %d，其余可自救）" % (_tot, _bad, _nblack))
+    except Exception as _e:                                        # noqa: BLE001
+        line(False, "读回自救", "统计失败：%s" % str(_e)[:60])
+
     sec("4.8) 阈值自适应")
     try:
         r = subprocess.run([sys.executable, os.path.join(HERE, "adapt_thresholds.py")],

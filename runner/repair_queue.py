@@ -31,9 +31,27 @@ def repaired_ok(rel):
     return bool(r and (r[0] or 0) > (r[1] or 0))
 
 
+BLACK = os.path.join(RUNNER, "work", "repair-unrecoverable.txt")
+
+
+def blacklist():
+    if not os.path.exists(BLACK):
+        return set()
+    return {l.strip() for l in open(BLACK, encoding="utf-8") if l.strip()}
+
+
 def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--limit", type=int, default=0, help="本次最多修几部（定时任务用）")
+    a = ap.parse_args()
+
     todo = targets()
-    print("队列 %d 部" % len(todo), flush=True)
+    bl = blacklist()
+    todo = [(f, n) for f, n in todo if n not in bl]
+    if a.limit:
+        todo = todo[:a.limit]
+    print("队列 %d 部（已排除不可恢复 %d 个）" % (len(todo), len(bl)), flush=True)
     for folder, name in todo:
         rel = folder + "/" + name
         if repaired_ok(rel):
@@ -48,7 +66,12 @@ def main():
         r = subprocess.run(cmd, cwd=RUNNER, capture_output=True, text=True, env=env)
         tail = (r.stdout or "")[-600:]
         print(tail, flush=True)
-        if r.returncode != 0:
+        if r.returncode == 40:
+            # 分片消息已被删：没有字节来源，记进黑名单，别再每轮重试
+            print("  × 消息已删，无法自救 → 记入不可恢复清单", flush=True)
+            with open(BLACK, "a", encoding="utf-8") as f:
+                f.write(name + "\n")
+        elif r.returncode != 0:
             print("  !! 失败 rc=%d：%s" % (r.returncode, (r.stderr or "")[-200:]), flush=True)
         else:
             print("  ✓ 用时 %.0f 分" % ((time.time() - t0) / 60), flush=True)
