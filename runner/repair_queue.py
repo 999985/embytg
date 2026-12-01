@@ -39,10 +39,35 @@ def repaired_ok(rel):
 BLACK = os.path.join(RUNNER, "work", "repair-unrecoverable.txt")
 
 
+RETRY_DAYS = 30
+
+
 def blacklist():
+    """不可恢复清单 → 需要跳过的名字集合。
+
+    2026-12-01：原来一次判定就永久拉黑。但「消息取不到」可能是当时的临时故障
+    （FloodWait/连接抖动），也可能事后从备份恢复。所以每条带日期，
+    超过 RETRY_DAYS 天的重新给一次机会。老格式（只有名字）按「很久以前」处理。
+    """
     if not os.path.exists(BLACK):
         return set()
-    return {l.strip() for l in open(BLACK, encoding="utf-8") if l.strip()}
+    import time as _t
+    now = _t.time()
+    skip = set()
+    for line in open(BLACK, encoding="utf-8"):
+        line = line.strip()
+        if not line:
+            continue
+        name, _, when = line.partition("\t")
+        age_days = 1e9
+        if when[:10].count("-") == 2:
+            try:
+                age_days = (now - _t.mktime(_t.strptime(when[:10], "%Y-%m-%d"))) / 86400.0
+            except Exception:                                  # noqa: BLE001
+                age_days = 1e9
+        if age_days < RETRY_DAYS:
+            skip.add(name)
+    return skip
 
 
 def main():
@@ -75,7 +100,7 @@ def main():
             # 分片消息已被删：没有字节来源，记进黑名单，别再每轮重试
             print("  × 消息已删，无法自救 → 记入不可恢复清单", flush=True)
             with open(BLACK, "a", encoding="utf-8") as f:
-                f.write(name + "\n")
+                f.write("%s\t%s\n" % (name, time.strftime("%Y-%m-%d")))
         elif r.returncode != 0:
             print("  !! 失败 rc=%d：%s" % (r.returncode, (r.stderr or "")[-200:]), flush=True)
         else:

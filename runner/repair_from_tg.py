@@ -56,6 +56,30 @@ def parts_of(name):
     return [{"no": int(r[0]), "msg": int(r[1]), "size": int(r[2])} for r in rows], int(rows[0][4])
 
 
+async def confirm_message(c, mid, tries=3, delay=2.5):
+    """确认一条消息是真的没了，还是只是这一下没取到。
+
+    2026-12-01：原来一次 get_messages 返回 None 就判「字节不可恢复」并拉黑。
+    但 None 也可能是 FloodWait / 连接抖动 / 客户端还没预热 entity 造成的。
+    把「暂时取不到」当成「永久没了」，会把能救的片子永久踢出修复队列 ——
+    这种错不报错、不可逆，属于最难发现的一类。
+
+    判据：连续 tries 次都取不到（中间隔 delay 秒）才算没了。
+    """
+    import asyncio as _a
+    for i in range(tries):
+        try:
+            msgs = await c.get_messages(TG_CH, ids=[mid])
+            m = msgs[0] if msgs else None
+            if m is not None and m.media is not None:
+                return m
+        except Exception:                                      # noqa: BLE001
+            pass
+        if i < tries - 1:
+            await _a.sleep(delay)
+    return None
+
+
 async def download(name, parts, total, out_dir):
     from telethon import TelegramClient
     from telethon.sessions import StringSession
@@ -81,10 +105,9 @@ async def download(name, parts, total, out_dir):
                 last = time.time()
                 # 消息可能已被删（历史清理/误删）→ get_messages 返回 None。
                 # 这种情况没有别的字节来源，必须明确报出来而不是抛 AttributeError。
-                msgs = await c.get_messages(TG_CH, ids=[p["msg"]])
-                m = msgs[0] if msgs else None
-                if not m or not m.media:
-                    print("    ! 分片 %d 的消息 %d 已不存在（字节不可恢复）"
+                m = await confirm_message(c, p["msg"])
+                if m is None:
+                    print("    ! 分片 %d 的消息 %d 连续三次取不到（判定字节不可恢复）"
                           % (p["no"], p["msg"]), flush=True)
                     raise SystemExit(40)
                 async for chunk in c.iter_download(

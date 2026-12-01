@@ -151,9 +151,11 @@ def apply_one(c):
     # pc_register 现在会「入库即验读」，读不出来返回 3 —— 但那时候**行已经建好了**。
     # 2026-12-01 踩坑：把 3 当成失败去回滚，回滚又因为分片已绑定新行而失败，
     # 日志上看着像「三部片子丢了」，实际只是它们属于「大分片读得慢」那一类。
-    if r.returncode == 3:
-        return "ok 已改名，但读回慢（大分片，转修复队列）"
-    if r.returncode != 0:
+    # 退出码 3 = 已登记但读回慢。**不能在这里 return**：下面还有侧车改名、
+    # 台账同步、目录缓存失效、Emby 送扫四步要做。2026-12-01 就是在这里早退，
+    # 导致 3 部改名成功的片子缺侧车（C4 报缺 3 条）、台账还指着旧名。
+    _slow = (r.returncode == 3)
+    if r.returncode not in (0, 3):
         back = register(old_name)          # 真失败才回滚
         return "fail 登记（回滚%s）: %s" % (
             "成功" if back.returncode == 0 else "失败",
@@ -231,7 +233,10 @@ def apply_one(c):
 
     import read_verify as RV
     ok, err, ms = RV.verify(new_path)
-    return ("ok %d ms" % ms) if ok else ("warn 读回失败: %s" % err)
+    if ok:
+        return "ok %d ms" % ms
+    return ("ok 已改名，读回慢（转修复队列）: %s" % err) if _slow else \
+           ("warn 读回失败: %s" % err)
 
 
 def main():

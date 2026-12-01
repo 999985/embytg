@@ -171,7 +171,14 @@ def main():
     only_td = (td - led) - newcomer          # 新上传的给宽限，不算问题
     # Emby 侧同样滞后：文件刚落盘，Emby 已经建了条目，台账还没重建（30min 一轮）
     only_emby = (eb - led) - td              # 有文件在 teldrive 的不算问题
+    # 覆盖分工（2026-12-01 量化）：五账 reconcile 的 key_of 只认 SxxExx，
+    # 剧集 18,524 条参与，电影 4,192 条完全不参与 —— 电影只靠本契约的
+    # C1/C2/C3/C4/C7 兜。这个数字放进结论，防止把「五账差异 0」当成全库结论。
+    import re as _re
+    _vids = [r for r in led if r.lower().endswith((".mp4", ".mkv", ".ts", ".mov", ".m4v"))]
+    _ep = sum(1 for r in _vids if _re.search(r"[Ss]\d{1,2}[Ee]\d{1,3}", r.rsplit("/", 1)[-1]))
     c1 = {"teldrive": len(td), "ledger": len(led), "emby": len(eb),
+          "reconcile覆盖_剧集": _ep, "reconcile未覆盖_电影": len(_vids) - _ep,
           "宽限跳过": len((td - led) & newcomer),
           "仅teldrive": sorted(only_td)[:10], "仅台账": sorted(led - td)[:10],
           "仅Emby": sorted(only_emby)[:10], "缺Emby": sorted(led - eb)[:10],
@@ -222,6 +229,18 @@ def main():
                  "coverage": round(100.0 * okv / len(led), 1) if led else 0.0,
                  "sample": unknown[:20]}
 
+    # C7 频道可用性：分片分散在多个频道，任何一个掉线都是一批片子同时读不出来，
+    # 而账目（集合/尺寸/分片）全绿。这里至少保证「用到的频道都在 channels 表里」。
+    ch_rows = psql("select c.channel_id, c.name, c.selected from channels c")
+    known_ch = {r[0] for r in ch_rows}
+    used = psql("select distinct fp.channel_id, count(*) from file_parts fp "
+                "join files f on f.id=fp.file_id where f.status='active' "
+                "group by 1 order by 2 desc")
+    unknown_ch = [[r[0], int(r[1])] for r in used if r[0] not in known_ch]
+    res["C7"] = {"channels": [[r[0], r[1], r[2]] for r in ch_rows],
+                 "used": [[r[0], int(r[1])] for r in used],
+                 "unknown": unknown_ch}
+
     # C6 重复
     dup_m = [list(x) for x in con.execute(
         "select tmdb, count(*) from resource_state where kind='movie' and coalesce(tmdb,0)>0 "
@@ -246,6 +265,7 @@ def main():
         "C4_侧车完备": len(missing_nfo) == 0,
         "C5_读回失败": len(unknown) == 0,   # 已记账的 bytes_lost 不算新问题
         "C6_无重复": len(dup_m) == 0 and len(dup_e) == 0,
+        "C7_频道可用": len(unknown_ch) == 0,
     }
     res["verdict"] = verdict
     res["ts"] = time.time()
@@ -262,6 +282,8 @@ def main():
     else:
         print("=== 完整性契约 ===")
         print("  C1 三方集合   teldrive %d / 台账 %d / Emby %d" % (len(td), len(led), len(eb)))
+        print("     覆盖分工：五账 reconcile 只管剧集 %d 条；电影 %d 条只靠本契约 C1–C4/C7"
+              % (c1["reconcile覆盖_剧集"], c1["reconcile未覆盖_电影"]))
         for k in ("n_only_td", "n_only_led", "n_only_emby", "n_missing_emby"):
             if c1[k]:
                 print("     ⚠ %s = %d  例: %s" % (k, c1[k], (c1.get(k.replace("n_", "")) or [""])[0][-50:]))
@@ -279,6 +301,11 @@ def main():
         for f in fails[:5]:
             print("     ✗ %s | %s" % (f[0][-50:], f[1]))
         print("  C6 无重复     电影 %d 组 / 剧集 %d 组" % (len(dup_m), len(dup_e)))
+        _used = ", ".join("%s(%s 片)" % (u[0], u[1]) for u in res["C7"]["used"][:4])
+        print("  C7 频道可用   已登记 %d 个，在用：%s%s"
+              % (len(known_ch), _used, "；未登记 %d 个" % len(unknown_ch) if unknown_ch else ""))
+        for u in unknown_ch[:3]:
+            print("     ✗ 未登记的频道 %s（%s 个分片）" % (u[0], u[1]))
         print("=== %s ===" % ("PASS" if res["pass"] else "FAIL"))
     return 0 if res["pass"] else 1
 

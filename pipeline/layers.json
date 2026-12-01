@@ -220,6 +220,8 @@
   "ttfb_sample.py",
   "ttfb_bigpart.py",
   "dedup_sidecars.py",
-  "check_parts_alive.py"
+  "check_parts_alive.py",
+  "part_size_audit.py",
+  "part_size_alert.sh"
  ]
 }
