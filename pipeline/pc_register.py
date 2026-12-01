@@ -28,7 +28,14 @@ args:
  - file_parts 每片 part_no/channel_id/message_id/plain_size/stored_size
  - 复用已验证 schema；只增不改，安全。
 """
-import argparse, json, re, subprocess, sys, time, uuid
+import argparse, json, os, re, subprocess, sys, time, uuid
+
+# 2026-12-01（E259）：画质解析只有一个真源 autoingest.qual_of。
+# 这里原来复制了一份只认 2160p|1080p|720p|4K 的正则，管线自己产出的 1440p
+# 文件名会被解析成 sd，写入的 state_key 与 gha_finish 期望的 1440p 不一致
+# （恶魔奶爸 S01E61 上传 2.23GB 后收尾永久失败）。复制品已删，别再写回来。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import autoingest as _AI
 
 # 2026-11-15（E106）：不再写死，走频道池
 from embytg_conf import store_channel as _store_channel
@@ -87,8 +94,7 @@ def parse_tgdb_fields(manifest, folders, a):
     episode = int(em.group(2)) if em else None
     if season is None or episode is None:
         raise ValueError("无法解析季/集（--folders 需含 Season XX，name 需含 SxxExx）")
-    qm = re.search(r"(2160p|1080p|720p|4K)", name, re.I)
-    qual = qm.group(1).lower().replace("4k", "2160p") if qm else "sd"
+    qual = _AI.qual_of(name)
     lib = a.lib or (segments[1] if len(segments) >= 2 else "国产剧")
     parts = sorted(manifest["parts"], key=lambda x: int(x["part_no"]))
     default_ch = int(manifest.get("channel_id") or CHANNEL_ID)

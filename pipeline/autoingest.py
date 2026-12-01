@@ -165,7 +165,18 @@ def dedupe_items(items):
 
 
 def qual_of(name):
-    m = re.search(r"(2160p|1080p|720p|4K)", name, re.I)
+    """文件名 → 画质档（state_key 的唯一解析入口）。
+
+    2026-12-01 根因（恶魔奶爸 S01E61）：这里原来只认 2160p|1080p|720p|4K，
+    而管线自己会产出 1440p 文件名（quality_gate.tier / build_three_queues /
+    洗版 Q_RANK 都把 1440p 当独立档）。于是：
+      claim.key   = state_key_for(name)  → `|sd`（解析不到 1440p）
+      manifest.key= 上传器按实测宽高改写 → `|1440p`
+    gha_finish.align_claim_with_manifest 要求两者一致 → 永久拒收，claim 卡死、
+    2.23GB 上传白费。**凡是系统自己会生成的画质标签，解析器必须认识** ——
+    新增档位时同步改这里，否则收尾必然对不上。
+    """
+    m = re.search(r"(2160p|1440p|1080p|720p|4K)", name, re.I)
     return m.group(1).lower().replace("4k", "2160p") if m else "sd"
 
 
