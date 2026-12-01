@@ -98,7 +98,6 @@ ENTRIES = [
     ("/opt/embytg-runner/lane_policy.py", "runner/lane_policy.py"),
     ("/opt/embytg-runner/healthcheck.sh", "runner/healthcheck.sh"),
     ("/opt/embytg-runner/mint_bot_session.py", "runner/mint_bot_session.py"),
-    ("/opt/embytg-runner/check_session_file.py", "runner/check_session_file.py"),
     ("/opt/embytg-runner/gha_download.py", "runner/gha_download.py"),
     ("/opt/embytg-runner/gha_upload.py", "runner/gha_upload.py"),
     ("/opt/embytg-runner/runner.env", "runner/runner.env"),
