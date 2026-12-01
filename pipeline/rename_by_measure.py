@@ -149,19 +149,62 @@ def apply_one(c):
             "成功" if back.returncode == 0 else "失败",
             ((r.stdout or "") + (r.stderr or ""))[-70:].replace("\n", " "))
 
-    # 侧车跟着改名：旧名下的 .nfo/-poster.jpg 会变成孤儿，新名下缺侧车（C4 报缺）。
-    # 用 nfo_gen 按新名重写一遍最省事，然后删掉旧侧车的行。
+    # 台账跟着走。teldrive 行改名了、resource_state 还指着旧名，完整性契约 C1 就会报
+    # 「仅台账」幽灵（2026-12-01 实测 3 条：盒中之海 / 聊斋：兰若寺 / 乔妍的心事，
+    # 三个「2160p 假 4K」改名为 1080p 后台账没改，读回验证也找不到路径）。
+    # 只改 path/rel 两列：stage / emby_item 不动，Emby 侧靠 scan_paths 收口。
     try:
-        import nfo_gen as NG
-        import re as _re
-        m = _re.search(r"\{tmdb=(\d+)\}", new_name)
-        tmdb = int(m.group(1)) if m else 0
-        NG.fetch_movie({"id": tmdb, "media": os.path.join(
-            os.path.dirname(HERE), "mnt", "embytg", new_path)})
-        old_base = os.path.splitext(old_name)[0]
-        psql("delete from files where parent_id=(select parent_id from files where "
-             "name='%s' limit 1) and name like '%s%%' and kind='file'"
-             % (new_name.replace("'", "''"), old_base.replace("'", "''")))
+        _root = os.path.join(os.path.dirname(HERE), "mnt", "embytg")
+        _con = sqlite3.connect(DB, timeout=30)
+        _con.execute("update resource_state set path=?, rel=? where rel=?",
+                     (os.path.join(_root, new_path), new_path, old_rel))
+        _con.commit()
+        _con.close()
+    except Exception as _e:                                    # noqa: BLE001
+        print("    （台账改名同步失败，下次 audit 会报「仅台账」：%s）" % str(_e)[:60], flush=True)
+
+    # 挂载侧目录缓存必须一起失效。rclone mount 带 --dir-cache-time 10m，改名前列过的
+    # 目录会继续返回旧文件名，而旧名对应的 teldrive 行已经删了 —— 读出来是 0 字节
+    # （2026-12-01 实测：让子弹飞 / 超能一家人 旧名 dd 出 0 字节，Emby 看着像坏片）。
+    # vfs/forget 的 dir 必须是**相对挂载根**的路径（"Movies/动作片"），
+    # 带 /opt/embytg/mnt/embytg 前缀时它只回一个 forgotten 但不真的清缓存。
+    try:
+        import urllib.request as _ur
+        _body = json.dumps({"dir": "/" + os.path.dirname(new_path)}).encode()
+        _req = _ur.Request("http://127.0.0.1:5572/vfs/forget", data=_body,
+                           headers={"Content-Type": "application/json"})
+        _ur.urlopen(_req, timeout=30).read()
+    except Exception as _e:                                    # noqa: BLE001
+        print("    （挂载目录缓存未失效，旧名会读出 0 字节：%s）" % str(_e)[:50], flush=True)
+
+    # 侧车跟着改：.nfo / -poster.jpg 还挂着旧画质名 → 新名下缺侧车（C4 报缺），
+    # 旧名下留孤儿。做法和主文件一致：用同一批分片重新登记新名字，再删旧行。
+    # 不走 nfo_gen 重写：那要依赖 TMDB 能查到，查不到的片会两边都没有。
+    try:
+        stem_old = os.path.splitext(old_name)[0]
+        stem_new = os.path.splitext(new_name)[0]
+        for suf in ("-poster.jpg", ".nfo"):
+            on, nn = stem_old + suf, stem_new + suf
+            if psql("select id from files where name='%s' and status='active'"
+                    % nn.replace("'", "''")):
+                continue          # 新名下已有侧车（例如 nfo_gen 刚写过）→ 别重复造
+            got = parts_of(on)
+            if not got:
+                continue
+            sp, _fid = got
+            man2 = {"name": nn, "src": "", "total_size": sum(x["plain_size"] for x in sp),
+                    "channel_id": CH, "chunk_bytes": 0, "mime_type": "text/xml",
+                    "parts": sp, "done": True}
+            psql("delete from file_parts where file_id in "
+                 "(select id from files where name='%s' and kind='file')"
+                 % on.replace("'", "''"))
+            psql("delete from files where name='%s' and kind='file'" % on.replace("'", "''"))
+            r2 = subprocess.run([sys.executable, os.path.join(HERE, "pc_register.py"),
+                                 "--folders", folder],
+                                input=json.dumps(man2, ensure_ascii=False),
+                                capture_output=True, text=True)
+            if r2.returncode != 0:
+                print("    ! 侧车 %s 改名为 %s 失败" % (suf, nn[-30:]), flush=True)
     except Exception as _e:                                    # noqa: BLE001
         print("    （侧车处理跳过：%s）" % str(_e)[:50], flush=True)
 

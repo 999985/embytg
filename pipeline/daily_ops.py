@@ -20,6 +20,9 @@ import sys
 import time
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tgpipe as TP                                             # noqa: E402  画质分档唯一真源
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
@@ -81,8 +84,17 @@ def stale_code_procs(root="/opt/embytg", min_age_s=300, now=None, proc="/proc"):
     体检必须能看见后者，否则同一个坑会以「修完还在报」的形式反复出现。
 
     返回 [(pid, script, 进程已运行 h, 落后 h)]，只算运行超过 min_age_s 的进程。
+
+    2026-12-01 二次修正（两处误报，都会让检查说谎）：
+      ① `/opt/embytg-runner/xxx.py`.startswith("/opt/embytg") 为真 —— 裸前缀把
+         runner 的脚本也算成 pipeline 的常驻进程。改按 `root + os.sep` 比。
+      ② 一次性作业（repair_from_tg.py 单集重下、跑 1 小时）不是常驻进程，
+         旧代码把它当「跑旧代码的 daemon」报 FAIL，但它的脚本在启动后根本没被改过
+         相关逻辑、也不需要重启。**常驻的判据是 ppid==1（systemd/nohup 拉起）**，
+         从 shell/cron 直接跑的 CLI 一律不算。
     """
     now = time.time() if now is None else now
+    prefix = root.rstrip("/") + os.sep
     hz = os.sysconf("SC_CLK_TCK")
     try:
         with open(os.path.join(proc, "stat"), encoding="utf-8") as f:
@@ -97,14 +109,18 @@ def stale_code_procs(root="/opt/embytg", min_age_s=300, now=None, proc="/proc"):
             with open(os.path.join(proc, d, "cmdline"), "rb") as f:
                 argv = [x.decode("utf-8", "ignore") for x in f.read().split(b"\0") if x]
             with open(os.path.join(proc, d, "stat"), encoding="utf-8") as f:
-                start = int(f.read().rsplit(")", 1)[1].split()[19]) / hz + btime
+                _rest = f.read().rsplit(")", 1)[1].split()
+                start = int(_rest[19]) / hz + btime
+                ppid = int(_rest[1])                                 # 常驻判据：ppid==1
         except Exception:                                          # noqa: BLE001
+            continue
+        if ppid != 1:                                              # 一次性 CLI（shell/cron 拉起）
             continue
         age = now - start
         if age < min_age_s:
             continue
         for s in argv[:4]:                                         # python3 -u X.py --loop
-            if not (s.endswith(".py") and s.startswith(root)):
+            if not (s.endswith(".py") and s.startswith(prefix)):
                 continue
             try:
                 mt = os.path.getmtime(s)
@@ -569,19 +585,30 @@ def main():
             # 标签 → 850x464 这类文件永远判 FAIL，改名也没用（6.6 又把 480p 当成 720p）。
             return "480p"
 
+        def _rank(q):
+            return {"480p": 0, "720p": 1, "1080p": 2, "1440p": 3, "2160p": 4}.get(q, -1)
+
         _bad = []
+        _low = 0
         for _rel, _w, _h in _rows:
             if not (_w or _h):
                 continue                     # 还没探测到分辨率，不参与判定
             _nm = _rel.split("/")[-1]
             _tag = ("2160p" if "2160p" in _nm else "1080p" if "1080p" in _nm
                     else "720p" if "720p" in _nm else "480p" if "480p" in _nm else None)
-            if _tag and _tag != _real(_w, _h):
+            if not _tag:
+                continue
+            # 只有「名 > 实」（虚高/假 4K）才算故障。名低实高是保守标注：
+            # rename_by_measure 明确不改（白干活），检查却天天报 FAIL → 永远修不掉。
+            if _rank(_tag) > _rank(_real(_w, _h)):
                 _bad.append("%s(标%s实%s)" % (_nm[:20], _tag, _real(_w, _h)))
+            elif _rank(_tag) < _rank(_real(_w, _h)):
+                _low += 1
         _info = ("源站虚标 %d 条" % n24) if n24 else "源站无虚标"
+        _lowinfo = ("；保守标注 %d 条（名低实高，不改）" % _low) if _low else ""
         line(not _bad, "落地画质与实测一致",
-             "%d 条不符：%s｜%s" % (len(_bad), "; ".join(_bad[:3]), _info) if _bad
-             else "近24h %d 条已探测全部一致｜%s" % (len(_rows), _info))
+             "%d 条虚高：%s｜%s%s" % (len(_bad), "; ".join(_bad[:3]), _info, _lowinfo) if _bad
+             else "近24h %d 条已探测无虚高｜%s%s" % (len(_rows), _info, _lowinfo))
         # 全库标签体检（2026-11-26 E214）：上面只拦「近 24h 新落地」，存量错标签
         # （早期无画质闸门时落的假 4K / 宽银幕被标 720p）永远不在窗口里 → 这里给
         # 总数作为 Q2 批量改名的进度指标，只报数不判 FAIL（改名要动 Emby，不能每
@@ -1443,9 +1470,8 @@ select count(*) from tree
                 _h2 = (_v2[0].get("Height") if _v2 else 0) or 0
                 if not _w2 and not _h2:
                     continue
-                # 档位必须与 4.5 的 _real() 完全一致：以前这里是「非 1080p 即 720p」，
-                # 而 4.5 是 w<1200/h<700 即 SD（无对应标签）→ 同一份 848x464 文件
-                # 在 4.5 永远 FAIL、在 6.6 又要求写成 720p，两边打架。
+                # 与 4.5 同一口径：只有「名 > 实」（虚高）才算不一致；名低实高是
+                # 保守标注，rename_by_measure 明确不改，检查也不该报 FAIL。
                 _act2 = ("2160p" if (_w2 >= 3000 or _h2 >= 1800)
                          else "1080p" if (_w2 >= 1700 or _h2 >= 1000)
                          else "720p" if (_w2 >= 1200 or _h2 >= 700) else "480p")
@@ -1453,7 +1479,8 @@ select count(*) from tree
                 if not _m2:
                     continue
                 _nm2 = _m2.group(1).lower()
-                if _nm2 != _act2:
+                _R2 = {"480p": 0, "720p": 1, "1080p": 2, "1440p": 3, "2160p": 4}
+                if _R2.get(_nm2, -1) > _R2.get(_act2, -1):
                     _bad2.append("%s 名=%s 实=%sx%s" % ((_it2.get("Name") or "")[:22],
                                                         _m2.group(1), _w2, _h2))
             _st2 += len(_its2)
