@@ -21,6 +21,9 @@ echo "=== $(date -Is) 改名批次 limit=$LIMIT ==="
 systemctl restart embytg-mount.service
 sleep 20
 
-# 台账重建 + 送扫（只扫本次改到的目录由调用方决定；这里做全库重建，成本低）
+# 台账重建 + Emby 对账（幽灵删掉、缺的补扫）。
+# 顺序不能反：改名后挂载还是旧名字，必须重挂载 + 重建台账，对账才有意义
+# （2026-12-01 实测：先对账会 PathNotFound，条目一个都建不出来）。
 /usr/bin/python3 resource_state.py --scan >/dev/null 2>&1
+/usr/bin/python3 emby_reconcile.py --apply 2>&1 | tail -4
 echo "=== 完成 $(date -Is) ==="

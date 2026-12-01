@@ -214,6 +214,17 @@ def main():
         os.rmdir(os.path.dirname(path))
     except Exception as _e:                                # noqa: BLE001
         print("  本地副本清理跳过：%s" % str(_e)[:40], flush=True)
+    # 送扫：修好的文件对 Emby 来说是「新路径」，不扫就永远看不见
+    # （实测：不完美逃脱修好后对账报「缺失条目」，因为没人告诉 Emby）。
+    try:
+        sys.path.insert(0, PIPE)
+        import emby_scan as ES
+        r = ES.scan_paths([os.path.join("/opt/embytg/mnt/embytg", rel)])
+        print("  送扫：%s" % {k: v for k, v in (r or {}).items()
+                              if k in ("Created", "Refreshed", "PathNotFound")}, flush=True)
+    except Exception as _e:                                    # noqa: BLE001
+        print("  送扫跳过：%s" % str(_e)[:44], flush=True)
+
     print("== 修复完成：%s ==" % a.name)
 
 

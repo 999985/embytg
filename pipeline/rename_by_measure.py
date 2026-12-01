@@ -35,17 +35,25 @@ CH = 4413117262
 
 
 def tier(w, h):
-    if w >= 3000 or h >= 1800:
+    """与收尾链路 gha_finish.quality_from_dims 逐条对齐（含 1440p 档与 sd 小写）。
+
+    2026-12-01：本地版本漏了 1440p 档 —— 2560×1440 会被判成 1080p，
+    改名的方向就错了（真 1440p 被降级标成 1080p）。parity 测试现在守着这条。
+    """
+    if h >= 1800 or w >= 3000:
         return "2160p"
-    if w >= 1700 or h >= 1000:
+    if h >= 1400 or w >= 2400:
+        return "1440p"
+    if h >= 1000 or w >= 1800:
         return "1080p"
-    if w >= 1200 or h >= 700:
+    if h >= 700 or w >= 1200:
         return "720p"
-    return "SD"
+    return "sd"
 
 
 def rank(q):
-    return {"SD": 0, "720p": 1, "1080p": 2, "1440p": 3, "2160p": 4}.get(q, -1)
+    return {"sd": 0, "720p": 1, "1080p": 2, "1440p": 3, "2160p": 4}.get(
+        str(q or "").lower(), -1)
 
 
 def psql(sql):
@@ -93,7 +101,9 @@ def candidates():
 def new_rel(rel, name_q, real_q):
     """把文件名里的画质段换成实测档；目录不动。"""
     folder, base = rel.rsplit("/", 1)
-    nb = re.sub(r"- (\d{3,4}p|SD)\.", "- %s." % real_q, base, count=1)
+    # 文件名里画质段一直是 SD 大写，判档返回的是小写 sd → 落名字时转回来
+    label = "SD" if real_q == "sd" else real_q
+    nb = re.sub(r"- (\d{3,4}p|SD)\.", "- %s." % label, base, count=1)
     return folder + "/" + nb, nb
 
 

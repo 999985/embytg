@@ -8,8 +8,11 @@ cd /opt/embytg/pipeline || exit 1
 # 有自救/上传/改名在跑时跳过：那时候库里是中间态（视频已登记、NFO 还没写），
 # 拍下来必然假红。实测一次 C4「缺 1 条」就是牢笼鬼魂修到一半被拍到的。
 exec 9>/run/embytg-heavy.lock
-if ! flock -n 9; then
-  echo "$(date -Is) 跳过：有重活在跑"
+# 只读巡检不能无限等，但也不能被长时间修复完全饿死：
+# 等最多 30 分钟；还拿不到锁就跳过并留痕（repair 正常一轮 1-2h，
+# 若天天跳过，日志能看出「巡检被修复活埋了」）。
+if ! flock -w 1800 9; then
+  echo "$(date -Is) 跳过：重活超过 30 分钟未结束" >> logs/integrity_daily.log
   exit 0
 fi
 

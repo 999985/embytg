@@ -81,6 +81,19 @@ def teldrive_sizes():
     return {r[0]: int(r[1]) for r in rows}
 
 
+def size_mismatches(ledger_rows, td_sizes):
+    """台账 rel→size 与 teldrive 全路径→size 逐条比。
+
+    2026-12-01：原来按 basename 建索引，两个目录下的同名文件会互相覆盖，
+    比出假的不一致，也把真不一致藏起来。键必须是完整路径。
+    """
+    bad = []
+    for rel, size in ledger_rows:
+        if rel in td_sizes and int(size or 0) != int(td_sizes[rel]):
+            bad.append([rel, "台账 %s vs teldrive %s" % (size, td_sizes[rel])])
+    return bad
+
+
 def check_c2():
     """分片自洽（含 channel 合法性）。"""
     rows = psql(
@@ -174,10 +187,7 @@ def main():
     sizes = {}
     for name, sz in teldrive_sizes().items():
         sizes[name] = sz
-    bad3 = []
-    for rel, size in con.execute("select rel, size from resource_state"):
-        if rel in sizes and int(size or 0) != sizes[rel]:
-            bad3.append([rel, "台账 %s vs teldrive %s" % (size, sizes[rel])])
+    bad3 = size_mismatches(con.execute("select rel, size from resource_state"), sizes)
     res["C3"] = {"bad": bad3[:50], "n": len(bad3)}
 
     # C4 NFO

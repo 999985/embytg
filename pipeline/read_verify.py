@@ -91,7 +91,17 @@ def verify(rel, c=None):
 BUSY_MARKS = ("repair_from_tg.py", "pc_upload.py", "gha_upload.py")
 
 
-def busy():
+def _iter_cmdlines():
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            yield open("/proc/%s/cmdline" % pid, "rb").read().decode("utf-8", "ignore")
+        except OSError:
+            continue
+
+
+def busy(scan=None):
     """有重活（上传/自救重传）在跑时不要做读回验证。
 
     2026-12-01 实测：窗口审计跑到 1,000 个报 136 个失败，事后复核只有 11 个真坏 ——
@@ -99,13 +109,7 @@ def busy():
     读超时把人骗了。宁可不验，也不要报假警。
     """
     try:
-        for pid in os.listdir("/proc"):
-            if not pid.isdigit():
-                continue
-            try:
-                cmd = open("/proc/%s/cmdline" % pid, "rb").read().decode("utf-8", "ignore")
-            except OSError:
-                continue
+        for cmd in (scan or _iter_cmdlines()):
             if any(m in cmd for m in BUSY_MARKS):
                 return cmd.split("\x00")[1] if "\x00" in cmd else cmd[:40]
     except Exception:                                          # noqa: BLE001
