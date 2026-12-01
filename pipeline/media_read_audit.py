@@ -118,7 +118,20 @@ def main():
             if not ok:
                 fails.append({"rel": rel, "err": err})
                 print("  ✗ %s | %s" % (rel[-56:], err), flush=True)
+            # 2026-12-01：14 并发跑出 3.2% 失败率，串行复测全都能读 ——
+            # 失败是「读得太猛」造成的，不是文件坏。加自检：前 300 个里失败率
+            # 超过 2% 就停，避免把负载假象当成坏片清单。
+            if done == 300 and len(fails) / 300.0 > 0.02:
+                print("!! 前 300 个失败 %d（%.1f%%）——大概率是并发过高，"
+                      "不是文件坏。停掉重跑，把 --workers 降到 2。"
+                      % (len(fails), len(fails) / 3.0), flush=True)
+                done = len(targets)
+                break
             if done % 500 == 0:
+                # 每 500 个落一次盘：几小时的审计中途被打断也能续
+                json.dump({"ts": time.time(), "total": len(hist),
+                           "checked": done, "failed": len(fails), "files": hist},
+                          open(LOG, "w", encoding="utf-8"), ensure_ascii=False)
                 rate = done / max(1e-6, time.time() - t0)
                 print("  … %d/%d  %.0f 个/分  失败 %d" % (done, len(targets), rate * 60, len(fails)),
                       flush=True)
