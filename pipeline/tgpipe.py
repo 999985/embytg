@@ -704,6 +704,30 @@ def tmdb_search(kind, title, year):
     return None
 
 
+def tmdb_search_raw(kind, title, year=0, limit=8):
+    """返回 TMDB 原始候选列表（**不做 name_ok 过滤**）。
+
+    2026-12-01：`tmdb_search` 内部的 name_ok 只认「片名几乎全等」，
+    于是「剧场版 暗杀教室 大家的时间」查不到「剧场版 暗杀教室 我们的时光」
+    （同一部片，译名差一个词）→ 被判成「TMDB 查无此片」，实际是查到了但被丢掉。
+    认片判据（含译名包含关系、年份、片长）统一由调用方做，这里只负责把候选拿回来。
+    """
+    ep = "movie" if kind == "movie" else "tv"
+    q = urllib.parse.urlencode({"query": title, "language": "zh-CN",
+                                **({"year": year} if year else {})})
+    d = http_json("%s/search/%s?%s" % (TMDB_API, ep, q), TMDB_TK)
+    if not isinstance(d, dict) or "__err__" in d:
+        return []
+    out = []
+    for r in (d.get("results") or [])[:limit]:
+        date = r.get("release_date") or r.get("first_air_date") or ""
+        out.append({"id": r.get("id"),
+                    "name": (r.get("title") or r.get("name") or r.get("original_title") or ""),
+                    "original": r.get("original_title") or r.get("original_name") or "",
+                    "year": int(date[:4]) if date[:4].isdigit() else 0})
+    return out
+
+
 def todb_search(kind, title, year):
     q = urllib.parse.urlencode({"title": title, "page": 1, "page_size": 12,
                                 **({"year": year} if year else {})})

@@ -148,6 +148,18 @@ def confidence(got_name, got_year, want_title, want_year):
     # 中文片名两字很常见（异形 / 力王），门槛放到 2 字；年份必须对得上才算。
     if dy <= 1 and len(min(_a, _b, key=len)) >= 2 and (min(_a, _b) in max(_a, _b)):
         return "auto", "片名包含关系（%s / %s）、年份差 %d" % (want_title, got_name, dy)
+    # 译名只差一个词（剧场版 暗杀教室 **大家的时间** ↔ **我们的时光**）：
+    # 共同前缀占较短片名 60% 以上 + 年份一致 → 采信。年份必须相等，
+    # 否则「同名不同年」的重拍片会串（复仇战姬 2009 ↔ 2017）。
+    cp = 0
+    for x, y in zip(_a, _b):
+        if x != y:
+            break
+        cp += 1
+    # 0.55 而不是 0.6：剧场版 暗杀教室 **大家的时间**(12 字) vs **我们的时光**(12 字)
+    # 只有 7 字共同前缀 = 58%，卡 60% 正好漏掉。
+    if dy <= 1 and min(len(_a), len(_b)) >= 4 and cp >= 0.55 * min(len(_a), len(_b)):
+        return "auto", "共同前缀 %d 字、年份差 %d" % (cp, dy)
     return "review", "片名不一致"
 
 
@@ -291,13 +303,28 @@ def main():
                         got = _g2
                         _relaxed = True
             if not got:
+                # 拆词重搜**必须复核**：拆出「剧场版」三个字会命中
+                # 《斗破苍穹剧场版》这种完全无关的片（实测 2026-12-01），
+                # 一旦无条件采信，后面所有判据都没机会跑到。
                 for _part in re.split(r"[\s，,、:：/]+", title):
                     _part = _part.strip()
                     if len(_part) < 2 or _part == title:
                         continue
-                    got = TP.tmdb_search("movie", _part, year)
+                    _g = TP.tmdb_search("movie", _part, year)
                     time.sleep(a.sleep * 0.5)
-                    if got:
+                    if _g and confidence(_g.get("name"), _g.get("year"),
+                                         title, year)[0] == "auto":
+                        got = _g
+                        break
+            if not got:
+                # 第二道：拿 TMDB 原始候选（不做 name_ok 过滤）自己比。
+                # 实测「剧场版 暗杀教室 大家的时间」能查到「我们的时光」，
+                # 但在 tmdb_search 里被片名过滤丢掉 → 误判成 TMDB 没有。
+                for _c in (TP.tmdb_search_raw("movie", title, year)
+                           or TP.tmdb_search_raw("movie", title, 0)):
+                    _lvl, _why = confidence(_c.get("name"), _c.get("year"), title, year)
+                    if _lvl == "auto":
+                        got = {"id": _c["id"], "name": _c["name"], "year": _c["year"]}
                         break
             if got and not got.get("err"):
                 lvl, why = confidence(got.get("name"), got.get("year"), title, year)
