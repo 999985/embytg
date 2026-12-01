@@ -1,0 +1,60 @@
+import os
+import subprocess
+import sqlite3
+import sys
+import time
+
+sys.path.insert(0, "/opt/embytg/pipeline")
+DB = "/opt/embytg/pipeline/tg.db"
+RUNNER = "/opt/embytg-runner"
+LOG = os.path.join(RUNNER, "work", "repair-queue.log")
+
+
+def targets():
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+    rows = [r[0] for r in con.execute(
+        "select path from read_verify where fail_at>ok_at order by fail_at desc")]
+    con.close()
+    out = []
+    for rel in rows:
+        folder, name = rel.rsplit("/", 1)
+        out.append((folder, name))
+    return out
+
+
+def repaired_ok(rel):
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+    try:
+        r = con.execute("select ok_at, fail_at from read_verify where path=?", (rel,)).fetchone()
+    finally:
+        con.close()
+    return bool(r and (r[0] or 0) > (r[1] or 0))
+
+
+def main():
+    todo = targets()
+    print("队列 %d 部" % len(todo), flush=True)
+    for folder, name in todo:
+        rel = folder + "/" + name
+        if repaired_ok(rel):
+            print("  跳过（已修好）：%s" % name, flush=True)
+            continue
+        print("\n=== %s ===" % name, flush=True)
+        t0 = time.time()
+        env = dict(os.environ)
+        cmd = [os.path.join(RUNNER, "venv", "bin", "python"),
+               os.path.join(RUNNER, "repair_from_tg.py"),
+               "--name", name, "--folder", folder]
+        r = subprocess.run(cmd, cwd=RUNNER, capture_output=True, text=True, env=env)
+        tail = (r.stdout or "")[-600:]
+        print(tail, flush=True)
+        if r.returncode != 0:
+            print("  !! 失败 rc=%d：%s" % (r.returncode, (r.stderr or "")[-200:]), flush=True)
+        else:
+            print("  ✓ 用时 %.0f 分" % ((time.time() - t0) / 60), flush=True)
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write("%s\t%s\trc=%d\n" % (time.strftime("%F %T"), name, r.returncode))
+
+
+if __name__ == "__main__":
+    main()

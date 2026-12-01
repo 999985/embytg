@@ -79,8 +79,16 @@ async def download(name, parts, total, out_dir):
                 start_in_part = max(0, written - acc)
                 got = start_in_part
                 last = time.time()
+                # 消息可能已被删（历史清理/误删）→ get_messages 返回 None。
+                # 这种情况没有别的字节来源，必须明确报出来而不是抛 AttributeError。
+                msgs = await c.get_messages(TG_CH, ids=[p["msg"]])
+                m = msgs[0] if msgs else None
+                if not m or not m.media:
+                    print("    ! 分片 %d 的消息 %d 已不存在（字节不可恢复）"
+                          % (p["no"], p["msg"]), flush=True)
+                    raise SystemExit(40)
                 async for chunk in c.iter_download(
-                        (await c.get_messages(TG_CH, ids=[p["msg"]]))[0].media,
+                        m.media,
                         offset=start_in_part, request_size=512 * 1024,
                         file_size=p["size"]):
                     f.write(chunk)
