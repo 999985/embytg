@@ -25,6 +25,7 @@ import re
 import sqlite3
 import sys
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -75,13 +76,18 @@ def write_nfo(rel, tmdb_id):
         return "no_path"
     media = row[0]
     nfo = os.path.splitext(media)[0] + ".nfo"
-    try:
-        if os.path.exists(nfo):
-            head = open(nfo, encoding="utf-8", errors="ignore").read(4096)
-            if "<tmdbid>" in head and "<plot>" in head:
-                return "ok_exists"
-    except OSError:
-        pass
+    # teldrive 挂载会偶发 EIO（Errno 5）：读一次失败不等于文件坏，
+    # 但**不能让异常把整批扫尾打断**（实测一次 EIO 让 --nfo 整轮中止）。
+    head = ""
+    for _try in range(3):
+        try:
+            if os.path.exists(nfo):
+                head = open(nfo, encoding="utf-8", errors="ignore").read(4096)
+            break
+        except OSError:
+            time.sleep(1.5 * (_try + 1))
+    if "<tmdbid>" in head and "<plot>" in head:
+        return "ok_exists"
     try:
         _it, res = NG.fetch_movie({"id": int(tmdb_id), "media": media})
     except Exception as e:                                 # noqa: BLE001
@@ -132,11 +138,23 @@ def find_missing():
         con.close()
 
 
+_PUNCT = re.compile(r"[\s\W_]+", re.UNICODE)
+
+
+def _nkey(s):
+    """片名比较用的归一：去掉所有标点/空白（含 ‧·•・－ 这类分隔符）。
+
+    tgpipe.norm_title 只处理了一部分标点，实测「色，戒」↔「色‧戒」被判成不同片
+    （2026-12-01），差一个中点就认不出来。
+    """
+    return _PUNCT.sub("", str(s or "")).lower()
+
+
 def confidence(got_name, got_year, want_title, want_year):
     """返回 (等级, 说明)。auto = 可以自动落库。"""
     if not got_name:
         return "none", "TMDB 无结果"
-    same = TP.norm_title(got_name) == TP.norm_title(want_title)
+    same = _nkey(got_name) == _nkey(want_title)
     dy = abs((got_year or 0) - (want_year or 0)) if (got_year and want_year) else 99
     if same and dy <= 1:
         return "auto", "片名全等、年份差 %d" % dy
@@ -144,7 +162,7 @@ def confidence(got_name, got_year, want_title, want_year):
         return "review", "片名全等但年份差 %d 年" % dy
     # 「译名加长/缩短」是中文片名的常态：星河战队3：掠夺者 ↔ 星舰战将3：掠夺者、
     # 毒液2 ↔ 毒液2：屠杀开始、异形1 ↔ 异形。一方包含另一方 + 年份相符即采信。
-    _a, _b = TP.norm_title(want_title), TP.norm_title(got_name)
+    _a, _b = _nkey(want_title), _nkey(got_name)
     # 中文片名两字很常见（异形 / 力王），门槛放到 2 字；年份必须对得上才算。
     if dy <= 1 and len(min(_a, _b, key=len)) >= 2 and (min(_a, _b) in max(_a, _b)):
         return "auto", "片名包含关系（%s / %s）、年份差 %d" % (want_title, got_name, dy)
@@ -161,6 +179,87 @@ def confidence(got_name, got_year, want_title, want_year):
     if dy <= 1 and min(len(_a), len(_b)) >= 4 and cp >= 0.55 * min(len(_a), len(_b)):
         return "auto", "共同前缀 %d 字、年份差 %d" % (cp, dy)
     return "review", "片名不一致"
+
+
+def todb_origin(title, year):
+    """用中文名去 TODB 换**原始片名**（返回 (origin_title, runtime, date_air)）。
+
+    2026-12-01（用户提示「往上看看，肯定有 TMDB」）：
+    我们自己的 todb_video 里就存着 origin_title —— 牢笼鬼魂 → "Ghost in the Cell"，
+    拿这个名字搜 TMDB 一次就中（id 1393326）。之前只拿中文名搜，白丢一大片。
+    """
+    try:
+        q = urllib.parse.urlencode({"title": title, "page": 1, "page_size": 5,
+                                    **({"year": year} if year else {})})
+        d = TP.http_json("%s/api/playback/video?%s" % (TP.TODB_API, q))
+    except Exception:                                      # noqa: BLE001
+        return "", 0, ""
+    for it in (d.get("items") or []):
+        if TP.norm_title(it.get("video_title")) == TP.norm_title(title):
+            return (it.get("origin_title") or "",
+                    int(it.get("runtime") or 0), it.get("date_air") or "")
+    return "", 0, ""
+
+
+def scan_meta(title, year):
+    """从 scan_raw（TG 频道原始帖子解析结果）取导演/主演/片长。
+
+    2026-12-01：这是「往上游看」的最后一层 —— 入库时帖子里的导演、主演、
+    片长都存下来了，只是当时没拿它去认片。
+    """
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+        rows = con.execute(
+            "select payload from scan_raw where payload like ? limit 20",
+            ("%" + title + "%",)).fetchall()
+        con.close()
+    except Exception:                                      # noqa: BLE001
+        return {}
+    for (raw,) in rows:
+        try:
+            d = json.loads(raw)
+        except Exception:                                  # noqa: BLE001
+            continue
+        if TP.norm_title(d.get("title")) != TP.norm_title(title):
+            continue
+        if year and d.get("year") and int(d["year"]) != int(year):
+            continue
+        return {"director": (d.get("director") or "").strip(),
+                "cast": (d.get("cast") or "").strip(),
+                "dur": float(d.get("dur") or 0)}
+    return {}
+
+
+def tmdb_person(name):
+    q = urllib.parse.urlencode({"query": name, "language": "zh-CN"})
+    d = TP.http_json("%s/search/person?%s" % (TP.TMDB_API, q), TP.TMDB_TK)
+    for p in (d.get("results") or [])[:3]:
+        if TP.norm_title(p.get("name")) == TP.norm_title(name):
+            return int(p.get("id") or 0)
+    return 0
+
+
+def tmdb_by_crew(person_id, year, want_min=0, tol=3):
+    """按「剧组人员 + 年份」反查电影，用片长确认。
+
+    实测：诡蜕（Ari Briskman / 2025 / 74 分钟）→ 导演 → Molt (2025)，
+    中文名「诡蜕」正是 Molt 的直译。片名对不上时，导演+片长能唯一锁定。
+    """
+    q = urllib.parse.urlencode({"with_crew": int(person_id),
+                                **({"primary_release_year": int(year)} if year else {}),
+                                "language": "zh-CN", "sort_by": "popularity.desc"})
+    d = TP.http_json("%s/discover/movie?%s" % (TP.TMDB_API, q), TP.TMDB_TK)
+    hits = []
+    for r in (d.get("results") or [])[:10]:
+        mid = int(r.get("id") or 0)
+        rt = runtime_of(mid)
+        if want_min and rt and abs(rt - want_min) <= tol:
+            date = r.get("release_date") or ""
+            hits.append({"id": mid, "name": r.get("title") or "",
+                         "year": int(date[:4]) if date[:4].isdigit() else 0})
+    # 同一导演同一年可能有好几部（恋之罪 ↔ 冰冷热带鱼 都是园子温 2011、都 145 分钟），
+    # 命中不唯一时**不许自动认**，交给人 —— 认错比不认更糟。
+    return hits[0] if len(hits) == 1 else None
 
 
 def runtime_of(movie_id):
@@ -265,10 +364,44 @@ def main():
     ap.add_argument("--rel", default="", help="只处理这一条（调试用）")
     ap.add_argument("--nfo", action="store_true", help="按 id 重写完整 NFO（简介/海报/类型）")
     ap.add_argument("--nfo-limit", type=int, default=50, help="本次最多补多少部 NFO")
+    ap.add_argument("--set", action="append", default=[],
+                    metavar="片名或TMDB链接=ID",
+                    help="人工指定：--set \"在你的爱情里=1142921\" 或 --set \"https://www.themoviedb.org/movie/1142921\"")
     a = ap.parse_args()
 
     if a.recheck:
         recheck(a.recheck, apply=a.apply)
+        return
+
+    if a.set:
+        pairs = []
+        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+        for spec in a.set:
+            m = re.search(r"themoviedb\.org/movie/(\d+)", spec)
+            if m:
+                tid = int(m.group(1))
+                name = spec.split("=")[0].strip() if "=" in spec else ""
+                rows_ = con.execute(
+                    "select rel,title from resource_state where kind='movie' "
+                    "and coalesce(tmdb,0)=0 and (rel like ? or rel like ?)",
+                    ("%" + name + "%", "%" + name + "%")).fetchall() if name else []
+            else:
+                name, _, num = spec.partition("=")
+                name, tid = name.strip(), int(num.strip() or 0)
+                rows_ = con.execute(
+                    "select rel,title from resource_state where kind='movie' "
+                    "and coalesce(tmdb,0)=0 and rel like ?",
+                    ("%" + name + "%",)).fetchall()
+            if not rows_ or not tid:
+                print("  ✘ 没找到或没解析出 id：%s" % spec[:60])
+                continue
+            for rel, _t in rows_:
+                pairs.append((rel, tid))
+                print("  ✔ %s → %d" % (rel.split("/")[-1][:44], tid))
+        con.close()
+        if pairs:
+            n, nm = save_ids(pairs)
+            print("  已落库 %d 条 + 映射表 %d 条" % (n, nm))
         return
 
     rows = find_missing()
@@ -293,6 +426,10 @@ def main():
             # 所以年份查不到时**去掉年份再查一次**，片名全等才继续，
             # 再用片长（±10%）佐证 —— 片名全等 + 片长接近，才允许落库。
             _relaxed = False
+            _origin_ok = False
+            _crew_ok = False
+            _crew_why = ""
+            _origin_why = ""
             if not got:
                 _g2 = TP.tmdb_search("movie", title, 0)
                 time.sleep(a.sleep * 0.5)
@@ -326,8 +463,51 @@ def main():
                     if _lvl == "auto":
                         got = {"id": _c["id"], "name": _c["name"], "year": _c["year"]}
                         break
+            if not got:
+                # 第四道（最后一道）：导演 + 年份 + 片长 反查。
+                # 入库时的 TG 帖子里就有导演/片长，之前从没用它认过片。
+                _meta = scan_meta(title, year)
+                _dir = (_meta.get("director") or "").split("/")[0].strip()
+                if _dir:
+                    _pid = tmdb_person(_dir)
+                    time.sleep(a.sleep * 0.5)
+                    if _pid:
+                        _hit = tmdb_by_crew(_pid, year, (_meta.get("dur") or 0) / 60.0)
+                        if _hit:
+                            got = _hit
+                            _crew_ok = True
+                            _crew_why = ("导演「%s」+ 片长吻合（TMDB《%s》）"
+                                         % (_dir, _hit.get("name")))
+            if not got:
+                # 第三道：中文名 → TODB 查原始片名 → 用原名回 TMDB 搜。
+                # 片长（TODB 给）与 TMDB 片长吻合才认，避免撞名。
+                _origin, _tmin, _ = todb_origin(title, year)
+                if _origin and TP.norm_title(_origin) != TP.norm_title(title):
+                    # 用 raw 搜：tmdb_search 会拿「Man of War」去比中文名「士卒」→ 直接丢掉
+                    for _try in (_origin, re.sub(r"\s*\(.*\)$", "", _origin)):
+                        _cands = (TP.tmdb_search_raw("movie", _try, year)
+                                  or TP.tmdb_search_raw("movie", _try, 0))
+                        time.sleep(a.sleep * 0.5)
+                        for _c in _cands:
+                            _rt = runtime_of(_c.get("id"))
+                            _dy = abs((_c.get("year") or 0) - year) if year else 0
+                            if _rt and _tmin and abs(_rt - _tmin) <= 3 and _dy <= 1:
+                                got = {"id": _c["id"], "name": _c["name"], "year": _c["year"]}
+                                _origin_ok = True
+                                _origin_why = ("TODB 原名「%s」+ 片长吻合（%d 分钟）"
+                                               % (_origin, _tmin))
+                                break
+                        if got:
+                            break
             if got and not got.get("err"):
                 lvl, why = confidence(got.get("name"), got.get("year"), title, year)
+                if _crew_ok:
+                    lvl = "auto"
+                    why = _crew_why
+                if _origin_ok:
+                    # 原名路径：中文名与 TMDB 中文名本就不同，按 TODB 原名+片长采信
+                    lvl = "auto"
+                    why = _origin_why
                 if _relaxed:
                     # 片名全等 + 片长吻合，年份是源站写错的 → 采信 TMDB 的年份
                     lvl = "auto"
@@ -374,17 +554,24 @@ def main():
             if not row:
                 continue
             nfo = os.path.splitext(row[0])[0] + ".nfo"
-            try:
-                head = open(nfo, encoding="utf-8", errors="ignore").read(4096) if os.path.exists(nfo) else ""
-            except OSError:
-                head = ""
+            head = ""
+            for _try in range(3):
+                try:
+                    head = (open(nfo, encoding="utf-8", errors="ignore").read(4096)
+                            if os.path.exists(nfo) else "")
+                    break
+                except OSError:
+                    time.sleep(1.0 * (_try + 1))
             if "<tmdbid>" in head:
                 continue
             n_try += 1
             if n_try > a.nfo_limit:
                 break
-            if write_nfo(rel, tid) in ("written", "ok_exists"):
-                n_ok += 1
+            try:
+                if write_nfo(rel, tid) in ("written", "ok_exists"):
+                    n_ok += 1
+            except Exception:                              # noqa: BLE001
+                pass
         print("  NFO 补齐：扫描 %d 部裸 NFO，成功 %d 部" % (n_try, n_ok))
 
     if a.json:
