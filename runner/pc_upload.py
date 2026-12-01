@@ -605,6 +605,55 @@ def _adapt_speed_plan(rows, jobs, chunk_mib, timeout, force_probe=False,
 
 
 
+
+
+def _measured_tier(src):
+    """ffprobe 实测画质档（只看视频流宽高，读文件头，不解码）。"""
+    import subprocess as _sp
+    try:
+        r = _sp.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                     "-show_entries", "stream=width,height", "-of", "csv=p=0", src],
+                    capture_output=True, text=True, timeout=60)
+        parts = (r.stdout or "").strip().split(",")
+        if len(parts) < 2 or not parts[0].isdigit():
+            return None
+        w, h = int(parts[0]), int(parts[1])
+    except Exception:                                          # noqa: BLE001
+        return None
+    if w >= 3000 or h >= 1800:
+        return "2160p"
+    if w >= 1700 or h >= 1000:
+        return "1080p"
+    if w >= 1200 or h >= 700:
+        return "720p"
+    return "SD"
+
+
+_RANK = {"SD": 0, "720p": 1, "1080p": 2, "1440p": 3, "2160p": 4}
+
+
+def _correct_name_quality(name, src):
+    """按实测宽高纠正「虚高」的画质标签。
+
+    2026-12-01：全库 4,501 部名实不符，其中 3,195 部是**假 4K**——
+    标 2160p 实际 1920×816。原因就是文件名直接沿用源站的声称，
+    从来没人拿 ffprobe 的宽高对过账。入库时纠正，比事后改名便宜得多。
+
+    只降不升：实测比声称高就保留原名（保守标注不误导，改了是白干活）。
+    """
+    real = _measured_tier(src)
+    if not real or not name:
+        return name, None
+    m = re.search(r"- (\d{3,4}p|SD)\.", name)
+    if not m:
+        return name, None
+    claim = m.group(1)
+    if _RANK.get(claim, -1) <= _RANK.get(real, -1):
+        return name, None
+    fixed = re.sub(r"- (\d{3,4}p|SD)\.", "- %s." % real, name, count=1)
+    return fixed, (claim, real)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("src")
@@ -630,6 +679,13 @@ def main():
     # 自适应降档默认关闭（PC_ADAPTIVE=1 才启用），因为它会自我强化：
     # 降档 → 吞吐更低 → 下一轮判据更成立 → 永远压在 2MB/s。
     # 现在按配置的 jobs/chunk 全速跑，Telegram 给的 FloodWait 就是休息信号。
+    # 入库闸：按实测宽高纠正虚高标签（源站声称不可信）
+    if a.name:
+        _fixed, _chg = _correct_name_quality(a.name, a.src)
+        if _chg:
+            print("  画质纠正：名=%s 实测=%s → 改用实测命名" % (_chg[0], _chg[1]), flush=True)
+            a.name = _fixed
+
     _ADAPTIVE = os.environ.get("PC_ADAPTIVE") == "1"
     if not _ADAPTIVE:
         print("  满速模式：jobs=%d 分片=%dMiB（未启用限速自适应，PC_ADAPTIVE=1 可开）"

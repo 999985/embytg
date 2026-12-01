@@ -62,6 +62,17 @@ def main():
     src = os.path.join(a.media_dir, job["name"])
     if not os.path.exists(src):
         raise SystemExit("媒体不存在: %s" % src)
+    # 入库闸：按实测宽高纠正虚高标签（源站声称 2160p、实际 1920×816 那种）。
+    # 必须在调 pc_upload 之前改，因为下面会校验 manifest.name == job["name"]。
+    try:
+        from pc_upload import _correct_name_quality
+        _fixed, _chg = _correct_name_quality(job["name"], src)
+        if _chg:
+            print("  画质纠正：名=%s 实测=%s → %s" % (_chg[0], _chg[1], os.path.basename(_fixed)),
+                  flush=True)
+            job["name"] = _fixed
+    except Exception as _e:                                    # noqa: BLE001
+        print("  （画质纠正跳过：%s）" % str(_e)[:60], flush=True)
     cmd = [sys.executable, os.path.join(HERE, "pc_upload.py"), src,
            "--name", job["name"],
            "--chunk-mib", os.getenv("TG_CHUNK_MIB", "512"),

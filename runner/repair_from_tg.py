@@ -191,6 +191,13 @@ def main():
     print("  读回：%s %s（%d ms）" % ("OK" if ok else "FAIL", err, ms), flush=True)
     if not ok:
         raise SystemExit("重传后仍读不出来（本地副本 %s）" % path)
+    # 本地副本用完即删：一部 3-4GB，留着会把磁盘吃光（实测 12GB 告警）
+    try:
+        os.remove(path)
+        print("  本地副本已清理（省 %.2f GB）" % (got / 1e9), flush=True)
+        os.rmdir(os.path.dirname(path))
+    except Exception as _e:                                # noqa: BLE001
+        print("  本地副本清理跳过：%s" % str(_e)[:40], flush=True)
     print("== 修复完成：%s ==" % a.name)
 
 

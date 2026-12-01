@@ -88,18 +88,49 @@ def verify(rel, c=None):
     return ok, err, ms
 
 
+BUSY_MARKS = ("repair_from_tg.py", "pc_upload.py", "gha_upload.py")
+
+
+def busy():
+    """有重活（上传/自救重传）在跑时不要做读回验证。
+
+    2026-12-01 实测：窗口审计跑到 1,000 个报 136 个失败，事后复核只有 11 个真坏 ——
+    多出来的全是因为同时有 3.6GB 下载在抢同一条 1.2MB/s 的线上，
+    读超时把人骗了。宁可不验，也不要报假警。
+    """
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                cmd = open("/proc/%s/cmdline" % pid, "rb").read().decode("utf-8", "ignore")
+            except OSError:
+                continue
+            if any(m in cmd for m in BUSY_MARKS):
+                return cmd.split("\x00")[1] if "\x00" in cmd else cmd[:40]
+    except Exception:                                          # noqa: BLE001
+        return None
+    return None
+
+
 def targets(c, mode, n):
     if mode == "retry":
         rows = c.execute("SELECT path FROM read_verify WHERE fail_at>ok_at "
                          "ORDER BY fail_at DESC LIMIT ?", (n,)).fetchall()
         return [r[0] for r in rows]
+    # 刚失败过的 6 小时内不再重验：坏文件每条要 25–60 秒（读超时），
+    # 不排除的话每 20 分钟一轮都会把它们重新挑出来，200 条的预算全耗在
+    # 同一批修不好的文件上（实测：连续三轮回合失败数不变，覆盖度却几乎不涨）。
     rows = c.execute(
         "SELECT r.rel FROM resource_state r LEFT JOIN read_verify v ON v.path=r.rel "
-        "WHERE v.path IS NULL OR v.ok_at=0 ORDER BY coalesce(v.ok_at,0) ASC LIMIT ?", (n,)).fetchall()
+        "WHERE v.path IS NULL OR (v.ok_at=0 AND coalesce(v.fail_at,0) < ?) "
+        "ORDER BY coalesce(v.ok_at,0) ASC LIMIT ?",
+        (int(time.time()) - 6 * 3600, n)).fetchall()
     if rows:
         return [r[0] for r in rows]
     # 全部验过一轮 → 挑最久没验的
-    rows = c.execute("SELECT path FROM read_verify ORDER BY ok_at ASC LIMIT ?", (n,)).fetchall()
+    rows = c.execute("SELECT path FROM read_verify WHERE ok_at>0 ORDER BY ok_at ASC LIMIT ?",
+                     (n,)).fetchall()
     return [r[0] for r in rows]
 
 
@@ -119,6 +150,7 @@ def main():
     ap.add_argument("--retry", action="store_true")
     ap.add_argument("--stats", action="store_true")
     ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--force", action="store_true", help="有重活在跑也验（会摘到假失败）")
     a = ap.parse_args()
 
     c = conn(True)
@@ -141,6 +173,12 @@ def main():
     if not n:
         ap.print_help()
         return 0
+    if not a.rel:
+        b = busy()
+        if b and not a.force:
+            print("跳过本轮：有重活在跑（%s）" % b, flush=True)
+            c.close()
+            return 0
     todo = targets(c, "retry" if a.retry else "backfill", n)
     print("待验 %d 条" % len(todo), flush=True)
     bad = 0

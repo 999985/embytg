@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""_keep 源文件缓存清理（E157）。
+"""_keep 源文件缓存清理（E157）+ work 暂存区落地后自动回收（E273）。
 
-背景：上传失败（pc_worker 900s 超时）会把已下好的整集留在 _keep 等下一单复用，
+背景一：上传失败（pc_worker 900s 超时）会把已下好的整集留在 _keep 等下一单复用，
       省掉整集重下的源站配额。但缓存必须有界，否则 8GB/集的残件几天就吃满磁盘。
-规则：① TTL（默认 24h）过期即删；② 总容量超过上限（默认 16GiB，且不超过
+规则一：① TTL（默认 24h）过期即删；② 总容量超过上限（默认 16GiB，且不超过
       「当前余量 − 保留线 20GB」）时从最旧删起。
-两个阈值都可用环境变量覆盖：TG_KEEP_TTL_H / TG_KEEP_CAP_GB。
+
+背景二（2026-12-01 实测）：`work/<run>/media|.cache/` 里的暂存片在**上传成功、
+      teldrive 已登记之后没人删**。老江湖 14.37GB、罪恶救赎 5.03GB 两单就吃掉
+      19GB，磁盘从 29GB 掉到 15GB（85%）。run_one.sh 只清自己的 media.slotN，
+      人工发起的 repair 单（movie-repair-*）走的是另一条路径，没有清理。
+规则二：扫 `work/*/media`、`work/*/cache`，**以 teldrive files 表（name+size 完全
+      相等）为唯一判据**——已经落库的副本删掉；没落库的一律不动（可能还要续传）。
+      30 分钟内修改过的文件跳过，避免与正在跑的登记竞争。
 用法：python3 keep_cleanup.py [--dry]
 """
 import os
@@ -16,8 +23,79 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 KEEP = os.getenv("TG_KEEP_DIR", os.path.join(BASE, "_keep"))
 
 
+def landed_index():
+    """teldrive files 表里已登记的视频 → {(name, size)}；查不到就返回 None（宁可不删）。"""
+    import subprocess
+    sql = ("select name,size from files where kind='file' and size>100000000 "
+           "and deleted_at is null")
+    try:
+        r = subprocess.run(["docker", "exec", "teldrive-postgres", "psql", "-U", "teldrive",
+                            "-d", "teldrive", "-Atq", "-F", "\x01", "-c", sql],
+                           capture_output=True, text=True, timeout=90)
+    except Exception as exc:                                        # noqa: BLE001
+        print("work_sweep: 查 teldrive 失败，本轮跳过：%s" % exc)
+        return None
+    if r.returncode != 0:
+        print("work_sweep: teldrive 查询失败，本轮跳过：%s" % (r.stderr or "")[:120])
+        return None
+    idx = set()
+    for line in r.stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            name, size = line.rsplit("\x01", 1)
+            idx.add((name.strip(), int(size)))
+        except ValueError:
+            continue
+    return idx
+
+
+def sweep_work_staging(dry, min_age_s=1800):
+    """回收 work/<run>/media|.cache 里「teldrive 已登记同名同尺寸」的暂存片。"""
+    base = os.path.join(BASE, "work")
+    if not os.path.isdir(base):
+        return 0.0
+    idx = landed_index()
+    if idx is None:
+        return 0.0
+    now = time.time()
+    freed = left = 0.0
+    for run in sorted(os.listdir(base)):
+        for sub in ("media", "cache"):
+            d = os.path.join(base, run, sub)
+            if not os.path.isdir(d):
+                continue
+            for name in os.listdir(d):
+                p = os.path.join(d, name)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                if not os.path.isfile(p) or st.st_size <= 100000000:
+                    continue
+                if now - st.st_mtime < min_age_s or (name, st.st_size) not in idx:
+                    left += st.st_size
+                    continue
+                if dry:
+                    print("work_sweep[dry]: 已落库 %s/%s %s (%.2f GB)"
+                          % (run, sub, name, st.st_size / 1e9))
+                    freed += st.st_size
+                    continue
+                try:
+                    os.remove(p)
+                    freed += st.st_size
+                    print("work_sweep: 已落库 %s/%s %s (%.2f GB)"
+                          % (run, sub, name, st.st_size / 1e9))
+                except OSError as exc:
+                    print("work_sweep: 删除失败 %s: %s" % (name, exc))
+    print("work_sweep%s: 回收 %.2f GB，未落库/在跑 %.2f GB"
+          % ("[dry]" if dry else "", freed / 1e9, left / 1e9))
+    return freed
+
+
 def main(argv):
     dry = "--dry" in argv
+    sweep_work_staging(dry)
     if not os.path.isdir(KEEP):
         print("keep_cleanup: 无 _keep 目录，跳过")
         return 0

@@ -71,8 +71,13 @@ def teldrive_video_paths():
 
 
 def teldrive_sizes():
-    rows = psql("select f.name, f.size from files f where f.status='active' "
-                "and f.kind='file' and f.name ~* '%s'" % VIDEO)
+    """返回 {完整路径: 字节数}。
+
+    2026-12-01：原来按 basename 建索引 —— 两个不同目录下同名文件（如两季都有
+    「第 1 集.mp4」）会互相覆盖，比较出假的不一致。改成用文件树拼出全路径。
+    """
+    rows = psql(TREE + " select d.path, f.size from down d join files f on f.id=d.id "
+                       "where f.status='active' and d.path ~* '%s'" % VIDEO)
     return {r[0]: int(r[1]) for r in rows}
 
 
@@ -171,9 +176,8 @@ def main():
         sizes[name] = sz
     bad3 = []
     for rel, size in con.execute("select rel, size from resource_state"):
-        base = rel.rsplit("/", 1)[-1]
-        if base in sizes and int(size or 0) != sizes[base]:
-            bad3.append([rel, "台账 %s vs teldrive %s" % (size, sizes[base])])
+        if rel in sizes and int(size or 0) != sizes[rel]:
+            bad3.append([rel, "台账 %s vs teldrive %s" % (size, sizes[rel])])
     res["C3"] = {"bad": bad3[:50], "n": len(bad3)}
 
     # C4 NFO
