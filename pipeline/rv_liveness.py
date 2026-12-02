@@ -47,12 +47,26 @@ def probe(rel, timeout=None, chunk=CHUNK):
 
 
 def split(paths, limit=None, timeout=None):
-    """把失败清单分成 (现在能读的, 现在读不出的)。超过上限的按读不出处理。"""
+    """把失败清单分成 (现在能读的, 现在读不出的)。超过上限的按读不出处理。
+
+    并发探测：每条最坏 TIMEOUT 秒，串行 8 条 = 240s，足以把 integrity_contract
+    的 600s 预算吃光（2026-12-02 天天在 daily_ops 里「运行失败」，其实是超时）。
+    探针是独立子进程，并发 3 路即可把最坏耗时压到 ~90s，且不比 prewarm 的 4 路更凶。
+    """
     limit = MAX_PROBE if limit is None else limit
     paths = list(paths)
+    head = paths[:limit]
+    if not head:
+        return [], [(rel, "未探（超过本轮 %d 条上限）" % limit) for rel in paths]
     alive, dead = [], []
-    for rel in paths[:limit]:
-        ok, err = probe(rel, timeout)
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        workers = max(1, min(int(os.environ.get("RV_LIVENESS_CONC", "3")), len(head)))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(lambda r: (r, probe(r, timeout)), head))
+    except Exception:                                          # noqa: BLE001
+        results = [(r, probe(r, timeout)) for r in head]
+    for rel, (ok, err) in results:
         (alive if ok else dead).append((rel, "可读" if ok else err))
     for rel in paths[limit:]:
         dead.append((rel, "未探（超过本轮 %d 条上限）" % limit))
