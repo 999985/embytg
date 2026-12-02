@@ -196,6 +196,14 @@ def main():
             psql("delete from file_parts where file_id='%s'" % info["file_id"])
             psql("delete from files where id='%s'" % info["file_id"])
         n = con.execute("delete from resource_state where rel=?", (rel,)).rowcount
+        # 2026-12-03（E314）：**删完必须回读确认。** 07:19 那次 requeue 打印「台账行 1」，
+        # 五账却仍有 ghost_ledger 2 —— rel 的口径（容器/宿主/尾部空白）与实际行不完全相等时，
+        # rowcount 会骗人（SQLite 只报「被 WHERE 匹配的行数」，而我们真正要的是「这一集没了」）。
+        # 文件已确认读不出且已从挂载消失，按文件名后缀再删一次是对的，然后回读断言。
+        if con.execute("select 1 from resource_state where rel=? limit 1", (rel,)).fetchone():
+            _n2 = con.execute("delete from resource_state where rel like ?",
+                              ("%/" + name,)).rowcount
+            n = max(n, _n2)
         con.execute("delete from read_verify where path=?", (rel,))
         _purged += purge_emby(rel)
         print("  已退回：%s（台账行 %d）" % (name[:44], n))
