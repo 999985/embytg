@@ -587,17 +587,27 @@ def wait_series_ready(series_list, timeout=90, only_file=None):
     return False, [x[1] for x in pending]
 
 
-def read_text(path, attempts=3, pause=1.5):
-    """读挂载上的文本（NFO）。teldrive 偶发 Errno 5，重试比直接抛更接近真实状态。"""
+def read_text(path, attempts=2, pause=1.0, timeout=25):
+    """读挂载上的文本（NFO）。
+
+    必须走子进程硬超时：teldrive 卡住时 FUSE 的 read 会在内核里 D 状态挂着
+    （2026-12-02 实测单个 .nfo 卡 10 分钟，Python 层 try/except 完全救不了，
+    只能 kill 进程）。子进程 + subprocess timeout 是唯一能掐断的办法。
+    """
+    code = ("import sys;d=open(sys.argv[1],encoding='utf-8',errors='ignore').read();"
+            "sys.stdout.write(d)")
     last = None
     for i in range(attempts):
         try:
-            with open(path, encoding="utf-8", errors="ignore") as fh:
-                return fh.read()
-        except OSError as e:
-            last = e
-            if i + 1 < attempts:
-                time.sleep(pause * (i + 1))
+            r = subprocess.run([sys.executable, "-c", code, path],
+                               capture_output=True, text=True, timeout=timeout)
+            if r.returncode == 0:
+                return r.stdout
+            last = OSError((r.stderr or "read failed").strip()[:80])
+        except subprocess.TimeoutExpired:
+            last = OSError("读超时 >%ds（FUSE 挂死）" % timeout)
+        if i + 1 < attempts:
+            time.sleep(pause)
     raise last if last is not None else OSError("read failed: %s" % path)
 
 

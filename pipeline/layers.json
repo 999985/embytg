@@ -204,6 +204,7 @@
   "repair_lowq.py",
   "repair_zero_size_items.py",
   "replace_movie_from_source.py",
+  "repoint_file.py",
   "reprioritize_sources.py",
   "requeue_dead.py",
   "restore_drill.py",
