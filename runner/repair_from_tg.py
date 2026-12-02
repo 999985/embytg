@@ -129,6 +129,42 @@ async def download(name, parts, total, out_dir):
     return out
 
 
+async def download_from_chat(chat, msg_id, name, out_dir):
+    """从别的频道按消息 id 取单条文件；返回 (本地路径, 总字节)。"""
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    import json as _json
+
+    s = _json.loads(os.environ["TG_SESSION_JSON"]) if os.environ.get("TG_SESSION_JSON") else None
+    api_id = int(os.environ.get("TG_API_ID") or 0)
+    api_hash = os.environ.get("TG_API_HASH")
+    os.makedirs(out_dir, exist_ok=True)
+    dest = os.path.join(out_dir, name)
+    async with TelegramClient(StringSession(os.environ["TG_SESSION_STRING"]), api_id, api_hash) as c:
+        ent = await c.get_entity(chat)
+        m = await c.get_messages(ent, ids=[msg_id])
+        m = m[0] if isinstance(m, list) else m
+        if m is None or not m.file:
+            raise SystemExit("源频道 %s 的消息 %d 不存在或不是文件" % (chat, msg_id))
+        total = int(m.file.size or 0)
+        print("  源文件 %s / %.2f GB" % (getattr(m.file, "name", "?"), total / 1e9), flush=True)
+        if os.path.exists(dest) and os.path.getsize(dest) == total:
+            print("  本地已有同尺寸副本，跳过下载", flush=True)
+            return dest, total
+        tmp = dest + ".part"
+        done = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+        last = [done, time.time()]
+        def _prog(cur, tot):
+            now = time.time()
+            if now - last[1] >= 15:
+                spd = (cur - last[0]) / max(1e-6, now - last[1]) / 1e6
+                print("    %5.1f%% %.2f MB/s" % (100.0 * cur / max(1, tot), spd), flush=True)
+                last[0], last[1] = cur, now
+        await c.download_media(m, file=tmp, progress_callback=_prog)
+        os.replace(tmp, dest)
+    return dest, int(os.path.getsize(dest))
+
+
 def probe(path):
     r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
                         "format=duration,size", "-show_entries",
@@ -150,15 +186,34 @@ def main():
     ap.add_argument("--folder", required=True, help="目标目录，如 Movies/其他片")
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--src-chat", default=None,
+                    help="从别的频道取字节（如 yingji）：频道用户名或 id")
+    ap.add_argument("--src-msg", type=int, default=0, help="该频道里的消息 id")
     a = ap.parse_args()
+
+    # 固定目录：按时间戳建目录会让「续传」永远失效（每次都是新目录、从 0 开始）。
+    out_dir = os.path.join(WORK, "cache")
+
+    if a.src_msg:
+        # 我们自己频道里的消息已经没了（平台侧删除，全频道按大小也搜不到），
+        # 但同样的字节还在别的频道里。直接从源频道拉一份，后面流程完全一样。
+        print("== %s ==" % a.name)
+        print("  从 %s 的消息 %d 取字节" % (a.src_chat, a.src_msg), flush=True)
+        t0 = time.time()
+        path, total = asyncio.run(download_from_chat(a.src_chat, a.src_msg, a.name, out_dir))
+        got = os.path.getsize(path)
+        print("  下载完成 %.2f GB，用时 %.0f 分，均速 %.2f MB/s"
+              % (got / 1e9, (time.time() - t0) / 60,
+                 got / 1e6 / max(1e-6, time.time() - t0)), flush=True)
+        if got != total:
+            raise SystemExit("字节不符：%d != %d（不继续）" % (got, total))
+        return _finish(a, path, total, t0)
 
     parts, total = parts_of(a.name)
     print("== %s ==" % a.name)
     print("  分片 %d 个，共 %.2f GB（最大分片 %.2f GB）"
           % (len(parts), total / 1e9, max(p["size"] for p in parts) / 1e9), flush=True)
 
-    # 固定目录：按时间戳建目录会让「续传」永远失效（每次都是新目录、从 0 开始）。
-    out_dir = os.path.join(WORK, "cache")
     t0 = time.time()
     path = asyncio.run(download(a.name, parts, total, out_dir))
     got = os.path.getsize(path)
@@ -166,7 +221,16 @@ def main():
           % (got / 1e9, (time.time() - t0) / 60, got / 1e6 / max(1e-6, time.time() - t0)), flush=True)
     if got != total:
         raise SystemExit("字节不符：%d != %d（不继续）" % (got, total))
-    meta = probe(path)
+    return _finish(a, path, total, t0)
+
+
+def _finish(a, path, total, t0):
+    """取到字节之后的全部收尾：校验 → 删旧 → 重传 → 登记 → 侧车 → 读回 → 送扫。
+
+    抽成函数是因为取字节有两条来源：自己频道的分片、别人的频道单条消息
+    （自家消息被平台删掉、但同样字节还存在别处时走后者）。收尾必须完全一致。
+    """
+
     print("  校验 %s 秒 / %sx%s / %s" % (meta.get("duration"), meta.get("width"),
                                         meta.get("height"), meta.get("vcodec")), flush=True)
     if not meta.get("duration"):

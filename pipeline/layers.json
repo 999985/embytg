@@ -224,6 +224,7 @@
   "check_parts_alive.py",
   "part_size_audit.py",
   "part_size_alert.sh",
-  "output_quality.py"
+  "output_quality.py",
+  "bytes_alive_full.py"
  ]
 }

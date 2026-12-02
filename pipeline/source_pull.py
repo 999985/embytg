@@ -88,7 +88,7 @@ def _norm_title(s):
 def _series_identity_conflict(item, year=0, tmdb=0):
     """源站搜到的这部剧，是否有**证据**说明它其实是另一部剧。
 
-    2026-12-02（E270）事故：TODB 里「大长今」有两条 —— 2003 真人版(tmdb=333)
+    2026-12-02（E299）事故：TODB 里「大长今」有两条 —— 2003 真人版(tmdb=333)
     与 2005 动画版(tmdb=2276)。新建队列的两个条目都只带中文名「大长今」，
     源站搜「大长今」只返回真人版(ProductionYear=2003)。原来的代码按名字相等
     排第一、不校验年份，于是**动画版条目把真人版 E01 又下一遍**，写进
@@ -170,6 +170,14 @@ def cache_stats():
                 "SELECT count(*) FROM ep_cache WHERE k NOT LIKE '!err%'").fetchone()[0])
             out["ep_err_rows"] = int(c.execute(
                 "SELECT count(*) FROM ep_cache WHERE k LIKE '!err%'").fetchone()[0])
+        except Exception:                                        # noqa: BLE001
+            pass
+        # 2026-12-02（E301）：列集结果记忆必须可观测，否则「源被沉到 cold」无从解释。
+        try:
+            out["list_mem_ok"] = int(c.execute(
+                "SELECT count(*) FROM list_mem WHERE rows > 0").fetchone()[0])
+            out["list_mem_empty"] = int(c.execute(
+                "SELECT count(*) FROM list_mem WHERE rows = 0").fetchone()[0])
         except Exception:                                        # noqa: BLE001
             pass
         # 2026-11-20：源能力记忆必须可观测（学没学到决定还烧不烧配额）。
@@ -703,19 +711,86 @@ def _cached_hit(label, series):
     return bool(r and r[2])
 
 
+# ---- 列集结果记忆（2026-12-02，E301）----
+# `_prefer_cached` 原来只信「搜索缓存里有这部剧」，但**搜到名字 ≠ 列得出集**：
+# emos.enic65.eu.org 的目录是 6 万条 `vl-*` 虚拟库条目，其中大量条目
+# `/Shows/{id}/Episodes` 返回 200 + 0 集（2026-12-02 随机抽 5 个 id 全是 0 行；
+# 当天该源 999 次列集只落地 29 集，2.9%）。搜索命中后源被当成 hot 排到队首，
+# 每次决策白付一次列集请求，然后被当成「源没这一集」。
+#
+# 这里把「列集结果」单独记一份，按 (源, 剧名)：
+#   rows > 0 → 这个源对这部剧是能列出集的 → 保持 hot（3 天）
+#   rows = 0 → 答了话但一集没有 → 沉到 cold（2 天），不再占队首
+# 负记忆只 2 天：源站补目录/修条目是周级事件，且过期后自动回到原排序，
+# 不会像「permanent 拉黑」那样把源锁死（E104 自封死锁的教训）。
+_LIST_MEM_TTL_OK = float(os.getenv("EMBYTG_LIST_MEM_TTL_OK_H", "72")) * 3600
+_LIST_MEM_TTL_EMPTY = float(os.getenv("EMBYTG_LIST_MEM_TTL_EMPTY_H", "48")) * 3600
+
+
+def _list_mem_key(label, series):
+    return "%s\x1f%s" % (label, re.sub(r"[\s\-—–－_]+", "", (series or "").strip().lower()))
+
+
+def _list_mem_get(label, series):
+    """返回 (ts, rows)；rows==0 表示上次列集答了话但**一集都没有**。"""
+    try:
+        now = time.time()
+        c = _l2_conn()
+        c.execute("CREATE TABLE IF NOT EXISTS list_mem("
+                  "k TEXT PRIMARY KEY, ts REAL, rows INT)")
+        row = c.execute("SELECT ts, rows FROM list_mem WHERE k=?",
+                        (_list_mem_key(label, series),)).fetchone()
+        c.close()
+        if not row:
+            return None
+        ts, rows = float(row[0]), int(row[1] or 0)
+        ttl = _LIST_MEM_TTL_OK if rows > 0 else _LIST_MEM_TTL_EMPTY
+        if now - ts >= ttl:
+            return None
+        return (ts, rows)
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+def _list_mem_put(label, series, rows):
+    if not series:
+        return
+    try:
+        now = time.time()
+        c = _l2_conn()
+        c.execute("CREATE TABLE IF NOT EXISTS list_mem("
+                  "k TEXT PRIMARY KEY, ts REAL, rows INT)")
+        c.execute("INSERT OR REPLACE INTO list_mem VALUES(?,?,?)",
+                  (_list_mem_key(label, series), now, int(rows or 0)))
+        c.execute("DELETE FROM list_mem WHERE ts < ?",
+                  (now - max(_LIST_MEM_TTL_OK, _LIST_MEM_TTL_EMPTY) * 2,))
+        c.commit()
+        c.close()
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
 def _prefer_cached(order, series):
-    """把"已知有这个剧"的源稳定前移，其余保持原相对顺序。
+    """把"已知列得出这个剧"的源稳定前移，其余保持原相对顺序。
 
     2026-11-13：实测每天 832 次「列集」请求只换来 109 集（每集走 7.6 个源）。
     缓存已经知道哪个源有这部剧，却还按固定轮转顺序盲试 —— 明明第一个源就能命中。
     稳定排序（hot + cold）保证：① 命中率高的源先试；② 组内仍按 claimer 给的
     预算/轮转顺序，不打乱公平性；③ order_labels 被显式指定为空时不放行任何源。
+
+    2026-12-02（E301）：判据从「搜索命中」升级为「上一次列集有没有集」。
+    有列集记忆就只信它（0 集 → cold），没有才回落到搜索缓存。
     """
     if not series:
         return order
     hot, cold = [], []
     for st in order:
-        (hot if _cached_hit(getattr(st, "label", ""), series) else cold).append(st)
+        label = getattr(st, "label", "")
+        mem = _list_mem_get(label, series)
+        if mem is not None:
+            (hot if mem[1] > 0 else cold).append(st)
+        else:
+            (hot if _cached_hit(label, series) else cold).append(st)
     return hot + cold
 
 
@@ -959,6 +1034,7 @@ def resolve_all(g, series, season, ep, host_pref=None):
             eps = _ep_get(g, st, "/Shows/%s/Episodes?Fields=MediaSources,RunTimeTicks&Season=%d" % (sid, season)).get("Items", [])
         except Exception:                                          # noqa: BLE001
             continue
+        _list_mem_put(st.label, series, len(eps))          # E301：记住这个源列不列得出集
         hit = [x for x in eps if x.get("IndexNumber") == ep]
         if not hit:
             continue
@@ -1012,7 +1088,7 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
             abs(int(x.get("ProductionYear") or 0) - int(year or 0)) if year else 0,
             str(x.get("Id") or ""),
         ))
-        # 2026-12-02（E270）：先剔掉「证据表明是另一部剧」的搜索结果。
+        # 2026-12-02（E299）：先剔掉「证据表明是另一部剧」的搜索结果。
         items = [x for x in items if not _series_identity_conflict(x, year, tmdb)]
         if not items:
             _empty += 1
@@ -1029,6 +1105,7 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
             _errs += 1
             continue
         _listed += 1
+        _list_mem_put(st.label, series, len(eps))          # E301：列集结果记忆
         hit = [x for x in eps if x.get("IndexNumber") == ep]
         if not hit:
             _empty += 1
@@ -1078,7 +1155,7 @@ def resolve_series_season(g, series, season, exclude=None, max_hosts=0, year=0,
     Returns source-series dicts with the episode list and real quality.  This
     avoids one search per episode when filling a newly discovered series.
     """
-    order = _ordered_sources(g, exclude, max_hosts, order_labels)
+    order = _ordered_sources(g, exclude, max_hosts, order_labels, series=series)
     out = []
     for st in order:
         try:
@@ -1094,7 +1171,7 @@ def resolve_series_season(g, series, season, exclude=None, max_hosts=0, year=0,
             abs(int(x.get("ProductionYear") or 0) - int(year or 0)) if year else 0,
             str(x.get("Id") or ""),
         ))
-        # 2026-12-02（E270）：有证据表明是另一部剧就不算「源有这个源有这集」。
+        # 2026-12-02（E299）：有证据表明是另一部剧就不算「源有这个源有这集」。
         items = [x for x in items if not _series_identity_conflict(x, year, tmdb)]
         if not items:
             continue
@@ -1108,6 +1185,7 @@ def resolve_series_season(g, series, season, exclude=None, max_hosts=0, year=0,
             eps = _ep_get(g, st, "/Shows/%s/Episodes?%s" % (sid, q)).get("Items", [])
         except Exception:                                          # noqa: BLE001
             continue
+        _list_mem_put(st.label, series, len(eps))          # E301：列集结果记忆
         rows = []
         for e in eps:
             ep = e.get("IndexNumber")
@@ -1159,7 +1237,7 @@ def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
     # 实测：07:51 那轮 attempts=12，**12 次全是 hint_fetch_failed**。
     if hint_label and order_labels and hint_label in list(order_labels):
         order_labels = [hint_label]
-    order = _ordered_sources(g, exclude, max_hosts, order_labels)
+    order = _ordered_sources(g, exclude, max_hosts, order_labels, series=series)
     if hint_label:
         order = sorted(order, key=lambda _s: 0 if _s.label == hint_label else 1)
         # 2026-11-14：**有点名 ID 就只试那一个源**。
@@ -1188,7 +1266,7 @@ def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
                 abs(int(x.get("ProductionYear") or 0) - int(year or 0)) if year else 0,
                 str(x.get("Id") or ""),
             ))
-            # 2026-12-02（E270）：证据表明是另一部剧（年份/ProviderIds.Tmdb 冲突）
+            # 2026-12-02（E299）：证据表明是另一部剧（年份/ProviderIds.Tmdb 冲突）
             # 就整源跳过，不要拿同名但不同剧的目录当这部来列集。
             items = [x for x in items if not _series_identity_conflict(x, year, tmdb)]
             if not items:
@@ -1207,6 +1285,8 @@ def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
         # 只有「应答形状对得上」才算源站给了答复：既没有 Items 也没有
         # TotalRecordCount 的 200 是畸形应答，不能当「明确没有」处理。
         _shaped = isinstance(_resp, dict) and ("Items" in _resp or "TotalRecordCount" in _resp)
+        if _shaped:
+            _list_mem_put(st.label, series, len(eps))          # E301：列集结果记忆
         if stats is not None and _shaped:
             stats["listed"] += 1
         rows = []
@@ -1252,7 +1332,7 @@ def resolve(g, series, season, ep, host_pref=None, exclude=None, notes=None,
     调用方据此区分「所有源都没有这部剧」与「有剧但缺这一集」——
     前者是系列级问题，逐集重试纯属浪费（11-10 实测 24 集连撞同一堵墙）。
     """
-    order = _ordered_sources(g, exclude, 0, order_labels, host_pref)
+    order = _ordered_sources(g, exclude, 0, order_labels, host_pref, series=series)
     for st in order:
         try:
             items = search_series(g, st, series)

@@ -80,7 +80,20 @@ def verify(rel, c=None):
             ok = False
             err = (r.stderr or "读失败").strip()[:80]
     except subprocess.TimeoutExpired:
-        ok, err = False, "读超时 >%ds（FUSE 挂死）" % READ_TIMEOUT
+        # 冷读会超时，热读秒开：新转进来的文件（服务端转发/刚上传）第一次
+        # 拉字节要 Telegram 侧准备，实测 3.2GB 首读 27s，第二次 0.0s。
+        # 只判一次会把刚修好的片子记成失败（无敌浩克/宇宙巨人就是这样）。
+        # 所以超时后再给一次机会，用 3 倍超时；第二次还超时才判失败。
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True,
+                               timeout=READ_TIMEOUT * 3)
+            if r.returncode != 0:
+                ok = False
+                err = (r.stderr or "读失败").strip()[:80]
+            else:
+                err = "冷读超时，复读成功"
+        except subprocess.TimeoutExpired:
+            ok, err = False, "读超时 >%ds（复读仍挂死）" % (READ_TIMEOUT * 3)
     except Exception as e:                                   # noqa: BLE001
         ok, err = False, type(e).__name__ + ": " + str(e)[:50]
     ms = int((time.time() - t0) * 1000)
