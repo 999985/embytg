@@ -821,7 +821,43 @@ def main():
     # 判据只看「最近一次运行」：跑了但 0 集成功 = 有问题；没跑 = 定时器挂了。
     try:
         elog = "/opt/embytg/logs/emos_night.log"
-        if not os.path.exists(elog):
+        # 2026-12-03 根因修复：**先问源是不是被暂停了，再看日志新旧。**
+        # 事故形状：源站公告维护（config/sources.json 里 disabled_until=12-05 12:00），
+        # 有人顺手 `systemctl stop embytg-emos-night.timer`。于是
+        #   ① 每天都报「日志 28 小时未更新，定时器可能失效」——预期状态被当故障，
+        #      真故障会淹没在这条日更噪音里（E198 同源）；
+        #   ② 维护到期后没人记得再 enable —— 4K 补版永久静默停摆，且日志不会再动，
+        #      告警也只会继续喊「日志未更新」，看不出根因变成了定时器没开。
+        # 判据只能有一个来源：config/sources.json。暂停期 = 预期不跑（PASS 并说明），
+        # 未暂停但定时器没启用 = 真故障（FAIL，指名是定时器）。
+        _mu = None
+        try:
+            import source_mute as _SMUT
+            _mu = _SMUT.muted_until("emos")
+        except Exception:                                      # noqa: BLE001
+            _mu = None
+        _mu_txt = ""
+        if _mu is not None:
+            import datetime as _dt
+            if _mu > _dt.datetime.now(_dt.timezone.utc):
+                _mu_txt = ("永久" if _mu.year > 9000 else
+                           _mu.astimezone(_dt.timezone(_dt.timedelta(hours=8)))
+                           .strftime("%F %H:%M"))
+        _tm_state = ""
+        try:
+            _tm_state = (subprocess.run(
+                ["systemctl", "is-enabled", "embytg-emos-night.timer"],
+                capture_output=True, text=True, timeout=15).stdout or "").strip()
+        except Exception:                                      # noqa: BLE001
+            _tm_state = "?"
+        if _mu_txt:
+            line(True, "夜间4K补版",
+                 "emos 源暂停至 %s（维护），窗口按预期不开%s" % (
+                     _mu_txt, "" if _tm_state in ("enabled", "") else "，定时器=%s" % _tm_state))
+        elif _tm_state not in ("enabled", ""):
+            line(False, "夜间4K补版",
+                 "源未暂停但定时器 %s（4K 补版不会跑）" % _tm_state)
+        elif not os.path.exists(elog):
             line(True, "夜间4K补版", "尚未运行（定时器 02:10 首跑）")
         else:
             age_h = (time.time() - os.path.getmtime(elog)) / 3600.0

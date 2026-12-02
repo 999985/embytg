@@ -1473,6 +1473,79 @@ def ep_cooled(hot, item, season, ep):
     return bool(k) and k in hot
 
 
+def season_present_eps(tmdb, season):
+    """该季「已在库」的集号集合 —— 一次范围查询，替代逐集四路探测。
+
+    2026-12-03 根因（今日 18 条 duplicate 全在 lane=fill：我的新上司是天然呆 7 条、
+    良医 The Good Doctor 4 条、无所畏惧 4 条、神盾局特工 3 条）：`try_fill()` 对
+    队列里的每一集都调 `episode_anywhere()`（state_key → resource_state → teldrive
+    快照 → Emby 四路），命中就记一条 duplicate。可这些集在 state_key 里**早就登记过**
+    （实例：tmdb 234740 S1 的 E1..E12 全在），每轮只是在重复确认「已经确认过的事」，
+    每集付 4 次查询 + 1 条日志。
+
+    按 AGENTS §0.2「逐集验证改差集判断」：先用一条 range 查询把该季已登记的集号整批
+    取出来，差集之外的根本不进探测循环。state_key 是入库完成当刻同步写入的去重台账，
+    也是 episode_anywhere() 的第一个分支 —— 所以「批量查得到」⇔「逐集查也会命中」，
+    这里只可能少记 duplicate 日志，不可能漏收真集。
+
+    返回 None = 查不了（tg.db 不可读），调用方回落旧的逐集路径，不吞掉判断。
+    """
+    try:
+        tid = int(tmdb)
+        se = int(season)
+    except (TypeError, ValueError):
+        return None
+    prefix = "tv|id:%d|(%d, " % (tid, se)
+    upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)   # 前缀范围查询，不用 LIKE（20 万集）
+    out = set()
+    try:
+        con = _tgdb_ro()
+        for (k,) in con.execute(
+                "select k from state_key where k >= ? and k < ?", (prefix, upper)):
+            parts = (k or "").split("|")
+            if len(parts) != 4:
+                continue
+            try:
+                _s, _e = [int(x) for x in parts[2].strip("()").split(",")]
+            except ValueError:
+                continue
+            if _s == se:
+                out.add(_e)
+    except Exception:                                      # noqa: BLE001
+        return None
+    return out
+
+
+def mark_new_done_many(keys, days: float = 7, reason=""):
+    """批量写冷区（一次 flock + 一次落盘）。
+
+    差集一次可能跳过十几集，逐集调 mark_new_done 会把 1.8 万条的 JSON 重写十几遍。
+    """
+    keys = [str(k) for k in keys if k]
+    if not keys:
+        return 0
+    import fcntl
+    now = int(time.time())
+    nxt = int(now + float(days) * 86400)
+    with open(NEW_DONE + ".lock", "a+") as lk:
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+        try:
+            try:
+                d = json.load(open(NEW_DONE, encoding="utf-8"))
+            except Exception:                              # noqa: BLE001
+                d = {}
+            for k in keys:
+                d[k] = {"ts": now, "next_check": nxt, "reason": str(reason or "")[:80]}
+            tmp = NEW_DONE + ".tmp.%d" % os.getpid()
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, indent=1)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, NEW_DONE)
+        finally:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+    return len(keys)
+
+
 def item_cool_key(item):
     """队列条目在冷却表里的键：new 车道用 video_id，fill/upgrade 用 fill:tmdb:S季。"""
     vid = item.get("video_id")
@@ -2268,11 +2341,28 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
     if missing and len(missing) < _before:
         print("fill: 跳过 %d 集已确认在库（按集冷却中）"
               % (_before - len(missing)), file=sys.stderr, flush=True)
+    # 2026-12-03（E3xx）：**差集判断，逐集探测只留给真未知的集。**
+    # 与 pick_new_episode 的口径一致：state_key 里登记过的集不可能是「缺」，
+    # 逐集 episode_anywhere() 只会确认一遍、记一条 duplicate、再把每集 4 次查询
+    # 白付一次（今日 18 条 duplicate 全出在这条路径）。一条 range 查询换掉这些。
+    _pres = season_present_eps(item.get("tmdb"), _season)
+    if _pres:
+        _skip = [int(e) for e in missing if int(e) in _pres]
+        if _skip:
+            missing = [int(e) for e in missing if int(e) not in _pres]
+            _cooled = mark_new_done_many(
+                [ep_cool_key(item, _season, e) for e in _skip],
+                days=7, reason="fill_ep_present:state_key")
+            print("fill: 差集跳过 %d 集已登记 %s S%d %s（冷却 %d，0 次逐集探测）"
+                  % (len(_skip), item.get("series"), _season, _skip[:8], _cooled),
+                  file=sys.stderr, flush=True)
     if not missing:
         return None
+    _seen = {}          # 本条目内已探测过的集 → 有无命中（避免收尾段重复四路查询）
     for raw_ep in missing[:max(1, int(max_eps_scan))]:
         ep = int(raw_ep)
         hits, existing_rel = episode_anywhere(item, int(item["season"]), ep)
+        _seen[ep] = bool(hits) and not probe_failed(hits)
         if probe_failed(hits):
             # 判断没做成（Emby 重启 / tg.db 短暂不可用）：既不算在库、也不落
             # 冷却 —— 这一轮到此为止，后面每一集都会以同样方式失败。
@@ -2448,9 +2538,20 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
     # 那种情况下一轮会轮到别的集，不能冷却，否则真缺永远补不上。
     _missing = [int(x) for x in (item.get("missing") or [])]
     if _missing:
+        # 2026-12-03（E3xx）：这一段以前对**队列声明的每一集**再调一次
+        # episode_anywhere()（四路），而上一段刚用差集证明其中多数已在库 ——
+        # 等于把「已经确认过的事」整季再确认一遍，是 fill 车道 duplicate/请求量
+        # 的第二大来源。判据同上一段：state_key 里有的直接算「已在」。
+        _pres2 = season_present_eps(item.get("tmdb"), int(item["season"]))
+        _todo = ([e for e in _missing if e not in _pres2]
+                 if _pres2 is not None else _missing)
         _still = []
         _probe_broken = False
-        for _e in _missing:
+        for _e in _todo:
+            if _e in _seen:            # 上面循环本轮已经查过，别再付一次四路查询
+                if not _seen[_e]:
+                    _still.append(_e)
+                continue
             _h, _ = episode_anywhere(item, int(item["season"]), _e)
             if probe_failed(_h):
                 _probe_broken = True

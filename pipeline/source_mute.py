@@ -23,6 +23,41 @@ import sys
 CFG = "/opt/embytg/pipeline/config/sources.json"
 
 
+def muted_until(prefix="emos"):
+    """该前缀的源被暂停到什么时候（返回带时区的 datetime；没暂停返回 None）。
+
+    2026-12-03 根因：源站维护（emos 停到 12-05 12:00）时把 `embytg-emos-night.timer`
+    手工停掉了，于是两个坑同时出现：
+      ① daily_ops 每天报「夜间4K补版 28 小时未更新，定时器可能失效」——那是预期状态，
+         纯噪音，会盖住真故障；
+      ② 维护到期后没人记得重新 enable 定时器 —— 4K 补版会永久静默停摆。
+    判据必须来自同一份真源（config/sources.json），不能让「谁记得手工 enable」当机制。
+    永久禁用（无 disabled_until）按「暂停」算，返回 datetime.max —— 调用方自然判为「不跑」。
+    """
+    try:
+        d = json.load(open(CFG, encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    best = None
+    for s in d:
+        if not s.get("disabled"):
+            continue
+        if not str(s.get("label") or "").startswith(prefix):
+            continue
+        until = s.get("disabled_until")
+        if not until:
+            return dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+        try:
+            t = dt.datetime.fromisoformat(until)
+        except ValueError:
+            continue
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        if best is None or t > best:
+            best = t
+    return best
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true")

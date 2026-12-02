@@ -214,23 +214,26 @@ def main():
                 row["act"] += 1
                 row["act_eps"].append(e["ep"])
                 todo.append({"path": e["path"], "season": meta["season"], "ep": e["ep"],
-                             "src": src, "info": info, "series": meta["title"]})
+                             "src": src, "info": info, "series": meta["title"],
+                             "key": key})
             elif e["is_stem"]:
                 # 源没有真名，但没有可用 NFO（Name 退化成文件名）→ 写「剧名 第N集」占位
                 row["fb"] += 1
                 row["fb_eps"].append(e["ep"])
                 todo.append({"path": e["path"], "season": meta["season"], "ep": e["ep"],
-                             "src": "fallback", "series": meta["title"],
+                             "src": "fallback", "series": meta["title"], "key": key,
                              "info": {"title": "%s 第%d集" % (meta["title"], e["ep"]),
                                       "plot": "", "air": "", "runtime": 0}})
         detail[key] = row
 
     wrote, failed = 0, 0
+    _done_paths = set()
     if a.apply and todo:
         for j in todo:
             host = j["path"].replace(CTR, MNT)
             if nfo_std.write_episode_nfo_info(host, j["season"], j["ep"], j["info"]):
                 wrote += 1
+                _done_paths.add(j["path"])
             else:
                 failed += 1
     wrote_plot = 0
@@ -240,10 +243,24 @@ def main():
             if nfo_std.write_episode_nfo_info(host, j["season"], j["ep"], j["info"]):
                 wrote_plot += 1
 
-    _act = sum(1 for j in todo if j["src"] != "fallback")
-    _fb = sum(1 for j in todo if j["src"] == "fallback")
+    # 2026-12-03（E313 同族）：**apply 之后写出去的缓存必须是「还欠多少」，不是「开始时欠多少」。**
+    # 事故形状：06:5x 手工 `--apply` 写了 17 条，`.nfo_src_audit.json` 里 actionable 仍是 17，
+    # daily_ops 有 20h TTL 直接信这份缓存 → 修完了还天天报「可修复占位 17」。
+    for _key, _row in detail.items():
+        _open = [j for j in todo if j.get("key") == _key and j["path"] not in _done_paths]
+        _acts = [j for j in _open if j["src"] != "fallback"]
+        _fbs = [j for j in _open if j["src"] == "fallback"]
+        _row["act"] = len(_acts)
+        _row["fb"] = len(_fbs)
+        _row["act_eps"] = [j["ep"] for j in _acts]
+        _row["fb_eps"] = [j["ep"] for j in _fbs]
+    _done_real = {j["path"] for j in todo
+                  if j["src"] != "fallback" and j["path"] in _done_paths}
+    _act = sum(1 for j in todo if j["src"] != "fallback" and j["path"] not in _done_paths)
+    _fb = sum(1 for j in todo if j["src"] == "fallback" and j["path"] not in _done_paths)
     res = {"ts": int(time.time()), "iso": time.strftime("%F %T"),
-           "episodes": len(items), "placeholder": sum(v["ph"] for v in detail.values()),
+           "episodes": len(items),
+           "placeholder": max(0, sum(v["ph"] for v in detail.values()) - len(_done_real)),
            "no_plot": noplot, "actionable": _act, "fallback": _fb,
            "plot_gain": len(plot_todo), "wrote": wrote, "wrote_plot": wrote_plot,
            "failed": failed, "series": detail}

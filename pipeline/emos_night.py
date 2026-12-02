@@ -79,6 +79,28 @@ def main():
     ap.add_argument("--series", default="")
     a = ap.parse_args()
 
+    # 2026-12-03 根因修复：**源暂停期间整轮零请求退出。**
+    # 以前这个窗口只会「跑起来发现源登不上/列不出集」，每天往日志里写一轮失败；
+    # 维护期把定时器手工停掉又引出「日志 28h 不更新」的假告警 + 「到期忘记重新
+    # enable」的静默停摆。现在定时器常开，暂停与否由 config/sources.json 决定：
+    # 暂停中就打印一行原因后返回 0，日志每晚都新鲜，判据有据可依；到期自动恢复。
+    try:
+        import source_mute as SMUT
+        _until = SMUT.muted_until("emos")
+    except Exception as _e:                                    # noqa: BLE001
+        _until = None
+        print("  读取源暂停状态失败（按未暂停处理）: %s" % str(_e)[:80], flush=True)
+    if _until is not None:
+        import datetime as _dt
+        _now = _dt.datetime.now(_dt.timezone.utc)
+        if _until > _now:
+            _txt = ("永久" if _until.year > 9000
+                    else _until.astimezone(_dt.timezone(_dt.timedelta(hours=8)))
+                    .strftime("%F %H:%M"))
+            print("  暂停：emos 源 disabled，恢复时间 %s → 本轮不开窗（0 请求）" % _txt,
+                  flush=True)
+            return 0
+
     # 2026-11-25（E208）：开窗前先把「字节已在 teldrive、Emby 没建出条目」的集补扫一遍。
     # 这些集以前被记成「入库完成」，实际 Emby 里没有 → 缺口不缩小且不会再被选中。
     try:
