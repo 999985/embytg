@@ -54,13 +54,66 @@ def readable(rel, timeout=45):
     import subprocess
     p = os.path.join(HERE, "_read_probe.py")
     t0 = time.time()
+    # 2026-12-03：subprocess.run(timeout=) 在 FUSE 层卡死时**不会返回** ——
+    # 子进程进了 D 状态，SIGKILL 要等 IO 回来才生效，run() 就永远 wait 下去
+    # （实测同一条剧连挂两轮，timer 直接被拖到超时）。改成自己起进程组、
+    # 超时就 killpg 然后**不等它**，把卡死隔离在那个孤儿进程里。
     try:
-        r = subprocess.run([sys.executable, p, os.path.join(
+        pr = subprocess.Popen([sys.executable, p, os.path.join(
             "/opt/embytg/mnt/embytg", rel), "65536"],
-            capture_output=True, text=True, timeout=timeout)
-        return r.returncode == 0, (r.stderr or "").strip()[:60], int((time.time() - t0) * 1000)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True)
+    except Exception as e:                                     # noqa: BLE001
+        return False, "探针起不来：%s" % str(e)[:40], int((time.time() - t0) * 1000)
+    try:
+        _out, err = pr.communicate(timeout=timeout)
+        return pr.returncode == 0, (err or "").strip()[:60], int((time.time() - t0) * 1000)
     except subprocess.TimeoutExpired:
-        return False, "读超时 >%ds" % timeout, int((time.time() - t0) * 1000)
+        try:
+            os.killpg(os.getpgid(pr.pid), 9)
+        except Exception:                                      # noqa: BLE001
+            pass
+        pr.stdout.close() if pr.stdout else None
+        pr.stderr.close() if pr.stderr else None
+        return False, "读超时 >%ds（探针已隔离）" % timeout, int((time.time() - t0) * 1000)
+
+
+def purge_emby(rel):
+    """删掉这一条对应的 Emby Episode/Movie 条目（幽灵条目清理）。
+
+    2026-12-03：返回流水线时字节和台账都删了，Emby 条目却要等重扫才消失 ——
+    这段窗口里五账报 ghost_emby、完整性契约报「仅Emby 3」，每日收尾一直红。
+    drop_old 洗版时踩过同一个洞（E246 前后修过），这里是第三次：**凡是删文件/
+    删登记的地方，必须同一时刻把 Emby 条目收掉**。
+
+    只删条目不动字节；路径在挂载上还存在就跳过（交给正常重扫，别误删）。
+    """
+    if os.path.exists(os.path.join("/opt/embytg/mnt/embytg", rel)):
+        print("    ! Emby 未清理（文件仍在挂载上）：%s" % rel.rsplit("/", 1)[-1][:40])
+        return 0
+    try:
+        import urllib.parse as up
+        import urllib.request as ur
+        import embytg_conf as C
+        b = (C.cfg("emby_url") or "http://127.0.0.1:8096").rstrip("/")
+        tok = C.cfg("emby_api_key") or C.cfg("emby_token") or ""
+        q = up.urlencode({"Recursive": "true", "IncludeItemTypes": "Episode,Movie",
+                          "Fields": "Path", "Limit": "10",
+                          "Path": "/mnt/embytg/" + rel.lstrip("/")})
+        with ur.urlopen("%s/Items?%s&api_key=%s" % (b, q, tok), timeout=60) as f:
+            hit = [i["Id"] for i in (json.loads(f.read()) or {}).get("Items") or []]
+        n = 0
+        for i in hit:
+            try:
+                ur.urlopen(ur.Request("%s/Items/%s?api_key=%s" % (b, i, tok),
+                                      method="DELETE"), timeout=60).read()
+                n += 1
+            except Exception:                                  # noqa: BLE001
+                pass
+        return n
+    except Exception as e:                                     # noqa: BLE001
+        print("    ! Emby 清理跳过（%s）" % str(e)[:40])
+        return 0
 
 
 def main():
@@ -136,6 +189,7 @@ def main():
     print("  备份 → %s（%d 字节）" % (path, os.path.getsize(path)))
 
     con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=30)
+    _purged = 0
     for rel, info in todo:
         name = rel.rsplit("/", 1)[-1]
         if info["file_id"]:
@@ -143,9 +197,11 @@ def main():
             psql("delete from files where id='%s'" % info["file_id"])
         n = con.execute("delete from resource_state where rel=?", (rel,)).rowcount
         con.execute("delete from read_verify where path=?", (rel,))
+        _purged += purge_emby(rel)
         print("  已退回：%s（台账行 %d）" % (name[:44], n))
     con.commit()
     con.close()
+    print("  Emby 幽灵条目删除：%d 条" % _purged)
     print("  完成。这 %d 条会在流水线下一次轮到该集时重新下载入库。" % len(todo))
     return 0
 
