@@ -233,6 +233,7 @@ def _finish(a, path, total, t0):
 
     # 2026-12-02：抽 _finish 时把 `meta = probe(path)` 落在 main 里没带过来，
     # 于是任何一次收尾都会 NameError（空枪拼接完就撞在这）。补回来。
+    got = os.path.getsize(path)      # 本地副本清理要用，抽函数时漏掉了
     meta = probe(path)
     print("  校验 %s 秒 / %sx%s / %s" % (meta.get("duration"), meta.get("width"),
                                         meta.get("height"), meta.get("vcodec")), flush=True)
@@ -273,6 +274,22 @@ def _finish(a, path, total, t0):
         print((reg.stdout or "")[-300:], (reg.stderr or "")[-300:], flush=True)
         raise SystemExit("登记失败（本地副本仍在 %s）" % path)
     print("  已登记：%s" % (reg.stdout or "").strip()[-120:], flush=True)
+
+    # 2026-12-02 空枪：drop_old 删掉旧文件后，它所在的那层「电影同名目录」
+    # 也一起进了回收站；随后 register 把新文件挂在这个 trashed 目录下，
+    # 结果文件在库里是 active、在挂载上却完全看不见（Emby PathNotFound）。
+    # 这里把父链上被软删的目录恢复成 active。
+    _rel_parts = a.folder.strip("/").split("/")
+    _psql = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
+             "-d", "teldrive", "-Atq"]
+    _r = subprocess.run(_psql + ["-c", "update files set status='active', deleted_at=null "
+                                 "where kind='folder' and status<>'active' and name in (%s) "
+                                 "returning name" %
+                                 ",".join("'%s'" % x.replace("'", "''") for x in _rel_parts)],
+                        capture_output=True, text=True)
+    if (_r.stdout or "").strip():
+        print("  恢复被软删的父目录：%s" % (",".join(x.strip() for x in _r.stdout.split() if x.strip()))[:80],
+              flush=True)
 
     # 侧车：drop_old 把旧的 .nfo/-poster 一起删了，重传的只有视频。
     # 不补 NFO 的话，修完的片子在 Emby 里没简介没海报，契约 C4 立刻报缺
