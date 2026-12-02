@@ -225,6 +225,9 @@
   "part_size_audit.py",
   "part_size_alert.sh",
   "output_quality.py",
-  "bytes_alive_full.py"
+  "bytes_alive_full.py",
+  "auto_repair_dead.py",
+  "index_sources.py",
+  "forward_repair.py"
  ]
 }

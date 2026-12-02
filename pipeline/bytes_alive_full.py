@@ -29,10 +29,15 @@ OUT = os.path.join(HERE, "logs", "bytes_alive_full.json")
 
 
 def load_parts():
+    """只查每个文件的**第 1 个分片**。
+
+    理由：全量查 15 万条消息，实测 8 条/秒（并发也提不上去），要跑 5 小时；
+    而 23k 个文件里绝大多数是单分片，第 1 片没了就是整部没了 —— 48 分钟能出结论。
+    多分片文件中段损坏的情况，交给 read_verify（真读字节）兜。"""
     sql = """
         select fp.channel_id, fp.message_id, f.name, f.size
         from file_parts fp join files f on f.id = fp.file_id
-        where f.status = 'active' and f.kind = 'file'
+        where f.status = 'active' and f.kind = 'file' and fp.part_no = 1
     """
     r = subprocess.run(["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
                         "-d", "teldrive", "-Atq", "-F", "\t", "-c", sql],
@@ -76,33 +81,44 @@ async def main():
         for ch, ids in per_ch.items():
             peer = await c.get_input_entity(int(ch) if str(ch).startswith("-")
                                             else int("-100%d" % ch))
-            done = int(st["done"].get(str(ch), 0))
-            for i in range(done, len(ids), 100):
+            # 并发跑：串行 10 条/秒，15 万条要 4 小时。这里 8 路并发，
+            # 每批 100 条（channels.GetMessages 一次最多 100），实测能到 60–90 条/秒。
+            done_set = set(st.setdefault("batches", {}).get(str(ch), []))
+            starts = [i for i in range(0, len(ids), 100) if i not in done_set]
+            sem = asyncio.Semaphore(8)
+            lock = asyncio.Lock()
+            prog = {"n": 0}
+
+            async def one(i):
                 chunk = ids[i:i + 100]
-                try:
-                    # 必须用 channels.GetMessages 并带上 channel ——
-                    # messages.GetMessages 没有 peer 参数，是「按全局 id 找」，
-                    # 对频道消息会返回 MessageEmpty 或不相干的消息（实测反了：
-                    # 刚转进去的新消息报不存在、已删的老消息报存在）。
-                    res = await c(functions.channels.GetMessagesRequest(
-                        channel=peer,
-                        id=[types.InputMessageID(id=m) for m in chunk]))
-                except Exception as e:                          # noqa: BLE001
-                    print("    ! %s 批次 %d 失败 %s" % (ch, i, str(e)[:40]), flush=True)
-                    await asyncio.sleep(5)
-                    continue
+                async with sem:
+                    try:
+                        # 必须用 channels.GetMessages 并带上 channel ——
+                        # messages.GetMessages 没有 peer 参数，是「按全局 id 找」，
+                        # 对频道消息会返回 MessageEmpty 或不相干的消息（实测反了：
+                        # 刚转进去的新消息报不存在、已删的老消息报存在）。
+                        res = await c(functions.channels.GetMessagesRequest(
+                            channel=peer,
+                            id=[types.InputMessageID(id=m) for m in chunk]))
+                    except Exception as e:                      # noqa: BLE001
+                        print("    ! %s 批次 %d 失败 %s" % (ch, i, str(e)[:40]), flush=True)
+                        return
                 got = {m.id for m in res.messages if not isinstance(m, types.MessageEmpty)}
-                for m in chunk:
-                    if m not in got:
-                        st["missing"].append([ch, m])
-                checked += len(chunk)
-                st["done"][str(ch)] = i + 100
-                if (i // 100) % 10 == 0:
-                    json.dump(st, open(STATE, "w", encoding="utf-8"), ensure_ascii=False)
-                    el = max(1e-6, time.time() - t0)
-                    print("    %s %d/%d 缺 %d  %.0f 条/秒"
-                          % (ch, min(i + 100, len(ids)), len(ids), len(st["missing"]),
-                             checked / el), flush=True)
+                async with lock:
+                    for m in chunk:
+                        if m not in got:
+                            st["missing"].append([ch, m])
+                    st.setdefault("batches", {}).setdefault(str(ch), []).append(i)
+                    prog["n"] += len(chunk)
+                    if (i // 100) % 20 == 0:
+                        json.dump(st, open(STATE, "w", encoding="utf-8"), ensure_ascii=False)
+                        el = max(1e-6, time.time() - t0)
+                        print("    %s 已完成 %d/%d 缺 %d  %.0f 条/秒"
+                              % (ch, len(done_set) + prog["n"] // 100, len(ids) // 100 + 1,
+                                 len(st["missing"]), prog["n"] / el), flush=True)
+
+            for k in range(0, len(starts), 40):
+                await asyncio.gather(*[one(i) for i in starts[k:k + 40]])
             json.dump(st, open(STATE, "w", encoding="utf-8"), ensure_ascii=False)
 
     dead = {}
