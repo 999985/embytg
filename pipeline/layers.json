@@ -232,6 +232,10 @@
   "requeue_dead.py",
   "probe_broken_supply.py",
   "plan_broken_replace.py",
-  "source_mute.py"
+  "source_mute.py",
+  "detect_merged.py",
+  "check_endings.py",
+  "find_in_tg.py",
+  "replace_movie_from_source.py"
  ]
 }

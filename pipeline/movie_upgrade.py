@@ -127,7 +127,14 @@ def plan_one(rel, sources, sleep=1.0):
                 best["container"] = _d["container"]
     out = {"rel": rel, "title": title, "year": year, "tmdb": tmdb,
            "cur_mbps": round(cur_mbps, 2), "cur_size": size,
-           "candidates": len(cands), "better": len(good)}
+           "candidates": len(cands), "better": len(good),
+           # 候选明细必须留：只看 pick 的话，"有没有更小的完整版"就看不见了。
+           # 2026-12-02 空枪就是卡在这——只知道 best 是 30.8GB 超规格，
+           # 不知道另一个候选多大，于是没法判断能否走 ≤12GB 的自动换片。
+           "cand_detail": [{"src": c.get("source"), "id": c.get("id"),
+                            "gb": round((c.get("size") or 0) / 1e9, 2),
+                            "mbps": c.get("mbps"), "tier": c.get("tier")}
+                           for c in good[:12]]}
     if not best:
         out["verdict"] = "无更好拷贝"
         return out
