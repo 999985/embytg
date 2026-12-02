@@ -324,6 +324,17 @@ def evaluate(lane, now=None):
         "window_sec": int(window),
     })
 
+    # 2026-12-02 用户要求：当月度余量只剩最后 100GB 时，放慢到约 3Mbps，
+    # 把尾部额度摊开用（100GB @3Mbps ≈ 74 小时），而不是几小时冲完。
+    # 实现方式：不精确控速（Telethon 上传没有限速参数），而是**拉开任务间隔**：
+    # 每个任务之后等 1 小时再领下一个，等效吞吐降到 ~1 个任务/小时。
+    _tail_gb = env_f("TG_BUDGET_TAIL_GB", 100.0)
+    if month_left <= _tail_gb and month_left > min_stop:
+        out.update({"rc": 75, "ok": False, "reason": "throttle_tail",
+                    "throttle_mbps": 3,
+                    "wait_sec": int(env_f("TG_BUDGET_TAIL_WAIT", 3600))})
+        return out
+
     if remaining <= min_stop:
         out.update({"rc": 3, "ok": False, "reason": "daily_exhausted",
                     "wait_sec": 1800})
