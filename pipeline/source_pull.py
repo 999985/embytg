@@ -727,8 +727,13 @@ _LIST_MEM_TTL_OK = float(os.getenv("EMBYTG_LIST_MEM_TTL_OK_H", "72")) * 3600
 _LIST_MEM_TTL_EMPTY = float(os.getenv("EMBYTG_LIST_MEM_TTL_EMPTY_H", "48")) * 3600
 
 
+def _list_mem_norm(series):
+    return re.sub(r"[\s\-—–－_]+", "", (series or "").strip().lower())
+
+
 def _list_mem_key(label, series):
-    return "%s\x1f%s" % (label, re.sub(r"[\s\-—–－_]+", "", (series or "").strip().lower()))
+    """键 = 归一化剧名 \x1f 源。**把剧名放前面**，一部剧的所有源能一次前缀查出来。"""
+    return "%s\x1f%s" % (_list_mem_norm(series), label)
 
 
 def _list_mem_get(label, series):
@@ -750,6 +755,32 @@ def _list_mem_get(label, series):
         return (ts, rows)
     except Exception:                                       # noqa: BLE001
         return None
+
+
+def _list_mem_for(series):
+    """一部剧的 {源: rows} —— **一次**前缀范围查询，不做 N 次单键查。
+
+    `_prefer_cached` 每次决策要判 11 个源；逐个 `_list_mem_get` 就是 11 次
+    SQLite 连接（fill 每天上千次决策）。前缀范围查询（不用 LIKE）是 O(log n)。
+    """
+    out = {}
+    try:
+        now = time.time()
+        p = _list_mem_norm(series) + "\x1f"
+        c = _l2_conn()
+        c.execute("CREATE TABLE IF NOT EXISTS list_mem("
+                  "k TEXT PRIMARY KEY, ts REAL, rows INT)")
+        for k, ts, rows in c.execute(
+                "SELECT k, ts, rows FROM list_mem WHERE k >= ? AND k < ?",
+                (p, p + "\uffff")):
+            rows = int(rows or 0)
+            ttl = _LIST_MEM_TTL_OK if rows > 0 else _LIST_MEM_TTL_EMPTY
+            if now - float(ts) < ttl:
+                out[k[len(p):]] = rows
+        c.close()
+    except Exception:                                       # noqa: BLE001
+        pass
+    return out
 
 
 def _list_mem_put(label, series, rows):
@@ -784,11 +815,11 @@ def _prefer_cached(order, series):
     if not series:
         return order
     hot, cold = [], []
+    mem = _list_mem_for(series)           # 一次查全这部剧的列集记忆
     for st in order:
         label = getattr(st, "label", "")
-        mem = _list_mem_get(label, series)
-        if mem is not None:
-            (hot if mem[1] > 0 else cold).append(st)
+        if label in mem:
+            (hot if mem[label] > 0 else cold).append(st)
         else:
             (hot if _cached_hit(label, series) else cold).append(st)
     return hot + cold
