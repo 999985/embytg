@@ -246,8 +246,9 @@ def main():
 
     # C5 读回
     try:
-        # 只统计视频：侧车（.nfo/-poster.jpg）读不出来是正常的（挂载刷新滞后），
-        # 混进来会让「读不出」这个数字失去意义（实测 6 → 32 条）。
+        # 只统计视频：侧车失败不代表字节丢失，混进来会让「读不出」失去意义。
+        # 2026-12-02 E297 更正：侧车读不出不是「挂载刷新滞后」，是后端
+        # hash_enabled=true 让读到 EOF 的 close 报 EIO（已修，daily_ops §4.792 抽查）。
         _vid = ("(path like '%.mp4' or path like '%.mkv' or path like '%.ts' "
                 "or path like '%.mov' or path like '%.m4v')")
         rv = con.execute("select count(*) from read_verify where " + _vid).fetchone()[0]

@@ -48,6 +48,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RUNNER_LOG = "/opt/embytg-runner/logs/loop.log"
 STATE = os.path.join(HERE, ".timer_audit.json")
 FAIL_RE = re.compile(r"Failed with result '([^']+)'")
+# 故意的 stop/restart：stop 走 SIGTERM，143 = 128+15。见 _failure_lines 的 E298 注释。
+SIGTERM_MARKS = ("status=143/n/a", "status=15/TERM", "code=killed, status=15")
 REASON_RE = re.compile(r"reason=([a-z_]+)")
 CURSOR_RE = re.compile(r"cursor:\s*(\S+)")
 
@@ -94,17 +96,29 @@ def _failure_lines(txt, unit=None):
     unit 给了就只数该单元自己的失败行 —— 防止把引用/转述的失败算到自己头上
     （E264：巡检报告里的 `| embytg-x.service: Failed with result …` 是文本，
     不是该单元真的失败）。
+
+    2026-12-02（E298）：**`systemctl restart` 也算失败**。stop 走 SIGTERM，进程
+    以 143 退出，systemd 记 `Failed with result 'exit-code'` —— 于是每次正常重挂
+    都被记一笔，加起来的「mount×12」一天报一次。判据：Failed 行前面 6 行内出现
+    `status=143/n/a` / `status=15/TERM`（SIGTERM），就是故意的停/重启，不计；
+    真崩（rc=1、OOM 的 status=9）前面没有这些痕迹，照报。
     """
     pat = _unit_fail_re(unit) if unit else FAIL_RE
     fails = []
     last = ""
-    for line in txt.splitlines():
+    lines = txt.splitlines()
+    for i, line in enumerate(lines):
         m = pat.search(line)
-        if m:
-            fails.append(m.group(1))
-            last = line.strip()[:160]
+        if not m:
+            continue
+        if m.group(1) == "exit-code":
+            near = " ".join(lines[max(0, i - 6):i])
+            if any(k in near for k in SIGTERM_MARKS):
+                continue
+        fails.append(m.group(1))
+        last = line.strip()[:160]
     if not last:
-        for line in reversed(txt.splitlines()):
+        for line in reversed(lines):
             if "error" in line.lower():
                 last = line.strip()[:160]
                 break

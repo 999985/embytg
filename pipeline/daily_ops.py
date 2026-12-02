@@ -1268,15 +1268,47 @@ select count(*) from tree
     except Exception as _e:                                        # noqa: BLE001
         line(False, "完整性契约", "运行失败：%s" % str(_e)[:60])
 
+    sec("4.792) 侧车读回（NFO/海报能不能正常关掉）")
+    # 2026-12-02 E297：后端 `hash_enabled = true` 时，读文件到 EOF 会触发
+    # ReadFileHandle.checkHash() → 向 teldrive 要 hash → 后端不支持 → close 返回
+    # EIO。隐蔽点：`cat` 能读出全部字节，只有 close 失败；视频读到片尾同样中招
+    # （日志里 877 次 .mp4 Release error）。几周来一直被当成「挂载刷新滞后」放过。
+    # 判据：抽 3 个最近验过的侧车，头/中/尾读完且探针退出码 0。
+    try:
+        _con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=20)
+        _sc = [r[0] for r in _con.execute(
+            "select path from read_verify where ok_at>0 and ("
+            " path like '%.nfo' or path like '%-poster.jpg')"
+            " order by ok_at desc limit 3")]
+        _con.close()
+        _bad = []
+        for _rel in _sc:
+            try:
+                _p = subprocess.run(
+                    [sys.executable, os.path.join(HERE, "_read_probe.py"),
+                     os.path.join(MNT, _rel), str(64 * 1024)],
+                    capture_output=True, text=True, timeout=40)
+                if _p.returncode != 0:
+                    _bad.append((_rel, (_p.stderr or "").strip()[:40]))
+            except Exception as _e:                            # noqa: BLE001
+                _bad.append((_rel, type(_e).__name__))
+        if not _sc:
+            line(None, "侧车读回", "暂无可抽样侧车（read_verify 无侧车记录）")
+        else:
+            line(not _bad, "侧车读回",
+                 ("全部可读（%d 条抽样）" % len(_sc)) if not _bad else
+                 "%d/%d 读不出：%s | %s" % (len(_bad), len(_sc), _bad[0][0][-38:], _bad[0][1]))
+    except Exception as _e:                                    # noqa: BLE001
+        line(False, "侧车读回", "检查失败：%s" % str(_e)[:60])
+
     sec("4.795) 读回自救（坏片修复队列）")
     # 读不出来的片子分两类：消息还在 → 重下重传可自救；消息已删 → 字节不可恢复。
     # 队列由 embytg-repair.timer 每天 02:20 跑（--limit 6），这里只报数。
     try:
         _con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=20)
-        # 只统计视频：侧车（.nfo/-poster.jpg）读不出来是挂载刷新滞后的正常现象，
-        # 混进来会让「待处理」失去意义（2026-12-02 实测：全部 117 条里 110 条是 .nfo，
-        # 视频只有 7 条）。read_verify.py 的 targets()/stats() 与 integrity_contract C5
-        # 早就是这个口径，这里漏了同一层过滤 → 每天把小问题报成 P0。
+        # 只统计视频：侧车失败不等于「字节丢了」，混进来会让「待处理」失去意义。
+        # 2026-12-02 E297 更正：那 110 条 .nfo 不是「挂载刷新滞后」，是后端
+        # hash_enabled=true 让读到 EOF 的 close 报 EIO（已修）；侧车健康由 §4.792 单独查。
         _vid_cols = ("path like '%.mp4' or path like '%.mkv' or path like '%.ts' "
                      "or path like '%.mov' or path like '%.m4v'")
         _vid = "(" + _vid_cols + ")"

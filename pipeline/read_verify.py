@@ -120,7 +120,8 @@ def busy(scan=None):
 def targets(c, mode, n):
     if mode == "retry":
         # 只重试视频：read_verify 里可能残留侧车（.nfo/-poster.jpg）的记录，
-        # 那些是早先手工验过的；它们读不出来很正常（挂载刷新滞后），
+        # 那些是早先手工验过的；读不出来也不代表字节丢了（2026-12-02 E297 更正：
+        # 当时归因为「挂载刷新滞后」，实为 hash_enabled=true 让 close 报 EIO，已修），
         # 收进 C5 会让「读不出」这个数字失去意义（实测 6 → 32 条）。
         rows = c.execute(
             "SELECT path FROM read_verify WHERE fail_at>ok_at AND ("
@@ -166,6 +167,9 @@ def main():
     ap.add_argument("--stats", action="store_true")
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--force", action="store_true", help="有重活在跑也验（会摘到假失败）")
+    ap.add_argument("--max-seconds", type=float, default=1500,
+                    help="本轮墙钟预算：到点干净收尾（E298：别让 systemd 的 "
+                         "TimeoutStartSec=1800 中途 kill 掉整轮）")
     a = ap.parse_args()
 
     c = conn(True)
@@ -200,8 +204,19 @@ def main():
     todo = targets(c, "retry" if a.retry else "backfill", n)
     print("待验 %d 条" % len(todo), flush=True)
     bad = 0
+    # E298：每轮自动验，跑满 200 条在慢盘上会超过 systemd 的 TimeoutStartSec=1800
+    # 被 SIGTERM 杀掉（2026-12-01 20:17–22:47 连杀 6 轮，每轮都白跑一半）。
+    # 到点自己收手：进度是逐条 commit 的，下一轮接着往后验。
+    t0 = time.time()
+    done = 0
     for i, rel in enumerate(todo, 1):
+        if a.max_seconds and time.time() - t0 > a.max_seconds:
+            print("  ⏹ 预算 %.0fs 用尽，本轮停在 %d/%d（累计失败 %d）"
+                  % (a.max_seconds, i - 1, len(todo), bad), flush=True)
+            done = i - 1
+            break
         ok, err, ms = verify(rel, c)
+        done = i
         if not ok:
             bad += 1
             print("  ✗ %s | %s" % (rel[-56:], err), flush=True)
@@ -209,7 +224,7 @@ def main():
             print("  … %d/%d 失败 %d" % (i, len(todo), bad), flush=True)
     s = stats(c)
     print("== 本轮 %d 条，失败 %d ==  覆盖 %d/%d (%.1f%%)"
-          % (len(todo), bad, s["可读"], s["台账"], s["覆盖"]))
+          % (done, bad, s["可读"], s["台账"], s["覆盖"]))
     c.close()
     return 0
 
