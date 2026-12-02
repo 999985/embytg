@@ -587,12 +587,27 @@ def wait_series_ready(series_list, timeout=90, only_file=None):
     return False, [x[1] for x in pending]
 
 
+def read_text(path, attempts=3, pause=1.5):
+    """读挂载上的文本（NFO）。teldrive 偶发 Errno 5，重试比直接抛更接近真实状态。"""
+    last = None
+    for i in range(attempts):
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as fh:
+                return fh.read()
+        except OSError as e:
+            last = e
+            if i + 1 < attempts:
+                time.sleep(pause * (i + 1))
+    raise last if last is not None else OSError("read failed: %s" % path)
+
+
 def verify(series_list, sample=10, strict_emby=False, only_file=None):
     """抽样验收：NFO 在不在、标题是否占位、Emby Name 是否等于 NFO 标题。
     注意：Emby 的 /Items?Path= 过滤不可靠（实测恒空），改为按 Series 取全部 Episode；
     指定 only_file 时按完整 Path 比对，不能只看季集号（旧路径可能同名）。"""
     SE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,4})")
-    bad = {"no_nfo": [], "placeholder": [], "name_mismatch": [], "emby_missing": []}
+    bad = {"no_nfo": [], "placeholder": [], "name_mismatch": [], "emby_missing": [],
+           "nfo_io": []}
     checked = 0
     q = urllib.parse.urlencode({"Recursive": "true", "IncludeItemTypes": "Series",
                                 "Fields": "Path", "Limit": "5000"})
@@ -644,7 +659,15 @@ def verify(series_list, sample=10, strict_emby=False, only_file=None):
                 if not os.path.exists(nfo):
                     bad["no_nfo"].append(f)
                     continue
-                m = re.search(r"<title>(.*?)</title>", open(nfo, encoding="utf-8", errors="ignore").read(), re.S)
+                m = None
+                try:
+                    m = re.search(r"<title>(.*?)</title>",
+                                  read_text(nfo), re.S)
+                except OSError as e:
+                    # FUSE/teldrive 读回失败（Errno 5）不能让整轮验收崩掉：
+                    # 记成坏项、报路径，由 read_verify/diagnose_readfail 去查那一条。
+                    bad["nfo_io"].append("%s: %s" % (os.path.relpath(nfo, MNT), e))
+                    continue
                 title = (m.group(1).strip() if m else "")
                 if not title or PLACEHOLDER.match(title):
                     _m2 = SE.search(f)
@@ -932,10 +955,10 @@ def main():
                 lib, r.returncode, (out.splitlines() or [""])[-1][:90]))
 
     checked, bad = verify(series, a.sample, a.strict_emby, a.verify_file)
-    n_file = sum(len(bad[k]) for k in ("no_nfo", "placeholder", "name_mismatch"))
+    n_file = sum(len(bad[k]) for k in ("no_nfo", "placeholder", "name_mismatch", "nfo_io"))
     n_emby = len(bad["emby_missing"]) if a.strict_emby else 0
-    print("  ④ 验收：抽样 %d 集 → 无NFO %d / 占位 %d / Emby缺 %d / Name不符 %d%s"
-          % (checked, len(bad["no_nfo"]), len(bad["placeholder"]),
+    print("  ④ 验收：抽样 %d 集 → 无NFO %d / 占位 %d / 读回失败 %d / Emby缺 %d / Name不符 %d%s"
+          % (checked, len(bad["no_nfo"]), len(bad["placeholder"]), len(bad["nfo_io"]),
              len(bad["emby_missing"]), len(bad["name_mismatch"]),
              "（严格）" if a.strict_emby else "（Emby未收录不阻塞）"))
     for k, v in bad.items():
