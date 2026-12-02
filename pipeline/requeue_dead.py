@@ -69,6 +69,8 @@ def main():
     ap.add_argument("--from", dest="src", default=None, choices=["read_verify"])
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--dry", action="store_true", help="只检查，不动")
+    # 无人值守时限定单轮条数：每条最坏 45s 探针，不设上限会超过 timer 周期
+    ap.add_argument("--max", type=int, default=0, help="单轮最多处理 N 条（0=不限）")
     a = ap.parse_args()
 
     rels = list(a.rel)
@@ -80,6 +82,10 @@ def main():
             "select path from read_verify where fail_at>ok_at and " + vid)]
         con.close()
         rels = sorted(set(rels))
+
+    if a.max and len(rels) > a.max:
+        print("  待处理 %d 条，本轮按 --max 只取 %d 条" % (len(rels), a.max))
+        rels = rels[:a.max]
 
     if not rels:
         print("  没有要退回的条目")
@@ -98,6 +104,24 @@ def main():
     if not todo:
         print("  全部还能读，什么都没做")
         return 0
+
+    # 2026-12-03：无人值守跑之前必须有两道盘级闸门，否则整盘 FUSE 挂死时
+    # 每一条 read_verify 都会「确认读不出」，一次把几十条台账删光（E013 的同类）。
+    MNT = "/opt/embytg/mnt/embytg"
+    try:
+        if not os.path.ismount(MNT):
+            print("  挂载点不是 mount（%s），中止，不删任何东西" % MNT)
+            return 3
+        probe = os.path.join(MNT, ".embytg_alive_probe")
+        open(probe, "w").close()
+        os.unlink(probe)
+    except Exception as e:                                     # noqa: BLE001
+        print("  挂载点写不动（%s），中止，不删任何东西" % str(e)[:40])
+        return 3
+    if len(todo) > 3 and len(todo) >= 0.6 * len(rels):
+        print("  退回率 %d/%d 过高 → 疑似整盘读不出而不是单片坏，中止"
+              "（先查 mount / rclone）" % (len(todo), len(rels)))
+        return 3
     if not a.apply or a.dry:
         print("  [dry] 以上 %d 条会被退回（备份后删登记）" % len(todo))
         return 0

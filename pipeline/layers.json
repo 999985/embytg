@@ -237,6 +237,8 @@
   "upgrade_episodes.py",
   "upgrade_from_channels.py",
   "watch_lanes.py",
-  "web_lookup.py"
+  "web_lookup.py",
+  "dead_msg_watch.py",
+  "fix_part_sizes.py"
  ]
 }

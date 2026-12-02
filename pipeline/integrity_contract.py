@@ -21,6 +21,7 @@ C1–C4/C6/C7 是零字节检查（秒级），C5 由 read_verify.py 轮转补�
 退出码：0 全过 / 1 有不通过
 """
 import argparse
+import glob
 import json
 import os
 import re
@@ -160,6 +161,25 @@ def emby_paths():
     return out
 
 
+def claim_rels():
+    """在途 claim 的目标路径集合。
+
+    2026-12-03：洗版/坏片退回是「先删文件与台账，Emby 条目等下一次重扫才消失」，
+    这段窗口里 C1 会把该集算成「仅Emby = 幽灵」，于是夜里收尾天天 FAIL。
+    有 claim 指向它就说明正在往回补，属在途，不算幽灵。
+    """
+    out = set()
+    for f in glob.glob(os.path.join(HERE, ".gha_claims", "*.json")):
+        try:
+            d = json.load(open(f, encoding="utf-8"))
+        except Exception:                                    # noqa: BLE001
+            continue
+        for k in ("target_rel", "rel"):
+            if d.get(k):
+                out.add(str(d[k]))
+    return out
+
+
 def norm(p):
     """Emby 路径 → 台账 rel（去掉库根前缀与容器前缀差异）。"""
     for pre in ("/mnt/embytg/", "/opt/embytg/mnt/embytg/"):
@@ -204,7 +224,9 @@ def main():
         res["C1_emby_error"] = str(e)[:120]
     only_td = (td - led) - newcomer          # 新上传的给宽限，不算问题
     # Emby 侧同样滞后：文件刚落盘，Emby 已经建了条目，台账还没重建（30min 一轮）
-    only_emby = (eb - led) - td              # 有文件在 teldrive 的不算问题
+    # 在途 claim 指向的路径也不算：洗版/退回先删文件与台账，Emby 条目要等重扫。
+    _claiming = claim_rels()
+    only_emby = ((eb - led) - td) - _claiming
     # 刚落地（2h 内）的还没被 Emby 扫到，属于在途，不算缺失。
     # 2026-12-01：缺这条宽限时，四条 lane 每上传一集，下一分钟的契约就报
     # 「缺Emby 1 条」—— 和当初只对 only_td 加宽限是同一个坑的另一半。
@@ -221,6 +243,7 @@ def main():
           "仅teldrive": sorted(only_td)[:10], "仅台账": sorted(led - td)[:10],
           "仅Emby": sorted(only_emby)[:10], "缺Emby": sorted(missing_emby)[:10],
           "宽限Emby": len((eb - led) & td),
+          "宽限claim": len(((eb - led) - td) & _claiming),
           "宽限缺Emby": len(led - eb) - len(missing_emby),
           "n_only_td": len(only_td), "n_only_led": len(led - td),
           "n_only_emby": len(only_emby), "n_missing_emby": len(missing_emby)}

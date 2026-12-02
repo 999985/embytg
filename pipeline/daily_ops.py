@@ -280,14 +280,22 @@ def lib_reconcile_verdict(rec, n_claims):
     """
     ok = bool(rec.get("converged"))
     gaps = [x for x in (rec.get("rows") or []) if not x.get("ok")]
+    # 2026-12-03：缺口有两个方向，旧代码只算了「文件多、Emby 少」。
+    # 洗版/坏片退回会先删台账与文件、Emby 条目要等下一次重扫才消失，
+    # 这段窗口里是**Emby 多 3 条**（diff_vs_unique>0），miss 被算成 0，
+    # 于是掉进 elif 报「缺 0 集 > 活动 claim 4，真失配」—— 数字自相矛盾，
+    # 还会让夜里的收尾一直 FAIL。两个方向都按「≤ 活动 claim 即在途」判。
     miss = sum(max(0, int(x.get("td_unique") or 0) - int(x.get("emby_episodes") or 0))
                for x in gaps)
+    ghost = sum(max(0, int(x.get("emby_episodes") or 0) - int(x.get("td_unique") or 0))
+                for x in gaps)
     detail = "缺口库 %s" % (rec.get("libs_with_gap") or [])
-    if not ok and 0 < miss <= n_claims:
+    inflight = miss + ghost
+    if not ok and 0 < inflight <= n_claims:
         ok = True
-        detail += "（缺 %d 集 ≤ 活动 claim %d，在途/待索引）" % (miss, n_claims)
+        detail += "（缺 %d / 幽灵 %d ≤ 活动 claim %d，在途/待索引）" % (miss, ghost, n_claims)
     elif not ok:
-        detail += "（缺 %d 集 > 活动 claim %d，真失配）" % (miss, n_claims)
+        detail += "（缺 %d / 幽灵 %d > 活动 claim %d，真失配）" % (miss, ghost, n_claims)
     return ok, detail
 
 
