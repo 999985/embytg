@@ -28,7 +28,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(os.path.dirname(HERE), "mnt", "embytg")
 PROBE = os.path.join(HERE, "_read_probe.py")
 CHUNK = 64 * 1024
-TIMEOUT = int(os.environ.get("RV_LIVENESS_TIMEOUT", "30"))
+TIMEOUT = int(os.environ.get("RV_LIVENESS_TIMEOUT", "90"))
+# 90s 不是拍脑袋：_read_probe 要读头/中/尾 3 个点，每次 seek 触发 rclone 取
+# 32Mi 的 vfs-read-chunk，TG 后端冷读实测 ~25s/点 → 3 点物理下限 ~75s。
+# 30s 那档把「慢但能读」判成坏片的能力，2026-12-02 已实际发生 4 次。
 # 一轮最多探这么多条：每条最坏 TIMEOUT 秒，保住 daily_ops 的整体时长。
 MAX_PROBE = int(os.environ.get("RV_LIVENESS_MAX", "8"))
 
