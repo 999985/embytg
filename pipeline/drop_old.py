@@ -193,10 +193,16 @@ def main():
     try:
         n1 = con.execute("delete from resource_state where rel=?", (rel,)).rowcount
         n2 = con.execute("delete from state_key where k like ?", ("%" + name + "%",)).rowcount
+        # 2026-12-02（E299 后续）：读回表也要清，否则删掉的文件会在下一轮 backfill
+        # 里被当「待重验」验成「幽灵」，契约 C5 把已删文件算成读回失败。
+        _rstem = os.path.splitext(rel)[0]
+        n3 = con.execute(
+            "delete from read_verify where path=? or path like ? or path like ?",
+            (rel, _rstem + ".%", _rstem + "-%")).rowcount
         con.commit()
     finally:
         con.close()
-    print("  台账 %d 行 / state_key %d 行" % (n1, n2))
+    print("  台账 %d 行 / state_key %d 行 / 读回 %d 行" % (n1, n2, n3))
 
     # ④ Emby 条目
     # 2026-11-24 根因修复：这里原来只查 IncludeItemTypes=Episode，**洗掉的是电影时

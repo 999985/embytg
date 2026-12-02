@@ -58,6 +58,17 @@ def verify(rel, c=None):
     if own:
         c = conn(True)
     p = os.path.join(ROOT, rel)
+    # 2026-12-02（E299 后续）：文件已被删掉的路径不该在 read_verify 里留下「失败」。
+    # 删片/洗版（drop_old、rclone purge）只清 teldrive+台账，不碰这张表 →
+    # 下一轮 backfill 把它当「待重验」，验出来是「幽灵（路径不存在）」，
+    # 契约 C5 于是把**已经删掉的文件**算成读回失败（大长今 2276 E01/E02 就是这样）。
+    # 不存在 = 没有字节可验，直接删行；将来若同名文件再入库，backfill 会重新收录。
+    if not os.path.exists(p):
+        c.execute("DELETE FROM read_verify WHERE path=?", (rel,))
+        c.commit()
+        if own:
+            c.close()
+        return True, "已删除（清掉读回行）", 0
     t0 = time.time()
     ok, err = True, ""
     # 必须用子进程 + 硬超时：FUSE 上的读会永久阻塞，进程内 read() 没法超时，

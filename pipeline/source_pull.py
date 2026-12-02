@@ -85,6 +85,34 @@ def _norm_title(s):
                   (s or "").strip()).lower()
 
 
+def _series_identity_conflict(item, year=0, tmdb=0):
+    """源站搜到的这部剧，是否有**证据**说明它其实是另一部剧。
+
+    2026-12-02（E270）事故：TODB 里「大长今」有两条 —— 2003 真人版(tmdb=333)
+    与 2005 动画版(tmdb=2276)。新建队列的两个条目都只带中文名「大长今」，
+    源站搜「大长今」只返回真人版(ProductionYear=2003)。原来的代码按名字相等
+    排第一、不校验年份，于是**动画版条目把真人版 E01 又下一遍**，写进
+    `大长今 (2005) {tmdb=2276}` 目录：同一集两套字节（1.3GB 白烧），
+    Emby 多一个剧，C2 分片自洽也红（同 name 两份 part 合集）。
+
+    这里只拦「有确凿证据不是同一部」的情况，避免误伤改名的源：
+      · ProviderIds.Tmdb 有值且 ≠ 任务 tmdb（最硬的证据）
+      · 两边年份都有值且相差 > 1 年（源站把 2003 标成 2003、任务却是 2005）
+    名字不同**不算**冲突 —— 源站改名前缀/繁简/别名很常见，交给排序处理。
+    """
+    sy = int(item.get("ProductionYear") or 0)
+    if year and sy and abs(sy - int(year)) > 1:
+        return True
+    pid = (item.get("ProviderIds") or {}).get("Tmdb")
+    try:
+        pid = int(pid or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if tmdb and pid and pid != int(tmdb):
+        return True
+    return False
+
+
 # ---- 列集缓存（2026-11-14）----
 # 实测列集请求涨到 218 次/小时，而每小时只出 4 集：同一部剧的同一季，每次决策都重列一遍。
 # 按「完整请求路径」缓存最稳（同请求 → 同响应），TTL 15 分钟：
@@ -984,6 +1012,11 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
             abs(int(x.get("ProductionYear") or 0) - int(year or 0)) if year else 0,
             str(x.get("Id") or ""),
         ))
+        # 2026-12-02（E270）：先剔掉「证据表明是另一部剧」的搜索结果。
+        items = [x for x in items if not _series_identity_conflict(x, year, tmdb)]
+        if not items:
+            _empty += 1
+            continue
         sid = items[0]["Id"]
         provider = items[0].get("ProviderIds") or {}
         try:
@@ -1039,7 +1072,7 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
 
 
 def resolve_series_season(g, series, season, exclude=None, max_hosts=0, year=0,
-                           order_labels=None):
+                           order_labels=None, tmdb=0):
     """Resolve a whole season once for the new-series lane.
 
     Returns source-series dicts with the episode list and real quality.  This
@@ -1061,6 +1094,10 @@ def resolve_series_season(g, series, season, exclude=None, max_hosts=0, year=0,
             abs(int(x.get("ProductionYear") or 0) - int(year or 0)) if year else 0,
             str(x.get("Id") or ""),
         ))
+        # 2026-12-02（E270）：有证据表明是另一部剧就不算「源有这个源有这集」。
+        items = [x for x in items if not _series_identity_conflict(x, year, tmdb)]
+        if not items:
+            continue
         chosen = items[0]
         sid = chosen["Id"]
         try:
@@ -1093,7 +1130,7 @@ def resolve_series_season(g, series, season, exclude=None, max_hosts=0, year=0,
 
 
 def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
-                       order_labels=None, hint=None, stats=None):
+                       order_labels=None, hint=None, stats=None, tmdb=0):
     """Resolve all seasons of a new series in one Episodes request per source.
 
     Emby's ``/Shows/{id}/Episodes`` endpoint returns the show's episodes and
@@ -1151,6 +1188,11 @@ def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
                 abs(int(x.get("ProductionYear") or 0) - int(year or 0)) if year else 0,
                 str(x.get("Id") or ""),
             ))
+            # 2026-12-02（E270）：证据表明是另一部剧（年份/ProviderIds.Tmdb 冲突）
+            # 就整源跳过，不要拿同名但不同剧的目录当这部来列集。
+            items = [x for x in items if not _series_identity_conflict(x, year, tmdb)]
+            if not items:
+                continue
             chosen = items[0]
             sid = chosen["Id"]
         try:

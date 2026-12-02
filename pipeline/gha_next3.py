@@ -2593,7 +2593,7 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
                 g, item["series"], exclude=HARD_EXCLUDE, max_hosts=5,
                 year=item.get("year", 0), order_labels=allowed,
                 hint=(item.get("source_label"), item.get("source_series_id")),
-                stats=_sstat)
+                stats=_sstat, tmdb=item.get("tmdb") or 0)
     finally:
         GS.charge_guard(g)
     if not sources:
