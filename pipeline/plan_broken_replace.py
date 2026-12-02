@@ -24,7 +24,11 @@ def main():
             d = json.load(open(tmp, encoding="utf-8"))
             it = (d.get("items") or [{}])[0]
             pick = it.get("pick") or {}
+            # verdict 必须带上：movie_upgrade 自己会把「>12GB」的候选判成
+            # 「候选超规格，需人工决定」。第一版只取 pick，把 6 部都算成"可换"，
+            # 抹掉了这条规矩（12GB 上限是用户定的，不能被我一条脚本绕过）。
             rows.append({
+                "verdict": it.get("verdict"),
                 "rel": rel, "title": it.get("title"), "cur_mbps": it.get("cur_mbps"),
                 "pick_mbps": pick.get("mbps"), "pick_gb": round((pick.get("size") or 0) / 1e9, 2),
                 "pick_tier": pick.get("tier"), "pick_src": pick.get("source"),
@@ -38,8 +42,12 @@ def main():
             rows.append({"rel": rel, "error": str(e)[:80]})
             print("  ✗ %s：%s" % (rel.rsplit("/", 1)[-1][:30], str(e)[:50]), flush=True)
     json.dump(rows, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    ok = [r for r in rows if r.get("pick_gb")]
-    print("  可换 %d 部，合计 %.1f GB" % (len(ok), sum(r["pick_gb"] for r in ok)))
+    auto = [r for r in rows if (r.get("verdict") or "") == "建议换"]
+    big = [r for r in rows if "超规格" in (r.get("verdict") or "")]
+    none = [r for r in rows if "无更好" in (r.get("verdict") or "")]
+    print("  自动可换 %d 部 / %.1f GB" % (len(auto), sum(r["pick_gb"] for r in auto)))
+    print("  超规格待定 %d 部 / %.1f GB" % (len(big), sum(r["pick_gb"] for r in big)))
+    print("  无源 %d 部" % len(none))
     print("  → %s" % OUT)
 
 

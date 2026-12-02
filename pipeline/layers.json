@@ -229,6 +229,9 @@
   "auto_repair_dead.py",
   "index_sources.py",
   "forward_repair.py",
-  "requeue_dead.py"
+  "requeue_dead.py",
+  "probe_broken_supply.py",
+  "plan_broken_replace.py",
+  "source_mute.py"
  ]
 }
