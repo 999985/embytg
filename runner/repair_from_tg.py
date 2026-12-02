@@ -231,6 +231,9 @@ def _finish(a, path, total, t0):
     （自家消息被平台删掉、但同样字节还存在别处时走后者）。收尾必须完全一致。
     """
 
+    # 2026-12-02：抽 _finish 时把 `meta = probe(path)` 落在 main 里没带过来，
+    # 于是任何一次收尾都会 NameError（空枪拼接完就撞在这）。补回来。
+    meta = probe(path)
     print("  校验 %s 秒 / %sx%s / %s" % (meta.get("duration"), meta.get("width"),
                                         meta.get("height"), meta.get("vcodec")), flush=True)
     if not meta.get("duration"):
