@@ -220,7 +220,28 @@ def main():
     print("  下载完成 %.2f GB，用时 %.0f 分，均速 %.2f MB/s"
           % (got / 1e9, (time.time() - t0) / 60, got / 1e6 / max(1e-6, time.time() - t0)), flush=True)
     if got != total:
-        raise SystemExit("字节不符：%d != %d（不继续）" % (got, total))
+        # 2026-12-02：有 4 个文件的 TG 实际字节比 teldrive 记录的多 0.02–0.05%
+        # （釜山行 2,046,511,920 vs 2,045,586,632）。原因基本可以确定：
+        # 这些片子当初是以「视频」消息上传的，Telegram 侧做了处理，实际字节
+        # 与登记时的 size 不一致 —— 这也正是 teldrive 按错位区间取字节、
+        # 读起来挂死的原因。内容本身是好的（ffprobe 能读出 115.9 分钟）。
+        # 所以：差值 ≤1% 且能 ffprobe 出时长，就继续（重传后 size 会重新登记）。
+        _diff = abs(got - total)
+        _tol = max(2 * 1024 ** 2, int(total * 0.01))
+        _d = 0
+        try:
+            _r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                 "format=duration", "-of", "csv=p=0", path],
+                                capture_output=True, text=True, timeout=180)
+            _d = float((_r.stdout or "0").strip() or 0)
+        except Exception:                                     # noqa: BLE001
+            _d = 0
+        if _diff <= _tol and _d > 60:
+            print("  ! 字节差 %d（%.3f%%），但 ffprobe 可读 %.1f 分钟 → 继续"
+                  % (_diff, 100.0 * _diff / max(1, total), _d / 60), flush=True)
+        else:
+            raise SystemExit("字节不符：%d != %d（差值超限且 ffprobe 读不出，不继续）"
+                             % (got, total))
     return _finish(a, path, total, t0)
 
 
