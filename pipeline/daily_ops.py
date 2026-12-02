@@ -1420,20 +1420,24 @@ select count(*) from tree
     # 2026-11-13：本机（Oracle 控制面）已不再承担上传，ingest_quota 的计数器
     # 停在停用那天的残值上（今日 439.5/300、余量 -139.5 GB），天天报 FAIL 是假信号。
     # 按「是否还有本地上传进程」判断，没有就跳过这项，不参与结论。
-    _local_ingest = os.path.exists(os.path.join(HERE, ".local_ingest_enabled"))
-    if not _local_ingest:
-        line(True, "本机流量闸门", "已停用（本机不再上传，此项不参与结论）")
-    else:
-        try:
-            import ingest_quota as Q
-            c = Q.cfg()
-            d_gb, d_n, m_gb, m_n = Q.usage()
-            left = min(c["daily_gb"] - d_gb, c["safety_gb"] - m_gb)
-            line(left > 0, "今日余量", "%.1f GB（今日 %.1f/%.0f，本月 %.1f/%.0f）"
-                 % (left, d_gb, c["daily_gb"], m_gb, c["safety_gb"]))
-        except Exception as e:                                          # noqa: BLE001
-            left = 0
-            line(False, "预算", str(e)[:60])
+    # 2026-12-02：改报**真闸门**的数字。原来报的是 ingest_quota（按台账落地字节），
+    # 口径是「自 month_start 起累计落地的 GB」，跟甲骨文计费的网卡出站不是一回事，
+    # 于是 12-02 就报出「本月 10068/10000 已越线」——按台账当然越线（11-10 起累计），
+    # 但真实出站只有 900GB/9900GB。报错的口径比没有更糟：会让人以为要扣钱了。
+    # 现在直接问 budget_gate（它量的是 enp0s6 的 tx，与计费一致）。
+    try:
+        sys.path.insert(0, "/opt/embytg-runner")
+        import budget_gate as _BG
+        _g = _BG.evaluate("new")
+        _dt, _mt = _g.get("used_today_gb", 0), _g.get("used_month_gb", 0)
+        _dl, _ml = _g.get("daily_gb", 0), _g.get("safety_gb", 0) * 0 + _BG.cfg().get("safety_gb", 9900)
+        _left = min(_dl - _dt, _ml - _mt)
+        line(_left > 0 or _g.get("reason") == "throttle_tail", "出站流量（计费口径）",
+             "今日 %.1f/%.0f GB，本月 %.1f/%.0f GB，余 %.1f GB%s"
+             % (_dt, _dl, _mt, _ml, _left,
+                "（尾部慢跑中）" if _g.get("reason") == "throttle_tail" else ""))
+    except Exception as e:                                          # noqa: BLE001
+        line(False, "出站流量", str(e)[:70])
 
     # 5.9) teldrive part 完整性（2026-11-24 升级后新增）
     # plain_size 缺失会让 teldrive 的偏移计算错位 → 播放到某个位置就断。

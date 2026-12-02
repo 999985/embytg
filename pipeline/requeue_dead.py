@@ -44,11 +44,23 @@ def collect(rel):
     return {"rel": rel, "file_id": fid, "parts": parts, "ledger": led}
 
 
-def readable(rel):
-    sys.path.insert(0, HERE)
-    import read_verify as RV
-    ok, err, ms = RV.verify(rel)
-    return ok, err, ms
+def readable(rel, timeout=45):
+    """能不能读：用 _read_probe 子进程 + 硬超时（E303）。
+
+    不直接调 read_verify.verify()：它按验收口径给 150s 复读预算，一条最坏 ~175s，
+    批量退回 9 条就要 26 分钟，操作上只能挂后台。健康文件冷读实测 0–6s，
+    45s 已经足够宽松；超时就当读不出，交给后面的消息级核对去区分「慢/没了」。
+    """
+    import subprocess
+    p = os.path.join(HERE, "_read_probe.py")
+    t0 = time.time()
+    try:
+        r = subprocess.run([sys.executable, p, os.path.join(
+            "/opt/embytg/mnt/embytg", rel), "65536"],
+            capture_output=True, text=True, timeout=timeout)
+        return r.returncode == 0, (r.stderr or "").strip()[:60], int((time.time() - t0) * 1000)
+    except subprocess.TimeoutExpired:
+        return False, "读超时 >%ds" % timeout, int((time.time() - t0) * 1000)
 
 
 def main():

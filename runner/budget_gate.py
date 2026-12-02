@@ -103,18 +103,28 @@ def _egress_gb_since(day_from):
     2439GB、网卡出站 1683GB，用台账当额度会把免费额度提前判成用光；
     反过来若重传很多，台账又会低估真实出站。按计费口径走才不误判。
     """
+    # 2026-12-03：改成读 JSON。原来解析 `vnstat -d` 的文本，正则写死了 GiB，
+    # 而 rx 超过 1TiB 时 vnstat 会把那一列显示成 TiB → 整行匹配失败 → 那一天
+    # 被**静默跳过**。实测 12-02 的 tx 是 297.64 GiB，却因为 rx 显示 1.85 TiB
+    # 被漏掉，本月出站只算出 3.4GB（真实 323GB）。月度上限因此形同虚设 ——
+    # 这是会直接影响「不超额扣钱」的错，必须用字节数而不是看单位。
     try:
-        out = subprocess.run(["vnstat", "-i", IFACE, "-d"],
+        out = subprocess.run(["vnstat", "-i", IFACE, "--json"],
                              capture_output=True, text=True, timeout=20).stdout
+        d = json.loads(out)
+        days = d["interfaces"][0]["traffic"]["day"]
     except Exception:                                            # noqa: BLE001
         return None
     total, seen = 0.0, False
-    pat = re.compile(r"\s+(\d{4}-\d{2}-\d{2})\s+([\d.]+)\s+GiB\s*\|\s*([\d.]+)\s+GiB")
-    for line in out.splitlines():
-        m = pat.match(line)
-        if not m or m.group(1) < day_from.isoformat():
+    for x in days:
+        dt = x.get("date") or {}
+        try:
+            day = datetime.date(int(dt["year"]), int(dt["month"]), int(dt["day"]))
+        except Exception:                                        # noqa: BLE001
             continue
-        total += float(m.group(3)) * 1.073741824          # GiB → GB
+        if day < day_from:
+            continue
+        total += float(x.get("tx") or 0) / 1e9
         seen = True
     return total if seen else None
 
