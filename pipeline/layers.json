@@ -228,6 +228,7 @@
   "bytes_alive_full.py",
   "auto_repair_dead.py",
   "index_sources.py",
-  "forward_repair.py"
+  "forward_repair.py",
+  "requeue_dead.py"
  ]
 }
