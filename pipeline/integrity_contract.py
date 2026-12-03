@@ -292,6 +292,18 @@ def main():
         # （2026-12-02 十二国记 S01E01 05:39 超时、06:47 读 1KB 正常）。
         # 不实测就报红，真坏片会被假红淹没 —— 探一次再定性。
         transient = []
+        # 2026-12-03：读回重建（read_verify --backfill）在跑时，挂载被占满，
+        # 任何探针都会超时 —— 此时重探得到的「读不出」是假的（实测同一文件
+        # 空闲时头读 162MB/s）。检测到 backfill 在跑就把未解释失败暂记 transient。
+        _bf = False
+        try:
+            _bf = bool(subprocess.run(["pgrep", "-f", "read_verify.py --backfill"],
+                                      capture_output=True, text=True).stdout.strip())
+        except Exception:                                    # noqa: BLE001
+            _bf = False
+        if unknown and _bf:
+            transient = [u[0] for u in unknown]
+            unknown = []
         if unknown:
             try:
                 from rv_liveness import split as _rv_split

@@ -374,6 +374,21 @@ def sec(title):
     print("\n== %s ==" % title)
 
 
+def budget_verdict(left_gb, gate):
+    """出站流量判定：**超额本身不是故障，超额而闸门还在放行才是。**
+
+    2026-12-03 实测：日额度按「月余量 / 剩余天数」自动算，22:00 时由 320 降到 309，
+    当日已用 318.9 → 余 -9.9。旧判据只看 `_left > 0`，于是日末天天 FAIL，
+    而闸门其实早已把四条 lane 全部暂停（reason=daily_exhausted/pacing）。
+    修订后：闸门 ok=False（已暂停）就算通过；ok=True 且超额才是真漏放。
+    """
+    if left_gb > 0:
+        return True, ""
+    if gate.get("ok") is False:
+        return True, "（闸门已暂停：%s）" % (gate.get("reason") or "over_budget")
+    return False, "（超额但闸门仍放行：reason=%s）" % (gate.get("reason") or "ok")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
@@ -1520,10 +1535,12 @@ select count(*) from tree
         _dt, _mt = _g.get("used_today_gb", 0), _g.get("used_month_gb", 0)
         _dl, _ml = _g.get("daily_gb", 0), _g.get("safety_gb", 0) * 0 + _BG.cfg().get("safety_gb", 9900)
         _left = min(_dl - _dt, _ml - _mt)
-        line(_left > 0 or _g.get("reason") == "throttle_tail", "出站流量（计费口径）",
-             "今日 %.1f/%.0f GB，本月 %.1f/%.0f GB，余 %.1f GB%s"
+        _b_ok, _b_note = budget_verdict(_left, _g)
+        line(_b_ok, "出站流量（计费口径）",
+             "今日 %.1f/%.0f GB，本月 %.1f/%.0f GB，余 %.1f GB%s%s"
              % (_dt, _dl, _mt, _ml, _left,
-                "（尾部慢跑中）" if _g.get("reason") == "throttle_tail" else ""))
+                "（尾部慢跑中）" if _g.get("reason") == "throttle_tail" else "",
+                _b_note))
     except Exception as e:                                          # noqa: BLE001
         line(False, "出站流量", str(e)[:70])
 

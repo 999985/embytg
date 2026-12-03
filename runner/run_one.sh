@@ -254,10 +254,15 @@ run_summary() {
                 esac ;;
       finish)   reason="finish_failed" ;;
       *)        reason="unknown" ;;
-    esac
-  fi
-  log "RUN_SUMMARY mode=$MODE run=${RUN_KEY:-none} result=$res bytes=$bytes secs=$secs mbps=$mbps attempts=${UPLOAD_ATTEMPTS:-0} reason=$reason"
-}
+      esac
+      fi
+      # 2026-12-03：**idle 不等于 fail。** 之前一轮没领到活也记 result=fail，
+      # 日检把 no_job 当失败统计，误报「AWS 窗口内失败 5 次」，掩盖真正的上传失败。
+      case "$reason" in
+      no_job|idle|lease_busy|capacity_full|quota_rest) res="idle" ;;
+      esac
+      log "RUN_SUMMARY mode=$MODE run=${RUN_KEY:-none} result=$res bytes=$bytes secs=$secs mbps=$mbps attempts=${UPLOAD_ATTEMPTS:-0} reason=$reason"
+      }
 
 # 账号级租约：拿到才能用这个 slot 的 session；被别的机器占着就退出，等下一轮。
 # lease_cli 自包含（不依赖 ssh_o），所以这里调用是安全的。

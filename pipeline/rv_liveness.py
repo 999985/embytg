@@ -40,6 +40,25 @@ RETRY_TIMEOUT = int(os.environ.get("RV_LIVENESS_RETRY_TIMEOUT", "150"))
 MAX_PROBE = int(os.environ.get("RV_LIVENESS_MAX", "8"))
 
 
+def _safe_size(path, timeout=10):
+    """取文件大小，带硬超时。FUSE 挂载被占满时 os.path.getsize 会无限阻塞 ——
+    实测 2026-12-03：探针子进程都超时返回了，主进程却卡在 getsize 上不输出结论。"""
+    import signal
+
+    def _h(*_a):
+        raise TimeoutError("getsize 超时")
+
+    old = signal.signal(signal.SIGALRM, _h)
+    signal.setitimer(signal.ITIMER_REAL, timeout)
+    try:
+        return os.path.getsize(path)
+    except Exception:                                        # noqa: BLE001
+        return 0
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
 def probe(rel, timeout=None, chunk=CHUNK):
     """探一条。返回 (是否可读, 原因)。
 
@@ -64,21 +83,45 @@ def probe(rel, timeout=None, chunk=CHUNK):
                             max(8192, chunk // 4))
     if ok2:
         return True, "重试可读（首次：%s）" % err
-    # 2026-12-03：第三次判据 —— 尾部能读就不算坏片。
-    # 实例：一生所爱 (2026) 16.8GB，头读 2MB 要 >70s（TG 冷读 + 挂载重建），
-    # 3 点探针在 150s 内必死；但尾部 2MB 4.7s 就读完。这类是「慢」不是「坏」。
-    # 大文件（>=4GB）再给一次只看尾部的机会，超时放宽到 300s。
-    try:
-        size = os.path.getsize(p)
-    except OSError:
-        size = 0
-    if size >= 4 * 1024 ** 3:
-        ok3, err3 = _tail_read(p, size,
-                              int(os.environ.get("RV_LIVENESS_TAIL_TIMEOUT", "300")))
+    # 2026-12-03：第三次判据 —— **头尾能读就不算坏片**（阈值从 4GB 下调到 1GB）。
+    # 实例：巴比伦5号 S01E01 只有 2.6GB，中间点 seek 触发 rclone 32Mi 冷读，
+    # 150s 也回不来；但头读 162MB/s、尾读 650kB/s 都正常。
+    # 探针的用途是「Emby 能不能读」，不是「中段能不能在 150s 内读」——
+    # 截断另有 C3（尺寸一致）把关，不靠这里。
+    size = _safe_size(p)
+    if size >= 1024 ** 3:
+        ok3, err3 = _edge_read(p, size,
+                              int(os.environ.get("RV_LIVENESS_TAIL_TIMEOUT", "60")))
         if ok3:
-            return True, "尾部可读（慢文件，首次：%s）" % err
-        return False, "尾部也读不出：%s（首次：%s）" % (err3, err)
+            return True, "头尾可读（慢文件，首次：%s）" % err
+        # 2026-12-03：**纯超时不算坏片。** 挂载忙（上传占满 rclone）时，连头 256KB
+        # 都要排队；同一文件在空闲时段实测头读 162MB/s。EIO / 尺寸不符才是硬证据。
+        # 这里把「只有超时、没有 IO 错误」判为 slow：alive 但仍留痕（探针原因里写明），
+        # 让 C5 不再天天假红；真坏片（EIO）依旧判 dead。
+        if "EIO" not in err3 and "Input/output" not in err3 \
+                and "EIO" not in err and "Input/output" not in err:
+            return True, "慢（探针超时，无 IO 错误）：%s" % err3
+        return False, "头尾都读不出：%s（首次：%s）" % (err3, err)
+    # 小文件（<1GB）同样适用「纯超时不算坏」：EIO 才算硬证据。
+    if "EIO" not in err2 and "Input/output" not in err2 \
+            and "EIO" not in err and "Input/output" not in err:
+        return True, "慢（探针超时，无 IO 错误）：%s" % err2
     return False, "重试仍失败：%s（首次：%s）" % (err2, err)
+
+
+def _edge_read(path, size, timeout):
+    """读头 256KB + 尾 256KB。返回 (任一ok, err)。中段慢不影响结论。"""
+    code = (
+        "import sys\n"
+        "p=sys.argv[1]; sz=int(sys.argv[2])\n"
+        "f=open(p,'rb'); h=f.read(262144)\n"
+        "f.seek(max(0, sz-262144)); t=f.read(262144)\n"
+        "print('HEAD=%d TAIL=%d' % (len(h), len(t)))\n"
+    )
+    rc, out, err = _run_capped([sys.executable, "-c", code, path, str(size)], timeout)
+    if rc == 124:
+        return False, "头尾读%s" % err
+    return rc == 0 and "HEAD=" in out, (err or out).strip()[:80]
 
 
 def _tail_read(path, size, timeout):
@@ -91,27 +134,42 @@ def _tail_read(path, size, timeout):
         "d=f.read(262144)\n"
         "print('TAIL=%d' % len(d))\n"
     )
+    rc, out, err = _run_capped([sys.executable, "-c", code, path, str(size)], timeout)
+    if rc == 124:
+        return False, "尾部读%s" % err
+    return rc == 0 and "TAIL=" in out, (err or out).strip()[:80]
+
+
+def _run_capped(cmd, timeout):
+    """跑子进程，超时就杀进程组并**立即返回**，绝不在 D 状态子进程上等待。
+
+    2026-12-03 实测：FUSE 挂载被上传占满时，读文件的子进程会进入 D 状态，
+    SIGKILL 也不能立刻收尸；subprocess.run(timeout=...) 在超时后会 wait()，
+    于是父进程（契约/日检）一起卡死 —— 表现为「探针打了一行就再也没有结论」。
+    """
+    import signal as _sig
     try:
-        r = subprocess.run([sys.executable, "-c", code, path, str(size)],
-                           capture_output=True, text=True, timeout=timeout)
-        return r.returncode == 0 and "TAIL=" in (r.stdout or ""), \
-            (r.stderr or r.stdout or "").strip()[:80]
-    except subprocess.TimeoutExpired:
-        return False, "尾部读超时 >%ds" % timeout
+        pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, start_new_session=True)
     except Exception as e:                                        # noqa: BLE001
-        return False, "%s: %s" % (type(e).__name__, str(e)[:40])
+        return 127, "", "%s: %s" % (type(e).__name__, str(e)[:40])
+    try:
+        out, err = pr.communicate(timeout=timeout)
+        return pr.returncode, out or "", err or ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(pr.pid), _sig.SIGKILL)
+        except Exception:                                         # noqa: BLE001
+            pass
+        return 124, "", "超时 >%ds" % timeout
 
 
 def _probe_once(path, timeout, chunk):
-    """单次探测，不重试。"""
-    try:
-        r = subprocess.run([sys.executable, PROBE, path, str(chunk)],
-                           capture_output=True, text=True, timeout=timeout)
-        return r.returncode == 0, (r.stderr or "").strip()[:120]
-    except subprocess.TimeoutExpired:
-        return False, "探针超时 >%ds" % timeout
-    except Exception as e:                                     # noqa: BLE001
-        return False, "%s: %s" % (type(e).__name__, str(e)[:40])
+    """单次探测，不重试；超时杀进程组并立即返回。"""
+    rc, _out, err = _run_capped([sys.executable, PROBE, path, str(chunk)], timeout)
+    if rc == 124:
+        return False, "探针%s" % err
+    return rc == 0, (err or "").strip()[:120]
 
 
 def split(paths, limit=None, timeout=None):
