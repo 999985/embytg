@@ -249,6 +249,7 @@ run_summary() {
                   3)   reason="quota_rest" ;;
                   6)   reason="zero_progress" ;;
                   7)   reason="eta_too_slow" ;;
+                  8)   reason="no_admin_channel" ;;
                   124) reason="upload_timeout" ;;
                   *)   reason="upload_rc_${UPLOAD_RC:-?}" ;;
                 esac ;;
@@ -868,8 +869,8 @@ for attempt in 1 2; do
   # E216：rc=7 = 整单 ETA 超预算（这个号当前速率跑不完这个文件）。
   #   同号重试只会再烧一个完整预算周期；已完成区段在 manifest 里，换个号复领续传。
   # 关掉本策略：TG_UPLOAD_SKIP_RETRY_ZERO_PARTS=0
-  if [ "${TG_UPLOAD_SKIP_RETRY_ZERO_PARTS:-1}" = "1" ] && { [ "$UPLOAD_RC" -eq 6 ] || [ "$UPLOAD_RC" -eq 3 ] || [ "$UPLOAD_RC" -eq 7 ]; }; then
-    log "UPLOAD_SKIP_RETRY rc=$UPLOAD_RC（零进展/额度休息/ETA超预算）；不再重试，文件留给下一次 claim 复用"
+  if [ "${TG_UPLOAD_SKIP_RETRY_ZERO_PARTS:-1}" = "1" ] && { [ "$UPLOAD_RC" -eq 6 ] || [ "$UPLOAD_RC" -eq 3 ] || [ "$UPLOAD_RC" -eq 7 ] || [ "$UPLOAD_RC" -eq 8 ]; }; then
+    log "UPLOAD_SKIP_RETRY rc=$UPLOAD_RC（零进展/额度休息/ETA超预算/无频道权限）；不再重试，文件留给下一次 claim 复用"
     break
   fi
   [ "$attempt" -eq 1 ] && sleep 15
@@ -882,7 +883,7 @@ if [ "$UPLOAD_OK" != "1" ]; then
   # 2026-11-27（E224）：ZERO_PROGRESS / STALL_NO_PART 是 E221 僵死闸门的**结论行**，
   # 原正则只认 error/failed/timeout… → 零进展的整单在 loop.log 里永远记
   # `reason=unknown`，08:05 那 39 条失败事后根本分不清是僵死还是别的原因。
-  _last_err="$(grep -iE "ZERO_PROGRESS|STALL_NO_PART|error|failed|timeout|FloodWait|limit|ETA_TOO_SLOW" "$WORK/upload.log" 2>/dev/null | tail -1 | cut -c1-140)"
+  _last_err="$(grep -iE "ZERO_PROGRESS|STALL_NO_PART|NO_ADMIN_CHANNEL|error|failed|timeout|FloodWait|limit|ETA_TOO_SLOW" "$WORK/upload.log" 2>/dev/null | tail -1 | cut -c1-140)"
   log "UPLOAD_FAILED run=$RUN_KEY rc=${UPLOAD_RC:-?} reason=${_last_err:-unknown}"
 fi
 if [ "$UPLOAD_OK" = "1" ]; then

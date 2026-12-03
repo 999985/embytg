@@ -114,9 +114,22 @@ def main():
            "--chunk-mib", os.getenv("TG_CHUNK_MIB", "512"),
            "--jobs", os.getenv("TG_UPLOAD_JOBS", "6"),
            "--worker-timeout", os.getenv("TG_WORKER_TIMEOUT", "0")]
-    store_ch = int(job.get("store_channel_id") or 0)
-    if store_ch:
-        cmd.extend(["--store-ch", str(store_ch)])
+    # 2026-12-03：存储频道改成**候选列表**（job 指定在前，其余作后备）。
+    # 服务端轮询分的 store_channel_id 不保证本号是管理员；pc_upload 会在开传前
+    # 探测发言权限，挑第一个能发的频道，全不能发才以 rc=8 退出。
+    _cands = []
+    _pref = int(job.get("store_channel_id") or 0)
+    if _pref:
+        _cands.append(_pref)
+    for _raw in (job.get("store_channels") or []):
+        try:
+            _v = int(_raw)
+        except (TypeError, ValueError):
+            continue
+        if _v and _v not in _cands:
+            _cands.append(_v)
+    if _cands:
+        cmd.extend(["--store-ch", ",".join(str(x) for x in _cands)])
     session_slot = int(job.get("tg_session_slot") or 0)
     # 双账号分片轮换：两个 session 都已验证在 emby 存储频道且有发送权限。
     # 保留单账号模式作为回退：TG_UPLOAD_MULTI_SESSION=0。
@@ -128,6 +141,13 @@ def main():
     except subprocess.TimeoutExpired:
         raise SystemExit("pc_upload 超时，保留已完成分片供下次续传")
     if r.returncode != 0:
+        # 2026-12-03：rc=8 = 本号在所有候选存储频道都没有发言权。
+        # 这是权限问题，重试同一号只会再失败；单独的退出码让上层能把它和
+        # 「零进展/慢」分开统计，不再污染 ZERO_PROGRESS 口径。
+        if r.returncode == 8:
+            print("NO_ADMIN_CHANNEL 本号在所有候选存储频道都无发言权限，"
+                  "跳过本轮（等给该号授权或加频道）")
+            return 8
         # E164：零进展（一个分片都没落地）时不要在同一轮里重试第二次。
         # 实测 2026-11-17 05:48 终末的后宫 S01E04：attempt1 4 个区段全部
         # worker 超时（900s）落地 0 片，attempt2 结果完全相同，白占 lane 30 分钟。

@@ -1432,11 +1432,22 @@ select count(*) from tree
             " where note like '%bytes_lost%') order by fail_at desc")]
         _con.close()
         _alive, _dead = ([], [])
+        # 2026-12-03：read_verify --backfill 在跑时挂载被占满，任何探针都会超时，
+        # 然后走满 90+15+150+60 的重试阶梯（3 条并发也要 5 分钟以上），本节实测
+        # 把整轮日检拖过 900s 看门狗，报表连结论都没有。C5 早有这个闸门，本节漏了 ——
+        # 同一批条目在 backfill 里本来就在被验，这里重复探只是制造「读不出」的假象。
+        _bf_run = False
         try:
-            from rv_liveness import split as _rv_split
-            _alive, _dead = _rv_split(_un)
+            _bf_run = bool(subprocess.run(["pgrep", "-f", "read_verify.py --backfill"],
+                                          capture_output=True, text=True).stdout.strip())
         except Exception:                                          # noqa: BLE001
-            _dead = [(p, "探针不可用") for p in _un]
+            _bf_run = False
+        if _un and not _bf_run:
+            try:
+                from rv_liveness import split as _rv_split
+                _alive, _dead = _rv_split(_un)
+            except Exception:                                      # noqa: BLE001
+                _dead = [(p, "探针不可用") for p in _un]
         _unknown = len(_dead)
         # 判据只看「未记账」的：bytes_lost 是已确认不可恢复并挂账的，
         # 天天报它等于让真新闻淹在旧消息里（它由契约 C5 单列 known_debt）。
@@ -1455,10 +1466,16 @@ select count(*) from tree
                     break
         except Exception:                                          # noqa: BLE001
             pass
-        line(_unknown == 0 or _busy, "读回自救",
-             "已验 %d / 读不出 %d = 已知欠账 %d + 待处理 %d + 瞬时已复读 %d%s"
-             % (_tot, _bad, _known, _unknown, len(_alive),
-                "（修复进行中）" if _busy and _unknown else ""))
+        if _un and _bf_run:
+            line(True, "读回自救",
+                 "已验 %d / 读不出 %d = 已知欠账 %d｜未解释 %d 条本轮未重探"
+                 "（read_verify 重建进行中，由 backfill 定性）"
+                 % (_tot, _bad, _known, len(_un)))
+        else:
+            line(_unknown == 0 or _busy, "读回自救",
+                 "已验 %d / 读不出 %d = 已知欠账 %d + 待处理 %d + 瞬时已复读 %d%s"
+                 % (_tot, _bad, _known, _unknown, len(_alive),
+                    "（修复进行中）" if _busy and _unknown else ""))
     except Exception as _e:                                        # noqa: BLE001
         line(False, "读回自救", "统计失败：%s" % str(_e)[:60])
 

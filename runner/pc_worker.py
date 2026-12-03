@@ -30,7 +30,7 @@ from telethon.tl import functions
 from telethon.tl.functions.channels import GetChannelsRequest
 from telethon.tl.types import (InputChannel, InputPeerChannel, InputFileBig,
                                DocumentAttributeFilename)
-from telethon.errors import FloodWaitError, RPCError
+from telethon.errors import FloodWaitError, RPCError, ChatAdminRequiredError
 
 def required_env(name):
     value = os.getenv(name, "").strip()
@@ -178,11 +178,18 @@ async def main():
                 raise RuntimeError("send FloodWait %ss 超过上限 %ss" % (
                     e.seconds, MAX_FLOOD_WAIT))
             await asyncio.sleep(e.seconds + 3)
+        except ChatAdminRequiredError:
+            # 2026-12-03：这是**权限**问题，重试 5 次只浪费 15 秒并把真因
+            # 埋进通用的「send 失败」里（AWS 上 53 次 ZERO_PROGRESS 就是这么来的：
+            # lane5/lane6 的新号只是 emby/emby-2 的普通成员）。立即抛出并带上频道。
+            raise RuntimeError("NO_ADMIN 频道 %s 无发言权限（ChatAdminRequired），"
+                               "换频道或给该号授权" % peer.channel_id)
         except (RPCError, OSError) as e:
             print("send retry %d: %s" % (a2, repr(e)[:60]), file=sys.stderr, flush=True)
             await asyncio.sleep(3)
     else:
-        raise RuntimeError("send 失败")
+        raise RuntimeError("send 失败 channel=%s 重试 %d 次仍未落地"
+                           % (peer.channel_id, 5))
     try:
         await asyncio.wait_for(c.disconnect(), timeout=15)
     except Exception:

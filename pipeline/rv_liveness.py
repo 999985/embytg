@@ -20,6 +20,7 @@
   python3 rv_liveness.py "<rel>" ["<rel>" ...]   # 人工排查
   from rv_liveness import split                   # split(paths) -> (alive, dead)
 """
+import json
 import os
 import subprocess
 import sys
@@ -38,6 +39,38 @@ RETRY_TIMEOUT = int(os.environ.get("RV_LIVENESS_RETRY_TIMEOUT", "150"))
 # 30s 那档把「慢但能读」判成坏片的能力，2026-12-02 已实际发生 4 次。
 # 一轮最多探这么多条：每条最坏 TIMEOUT 秒，保住 daily_ops 的整体时长。
 MAX_PROBE = int(os.environ.get("RV_LIVENESS_MAX", "8"))
+# 同一轮日检里有两处会问同一批失败条目（integrity_contract C5 与 daily_ops 4.795），
+# 每条最坏 315s（90 首探 + 15 等 + 150 重试 + 60 头尾），并发 3 也算出 10 分钟以上。
+# 2026-12-03 实测：daily_ops 在这一节被自己的 900s 看门狗杀掉，报表拿不到结论。
+# 结论 10 分钟内不会变（FS 层瞬时故障是秒级），所以按键缓存一轮，第二处直接复用。
+CACHE_FILE = os.environ.get("RV_LIVENESS_CACHE_FILE",
+                            os.path.join(HERE, "logs", ".rv_liveness_cache.json"))
+CACHE_TTL = int(os.environ.get("RV_LIVENESS_CACHE_TTL", "600"))
+
+
+def _cache_load():
+    if CACHE_TTL <= 0:
+        return {}
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:                                          # noqa: BLE001
+        return {}
+
+
+def _cache_save(d):
+    if CACHE_TTL <= 0:
+        return
+    try:
+        os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
+        tmp = CACHE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, CACHE_FILE)
+    except Exception:                                          # noqa: BLE001
+        pass
+
 
 
 def _safe_size(path, timeout=10):
@@ -184,16 +217,29 @@ def split(paths, limit=None, timeout=None):
     head = paths[:limit]
     if not head:
         return [], [(rel, "未探（超过本轮 %d 条上限）" % limit) for rel in paths]
+    _now = time.time()
+    _c = _cache_load()
     alive, dead = [], []
-    try:
-        from concurrent.futures import ThreadPoolExecutor
-        workers = max(1, min(int(os.environ.get("RV_LIVENESS_CONC", "3")), len(head)))
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            results = list(ex.map(lambda r: (r, probe(r, timeout)), head))
-    except Exception:                                          # noqa: BLE001
-        results = [(r, probe(r, timeout)) for r in head]
-    for rel, (ok, err) in results:
-        (alive if ok else dead).append((rel, "可读" if ok else err))
+    todo = []
+    for rel in head:
+        e = _c.get(rel)
+        if isinstance(e, dict) and _now - float(e.get("ts", 0)) < CACHE_TTL:
+            (alive if e.get("ok") else dead).append(
+                (rel, ("可读" if e.get("ok") else e.get("err") or "") + "（本轮已验，复用）"))
+        else:
+            todo.append(rel)
+    if todo:
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            workers = max(1, min(int(os.environ.get("RV_LIVENESS_CONC", "3")), len(todo)))
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                results = list(ex.map(lambda r: (r, probe(r, timeout)), todo))
+        except Exception:                                      # noqa: BLE001
+            results = [(r, probe(r, timeout)) for r in todo]
+        for rel, (ok, err) in results:
+            (alive if ok else dead).append((rel, "可读" if ok else err))
+            _c[rel] = {"ts": _now, "ok": bool(ok), "err": "" if ok else err}
+        _cache_save(_c)
     for rel in paths[limit:]:
         dead.append((rel, "未探（超过本轮 %d 条上限）" % limit))
     return alive, dead

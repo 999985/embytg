@@ -359,6 +359,178 @@ def pick_worker_timeout(explicit, slot, mbps_by_slot, chunk_bytes):
     return auto_worker_timeout(chunk_bytes, mb)
 
 
+def _parse_channels(spec):
+    """'4413,4302' → [4413, 4302]（保序去重，非法项丢弃）。"""
+    out = []
+    for part in str(spec or "").replace(";", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            v = int(part)
+        except ValueError:
+            continue
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
+CAP_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "config", "channel_caps.json")
+CAP_TTL = int(os.getenv("TG_CHAN_CAP_TTL", "1800"))
+
+
+def _sess_sig(s):
+    return hashlib.md5((s or "").encode("utf-8")).hexdigest()[:12]
+
+
+def _proxy_for_probe():
+    raw = os.getenv("TG_PROXY", "").strip()
+    if not raw:
+        return None
+    try:
+        from urllib.parse import urlparse
+        u = urlparse(raw)
+        if not u.hostname:
+            return None
+        d = dict(proxy_type="http" if u.scheme.startswith("http") else "socks5",
+                 addr=u.hostname, port=u.port, rdns=True)
+        if u.username:
+            d["username"] = u.username
+            d["password"] = u.password or ""
+        return d
+    except Exception:                                      # noqa: BLE001
+        return None
+
+
+def _probe_blocking(sessions, channels):
+    """逐个 (会话, 频道) 查「我这个号能不能在频道里发消息」。返回 {channel: bool}。
+
+    为什么必须查：2026-12-03 55 次 ZERO_PROGRESS 里 53 次的真因是**账号权限**，
+    不是速度 —— lane5/lane6 的新号只是 emby/emby-2 的普通成员（服务端
+    ChannelParticipantSelf），而 job 的 store_channel_id 由服务端轮询分配，
+    分到这两个频道时每个 worker 的 send_file 都抛 ChatAdminRequiredError，
+    5 次重试后报「send 失败」→ 父进程看到 0 个分片落地 → ZERO_PROGRESS。
+    这里在开传之前就把「能发话的频道」挑出来，选不到才报 NO_ADMIN_CHANNEL。
+    """
+    import asyncio
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon.tl.functions.channels import (GetChannelsRequest,
+                                                GetParticipantRequest)
+    from telethon.tl.types import InputChannel
+
+    api_id = int(os.getenv("TG_API_ID", "0") or 0)
+    api_hash = os.getenv("TG_API_HASH", "").strip()
+    if not api_id or not api_hash:
+        raise RuntimeError("缺少 TG_API_ID/TG_API_HASH，无法探测频道权限")
+    proxy = _proxy_for_probe()
+
+    async def one(sess):
+        res = {}
+        c = TelegramClient(StringSession(sess), api_id, api_hash, proxy=proxy,
+                           connection_retries=2, timeout=60,
+                           raise_last_call_error=True)
+        await c.connect()
+        try:
+            for ch_id in channels:
+                ok = False
+                try:
+                    r = await c(GetChannelsRequest([InputChannel(ch_id, 0)]))
+                    ch = r.chats[0] if getattr(r, "chats", None) else None
+                    if ch is not None:
+                        p = await c(GetParticipantRequest(ch, "me"))
+                        pt = p.participant
+                        adm = getattr(pt, "admin_rights", None)
+                        ok = bool(adm and getattr(adm, "post_messages", False))
+                        # 频道创建者/群主没有 admin_rights.post_messages 也要放行
+                        if type(pt).__name__ == "ChannelParticipantCreator":
+                            ok = True
+                except Exception:                          # noqa: BLE001
+                    ok = False
+                res[ch_id] = ok
+        finally:
+            try:
+                await c.disconnect()
+            except Exception:                              # noqa: BLE001
+                pass
+        return res
+
+    async def all_sessions():
+        agg = {}
+        for s in sessions:
+            r = await one(s)
+            for k, v in r.items():
+                agg[k] = bool(agg.get(k, True)) and bool(v)
+        return agg
+
+    return asyncio.run(all_sessions())
+
+
+def pick_postable_channel(candidates, sessions, ttl=None):
+    """按候选顺序挑第一个「所有本次会话都能发言」的频道。
+
+    返回 (channel_id, detail_dict)。detail 用于日志；探测本身失败时
+    返回 (None, {}) —— 调用方按老行为用第一个候选，绝不因为探测失败就不传。
+    """
+    chan = _parse_channels(",".join(str(x) for x in (candidates or [])))
+    if len(chan) <= 1 or not sessions:
+        return (chan[0] if chan else None), {}
+    if os.getenv("TG_CHAN_PROBE", "1") == "0":
+        return chan[0], {}
+    ttl = CAP_TTL if ttl is None else int(ttl)
+    now = time.time()
+    try:
+        with open(CAP_CACHE, encoding="utf-8") as fh:
+            cache = json.load(fh)
+        if not isinstance(cache, dict):
+            cache = {}
+    except Exception:                                      # noqa: BLE001
+        cache = {}
+    caps = {}
+    todo = []
+    for ch in chan:
+        per = cache.get(str(ch)) or {}
+        known = None
+        for s in sessions:
+            e = per.get(_sess_sig(s)) or {}
+            if not e or now - float(e.get("ts") or 0) > ttl:
+                known = None
+                break
+            if not e.get("ok"):
+                known = False
+                break
+            known = True
+        if known is None:
+            todo.append(ch)
+        else:
+            caps[ch] = known
+    if todo:
+        try:
+            fresh = _probe_blocking(sessions, todo)
+        except Exception as _pe:                           # noqa: BLE001
+            print("  ! 存储频道权限探测失败（%s: %s），按原频道继续"
+                  % (type(_pe).__name__, str(_pe)[:80]), flush=True)
+            return chan[0], caps
+        for ch, ok in fresh.items():
+            caps[ch] = ok
+            per = cache.setdefault(str(ch), {})
+            for s in sessions:
+                per[_sess_sig(s)] = {"ok": bool(ok), "ts": now}
+        try:
+            os.makedirs(os.path.dirname(CAP_CACHE), exist_ok=True)
+            tmp = CAP_CACHE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(cache, fh, ensure_ascii=False, indent=1)
+            os.replace(tmp, CAP_CACHE)
+        except Exception:                                  # noqa: BLE001
+            pass
+    for ch in chan:
+        if caps.get(ch):
+            return ch, caps
+    return None, caps
+
+
 def md5_file(path):
     h = hashlib.md5()
     with open(path, "rb") as f:
@@ -671,8 +843,9 @@ def main():
     ap.add_argument("--name", default=None)
     ap.add_argument("--chunk-mib", type=int, default=512)
     ap.add_argument("--jobs", type=int, default=8)
-    ap.add_argument("--store-ch", type=int, default=0,
-                    help="本次分片写入的 TG 存储频道；缺省读 TG_STORE_CH")
+    ap.add_argument("--store-ch", type=str, default="",
+                    help="本次分片写入的 TG 存储频道；可用逗号给多个候选，"
+                         "按「本批会话能发言」自动挑（缺省读 TG_STORE_CH）")
     ap.add_argument("--session-slot", type=int, default=0,
                     help="只使用第 N 个 TG 会话（1/2）；0=所有会话按分片轮换")
     ap.add_argument("--worker-timeout", type=int, default=0,
@@ -719,9 +892,11 @@ def main():
     src = os.path.abspath(a.src)
     if not os.path.exists(src):
         raise SystemExit("源文件不存在: %s" % src)
-    store_ch = int(a.store_ch or STORE_CH)
-    if not store_ch:
+    store_cands = (_parse_channels(a.store_ch)
+                   or _parse_channels(os.getenv("TG_STORE_CH", "")))
+    if not store_cands:
         raise SystemExit("缺少存储频道: --store-ch 或 TG_STORE_CH")
+    store_ch = store_cands[0]
     active_sessions = list(SESSIONS)
     if a.session_slot:
         if a.session_slot < 1 or a.session_slot > len(SESSIONS):
@@ -734,6 +909,27 @@ def main():
                 raise SystemExit("--session-slot 超出可用会话数: %d" % len(SESSIONS))
         else:
             active_sessions = [SESSIONS[a.session_slot - 1]]
+    # 2026-12-03：开传前先确认「这个号能在哪个存储频道发言」。
+    # job 的 store_channel_id 是服务端轮询分的，不保证本号是频道管理员；
+    # 分到没权限的频道时 8 个 worker 全部 ChatAdminRequiredError（每片白试 5 次），
+    # 一片都落不了地 → 上层记成 ZERO_PROGRESS「零进展」，把权限问题伪装成网络问题。
+    if len(store_cands) > 1:
+        _picked, _caps = pick_postable_channel(store_cands, active_sessions)
+        if _picked is None:
+            print("  ! 频道权限 %s" % ",".join(
+                "%s=%s" % (k, "ok" if v else "no-post") for k, v in _caps.items()),
+                flush=True)
+            print("NO_ADMIN_CHANNEL 本号在 %s 里都没有发言权限（job 首选 %s），"
+                  "不是速率问题，跳过本轮等运维授权"
+                  % ("/".join(str(c) for c in store_cands), store_cands[0]),
+                  flush=True)
+            raise SystemExit(8)
+        if _picked != store_cands[0]:
+            print("  存储频道改投 %d（job 指定 %d 本号无发言权；候选 %s）"
+                  % (_picked, store_cands[0],
+                     ",".join("%d=%s" % (k, "ok" if v else "no-post")
+                              for k, v in _caps.items())), flush=True)
+        store_ch = _picked
     total = os.path.getsize(src)
     display = a.name or os.path.basename(src)
     base = os.path.splitext(os.path.basename(src))[0]
@@ -1043,7 +1239,15 @@ def main():
             print("  僵死闸门口径：实测 slot%s %.2fMB/s × 1.5 → %ds"
                   % (a.session_slot or "-", _stall_rate, _stall), flush=True)
         else:
-            _stall = stall_window(chunk, _wt_ceil)
+            # 2026-12-03：没有实测吞吐时**不能**用 stall_window 的 0.05MB/s 地板
+            # 反推出 671s —— 同一份日志里「区段超时=auto」此时取的是 1800s 预算，
+            # 671s < 1800s 就等于「注定在第一片可能落地之前判死」。这就是
+            # 「明明在传却报 ZERO_PROGRESS」的第二条假失败路径。
+            # 没有速率数据时把闸门抬到区段预算本身：真僵死由 worker 硬超时兜底，
+            # 闸门只负责「全批静默」，不负责给未知速率定死刑。
+            _stall = max(int(_wt_ceil), stall_window(chunk, _wt_ceil))
+            print("  僵死闸门口径：无实测吞吐 → 取区段预算 %ds（不得短于它，防误杀慢号）"
+                  % _stall, flush=True)
     else:
         try:
             _stall = int(_stall_env or 0)
