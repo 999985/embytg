@@ -22,6 +22,7 @@ from concurrent.futures import (ThreadPoolExecutor, as_completed, wait,
 # 每次回填都 NameError: name 'TP' is not defined，被 except 吞掉。
 # 教训：给 import 打补丁要确认目标行的确切形态，别假设一行一个模块。
 import tg_pool as TP
+from quality_tier import RANK as _RANK, name_label, quality_from_dims
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -617,19 +618,9 @@ def _measured_tier(src):
         parts = (r.stdout or "").strip().split(",")
         if len(parts) < 2 or not parts[0].isdigit():
             return None
-        w, h = int(parts[0]), int(parts[1])
+        return quality_from_dims(int(parts[0]), int(parts[1]))
     except Exception:                                          # noqa: BLE001
         return None
-    if w >= 3000 or h >= 1800:
-        return "2160p"
-    if w >= 1700 or h >= 1000:
-        return "1080p"
-    if w >= 1200 or h >= 700:
-        return "720p"
-    return "SD"
-
-
-_RANK = {"SD": 0, "720p": 1, "1080p": 2, "1440p": 3, "2160p": 4}
 
 
 def _correct_name_quality(name, src):
@@ -648,10 +639,11 @@ def _correct_name_quality(name, src):
     if not m:
         return name, None
     claim = m.group(1)
-    if _RANK.get(claim, -1) <= _RANK.get(real, -1):
+    if _RANK.get(claim.lower(), -1) <= _RANK.get(real, -1):
         return name, None
-    fixed = re.sub(r"- (\d{3,4}p|SD)\.", "- %s." % real, name, count=1)
-    return fixed, (claim, real)
+    label = name_label(real)
+    fixed = re.sub(r"- (\d{3,4}p|SD)\.", "- %s." % label, name, count=1)
+    return fixed, (claim, label)
 
 
 def main():

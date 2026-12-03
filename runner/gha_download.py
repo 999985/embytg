@@ -209,16 +209,9 @@ def _manifest_path(base):
 
 
 def quality_from_dims(width, height):
-    width, height = int(width or 0), int(height or 0)
-    if height >= 1800 or width >= 3000:
-        return "2160p"
-    if height >= 1400 or width >= 2400:
-        return "1440p"
-    if height >= 1000 or width >= 1800:
-        return "1080p"
-    if height >= 700 or width >= 1200:
-        return "720p"
-    return "sd"
+    """宽高 → 画质档。唯一实现搬到 quality_tier.py（三份手抄本各漏过一次档）。"""
+    from quality_tier import quality_from_dims as _q
+    return _q(width, height)
 
 
 def probe_media(path):

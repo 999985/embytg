@@ -9,24 +9,55 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+from quality_tier import quality_from_dims, qual_of  # noqa: E402
 
-def quality_from_dims(width, height):
-    """宽高 → 画质档；与 gha_download.quality_from_dims 同一口径（宽度优先）。
 
-    2026-11-26（E214）：手写 movie job.json 曾把 1920x804 标成 720p（只按高度），
-    上传器只看 actual_quality==quality 就放行，错标签一路带到落地文件名。
-    这里再按宽高独立推一次 —— 两个字段自洽但都与尺寸不符时，只有重算能发现。
+def realign_target_to_name(job, new_name):
+    """改名后把 target_rel / folders / key 一起改，保持收尾契约自洽。
+
+    2026-12-03 事故（狐妖小红娘 S01E01）：这里只改了 job["name"]，target_rel /
+    key / quality 还是老画质，gha_finish 的 `basename(target_rel) != name` 每轮
+    都抛「manifest.name 与 target_rel 不一致」，5 轮后 claim 被隔离、430MB 分片
+    成了 TG 里的孤儿。改名是一个原子操作：文件名、目标路径、父目录、state_key
+    必须同时变更，缺一个就是永久 FAIL。
     """
-    width, height = int(width or 0), int(height or 0)
-    if height >= 1800 or width >= 3000:
-        return "2160p"
-    if height >= 1400 or width >= 2400:
-        return "1440p"
-    if height >= 1000 or width >= 1800:
-        return "1080p"
-    if height >= 700 or width >= 1200:
-        return "720p"
-    return "sd"
+    tr = str(job.get("target_rel") or "").replace("\\", "/")
+    folders = str(job.get("folders") or "").replace("\\", "/")
+    key = str(job.get("key") or "")
+    if not tr or not folders or not key:
+        raise SystemExit("改名时缺少 target_rel/folders/key，拒绝继续（否则收尾必失败）")
+    import posixpath
+    parent = posixpath.dirname(tr)
+    if parent != folders:
+        raise SystemExit("改名前 target_rel 与 folders 已不一致: %s vs %s" % (tr, folders))
+    job["name"] = new_name
+    job["target_rel"] = posixpath.join(parent, new_name)
+    job["folders"] = parent
+    # key 的末段就是画质（state_key_for 的构造：...|<quality>），按新文件名重算
+    job["key"] = key.rsplit("|", 1)[0] + "|" + qual_of(new_name)
+    return job
+
+
+def check_paths_consistent(job):
+    """上传前自检：名字/路径/状态键三者必须同源，否则收尾注定 FAIL。
+
+    放在上传之前是有意的 —— 这类不一致每轮都会在原样失败，等到 56 分钟的
+    慢号上传跑完再发现，就是一笔纯浪费。
+    """
+    import posixpath
+    name = str(job.get("name") or "")
+    tr = str(job.get("target_rel") or "").replace("\\", "/")
+    folders = str(job.get("folders") or "").replace("\\", "/")
+    key = str(job.get("key") or "")
+    if not name or not tr or not folders or not key:
+        raise SystemExit("job 缺少 name/target_rel/folders/key")
+    if posixpath.basename(tr) != name:
+        raise SystemExit("job.name 与 target_rel 不一致: %s vs %s" % (name, tr))
+    if posixpath.dirname(tr) != folders:
+        raise SystemExit("job.folders 与 target_rel 不一致: %s vs %s" % (folders, tr))
+    if key.rsplit("|", 1)[-1] != qual_of(name):
+        raise SystemExit("job.key 末段与文件名画质不一致: %s vs %s" % (key, name))
+
 
 
 
@@ -64,15 +95,17 @@ def main():
         raise SystemExit("媒体不存在: %s" % src)
     # 入库闸：按实测宽高纠正虚高标签（源站声称 2160p、实际 1920×816 那种）。
     # 必须在调 pc_upload 之前改，因为下面会校验 manifest.name == job["name"]。
+    # 改名必须连带 target_rel/folders/key 一起改（见 realign_target_to_name）。
     try:
         from pc_upload import _correct_name_quality
         _fixed, _chg = _correct_name_quality(job["name"], src)
         if _chg:
             print("  画质纠正：名=%s 实测=%s → %s" % (_chg[0], _chg[1], os.path.basename(_fixed)),
                   flush=True)
-            job["name"] = _fixed
+            realign_target_to_name(job, _fixed)
     except Exception as _e:                                    # noqa: BLE001
         print("  （画质纠正跳过：%s）" % str(_e)[:60], flush=True)
+    check_paths_consistent(job)
     cmd = [sys.executable, os.path.join(HERE, "pc_upload.py"), src,
            "--name", job["name"],
            "--chunk-mib", os.getenv("TG_CHUNK_MIB", "512"),
