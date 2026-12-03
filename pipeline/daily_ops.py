@@ -759,7 +759,7 @@ def main():
             _seen.setdefault((_key.strip(), _ql), []).append(_p)
         _dups = {k: v for k, v in _seen.items() if len(v) > 1}
         if _dups:
-            _s = "; ".join("%s(%s,%s)×%d" % (k[0][:12], k[1], k[2], len(v))
+            _s = "; ".join("%s(%s)×%d" % (k[0][:12], k[1], len(v))
                            for k, v in list(_dups.items())[:3])
             line(False, "同片同画质重复", "%d 组：%s" % (len(_dups), _s))
         else:
