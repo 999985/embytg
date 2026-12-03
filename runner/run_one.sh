@@ -103,7 +103,13 @@ RUN_HB_PIDS=()
 LEASE_OWNER="${LEASE_OWNER:-$(hostname)}"
 LEASE_SLOT_HELD=0
 lease_cli() {
-    "$SYSPY" "$PIPELINE_DIR/slot_lease.py" "$@" 2>>"$BASE/logs/slot_lease.err"
+    # 控制面本机：直接跑；外部节点（AWS）没有 pipeline 目录，租约通过 ssh 打到控制面执行。
+    # 两种方式写的是同一张 slot_leases 表，互斥语义不变。
+    if [ "${EMBYTG_LOCAL_CONTROL:-0}" = "1" ]; then
+        "$SYSPY" "$PIPELINE_DIR/slot_lease.py" "$@" 2>>"$BASE/logs/slot_lease.err"
+    else
+        ssh_o "cd $PIPELINE_DIR && $SYSPY slot_lease.py $*" 2>>"$BASE/logs/slot_lease.err"
+    fi
 }
 lease_acquire() {
     [ "${TG_SLOT_LEASE:-1}" = "1" ] || return 0
@@ -124,7 +130,7 @@ lease_release() {
 lease_renew_loop() {
     ( exec 9>&- 8>&-; while kill -0 $$ 2>/dev/null; do
         sleep 300
-        "$SYSPY" "$PIPELINE_DIR/slot_lease.py" renew --slot "$SLOT" --owner "$LEASE_OWNER" --ttl 1800 >/dev/null 2>&1 || true
+        lease_cli renew --slot "$SLOT" --owner "$LEASE_OWNER" --ttl 1800 >/dev/null 2>&1 || true
       done ) &
     LEASE_RENEW_PID=$!
 }
