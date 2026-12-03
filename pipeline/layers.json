@@ -249,6 +249,7 @@
   "tmdb_cli.py",
   "sweep_orphan_sidecars.py",
   "regen_tvshow_nfo.py",
-  "todb_backfill_nfo.py"
+  "todb_backfill_nfo.py",
+  "compare_poster.py"
  ]
 }
