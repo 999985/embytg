@@ -258,6 +258,7 @@
   "upgrade_from_channels.py",
   "watch_lanes.py",
   "web_lookup.py",
-  "watchdog_quick.py"
+  "watchdog_quick.py",
+  "ops_facts.py"
  ]
 }

@@ -88,7 +88,7 @@ def save_claim(path, job):
 def log_agent(cmd, msg):
     try:
         subprocess.run([sys.executable, os.path.join(HERE, "agent_log.py"), cmd,
-                        "--name", AGENT, "--task", "韩国双槽上片",
+                        "--name", AGENT, "--task", "上片收尾",
                         "--result", msg], capture_output=True, text=True, timeout=30)
     except Exception:                                      # noqa: BLE001
         pass

@@ -1553,7 +1553,9 @@ select count(*) from tree
         _dl, _ml = _g.get("daily_gb", 0), _g.get("safety_gb", 0) * 0 + _BG.cfg().get("safety_gb", 9900)
         _left = min(_dl - _dt, _ml - _mt)
         _b_ok, _b_note = budget_verdict(_left, _g)
-        line(_b_ok, "出站流量（计费口径）",
+        # 2026-12-03（用户口径）：300/9900 是**本机出口自限**，与其它机器无关，
+        # 标题必须写明「本机」，避免再被读成全局限额。
+        line(_b_ok, "本机出口（自限）",
              "今日 %.1f/%.0f GB，本月 %.1f/%.0f GB，余 %.1f GB%s%s"
              % (_dt, _dl, _mt, _ml, _left,
                 "（尾部慢跑中）" if _g.get("reason") == "throttle_tail" else "",
