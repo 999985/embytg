@@ -20,7 +20,7 @@ ZERO_PROGRESS，就是因为没人去翻客户端的日志。
   upload_fail        窗口内失败 >= 5 次          → P1（带原因分布）
   worker_error       窗口内有新的 worker.err 行   → P1（带最后一句）
   disk_low           客户端剩余 < 10G            → P1
-  claim_no_done      领 >= 3 次却 0 次成功        → P1
+  claim_no_done      领 >= 3 次却 0 次成功（在飞的一单不算）→ P1
   slow               有能力但窗口内 0 成功        → P2
   shipped_error      上报日志里命中错误签名        → P1（每 node 每轮一条）
 
@@ -171,11 +171,16 @@ def judge(node, d, window, findings):
                              "%s slot%s 零进展 %d 次" % (node, slot, zero),
                              {"node": node, "slot": slot}))
 
-        if (lane.get("claimed", 0) >= 3 and lane.get("done", 0) == 0
-                and not budget_paused()):
+        # E343：在飞的那一单不算「0 次成功」。长任务 ~20 分钟，窗口里必然
+        # 同时存在「2 次已结束的失败 + 1 单在跑」，旧判据把它当第三次失败。
+        _ended = lane.get("ended")
+        if _ended is None:
+            _ended = lane.get("claimed", 0)
+        if (int(_ended or 0) >= 3 and lane.get("done", 0) == 0
+                and not lane.get("in_flight") and not budget_paused()):
             findings.append(("P1", "claim_no_done",
                              "%s slot%s 领 %d 次、0 次成功" %
-                             (node, slot, lane["claimed"]),
+                             (node, slot, lane.get("claimed", 0)),
                              {"node": node, "slot": slot}))
 
         alive = lane.get("active") in ("active", "activating", "reloading")

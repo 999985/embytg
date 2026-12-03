@@ -122,6 +122,24 @@ def parse_log(path, since):
     return [r for r in rows if r[0] >= since]
 
 
+def in_flight(last_claim_ts, last_exit_ts, now=None, max_age=2700):
+    """最近一次 CLAIMED 还没有对应 EXIT 收尾 → 这一单正在跑，不算「0 次成功」。
+
+    E343（2026-12-04 05:05 告警）：`claim_no_done` 判据把**在飞的那一单**
+    当成失败计数 —— slot5 20:52 领了一集（21:12 才 DONE），21:05 探针在
+    「领 3 次、0 次成功」上报 P1，7 分钟后同一单成功。长任务（~20 分钟）
+    在窗口里必然被误报。超过 max_age 还没有 EXIT 的，按「已收尾的失败」计。
+    """
+    try:
+        lc = float(last_claim_ts or 0)
+        le = float(last_exit_ts or 0)
+    except (TypeError, ValueError):
+        return False
+    if lc <= le or lc <= 0:
+        return False
+    return ((now if now is not None else time.time()) - lc) < float(max_age)
+
+
 def offline_slots():
     """计划内停机的槽：lane 目录里有 `.lane_offline` 标记。
 
@@ -153,14 +171,18 @@ def main():
                 continue
             d = lanes.setdefault(slot, {"slot": slot, "events": 0, "failed": {},
                                         "claimed": 0, "done": 0,
-                                        "last_ts": 0, "last_event": ""})
+                                        "last_ts": 0, "last_event": "",
+                                        "last_claim_ts": 0, "last_exit_ts": 0})
             d["events"] += 1
             if t >= d["last_ts"]:
                 d["last_ts"], d["last_event"] = t, msg[:120]
             if msg.startswith("CLAIMED"):
                 d["claimed"] += 1
+                d["last_claim_ts"] = t
             elif msg.startswith("DONE"):
                 d["done"] += 1
+            elif msg.startswith("EXIT"):
+                d["last_exit_ts"] = t
             elif msg.startswith("UPLOAD_FAILED"):
                 m = re.search(r"reason=(\w+)", msg)
                 k = m.group(1) if m else "UNKNOWN"
@@ -179,10 +201,15 @@ def main():
     for slot in sorted(lanes):
         d = lanes[slot]
         us = unit_state(slot)
+        _lc = int(d.get("last_claim_ts") or 0)
+        _le = int(d.get("last_exit_ts") or 0)
+        _inflight = in_flight(_lc, _le)
         out_lanes.append({
             "slot": slot, "unit": us["unit"], "active": us["active"],
             "restarts": us["restarts"],
-            "events": d["events"], "claimed": d["claimed"], "done": d["done"],
+            "events": d["events"], "claimed": d["claimed"],
+            "ended": max(0, d["claimed"] - (1 if _inflight else 0)),
+            "in_flight": _inflight, "done": d["done"],
             "failed": d["failed"],
             "last_event_ts": int(d["last_ts"]),
             "last_event": d["last_event"],
@@ -197,7 +224,8 @@ def main():
             out_lanes.append({
                 "slot": slot, "unit": us["unit"],
                 "active": us["active"], "restarts": us["restarts"],
-                "events": 0, "claimed": 0, "done": 0, "failed": {},
+                "events": 0, "claimed": 0, "ended": 0, "in_flight": False,
+                "done": 0, "failed": {},
                 "last_event_ts": 0, "last_event": "",
                 "last_any_ts": int(t),
                 "offline": slot in _offline,
