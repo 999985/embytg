@@ -10,9 +10,10 @@ ENV=/opt/embytg-runner/runner.env
 LOG=/opt/embytg-runner/logs/ensure_lanes.log
 mkdir -p "$(dirname "$LOG")"
 
+TG_NODE_SLOTS=$(grep -m1 '^TG_NODE_SLOTS=' "$ENV" | cut -d= -f2- | sed 's/"//g')
 N=0
 for k in $(sed -n 's/^\(TG_SESSION_STRING[_0-9]*\)=.*/\1/p' "$ENV" 2>/dev/null); do
-  v=$(sed -n "s/^$k=//p" "$ENV" | head -1 | tr -d '"'"'"' ')
+  v=$(grep -m1 "^$k=" "$ENV" | cut -d= -f2- | sed "s/[\"']//g")
   [ -n "$v" ] || continue
   case "$k" in
     TG_SESSION_STRING) n=1 ;;
@@ -21,6 +22,10 @@ for k in $(sed -n 's/^\(TG_SESSION_STRING[_0-9]*\)=.*/\1/p' "$ENV" 2>/dev/null);
   case "$n" in ''|*[!0-9]*) continue ;; esac
   # slot1 / slot4 有专属 unit（带固定 lane），不再起模板实例
   case "$n" in 1|4) continue ;; esac
+  # 2026-12-03：号如果已经划给远程节点（AWS），本机不许再起 lane，
+  # 否则两边同时用一份 session → AuthKeyDuplicated，两个都废。
+  # 归属写在 runner.env 的 TG_NODE_SLOTS，例如 TG_NODE_SLOTS="3 5 6"
+  case " ${TG_NODE_SLOTS:-} " in *" $n "*) continue ;; esac
   systemctl enable --now "embytg-runner@$n.service" >/dev/null 2>&1
   echo "$(date '+%F %T') ensured slot$n $(systemctl is-active embytg-runner@$n.service)" >> "$LOG"
   N=$((N+1))
@@ -29,3 +34,4 @@ echo "$(date '+%F %T') templated instances=$N" >> "$LOG"
 
 # E157：上传失败留下的 _keep 源文件缓存必须有界（TTL 24h / 上限 16GiB 且不超过「余量−20GB」）
 /usr/bin/python3 /opt/embytg-runner/keep_cleanup.py >> "$LOG" 2>&1 || true
+

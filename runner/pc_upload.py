@@ -712,8 +712,15 @@ def main():
     active_sessions = list(SESSIONS)
     if a.session_slot:
         if a.session_slot < 1 or a.session_slot > len(SESSIONS):
-            raise SystemExit("--session-slot 超出可用会话数: %d" % len(SESSIONS))
-        active_sessions = [SESSIONS[a.session_slot - 1]]
+            # 2026-12-03：远程节点上一个 lane 只有 1 个号（slot 号仍是全局唯一的 3/5/6），
+            # 但它会按全局 slot 号传 --session-slot，于是永远越界。
+            # 单会话环境里没有歧义可挑，直接用唯一那个号。
+            if len(SESSIONS) == 1:
+                active_sessions = [SESSIONS[0]]
+            else:
+                raise SystemExit("--session-slot 超出可用会话数: %d" % len(SESSIONS))
+        else:
+            active_sessions = [SESSIONS[a.session_slot - 1]]
     total = os.path.getsize(src)
     display = a.name or os.path.basename(src)
     base = os.path.splitext(os.path.basename(src))[0]

@@ -224,12 +224,25 @@ def _series_dir(lib, sdir):
 
 
 def _read_series_nfo(sdir):
-    """读取 Series 根目录 tvshow.nfo；NFO 是标题/身份的本地真源。"""
+    """读取 Series 根目录 tvshow.nfo；NFO 是标题/身份的本地真源。
+
+    2026-12-03：**读不出 ≠ 没有 title。** 挂载是 TG 后端，偶发 EIO/超时会让
+    open() 抛 OSError；原来这里 `return {}`，上层就报「tvshow.nfo 缺 title」，
+    把一次读失败写成了内容缺陷（实测风过留痕/食贫道两条 NFO 内容完好）。
+    改为重试一次；仍失败返回 None，由调用方区分「读不出」和「真的没写」。
+    """
     p = os.path.join(sdir, "tvshow.nfo")
-    try:
-        txt = open(p, encoding="utf-8", errors="ignore").read()
-    except OSError:
-        return {}
+    txt = None
+    for _ in range(2):
+        try:
+            with open(p, encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+            break
+        except OSError:
+            time.sleep(0.4)
+    if txt is None:
+        return None
+
     def tag(name):
         m = re.search(r"<%s>(.*?)</%s>" % (name, name), txt, re.S | re.I)
         return html.unescape(m.group(1)).strip() if m else ""
@@ -249,7 +262,7 @@ def ensure_series_assets(series_list):
         nfo = os.path.join(d, "tvshow.nfo")
         poster = os.path.join(d, "poster.jpg")
         try:
-            meta = _read_series_nfo(d)
+            meta = _read_series_nfo(d) or {}
             nfo_title = nfo_gen.clean_title(meta.get("title"))
             folder = nfo_gen.folder_title(d)
             title_mismatch = bool(nfo_gen.has_han(folder) and not nfo_gen.has_han(nfo_title))
@@ -307,6 +320,8 @@ def repair_series_metadata(series_list):
         if not m or not os.path.isdir(d):
             continue
         meta = _read_series_nfo(d)
+        if meta is None:            # 读不出 NFO 就不能拿它当改 Emby Name 的依据
+            continue
         want_tmdb = m.group(1)
         want_name = nfo_gen.clean_title(meta.get("title"))
         folder = nfo_gen.folder_title(d)
@@ -746,7 +761,7 @@ def series_searchable(series_list, timeout=15):
     bad = []
     uid = CFG["emby_user_uid"]
     for lib, sdir in series_list:
-        meta = _read_series_nfo(_series_dir(lib, sdir))
+        meta = _read_series_nfo(_series_dir(lib, sdir)) or {}
         nfo_title = nfo_gen.clean_title(meta.get("title"))
         folder = nfo_gen.folder_title(sdir)
         candidates = []
@@ -794,8 +809,9 @@ def series_identity(series_list):
     try:
         rows = emby("/Items?" + q).get("Items", [])
     except Exception as e:                                     # noqa: BLE001
-        return ["查询 Emby Series 失败: %s" % str(e)[:80]]
+        return (["查询 Emby Series 失败: %s" % str(e)[:80]], [])
     bad = []
+    unread = []
     for lib, sdir in series_list:
         m = re.search(r"\{tmdb=(\d+)\}", sdir)
         if not m:
@@ -811,6 +827,10 @@ def series_identity(series_list):
             bad.append("%s: emby_tmdb=%s path_tmdb=%s name=%r"
                        % (sdir[:28], got or "-", want, hit.get("Name")))
         meta = _read_series_nfo(_series_dir(lib, sdir))
+        if meta is None:
+            # 读不出 = 观测不到，不是内容缺陷（与 ④ 的 nfo_io 同口径）
+            unread.append(sdir[:40])
+            continue
         if not meta.get("title"):
             bad.append("%s: tvshow.nfo 缺 title" % sdir[:28])
         elif (hit.get("Name") or "") != meta["title"]:
@@ -819,7 +839,7 @@ def series_identity(series_list):
         elif not _sort_eq(hit.get("SortName"), meta["title"]):
             bad.append("%s: emby_sort=%r nfo_title=%r"
                        % (sdir[:28], hit.get("SortName"), meta["title"]))
-    return bad
+    return bad, unread
 
 
 def main():
@@ -974,9 +994,11 @@ def main():
     for k, v in bad.items():
         for x in v[:3]:
             print("      ✘ %s: %s" % (k, x[:60]))
-    identity_bad = series_identity(series)
+    identity_bad, identity_unread = series_identity(series)
     print("  ⑤ Series 身份：%s" % ("PASS" if not identity_bad else
                                    "FAIL %d" % len(identity_bad)))
+    if identity_unread:
+        print("      ⚠ NFO 读不出（重试后仍失败，不计失败）：%s" % ", ".join(identity_unread[:3]))
     for x in identity_bad[:5]:
         print("      ✘ identity: %s" % x[:120])
     search_bad = series_searchable(series)

@@ -86,11 +86,21 @@ def has_han(text):
 
 
 def tv_display_title(md, dirpath):
-    """TMDB 中文名优先；缺中文译名时用中文目录名兜底，避免写进英文标题。"""
+    """TMDB 中文名优先；缺中文译名时用中文目录名兜底，避免写进英文标题。
+
+    2026-12-03（罚罪2）：TMDB 的中文名会被改成「原名+0」（实测 tv/296146 的
+    zh-CN name 与 original_name 都是 `罚罪0`，而真实剧名是《罚罪2》续集）。
+    0 不是合法的季号后缀，这种名字只可能是上游改坏的数据；目录名是入库时
+    人工/TODB 确认过的，优先用它。判据收紧到「只差一个尾数 0」，不做模糊匹配。
+    """
     tmdb_name = clean_title(md.get("name"))
     original_name = clean_title(md.get("original_name"))
     folder = folder_title(dirpath)
     if has_han(tmdb_name):
+        m = re.match(r"^(.*?[\u3400-\u9fff])0$", tmdb_name)
+        if m and folder.startswith(m.group(1)) \
+                and folder[len(m.group(1)):].isdigit():
+            return folder
         return tmdb_name
     if has_han(folder):
         return folder

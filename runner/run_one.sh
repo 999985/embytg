@@ -171,7 +171,7 @@ ssh_o() {
   #
   # 判据：本机 hostname / IP 与 ORACLE_HOST 一致就直接 bash -c 执行。
   # 非本机（云盒）仍走 SSH，行为不变。
-  if [ "$EMBYTG_LOCAL_CONTROL" = "1" ]; then
+  if [ "${EMBYTG_LOCAL_CONTROL:-}" = "1" ]; then
     bash -c "$*"
     return $?
   fi
