@@ -24,6 +24,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import random
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -44,7 +45,7 @@ CREATE INDEX IF NOT EXISTS idx_rv_ok ON read_verify(ok_at);
 """
 
 
-def _exec_retry(c, sql, params=(), tries=4, base=3.0):
+def _exec_retry(c, sql, params=(), tries=8, base=2.0):
     """写 read_verify 时撞上「database is locked」就退避重试，别让整轮报废。
 
     2026-12-03（timer_audit 报 embytg-readverify×1）：12-02 18:42 一次
@@ -63,9 +64,14 @@ def _exec_retry(c, sql, params=(), tries=4, base=3.0):
             if "locked" not in str(e) and "busy" not in str(e):
                 raise
             if i == tries - 1:
-                raise
-            time.sleep(delay)
-            delay *= 2
+                # 2026-12-03 实测：6 并发读时一集的锁冲突会把整轮 3000 条拖死。
+                # 单条写不进去不该杀掉整轮 —— 记一行、跳过，下一轮会重新验证这集。
+                print("  ! 写库放弃（锁冲突 %d 次）：%s" % (tries, str(sql)[:70]),
+                      file=sys.stderr)
+                return False
+            # 退避加抖动：多进程同时退避会踩同一个节奏，反复撞锁。
+            time.sleep(delay + random.uniform(0, delay / 2))
+            delay = min(delay * 2, 20)
     return False
 
 
@@ -217,7 +223,11 @@ def main():
     ap.add_argument("--backfill", type=int, default=0)
     ap.add_argument("--retry", action="store_true")
     ap.add_argument("--stats", action="store_true")
-    ap.add_argument("--workers", type=int, default=1)
+    # 2026-12-03：这个参数从来没被实现过（代码里搜不到使用处），
+    # 1/4/6 三档实测吞吐完全一样（899 / 934 / 933 条/轮）——瓶颈是挂载冷读延迟。
+    # 保留参数只为兼容旧调用，显式提示，免得再有人以为加并发能提速。
+    ap.add_argument("--workers", type=int, default=1,
+                    help="（未实现，忽略）并发读的瓶颈是 rclone 冷读，不是 CPU")
     ap.add_argument("--force", action="store_true", help="有重活在跑也验（会摘到假失败）")
     ap.add_argument("--max-seconds", type=float, default=1500,
                     help="本轮墙钟预算：到点干净收尾（E298：别让 systemd 的 "
