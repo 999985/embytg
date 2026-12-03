@@ -18,6 +18,7 @@
 import argparse
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -76,6 +77,49 @@ def readable(rel, timeout=45):
         pr.stdout.close() if pr.stdout else None
         pr.stderr.close() if pr.stderr else None
         return False, "读超时 >%ds（探针已隔离）" % timeout, int((time.time() - t0) * 1000)
+
+
+def purge_state_keys(con, rel):
+    """删掉这一条在 state_key 里的去重键。
+
+    2026-12-03：requeue 只删了 teldrive 行 + resource_state + read_verify，
+    **没删 state_key**。而 fill 的判重锚点就是 state_key（tgpipe.dedupe），
+    于是「退回重新下载」在流水线眼里仍是「已经有了」—— 这集永远不会回来，
+    打印却是「完成」。
+
+    两条判据，先严后宽：
+      1. val 里的 name 与 rel 的文件名完全相同（未改名的条目）；
+      2. key 是 tv|id:<tmdb>|(<s>, <e>)|<qual> 且 tmdb/季/集/画质与 rel 全部对上。
+         入库后会按集标题改名（昨夜将至 S01E05 - 2160p.mp4 → … - 你嫂子…- 2160p.mp4），
+         只比名字会漏掉所有「已改名」的条目 —— 实测就漏了。
+    """
+    name = rel.rsplit("/", 1)[-1]
+    hits = set()
+    for k, val in con.execute("select k, val from state_key where val like ?",
+                              ("%\"name\": \"%" + name + "\"%",)):
+        try:
+            if (json.loads(val) or {}).get("name") == name:
+                hits.add(k)
+        except Exception:                                       # noqa: BLE001
+            continue
+
+    m = re.search(r"\{tmdb=(\d+)\}", rel)
+    ep = re.search(r"[Ss](\d{1,2})[Ee](\d{1,4})", name)
+    if m and ep:
+        try:
+            import autoingest as _AI
+            qual = _AI.qual_of(name)
+        except Exception:                                       # noqa: BLE001
+            qual = ""
+        if qual:
+            want = "tv|id:%s|(%d, %d)|%s" % (m.group(1), int(ep.group(1)),
+                                             int(ep.group(2)), qual)
+            if con.execute("select 1 from state_key where k=?", (want,)).fetchone():
+                hits.add(want)
+
+    for k in hits:
+        con.execute("delete from state_key where k=?", (k,))
+    return len(hits)
 
 
 def purge_emby(rel):
@@ -196,6 +240,7 @@ def main():
             psql("delete from file_parts where file_id='%s'" % info["file_id"])
             psql("delete from files where id='%s'" % info["file_id"])
         n = con.execute("delete from resource_state where rel=?", (rel,)).rowcount
+        nk = purge_state_keys(con, rel)
         # 2026-12-03（E314）：**删完必须回读确认。** 07:19 那次 requeue 打印「台账行 1」，
         # 五账却仍有 ghost_ledger 2 —— rel 的口径（容器/宿主/尾部空白）与实际行不完全相等时，
         # rowcount 会骗人（SQLite 只报「被 WHERE 匹配的行数」，而我们真正要的是「这一集没了」）。
@@ -206,7 +251,7 @@ def main():
             n = max(n, _n2)
         con.execute("delete from read_verify where path=?", (rel,))
         _purged += purge_emby(rel)
-        print("  已退回：%s（台账行 %d）" % (name[:44], n))
+        print("  已退回：%s（台账行 %d，去重键 %d）" % (name[:44], n, nk))
     con.commit()
     con.close()
     print("  Emby 幽灵条目删除：%d 条" % _purged)

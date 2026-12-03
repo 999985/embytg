@@ -245,6 +245,8 @@
   "fix_tmdb_by_runtime.py",
   "retitle_tmdb.py",
   "audit_identity.py",
+  "audit_contact.py",
+  "tmdb_cli.py",
   "sweep_orphan_sidecars.py",
   "regen_tvshow_nfo.py",
   "todb_backfill_nfo.py"
