@@ -95,6 +95,28 @@ def to_container_path(p):
     return PREFIX + "/" + p.lstrip("/")
 
 
+def to_host_path(p):
+    """容器路径 → 宿主机路径（`to_container_path` 的逆向，唯一入口）。
+
+    2026-12-04：Emby API 返回的 Path 一律是容器命名空间 `/mnt/embytg/...`。
+    要在宿主机上读写同一个文件（NFO 修正、旁挂文件），必须先换回
+    `/opt/embytg/mnt/embytg/...` —— 直接 open 容器路径报 ENOENT，
+    而报错只有一行 `No such file or directory`，很容易被当成「NFO 不存在」。
+    """
+    p = (p or "").strip()
+    if not p:
+        return ""
+    if p == PREFIX:
+        return HOST_MNT
+    if p.startswith(PREFIX + "/"):
+        return HOST_MNT + p[len(PREFIX):]
+    if p == HOST_MNT or p.startswith(HOST_MNT + "/"):
+        return p
+    if p.startswith("/"):
+        return p
+    return HOST_MNT + "/" + p.lstrip("/")
+
+
 # 插件端点可用性缓存（一次运行内只探一次）
 _PROBE = {}
 

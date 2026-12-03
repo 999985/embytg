@@ -38,6 +38,26 @@ import todb_titles as TT
 
 OUT = "/opt/embytg/pipeline/.todb_resolve_last.json"
 CACHE = "/opt/embytg/pipeline/.todb_resolve_cache.json"
+SE_LOG = "/opt/embytg/pipeline/logs/nfo_se_mismatch.jsonl"
+
+
+def note_se_mismatch(path, disk, mapped, title):
+    """TODB 映射季集 ≠ 路径季集时留证据（不阻断写入）。
+
+    2026-12-04：`龙之家族：幕后特辑` 的 S03E07 被按 TODB 写成 `<season>1</season>`，
+    Emby 以 NFO 为准 → 条目跑进 Season 1，与真正的 S01E06 撞成两条 S1E6；
+    post_ingest 按文件名找 → 报 emby_missing（假缺）。全库实测 111 集这种矛盾、
+    5 处撞号。**NFO 的季集只能是路径的季集**（路径是台账/队列/去重/文件名共同的身份），
+    TODB 映射只用来取标题/简介。映射本身对不对属于改名工程（renumber/fix_naming，
+    有 journal 可回滚），不在这里偷偷改身份。
+    """
+    try:
+        with open(SE_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": time.strftime("%F %T"), "path": path,
+                                "disk": list(disk), "todb": list(mapped),
+                                "title": title}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def api(path, **q):
@@ -374,7 +394,10 @@ def main():
             if not info or not info["t"]:
                 continue
             if a.apply:
-                r = write_nfo(p, mp[0], mp[1], info, overwrite=a.rewrite)
+                if (mp[0], mp[1]) != (s, e):
+                    note_se_mismatch(p, (s, e), (mp[0], mp[1]), info["t"])
+                # NFO 的季集必须等于路径季集（2026-12-04，见 note_se_mismatch）
+                r = write_nfo(p, s, e, info, overwrite=a.rewrite)
                 stats[r.split(":")[0]] = stats.get(r.split(":")[0], 0) + 1
                 if r == "write":
                     filled += 1

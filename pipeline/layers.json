@@ -42,6 +42,7 @@
   "emby_scan.py",
   "embytg_conf.py",
   "emos_direct.py",
+  "fix_nfo_se.py",
   "gap_report.py",
   "gate_history.py",
   "gha_cancel.py",
