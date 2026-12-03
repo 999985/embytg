@@ -210,6 +210,8 @@ log() { printf '%s [slot%s] %s\n' "$(date '+%F %T')" "$SLOT" "$*" | tee -a "$LOG
 # 账号级租约：拿到才能用这个 slot 的 session；被别的机器占着就退出，等下一轮。
 # 这是「多机器共用一批号」的唯一安全闸 —— session 绝不能同时被两台机器登录。
 if ! lease_acquire; then
+  # 号被别的机器占着：退避后再试，别让 systemd 立刻重启把日志刷爆
+  sleep 90
   exit 0
 fi
 lease_renew_loop

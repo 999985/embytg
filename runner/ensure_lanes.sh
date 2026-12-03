@@ -25,7 +25,18 @@ for k in $(sed -n 's/^\(TG_SESSION_STRING[_0-9]*\)=.*/\1/p' "$ENV" 2>/dev/null);
   # 2026-12-03：号如果已经划给远程节点（AWS），本机不许再起 lane，
   # 否则两边同时用一份 session → AuthKeyDuplicated，两个都废。
   # 归属写在 runner.env 的 TG_NODE_SLOTS，例如 TG_NODE_SLOTS="3 5 6"
-  case " ${TG_NODE_SLOTS:-} " in *" $n "*) continue ;; esac
+  case " ${TG_NODE_SLOTS:-} " in
+    *" $n "*)
+      # 光「不启动」不够：别的路径（手工 systemctl start、旧 unit 残留、
+      # 之前的 ensure 循环）可能已经把它拉起来了。这里主动收掉，做成闭环。
+      for u in "embytg-runner@$n.service" "embytg-runner$n.service"; do
+        if systemctl is-active --quiet "$u" 2>/dev/null; then
+          systemctl stop "$u" >/dev/null 2>&1
+          echo "$(date '+%F %T') stopped $u（slot$n 已划给远程节点）" >> "$LOG"
+        fi
+      done
+      continue ;;
+  esac
   systemctl enable --now "embytg-runner@$n.service" >/dev/null 2>&1
   echo "$(date '+%F %T') ensured slot$n $(systemctl is-active embytg-runner@$n.service)" >> "$LOG"
   N=$((N+1))

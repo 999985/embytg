@@ -251,6 +251,8 @@
   "sweep_orphan_sidecars.py",
   "regen_tvshow_nfo.py",
   "todb_backfill_nfo.py",
-  "compare_poster.py"
+  "compare_poster.py",
+  "embytg_server.py",
+  "slot_lease.py"
  ]
 }
