@@ -44,6 +44,31 @@ CREATE INDEX IF NOT EXISTS idx_rv_ok ON read_verify(ok_at);
 """
 
 
+def _exec_retry(c, sql, params=(), tries=4, base=3.0):
+    """写 read_verify 时撞上「database is locked」就退避重试，别让整轮报废。
+
+    2026-12-03（timer_audit 报 embytg-readverify×1）：12-02 18:42 一次
+    `sqlite3.OperationalError: database is locked` 直接让 200 条的轮转整轮退出。
+    connect(timeout=30) 只负责「等锁」，等满 30s 仍被重活占着就抛 ——
+    而这条链路上游（repair/上传/对账）恰恰是长时间持锁的。一集的写入失败
+    不该杀掉整轮：重试 4 次（3/6/12/24s），仍失败才抛。
+    """
+    delay = base
+    for i in range(tries):
+        try:
+            c.execute(sql, params)
+            c.commit()
+            return True
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e) and "busy" not in str(e):
+                raise
+            if i == tries - 1:
+                raise
+            time.sleep(delay)
+            delay *= 2
+    return False
+
+
 def conn(write=False):
     c = sqlite3.connect(DB, timeout=30)
     if write:
@@ -103,14 +128,13 @@ def verify(rel, c=None):
     ms = int((time.time() - t0) * 1000)
     now = int(time.time())
     if ok:
-        c.execute("INSERT INTO read_verify(path,ok_at,fail_at,err,tries) VALUES(?,?,0,'',1) "
-                  "ON CONFLICT(path) DO UPDATE SET ok_at=excluded.ok_at, err='', tries=tries+1",
-                  (rel, now))
+        _exec_retry(c, "INSERT INTO read_verify(path,ok_at,fail_at,err,tries) VALUES(?,?,0,'',1) "
+                       "ON CONFLICT(path) DO UPDATE SET ok_at=excluded.ok_at, err='', tries=tries+1",
+                    (rel, now))
     else:
-        c.execute("INSERT INTO read_verify(path,ok_at,fail_at,err,tries) VALUES(?,0,?,?,1) "
-                  "ON CONFLICT(path) DO UPDATE SET fail_at=excluded.fail_at, err=excluded.err, "
-                  "tries=tries+1", (rel, now, err))
-    c.commit()
+        _exec_retry(c, "INSERT INTO read_verify(path,ok_at,fail_at,err,tries) VALUES(?,0,?,?,1) "
+                       "ON CONFLICT(path) DO UPDATE SET fail_at=excluded.fail_at, err=excluded.err, "
+                       "tries=tries+1", (rel, now, err))
     if own:
         c.close()
     return ok, err, ms

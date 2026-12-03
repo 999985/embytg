@@ -193,15 +193,25 @@ def load_fallback_index(path, keys=None):
 
 
 def classify_bitrate(rows, fb_index, tol=0.12):
-    """把低于码率线的条目分成「兜底已记账」与「漏网」。
+    """把低于码率线的条目分成「兜底已记账」「容器时长异常」与「漏网」。
 
     rows: [dict(rel, size, dur, w, h)]；fb_index: {(series, season, ep): [mbps,...]}
-    返回 dict(total, fb_hit, leak[list[str]], rate)。rate 只在「非兜底」集合上算。
+    返回 dict(total, fb_hit, leak[list[str]], dur_suspect[list[str]], rate)。
     设计依据：无更高画质源时 fill/upgrade/new 允许兜底入库（保覆盖率），
     但必须写 logs/quality_fallback.jsonl；无账 = 闸门被绕过 = 真回归。
+
+    2026-12-03：第三种情况 —— **码率低到物理上不可能**（1080p 只有 0.11Mbps）。
+    那不是「片源差」，是容器的时长字段坏了：家事法庭 S01E02 的 mp4 里混进一条
+    假的 PNG 视频流（JPEG 字节），时长 53745s，ffprobe 取 format.duration 就得到
+    14.9 小时。按「片源差」去算，会把一部 2.2Mbps 的好片子判成低码率。
+    判据：1080p 级的视频真实码率不可能低于 0.15Mbps（H.264 在 1920×1080 下
+    0.15Mbps 连静态画面都糊成块）。低于它就认为 dur 不可信，单列一档，
+    并要求修容器（remux / 换源），既不当漏网也不当兜底。
     """
+    DUR_SUSPECT_MBPS = 0.15
     fb_hit = 0
     leak = []
+    suspect = []
     for x in rows:
         dur = float(x.get("dur") or 0)
         size = int(x.get("size") or 0)
@@ -210,14 +220,20 @@ def classify_bitrate(rows, fb_index, tol=0.12):
         mbps = size * 8 / dur / 1e6
         if mbps >= bitrate_floor(x.get("w"), x.get("h")):
             continue
+        nm = (x.get("rel") or "").split("/")[-1]
+        big = (x.get("w") or 0) >= 1200 or (x.get("h") or 0) >= 600
+        if big and mbps < DUR_SUSPECT_MBPS:
+            suspect.append("%s(%.2fMbps)" % (nm[:24], mbps))
+            continue
         recs = fb_index.get(episode_key_of(x.get("rel"))) or []
         if any(abs(float(v) - mbps) <= tol for v in recs) or (len(recs) == 1 and not recs[0]):
             fb_hit += 1
         else:
-            leak.append("%s(%.1fMbps)" % ((x.get("rel") or "").split("/")[-1][:22], mbps))
-    den = len(rows) - fb_hit
+            leak.append("%s(%.1fMbps)" % (nm[:22], mbps))
+    den = len(rows) - fb_hit - len(suspect)
     rate = (1 - len(leak) / den) * 100 if den else 100.0
-    return dict(total=len(rows), fb_hit=fb_hit, leak=leak, rate=rate)
+    return dict(total=len(rows), fb_hit=fb_hit, leak=leak, dur_suspect=suspect,
+                rate=rate)
 
 
 def upload_breaker_holds(sw_path, hours=3, now=None):
@@ -696,9 +712,27 @@ def main():
         _fb3 = load_fallback_index(os.path.join(_base3, "logs", "quality_fallback.jsonl"), _cand3)
         _v3 = classify_bitrate(_r3, _fb3)
         line(not _v3["leak"] and _v3["rate"] >= 95, "新入库码率达标",
-             "近24h %d 集，达标率 %.1f%%（兜底 %d 已记账｜漏网 %d%s）" % (
+             "近24h %d 集，达标率 %.1f%%（兜底 %d 已记账｜漏网 %d｜时长异常 %d%s）" % (
                  _v3["total"], _v3["rate"], _v3["fb_hit"], len(_v3["leak"]),
+                 len(_v3["dur_suspect"]),
                  ("：" + "; ".join(_v3["leak"][:3])) if _v3["leak"] else ""))
+        if _v3["dur_suspect"]:
+            # 字节没问题，估时长坏了（容器里混进假流）。用户看到的集时长会是 14h，
+            # 所以必须报出来，但不该按「码率不达标」处理 —— 修法是 remux/换源。
+            line(None, "容器时长异常",
+                 "%d 条：%s（码率低到物理不可能 → dur 不可信，需 remux/换源）"
+                 % (len(_v3["dur_suspect"]), "; ".join(_v3["dur_suspect"][:3])))
+        # 补记账不等于修好：低码率待修队列必须天天露脸，否则「已记账」会变成垃圾桶
+        try:
+            _qj = json.load(open(os.path.join(_base3, "logs", "lowq_repair_queue.json"),
+                                 encoding="utf-8"))
+            _pend = [k for k, v in (_qj or {}).items()
+                     if str((v or {}).get("state") or "").startswith("pending")]
+            if _pend:
+                line(None, "低码率待修队列",
+                     "%d 集待换片（%s）" % (len(_pend), "; ".join(_pend[:3])))
+        except (OSError, ValueError):
+            pass
     except Exception as e:                                          # noqa: BLE001
         line(False, "新入库码率达标", str(e)[:50])
 

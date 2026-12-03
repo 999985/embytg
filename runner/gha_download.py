@@ -19,6 +19,11 @@ import time
 
 import requests
 
+# 档位映射只有一份（quality_tier.py）；importlib 直接加载本文件时补 sys.path
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
 
 def http_proxies():
     raw = (os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or "").strip()

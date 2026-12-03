@@ -23,12 +23,16 @@
 import os
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(os.path.dirname(HERE), "mnt", "embytg")
 PROBE = os.path.join(HERE, "_read_probe.py")
 CHUNK = 64 * 1024
 TIMEOUT = int(os.environ.get("RV_LIVENESS_TIMEOUT", "90"))
+# 重试档：超时/EIO 时用更小的 chunk、更长的等待再判一次。上限 150s 是硬约束 ——
+# 一次误判的代价是 P1 假红（要人看），一次重试的代价只是多等两分半（服务超时 1800s）。
+RETRY_TIMEOUT = int(os.environ.get("RV_LIVENESS_RETRY_TIMEOUT", "150"))
 # 90s 不是拍脑袋：_read_probe 要读头/中/尾 3 个点，每次 seek 触发 rclone 取
 # 32Mi 的 vfs-read-chunk，TG 后端冷读实测 ~25s/点 → 3 点物理下限 ~75s。
 # 30s 那档把「慢但能读」判成坏片的能力，2026-12-02 已实际发生 4 次。
@@ -37,14 +41,40 @@ MAX_PROBE = int(os.environ.get("RV_LIVENESS_MAX", "8"))
 
 
 def probe(rel, timeout=None, chunk=CHUNK):
-    """探一条。返回 (是否可读, 原因)。"""
+    """探一条。返回 (是否可读, 原因)。
+
+    2026-12-03：一次超时/一次 EIO 就判死是**不足以定性**的。实测两个早上
+    （12-02、12-03 都是 06:1x）integrity C5 各报 2 条「读不出的视频」，随后
+    read_verify 在 20 分钟一轮的重试里全部转绿 —— 探针本身的两个物理下限
+    就贴着 90s：头/中/尾 3 点冷读各 ~25s（75s），只要挂载刚重启或早上
+    prewarm 抢读，90s 一定被吃满；FUSE 在缓存重建时也会瞬时给 EIO。
+    所以：超时或 EIO → 等 RETRY_WAIT 秒，用 1/4 chunk、2 倍超时再探一次，
+    以第二次为准。真坏的片子两次都过不去，不会因此被放过。
+    """
     p = os.path.join(ROOT, rel)
+    ok, err = _probe_once(p, timeout or TIMEOUT, chunk)
+    if ok:
+        return True, err
+    hard = ("EIO" in err or "Input/output" in err or "超时" in err
+            or "Timeout" in err or "Errno 5" in err or "errno 5" in err)
+    if not hard:
+        return False, err
+    time.sleep(float(os.environ.get("RV_LIVENESS_RETRY_WAIT", "15")))
+    ok2, err2 = _probe_once(p, min((timeout or TIMEOUT) * 2, RETRY_TIMEOUT),
+                            max(8192, chunk // 4))
+    if ok2:
+        return True, "重试可读（首次：%s）" % err
+    return False, "重试仍失败：%s（首次：%s）" % (err2, err)
+
+
+def _probe_once(path, timeout, chunk):
+    """单次探测，不重试。"""
     try:
-        r = subprocess.run([sys.executable, PROBE, p, str(chunk)],
-                           capture_output=True, text=True, timeout=timeout or TIMEOUT)
-        return r.returncode == 0, (r.stderr or "").strip()[:60]
+        r = subprocess.run([sys.executable, PROBE, path, str(chunk)],
+                           capture_output=True, text=True, timeout=timeout)
+        return r.returncode == 0, (r.stderr or "").strip()[:120]
     except subprocess.TimeoutExpired:
-        return False, "探针超时 >%ds" % (timeout or TIMEOUT)
+        return False, "探针超时 >%ds" % timeout
     except Exception as e:                                     # noqa: BLE001
         return False, "%s: %s" % (type(e).__name__, str(e)[:40])
 

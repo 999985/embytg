@@ -9,6 +9,9 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+# 测试会用 importlib 从路径直接加载本模块，此时 runner 目录不在 sys.path 上
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 from quality_tier import quality_from_dims, qual_of  # noqa: E402
 
 

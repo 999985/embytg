@@ -86,6 +86,7 @@
   "_verify_refresh2.py",
   "alert.py",
   "apply_rename_plan.py",
+  "audit_bitrate_backfill.py",
   "audit_naming.py",
   "auto_repair_dead.py",
   "best_pick.py",
@@ -102,6 +103,7 @@
   "clean_ghost_movies.py",
   "concat_from_tg.py",
   "container_probe.py",
+  "dead_msg_watch.py",
   "dedup_sidecars.py",
   "dedupe_episodes.py",
   "dedupe_movies.py",
@@ -118,6 +120,7 @@
   "fix_naming.py",
   "fix_nfo_tags.py",
   "fix_nfo_titles.py",
+  "fix_part_sizes.py",
   "fix_quality_labels.py",
   "fix_series_all.sh",
   "fix_series_identity.py",
@@ -237,8 +240,6 @@
   "upgrade_episodes.py",
   "upgrade_from_channels.py",
   "watch_lanes.py",
-  "web_lookup.py",
-  "dead_msg_watch.py",
-  "fix_part_sizes.py"
+  "web_lookup.py"
  ]
 }

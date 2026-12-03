@@ -22,7 +22,13 @@ from concurrent.futures import (ThreadPoolExecutor, as_completed, wait,
 # 每次回填都 NameError: name 'TP' is not defined，被 except 吞掉。
 # 教训：给 import 打补丁要确认目标行的确切形态，别假设一行一个模块。
 import tg_pool as TP
-from quality_tier import RANK as _RANK, name_label, quality_from_dims
+
+# 档位映射只有一份（quality_tier.py）。这里手动补 sys.path：本模块会被
+# 测试用 importlib 从路径直接加载，此时 runner 目录不在 sys.path 上。
+_RUNNER_DIR = os.path.dirname(os.path.abspath(__file__))
+if _RUNNER_DIR not in sys.path:
+    sys.path.insert(0, _RUNNER_DIR)
+from quality_tier import RANK as _RANK, name_label, quality_from_dims  # noqa: E402
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
