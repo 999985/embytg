@@ -27,13 +27,17 @@ def psql(sql):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rel", required=True)
-    ap.add_argument("--tmdb", type=int, required=True)
+    ap.add_argument("--tmdb", type=int, default=0)
+    ap.add_argument("--new-name", default="", help="直接给定完整新文件名（片名错时用）")
+    ap.add_argument("--folder", default="", help="换目录（例如从 纪录片 挪到 惊悚片）")
+    ap.add_argument("--drop-id", action="store_true",
+                    help="去掉文件名里的 {tmdb=...}，用于「内容与任何 TMDB 条目都不符」的片子")
     ap.add_argument("--year", type=int, default=0)
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args()
 
     old_name = a.rel.rsplit("/", 1)[-1]
-    folder = a.rel.rsplit("/", 1)[0]
+    folder = a.folder or a.rel.rsplit("/", 1)[0]
     fid = psql("select id from files where status='active' and name='%s'" % old_name.replace("'", "''"))
     if not fid:
         print("  找不到文件 %s" % old_name)
@@ -51,11 +55,16 @@ def main():
         print("  没有分片记录")
         return 3
 
-    new_name = re.sub(r"\{tmdb=\d+\}", "{tmdb=%d}" % a.tmdb, old_name)
+    if a.new_name:
+        new_name = a.new_name
+    elif a.drop_id:
+        new_name = re.sub(r"\s*\{tmdb=\d+\}", "", old_name)
+    else:
+        new_name = re.sub(r"\{tmdb=\d+\}", "{tmdb=%d}" % a.tmdb, old_name)
     if a.year:
         new_name = re.sub(r"\(\d{4}\)", "(%d)" % a.year, new_name, count=1)
-    if new_name == old_name:
-        print("  名字没变化（新 tmdb 与原名相同）")
+    if new_name == old_name and folder == a.rel.rsplit("/", 1)[0]:
+        print("  名字和目录都没变化")
         return 0
     print("  %s\n   → %s" % (old_name, new_name))
     print("  分片 %d 个，共 %.2f GB" % (len(parts), sum(p["plain_size"] for p in parts) / 1e9))
@@ -84,7 +93,9 @@ def main():
     new_rel = folder + "/" + new_name
     import sqlite3
     con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=30)
-    con.execute("update resource_state set rel=?, tmdb=?, note='' where rel=?", (new_rel, a.tmdb, a.rel))
+    con.execute("update resource_state set rel=?, tmdb=?, note=? where rel=?",
+                (new_rel, (None if a.drop_id else a.tmdb),
+                 ("identity_unknown" if a.drop_id else ""), a.rel))
     con.commit()
     con.close()
 
