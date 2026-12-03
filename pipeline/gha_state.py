@@ -32,6 +32,10 @@ BURST_WINDOW = 20 * 60
 # 11.3s/次、8 天 1597 次 ≈ 5 小时纯等待，而 bangumi 只有 0.47s。
 # 3s 是实测分界（本项目 8 个源里快源 0.5-0.7s，慢源 9.6-11.3s），中间没有样本。
 SRC_SLOW_MS = float(os.environ.get("EMBYTG_SRC_SLOW_MS") or 3000)
+# 判「失败率」的最小样本：尝试次数少于它时不据此打折（新源/刚恢复的源保护）
+PENALTY_MIN_ATTEMPTS = int(os.environ.get("EMBYTG_PENALTY_MIN_ATTEMPTS") or 8)
+# 每落地 1 集，该源当天至少要拿到多少次请求额度（额度与产量成正比）
+YIELD_REQ_PER_EP = int(os.environ.get("EMBYTG_YIELD_REQ_PER_EP") or 10)
 DEFAULT_BUDGET = {
     "daily": int(os.getenv("GHA_SRC_DAILY", "300")),
     "burst_20m": int(os.getenv("GHA_SRC_BURST_20M", "60")),
@@ -118,15 +122,30 @@ def _budget_merge_and_clip(d, limit_default):
     except Exception:                                          # noqa: BLE001
         pass
 
-    # 硬裁剪：任何源不得超过日上限
+    # 硬裁剪：只对**有明确日上限**的源生效
+    #
+    # 2026-12-03（自省）：原来无条件按 `rec["limit"] or DEFAULT_BUDGET["daily"]`（300）
+    # 裁剪，2026-11-21 起「源站不设量子上限」的源（daily_cap=0）也被裁成 300。
+    # 实测当天 lite.cn2gias.uk 真实发了 592 次，台账被写成
+    # `day=300 / budget_clip{from:310,to:300}` —— 之后每次 +1 都从 300 起算，
+    # 台账**永久失真**，而 `eligible_sources` 拿这个假数字做 `day >= eff_cap`
+    # 判断，直接把主力源判出局。
+    # 裁剪的原意（事故 2：读-改-写竞态把 299 写成 301）只需要「不许超过真实上限」，
+    # 对「不限量」的源没有上限可超，裁剪只会销毁证据。
     clipped = {}
     src = dict(d.get("sources") or {})
     for lab, rec in list(src.items()):
         if not isinstance(rec, dict):
             continue
-        cap = int(rec.get("limit") or limit_default)
+        per = rec.get("daily_cap")
+        if per is None:
+            cap = int(rec.get("limit") or limit_default)
+        elif int(per) > 0:
+            cap = int(per)
+        else:
+            cap = None            # daily_cap=0 → 不限量，不裁剪（保留真实计数）
         used = int(rec.get("day") or 0)
-        if used > cap:
+        if cap is not None and used > cap:
             nrec = dict(rec)
             nrec["budget_clip"] = {"from": used, "to": cap,
                                    "at": time.strftime("%Y-%m-%d %H:%M:%S")}
@@ -777,34 +796,44 @@ def _source_record(d, label, now):
 def _source_yield_penalty(rec, now):
     """返回该源今日应按多大比例打折使用配额（0.0-1.0，1.0=不打折）。
 
-    2026-11-13：4 个源日配额打满，但 emby.chapanda.site 与 ibukifuko.tech
-    各烧掉 300 次却入库 0 集（last_download_error = source_too_slow /
+    2026-11-13 的教训：4 个源日配额打满，但 emby.chapanda.site 与
+    ibukifuko.tech 各烧掉 300 次却入库 0 集（source_too_slow /
     source_preflight_not_video）。配额是硬顶，被零产出源吃掉就等于直接减产。
-    这里按「下载失败次数」动态降权：失败越多，允许用的日配额越少。
-      download_fails 0     → 100%
-      download_fails 1-2   → 75%
-      download_fails 3-5   → 50%
-      download_fails 6-9   → 30%
-      download_fails >=10  → 15%（基本只留探测用）
-    次日 download_fails 归零，权重自动恢复 —— 不引入人工干预。
+
+    2026-12-03（自省）：**分子分母必须成对，绝对次数不是证据。**
+    原写法按「下载失败次数」打折，有一个致命盲点：失败次数与**被派去下载的
+    次数**强相关，于是**最干活的源被判成最差**。当日实测：
+
+        lite.cn2gias.uk    ok=99  df=6   → 旧算法 0.40 → 有效额度 120
+        emby.chapanda.site ok=0   df=0   → 旧算法 1.00 → 有效额度 1e9（不限）
+
+    lite 当天已发 592 次请求（day 被裁剪成 300），远超 120 →
+    `eligible_sources` 里 `day >= eff_cap` 把它踢出队伍，**主力源整天不再被选**；
+    而一集没出的源因为「从没被派活、也就从没失败」拿到无限额度。
+    这是「惩罚机制奖励不干活、饿死干活」，规模越大越明显
+    （20 万集时每条 lane 都在下载，失败次数必然上千）。
+
+    判据改为**失败率** df/(ok+df)，样本不足（< PENALTY_MIN_ATTEMPTS 次尝试）
+    不给结论；档位保持单调，最低仍 0.35（留回血通道）。
     """
     f = int(rec.get("download_fails") or 0)
     if f <= 0:
         return 1.0
-    if f <= 2:
+    ok = int(rec.get("ok") or 0)
+    attempts = f + ok
+    if attempts < PENALTY_MIN_ATTEMPTS:
+        # 只失败过一两次的新源，别急着判死（也保护刚恢复的源）
+        return 1.0
+    rate = f / float(attempts)
+    if rate <= 0.10:
+        return 1.0
+    if rate <= 0.25:
         return 0.75
-    if f <= 5:
+    if rate <= 0.45:
         return 0.5
-    if f <= 9:
-        return 0.4    # 2026-11-14：原为 0.3，但下一档为 0.35 —— 失败更多反而额度更高。
-                     # 由回归测试 test_penalty_is_monotonic 抓到的。
-    # 2026-11-14：最低档从 0.15 提到 **0.35**。
-    # 0.15 意味着 eff_cap=45；而一旦碰到 eff_cap，
-    # 这个源就再也没机会下载、也就永远不会成功、
-    # download_fails 永远不会被 record_source_success 清零 ——
-    # **一个自封的死锁**。实测 emby.chapanda.site day=67/ok=0/dl_fails=10
-    # 被锁死整天，而它占队列 45%（2688 条）。
-    # 保留一份探针额度，让它能靠自己的成功走出来。
+    if rate <= 0.75:
+        return 0.4
+    # 最低档 0.35（原 0.15 会把源饿成自封死锁，见 test_penalty_never_locks_…）
     return 0.35
 
 
@@ -853,11 +882,27 @@ def _eff_cap_of(rec, limits, now):
             # 有下载失败证据的源退回「默认日额度 × 惩罚」，用有限额度约束它。
             if pen >= 1.0:
                 return 10 ** 9
-            return max(1, int(int(limits["daily"]) * pen))
+            return _yield_floor(rec, max(1, int(int(limits["daily"]) * pen)))
         if per > 0:
-            return max(1, int(per * pen)) if pen < 1.0 else per
-    return min(400, int(int(limits["daily"]) * pen
-                        * _source_yield_bonus(rec, now)))
+            return _yield_floor(rec, max(1, int(per * pen)) if pen < 1.0 else per)
+    return _yield_floor(rec, min(400, int(int(limits["daily"]) * pen
+                                          * _source_yield_bonus(rec, now))))
+
+
+def _yield_floor(rec, cap):
+    """额度不得低于「已产出的集数 × YIELD_REQ_PER_EP」。
+
+    2026-12-03（自省）：`_eff_cap_of` 的日额度是**当天总量**，而惩罚额度
+    （默认 300 × pen）与**真实请求量**无关。一个已经出了 99 集、发了 592 次
+    请求的源，被判 pen=0.40 → cap=120 → `day >= cap` → 当天彻底出局。
+    惩罚的用意是「别再往零产出源里灌配额」，不是「把已证明能出片的源砍到 120 次」。
+    所以给一个按产量放大的地板：出 1 集就至少允许 10 次请求（10:1 是本项目
+    8 天实测的次/集均值）。规模上安全：额度随产量线性增长，O(1) 计算。
+    """
+    ok = int(rec.get("ok") or 0)
+    if ok <= 0:
+        return cap
+    return max(cap, ok * YIELD_REQ_PER_EP)
 
 
 def _source_yield_bonus(rec, now):
