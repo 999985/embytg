@@ -159,7 +159,7 @@ def stall_window(chunk_bytes, ceiling, min_rate=0.05, floor=600):
     return int(w)
 
 
-def jobs_for_rate(mbps, cap, slow=0.5, mid=1.0):
+def jobs_for_rate(mbps, cap, slow=0.5, mid=2.0):
     """E229：按实测吞吐收窄并发 —— 限速号上单连接比 8 并发快 3.3 倍。
 
     2026-11-28 10:30 现场 A/B（slot1、同一文件、3MB × N 并发，pc_worker 直传）：
@@ -174,7 +174,13 @@ def jobs_for_rate(mbps, cap, slow=0.5, mid=1.0):
     僵死闸门（按整轮零落地判）必然先开火，于是「慢」被判成「死」，
     一天 58 次 ZERO_PROGRESS、每次白烧 11 分钟 + 一次源站下载。
 
-    规则：实测 <0.5MB/s → 1 个 worker；<1.0 → 2 个；更快才用满配置的并发。
+    规则：实测 <0.5MB/s → 1 个 worker；<2.0 → 2 个；更快才用满配置的并发。
+    2026-12-04（E342）：上界从 1.0 抬到 2.0。slot5 现场 A/B（同一账号、
+    40 分钟内）：1 并发 12/12 段、累计 0.99→1.14MB/s；8 并发 105MiB 区段
+    600s 内 0 段落地（每连接被切到 ~0.14MB/s，必然撞僵死闸门）。
+    1.0–2.0MB/s 这段实测就是「账号额度被限」的形状，8 并发不增加总量，
+    只把每段耗时放大 8 倍；抬到 2.0 后这一档拿 2 个 worker（实测够用），
+    2.0MB/s 以上才保留满并发，快号突发不受影响。
     不做「永远压低」的降档：这两个阈值远低于 E219 的健康区间（2MB/s 以上），
     快号完全不受影响；而且成功分片会立刻把 mbps 抬回真实值，自动解除收窄。
     """
@@ -193,7 +199,7 @@ def jobs_for_rate(mbps, cap, slow=0.5, mid=1.0):
 
 
 def stall_window_measured(chunk_bytes, mbps, ceiling, safety=1.5, floor=600,
-                          min_rate=0.05):
+                          min_rate=0.05, jobs=1):
     """E229：有实测吞吐时，僵死窗按「这个号一段的真实耗时 × 安全系数」。
 
     事故（2026-11-28 08:05 告警「整单失败×61」，24h 内 58 次 ZERO_PROGRESS）：
@@ -207,6 +213,12 @@ def stall_window_measured(chunk_bytes, mbps, ceiling, safety=1.5, floor=600,
     1.5 倍余量：0.05MB/s → 1006s（< worker 墙钟 1800，来得及落地）；0.02MB/s →
     2516s 被墙钟截到 1800（真慢就按墙钟死，而不是按错的地板值死）。快号
     （≥0.1MB/s）仍被 600s 下限兜住 → 真僵死照样 10 分钟发现，不会变迟钝。
+
+    E342（2026-12-04）：吞吐样本是**单个区段**的速率，闸门判的是「第一个区段
+    落地」。N 个 worker 同时跑时，若账号额度是共享的，第一段要 N×区段耗时
+    （slot5：8 并发、105MiB、1.15MB/s → 理论 730s，600s 闸门必误杀）。所以
+    窗口按 jobs 放大：`chunk × jobs ÷ mbps × 1.5`。上限仍是 worker 墙钟，
+    真僵死最多晚到墙钟，不会无限等。
     """
     try:
         cb = float(chunk_bytes or 0)
@@ -214,6 +226,7 @@ def stall_window_measured(chunk_bytes, mbps, ceiling, safety=1.5, floor=600,
         mb = float(mbps or 0)
         sf = max(1.0, float(safety or 1.0))
         fl = float(floor or 600)
+        jb = max(1, int(jobs or 1))
     except (TypeError, ValueError):
         return 600
     if cb <= 0:
@@ -221,11 +234,30 @@ def stall_window_measured(chunk_bytes, mbps, ceiling, safety=1.5, floor=600,
     if mb <= 0:
         # 没有实测：退回硬地板口径，保持 E221 的行为
         return stall_window(cb, cap)
-    w = ((cb / 1e6) / max(0.01, mb)) * sf
+    w = ((cb * jb / 1e6) / max(0.01, mb)) * sf
     w = max(fl, w)
     if cap > 0:
         w = min(cap, w)
     return int(w)
+
+
+def session_slot_no(sessions, active_sessions, session_slot=0):
+    """本次上传实际用的**账号槽位**（池表按真实槽位记账，不按数组下标）。
+
+    E342（2026-12-04）：远程节点每条 lane 只带自己那一个号，SESSIONS 长度
+    永远是 1，`index+1` 恒等于 1 —— slot5/slot6 的分片自适应于是拿 slot1 的
+    速率算分片（日志实测「分片自适应：slot1 0.88MB/s」出现在 slot5 的 run 里），
+    分片被算成 105MiB 而不是本号的 138MiB。`--session-slot` 已给出真实槽位时
+    必须优先用它。
+    """
+    try:
+        if session_slot:
+            return int(session_slot)
+        if active_sessions:
+            return int(sessions.index(active_sessions[0])) + 1
+    except (TypeError, ValueError, IndexError):
+        pass
+    return 0
 
 
 def _kill_workers():
@@ -940,7 +972,7 @@ def main():
     # 目标：每片约 180 秒传完，夹在 [32, 512] MiB。
     if os.environ.get("TG_CHUNK_AUTO", "0") == "1":
         try:
-            _slot_no = (SESSIONS.index(active_sessions[0]) + 1) if active_sessions else 0
+            _slot_no = session_slot_no(SESSIONS, active_sessions, a.session_slot)
             _mbps = 0.0
             for _r in TP.snapshot():
                 if int(_r.get("slot") or 0) == _slot_no:
@@ -1235,9 +1267,10 @@ def main():
         except (TypeError, ValueError):
             _stall_rate = 0.0
         if _stall_rate > 0:
-            _stall = stall_window_measured(chunk, _stall_rate, _wt_ceil)
-            print("  僵死闸门口径：实测 slot%s %.2fMB/s × 1.5 → %ds"
-                  % (a.session_slot or "-", _stall_rate, _stall), flush=True)
+            _stall = stall_window_measured(chunk, _stall_rate, _wt_ceil,
+                                           jobs=a.jobs)
+            print("  僵死闸门口径：实测 slot%s %.2fMB/s × %d 并发 × 1.5 → %ds"
+                  % (a.session_slot or "-", _stall_rate, a.jobs, _stall), flush=True)
         else:
             # 2026-12-03：没有实测吞吐时**不能**用 stall_window 的 0.05MB/s 地板
             # 反推出 671s —— 同一份日志里「区段超时=auto」此时取的是 1800s 预算，
