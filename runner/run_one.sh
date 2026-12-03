@@ -58,7 +58,9 @@ else
   export TG_UPLOAD_MULTI_SESSION=0
 fi
 unset _l _v _n_sess
-export TG_SESSION_WEIGHTS="${TG_SESSION_WEIGHTS:-1,7}"
+# 2026-12-03：不再注入固定权重（旧的 1,7 是两账号时代的遗留）。
+# 留空 → pc_upload 用 tg_pool 实测权重；人工调试时才显式 export。
+export TG_SESSION_WEIGHTS="${TG_SESSION_WEIGHTS:-}"
 export TG_WORKER_TIMEOUT="${TG_WORKER_TIMEOUT:-3600}"
 export TG_UPLOAD_TIMEOUT="${TG_UPLOAD_TIMEOUT:-7200}"
 # 2026-11-24（E205）：单分片 RPC 超时 90s → 240s。
