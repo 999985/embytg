@@ -19,6 +19,10 @@ case "$SLOT" in
 esac
 
 mkdir -p "$BASE/logs" "$BASE/work"
+# 2026-12-03：多条 lane 起来后，claim 的全局锁会被同时抢，落后的那条
+# 一直拿不到锁 → 日志全是 CLAIM_TRANSPORT_FAILED，看着像账号坏了。
+# 启动时随机错开 0-20 秒，把抢锁的峰值摊平。
+sleep $((RANDOM % 20))
 set -a
 . "$ENV"
 set +a
@@ -92,8 +96,42 @@ RUN_KEYS=()
 # 原来只存最后一个 PID（RUN_HB_PID），一个 run_one 跑过 3 条 lane 就漏 2 个心跳；
 # 更致命的是心跳子进程继承了 fd 9（slot 锁），子进程不死 → 锁永不释放。
 RUN_HB_PIDS=()
+# ── 账号级租约（跨机器互斥）─────────────────────────────────────────────
+# 2026-12-03：用户加了第二台机器，要求「本机额度用完就把号让给别的机器」。
+# 唯一红线是同一个 session 不能在两台机器同时用（AuthKeyDuplicated 会废号）。
+# 所以每台机器开工前必须先向控制面租 slot，退出/等额度时释放。
+LEASE_OWNER="${LEASE_OWNER:-$(hostname)}"
+LEASE_SLOT_HELD=0
+lease_cli() {
+    "$SYSPY" "$PIPELINE_DIR/slot_lease.py" "$@" 2>>"$BASE/logs/slot_lease.err"
+}
+lease_acquire() {
+    [ "${TG_SLOT_LEASE:-1}" = "1" ] || return 0
+    local out
+    out="$(lease_cli acquire --slot "$SLOT" --owner "$LEASE_OWNER" --ttl 1800 --note "${RUNNER_LANE:-auto}")" || true
+    case "$out" in
+      *'"ok": true'*) LEASE_SLOT_HELD=1; log "LEASE_ACQUIRED slot=$SLOT owner=$LEASE_OWNER"; return 0 ;;
+      *'"ok": false'*) log "LEASE_BUSY slot=$SLOT holder=$out"; return 1 ;;
+      *) log "LEASE_UNAVAILABLE slot=$SLOT（slot_lease.py 不可用，按老逻辑继续）"; return 0 ;;
+    esac
+}
+lease_release() {
+    [ "$LEASE_SLOT_HELD" = "1" ] || return 0
+    lease_cli release --slot "$SLOT" --owner "$LEASE_OWNER" >/dev/null 2>&1 || true
+    LEASE_SLOT_HELD=0
+    log "LEASE_RELEASED slot=$SLOT"
+}
+lease_renew_loop() {
+    ( exec 9>&- 8>&-; while kill -0 $$ 2>/dev/null; do
+        sleep 300
+        "$SYSPY" "$PIPELINE_DIR/slot_lease.py" renew --slot "$SLOT" --owner "$LEASE_OWNER" --ttl 1800 >/dev/null 2>&1 || true
+      done ) &
+    LEASE_RENEW_PID=$!
+}
+
 release_leases() {
-  local k
+    local k
+    lease_release
   # 无论有没有 claim，心跳都必须收掉：它是 slot 锁的持有者
   for k in "${RUN_HB_PIDS[@]:-}"; do
     [ -n "$k" ] || continue
@@ -126,6 +164,8 @@ mkdir -p "$BASE/work" "$TG_MANIFEST_DIR" "$TG_PARTIAL_DIR" "$MEDIA_DIR"
 
 exec 9>"/run/lock/embytg-runner-slot${SLOT}.lock"
 flock -n 9 || { echo "runner slot $SLOT already active"; exit 0; }
+
+# 账号级租约在 log() 定义之后才拿（函数体里要用 log，提前调用会 command not found）
 
 # 2026-11-14（E082）：自动判定「是否在控制面本机运行」。
 # 是 → ssh_o 直接本地执行，消除 SSH 失败吞错的僵尸 claim。
@@ -160,6 +200,14 @@ PYJ
 }
 
 log() { printf '%s [slot%s] %s\n' "$(date '+%F %T')" "$SLOT" "$*" | tee -a "$LOG"; }
+
+# 账号级租约：拿到才能用这个 slot 的 session；被别的机器占着就退出，等下一轮。
+# 这是「多机器共用一批号」的唯一安全闸 —— session 绝不能同时被两台机器登录。
+if ! lease_acquire; then
+  exit 0
+fi
+lease_renew_loop
+
 ssh_o() {
   # 2026-11-14（E082）：**根因修复** —— 在 Oracle 本机运行时直接执行，不绕 SSH。
   #
@@ -504,7 +552,7 @@ for L in $LANES_ORDER; do
   # gha_next3 落到默认值 "local" —— job_claim 里所有本机记录都是同一个
   # worker，worker_stat 的成功率/连续失败就分不清是哪条 lane，
   # 不健康剔除也就无从谈起（PC 之所以能看到 slot5，是因为它另外传了）。
-  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 900 $SOURCE_ARG" >"$JOB" 2>"$WORK/next.err"; then
+  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $SOURCE_ARG" >"$JOB" 2>"$WORK/next.err"; then
     log "CLAIM_TRANSPORT_FAILED lane=$L"
     sleep 2
     if ! ssh_o "pgrep -af 'gha_next3.py.*$RUN_KEY' >/dev/null 2>&1"; then
@@ -595,6 +643,9 @@ if [ "$SELECTED" != "1" ]; then
   # —— 那会把节流周期和预算节奏错开，等回来时窗口已经又被打满。
   if [ "$BUDGET_PAUSE" = "1" ]; then
     log "IDLE_BUDGET_PAUSE wait=${BUDGET_WAIT}s"
+    # 本机额度用尽时**先把号让出去**：别的机器有自己的出口额度，
+    # 这段等待期它可以用同一个 session 干活（租约互斥保证不会撞车）。
+    lease_release
     sleep "$BUDGET_WAIT"
     exit 0
   fi
