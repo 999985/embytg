@@ -64,6 +64,29 @@ def check_paths_consistent(job):
 
 
 
+def upload_session_slot(job, environ=None):
+    """这条 lane 上传时该用哪个 session 槽位。
+
+    2026-12-04（AuthKeyDuplicated 根因）：**号与机器绑死。**
+    账号 3-6 归属 AWS 节点，甲骨文本机只有 slot1/2 的号；旧的多会话模式
+    让本机 lane 从全部 session 里按权重挑 —— 12-04 01:45 slot2 的 job 挑到
+    account3，与 AWS lane3 双 IP 并发，account3(9001644822) 被永久废掉。
+    所以本机 lane 一律用自己的号（RUNNER_SLOT）；没有绑定（手工/GHA）才用
+    job 里全局池分配的槽位。
+    """
+    env = os.environ if environ is None else environ
+    try:
+        local = int(env.get("RUNNER_SLOT") or 0)
+    except (TypeError, ValueError):
+        local = 0
+    if local:
+        return local
+    try:
+        return int(job.get("tg_session_slot") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _mani_dir():
     return os.getenv("TG_MANIFEST_DIR", os.path.join(HERE, "_manifests"))
 
@@ -130,11 +153,11 @@ def main():
             _cands.append(_v)
     if _cands:
         cmd.extend(["--store-ch", ",".join(str(x) for x in _cands)])
-    session_slot = int(job.get("tg_session_slot") or 0)
-    # 双账号分片轮换：两个 session 都已验证在 emby 存储频道且有发送权限。
-    # 保留单账号模式作为回退：TG_UPLOAD_MULTI_SESSION=0。
-    multi_session = os.getenv("TG_UPLOAD_MULTI_SESSION", "0") == "1"
-    if session_slot and not multi_session:
+    # 2026-12-04（AuthKeyDuplicated 根因）：**号与机器绑死。**
+    # 本机 lane 只用自己的号；job 的全局池槽位仅在无本机绑定时兜底。
+    # 详见 upload_session_slot()。
+    session_slot = upload_session_slot(job)
+    if session_slot:
         cmd.extend(["--session-slot", str(session_slot)])
     try:
         r = subprocess.run(cmd, cwd=HERE, timeout=int(os.getenv("TG_UPLOAD_TIMEOUT", "3600")))

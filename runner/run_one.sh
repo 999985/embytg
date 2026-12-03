@@ -44,24 +44,12 @@ if [ "$SLOT" = "3" ]; then
 else
   export TG_UPLOAD_JOBS="${TG_UPLOAD_JOBS:-2}"
 fi
-# 2026-11-14（E075）：只有一个 TG 账号时必须单会话——
-# 多会话模式下 gha_upload 不会传 --session-slot，pc_upload 就用「全部 session」，
-# 而 runner.env 里 TG_SESSION_STRING_2 是空值，等于把同一个账号发两次。
-# 用实际账号数决定，不要写死。
-_n_sess=0
-while IFS= read -r _l; do
-  case "$_l" in
-    TG_SESSION_STRING=*)
-      _v="${_l#TG_SESSION_STRING=}"
-      [ -n "$_v" ] && _n_sess=$((_n_sess+1)) ;;
-  esac
-done < "$ENV"
-if [ "$_n_sess" -ge 2 ]; then
-  export TG_UPLOAD_MULTI_SESSION=1
-else
-  export TG_UPLOAD_MULTI_SESSION=0
-fi
-unset _l _v _n_sess
+# 2026-12-04（AuthKeyDuplicated 根因）：**不要按账号数开多会话。**
+# 多会话模式 = 这条 lane 从本机 env 的全部 session 里挑号上传；而甲骨文的 env
+# 里有 AWS 的 3-6 号 → slot2 的 job 挑到 account3，与 AWS lane3 双 IP 并发，
+# 12-04 01:45 实测把 account3 永久废掉。号与机器是绑死的（docs/NODES.md），
+# 每条 lane 只用自己的号：gha_upload 按 RUNNER_SLOT 传 --session-slot。
+export TG_UPLOAD_MULTI_SESSION=0
 # 2026-12-03：不再注入固定权重（旧的 1,7 是两账号时代的遗留）。
 # 留空 → pc_upload 用 tg_pool 实测权重；人工调试时才显式 export。
 export TG_SESSION_WEIGHTS="${TG_SESSION_WEIGHTS:-}"
@@ -516,21 +504,12 @@ fi
 # 判据只看「零进展失败的连续次数 + 涉及几条 lane」，不预测速度（速度是噪声：
 # 同一账号 03:44 是 0.12MB/s、05:41 是 6MB/s）。
 # 关掉：TG_UPLOAD_BREAKER=0（记账照旧）。
-if [ "${TG_UPLOAD_BREAKER:-1}" != "0" ] && [ -f "$PIPELINE_DIR/upload_health.py" ]; then
-  UB_JSON="$("$SYSPY" "$PIPELINE_DIR/upload_health.py" --gate --slot "$SLOT" 2>>"$BASE/logs/upload_health.err")"
-  UB_RC=$?
-  if [ "$UB_RC" = "75" ]; then
-    UB_WAIT=$(printf '%s' "$UB_JSON" | sed -n 's/.*"wait_sec": *\([0-9]*\).*/\1/p' | head -1)
-    case "$UB_WAIT" in ''|*[!0-9]*) UB_WAIT=600 ;; esac
-    [ "$UB_WAIT" -lt 30 ] && UB_WAIT=30
-    [ "$UB_WAIT" -gt 600 ] && UB_WAIT=600
-    log "UPLOAD_HOLD slot=$SLOT wait=${UB_WAIT}s $UB_JSON"
-    ROUND_REASON=upload_hold
-    sleep "$UB_WAIT"
-    exit 0
-  fi
-fi
-
+#
+# 2026-12-04（E341）：**闸门必须放在慢号让路之后。**
+# 旧顺序先问闸门再判慢号：slot1（0.06MB/s）每 180 秒取走一次 probe 令牌，
+# 然后 SLOW_SLOT_SKIP 直接退出，从不 claim —— slot2（2.7MB/s）每次晚 10 秒
+# 检查，永远拿到 probe_gap，甲骨文唯一能跑的 lane 被饿了 30 分钟。
+# 让路是「这条 lane 本轮不干活」，就不该消耗闸门的探针令牌。
 SELECTED=0
 BUDGET_PAUSE=0
 BUDGET_WAIT=600
@@ -545,6 +524,21 @@ if [ "${TG_SLOW_SLOT_GATE:-1}" != "0" ]; then
     log "SLOW_SLOT_SKIP slot=$SLOT（本号实测过慢，让给快号；180s 后重试）"
     ROUND_REASON=slow_slot_skip
     sleep 180
+    exit 0
+  fi
+fi
+# 2026-12-04（E341）：断流闸门放在慢号让路之后 —— 让路的 lane 不消耗 probe 令牌。
+if [ "${TG_UPLOAD_BREAKER:-1}" != "0" ] && [ -f "$PIPELINE_DIR/upload_health.py" ]; then
+  UB_JSON="$("$SYSPY" "$PIPELINE_DIR/upload_health.py" --gate --slot "$SLOT" 2>>"$BASE/logs/upload_health.err")"
+  UB_RC=$?
+  if [ "$UB_RC" = "75" ]; then
+    UB_WAIT=$(printf '%s' "$UB_JSON" | sed -n 's/.*"wait_sec": *\([0-9]*\).*/\1/p' | head -1)
+    case "$UB_WAIT" in ''|*[!0-9]*) UB_WAIT=600 ;; esac
+    [ "$UB_WAIT" -lt 30 ] && UB_WAIT=30
+    [ "$UB_WAIT" -gt 600 ] && UB_WAIT=600
+    log "UPLOAD_HOLD slot=$SLOT wait=${UB_WAIT}s $UB_JSON"
+    ROUND_REASON=upload_hold
+    sleep "$UB_WAIT"
     exit 0
   fi
 fi

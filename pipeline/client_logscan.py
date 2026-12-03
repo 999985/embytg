@@ -150,6 +150,11 @@ def judge(node, d, window, findings):
 
     now = int(time.time())
     for lane in d.get("lanes", []):
+        if lane.get("offline"):
+            # 计划内停机（账号待重登等）：lane 目录有 .lane_offline 标记。
+            # slot3 2026-12-04 被 AuthKeyDuplicated 废号后 stop+disable，
+            # 若照旧按「日志静默 40 分钟」报 lane_dead，只是每 6 小时喊一次已知事实。
+            continue
         slot = lane["slot"]
         failed = lane.get("failed") or {}
         nfail = sum(failed.values())

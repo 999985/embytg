@@ -122,6 +122,22 @@ def parse_log(path, since):
     return [r for r in rows if r[0] >= since]
 
 
+def offline_slots():
+    """计划内停机的槽：lane 目录里有 `.lane_offline` 标记。
+
+    2026-12-04：slot3 的账号被 AuthKeyDuplicated 永久吊销，人工重登前必须
+    systemctl stop/disable；但日志静默 40 分钟后探针会一直报 lane_dead。
+    计划内停机不该当故障 —— 由节点本地的标记文件声明，恢复时删标记即可。
+    """
+    out = set()
+    for d in [BASE] + LANE_DIRS:
+        if not os.path.exists(os.path.join(d, ".lane_offline")):
+            continue
+        m = re.search(r"-(\d+)$", d)
+        out.add(int(m.group(1)) if m else 1)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--window", type=int, default=1800)
@@ -129,6 +145,7 @@ def main():
     since = time.time() - a.window
 
     _remote = remote_slots()
+    _offline = offline_slots()
     lanes = {}
     for path in lane_logs():
         for t, slot, msg in parse_log(path, since):
@@ -170,6 +187,7 @@ def main():
             "last_event_ts": int(d["last_ts"]),
             "last_event": d["last_event"],
             "last_any_ts": int(all_last.get(slot, 0)),
+            "offline": slot in _offline,
         })
 
     # 窗口内一条事件都没有的 lane 也要报（它可能正在长时间上传）
@@ -182,6 +200,7 @@ def main():
                 "events": 0, "claimed": 0, "done": 0, "failed": {},
                 "last_event_ts": 0, "last_event": "",
                 "last_any_ts": int(t),
+                "offline": slot in _offline,
             })
 
     disk = sh("df -BG --output=avail / | tail -1 | tr -dc '0-9'") or "0"
