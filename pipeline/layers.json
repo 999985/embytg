@@ -253,6 +253,7 @@
   "todb_backfill_nfo.py",
   "compare_poster.py",
   "embytg_server.py",
-  "slot_lease.py"
+  "slot_lease.py",
+  "session_guard.py"
  ]
 }

@@ -104,11 +104,16 @@ LEASE_OWNER="${LEASE_OWNER:-$(hostname)}"
 LEASE_SLOT_HELD=0
 lease_cli() {
     # 控制面本机：直接跑；外部节点（AWS）没有 pipeline 目录，租约通过 ssh 打到控制面执行。
-    # 两种方式写的是同一张 slot_leases 表，互斥语义不变。
+    # 两种方式写的是同一张表，互斥语义不变。
+    # 注意：这里**不用 ssh_o** —— lease 调用发生在 ssh_o 定义之前（脚本执行顺序），
+    # 直接内联同样的 ssh 参数，避免「command not found」静默降级。
     if [ "${EMBYTG_LOCAL_CONTROL:-0}" = "1" ]; then
         "$SYSPY" "$PIPELINE_DIR/slot_lease.py" "$@" 2>>"$BASE/logs/slot_lease.err"
     else
-        ssh_o "cd $PIPELINE_DIR && $SYSPY slot_lease.py $*" 2>>"$BASE/logs/slot_lease.err"
+        ssh -i "$ORACLE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=15 -o ConnectionAttempts=2 \
+            -p "$ORACLE_PORT" "$ORACLE_USER@$ORACLE_HOST" \
+            "cd $PIPELINE_DIR && $SYSPY slot_lease.py $*" 2>>"$BASE/logs/slot_lease.err"
     fi
 }
 lease_acquire() {
@@ -208,7 +213,7 @@ PYJ
 log() { printf '%s [slot%s] %s\n' "$(date '+%F %T')" "$SLOT" "$*" | tee -a "$LOG"; }
 
 # 账号级租约：拿到才能用这个 slot 的 session；被别的机器占着就退出，等下一轮。
-# 这是「多机器共用一批号」的唯一安全闸 —— session 绝不能同时被两台机器登录。
+# lease_cli 自包含（不依赖 ssh_o），所以这里调用是安全的。
 if ! lease_acquire; then
   # 号被别的机器占着：退避后再试，别让 systemd 立刻重启把日志刷爆
   sleep 90

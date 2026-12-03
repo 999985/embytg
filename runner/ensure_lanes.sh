@@ -20,6 +20,18 @@ for k in $(sed -n 's/^\(TG_SESSION_STRING[_0-9]*\)=.*/\1/p' "$ENV" 2>/dev/null);
     *) n=${k##*_} ;;
   esac
   case "$n" in ''|*[!0-9]*) continue ;; esac
+  # 2026-12-03：**先判归属，再判专属 unit** —— 原来 1|4 的 continue 在归属判断之前，
+  # 导致 slot4 明明划给远程节点，本机 embytg-runner4 却一直跑着（今天真实撞过）。
+  case " ${TG_NODE_SLOTS:-} " in
+    *" $n "*)
+      for u in "embytg-runner@$n.service" "embytg-runner$n.service"; do
+        if systemctl is-active --quiet "$u" 2>/dev/null; then
+          systemctl stop "$u" >/dev/null 2>&1
+          echo "$(date '+%F %T') stopped $u（slot$n 已划给远程节点）" >> "$LOG"
+        fi
+      done
+      continue ;;
+  esac
   # slot1 / slot4 有专属 unit（带固定 lane），不再起模板实例
   case "$n" in 1|4) continue ;; esac
   # 2026-12-03：号如果已经划给远程节点（AWS），本机不许再起 lane，

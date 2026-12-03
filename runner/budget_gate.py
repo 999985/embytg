@@ -82,6 +82,34 @@ def db_path():
 
 
 def _sum_between(con, t_from, t_to=None):
+    # 2026-12-03：**只算本机上传的部分。**
+    # 原来直接 sum(resource_state.size)，而这张表是全库台账 —— PC 和 AWS 上传的
+    # 也一并算进来，甲骨文被自己的闸门按 3 倍量卡住（实测今日全库 392GB，
+    # 甲骨文本机只有 slot1 81.6 + slot2 43.7 = 125GB）。
+    # 归属数据在 .landings/<day>.jsonl（gha_finish 落），按 worker=slotN 过滤。
+    slots = [s.strip() for s in (os.environ.get("TG_BUDGET_SLOTS") or "").split(",") if s.strip()]
+    if slots:
+        import json as _json
+        import time as _time
+        total = 0
+        n = 0
+        day = _time.strftime("%Y-%m-%d", _time.localtime(t_from))
+        p = os.path.join(PIPE, ".landings", "%s.jsonl" % day)
+        if os.path.exists(p):
+            for line in open(p, encoding="utf-8"):
+                try:
+                    r = _json.loads(line)
+                except Exception:                                 # noqa: BLE001
+                    continue
+                if (r.get("worker") or "") not in slots:
+                    continue
+                ts = r.get("ts") or 0
+                if ts < t_from or (t_to is not None and ts >= t_to):
+                    continue
+                total += r.get("size") or 0
+                n += 1
+            return total / 1e9, n
+        # 没有归因文件（当天还没落过片）→ 退回旧算法，绝不因为缺文件就放开闸门
     q = ("select coalesce(sum(size),0), count(*) from resource_state "
          "where landed_at>=? and kind in (%s)" % ",".join("?" * len(COUNTED_KINDS)))
     args = [int(t_from)] + list(COUNTED_KINDS)
