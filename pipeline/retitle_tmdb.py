@@ -1,0 +1,106 @@
+"""按给定 tmdb id 改名（纠正挂错的 id / 错的年份）。
+
+用法：
+  python3 retitle_tmdb.py --rel "<旧 rel>" --tmdb 816960 [--year 2021] [--apply]
+
+做四件事：拿分片 → 备份 → 删旧行 → 用新名字重新登记 → 更新台账 + 补 NFO。
+teldrive 禁止 SQL 改名（断挂载），所以必须删行重登，这是既有唯一路径。
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = "/opt/embytg/pipeline"
+BK = os.path.join(HERE, "logs", "retitle_backup")
+PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive", "-d", "teldrive", "-Atq", "-F", "\t"]
+CH = 4413117262
+
+
+def psql(sql):
+    return subprocess.run(PSQL + ["-c", sql], capture_output=True, text=True).stdout.strip()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rel", required=True)
+    ap.add_argument("--tmdb", type=int, required=True)
+    ap.add_argument("--year", type=int, default=0)
+    ap.add_argument("--apply", action="store_true")
+    a = ap.parse_args()
+
+    old_name = a.rel.rsplit("/", 1)[-1]
+    folder = a.rel.rsplit("/", 1)[0]
+    fid = psql("select id from files where status='active' and name='%s'" % old_name.replace("'", "''"))
+    if not fid:
+        print("  找不到文件 %s" % old_name)
+        return 2
+    parts = []
+    for line in psql("select part_no, message_id, plain_size, stored_size from file_parts "
+                     "where file_id='%s' order by part_no" % fid).splitlines():
+        if not line.strip():
+            continue
+        no, mid, plain, stored = line.split("\t")
+        parts.append({"part_no": int(no), "message_id": int(mid),
+                      "plain_size": int(plain), "stored_size": int(stored),
+                      "channel_id": CH})
+    if not parts:
+        print("  没有分片记录")
+        return 3
+
+    new_name = re.sub(r"\{tmdb=\d+\}", "{tmdb=%d}" % a.tmdb, old_name)
+    if a.year:
+        new_name = re.sub(r"\(\d{4}\)", "(%d)" % a.year, new_name, count=1)
+    if new_name == old_name:
+        print("  名字没变化（新 tmdb 与原名相同）")
+        return 0
+    print("  %s\n   → %s" % (old_name, new_name))
+    print("  分片 %d 个，共 %.2f GB" % (len(parts), sum(p["plain_size"] for p in parts) / 1e9))
+    if not a.apply:
+        print("  [dry] 未改动")
+        return 0
+
+    os.makedirs(BK, exist_ok=True)
+    bf = os.path.join(BK, time.strftime("%Y%m%d-%H%M%S") + ".json")
+    json.dump({"old": old_name, "folder": folder, "parts": parts},
+              open(bf, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    print("  备份 → %s" % bf)
+
+    psql("delete from file_parts where file_id='%s'" % fid)
+    psql("delete from files where id='%s'" % fid)
+    man = {"name": new_name, "src": "", "total_size": sum(p["plain_size"] for p in parts),
+           "channel_id": CH, "chunk_bytes": 0, "mime_type": "video/mp4",
+           "parts": [{"part_no": p["part_no"], "message_id": p["message_id"],
+                      "plain_size": p["plain_size"], "stored_size": p["stored_size"]}
+                     for p in parts],
+           "done": True}
+    r = subprocess.run([sys.executable, os.path.join(HERE, "pc_register.py"), "--folders", folder],
+                       input=json.dumps(man, ensure_ascii=False), capture_output=True, text=True)
+    print("  登记：%s" % ("OK" if r.returncode == 0 else "rc=%d %s" % (r.returncode, (r.stdout or "")[-120:])))
+
+    new_rel = folder + "/" + new_name
+    import sqlite3
+    con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=30)
+    con.execute("update resource_state set rel=?, tmdb=?, note='' where rel=?", (new_rel, a.tmdb, a.rel))
+    con.commit()
+    con.close()
+
+    sys.path.insert(0, HERE)
+    import nfo_gen as NG
+    try:
+        NG.fetch_movie({"id": a.tmdb, "media": os.path.join("/opt/embytg/mnt/embytg", new_rel)})
+        print("  侧车已重写")
+    except Exception as e:                                        # noqa: BLE001
+        print("  侧车失败：%s" % str(e)[:60])
+    subprocess.run(["docker", "restart", "teldrive"], capture_output=True)
+    time.sleep(30)
+    import read_verify as RV
+    print("  读回：%s" % (RV.verify(new_rel),))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

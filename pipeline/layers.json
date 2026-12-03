@@ -242,6 +242,7 @@
   "watch_lanes.py",
   "web_lookup.py",
   "note_reconcile.py",
-  "fix_tmdb_by_runtime.py"
+  "fix_tmdb_by_runtime.py",
+  "retitle_tmdb.py"
  ]
 }

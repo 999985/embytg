@@ -683,8 +683,33 @@ def name_ok(title, r):
     return False
 
 
+def _tmdb_override(kind, title, year):
+    """人工确认的 id 优先（config/tmdb_overrides.json）。
+
+    为什么需要：TMDB 存在「繁简同名双条目」和「同名短片占位」两类脏数据。
+    例：树冠羞避 简体条目 1394492 是 10 分钟短片，真片是繁体条目 1262136（80 分钟）；
+    绿皮火车 有 (2021) 正片 816960 和 (2012) 14 分钟纪录短片 1726990。
+    纯按标题+年份搜，必然选错。用户给了链接的，就直接认这条。
+    """
+    if kind != "movie":
+        return None
+    try:
+        d = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                       "config", "tmdb_overrides.json"), encoding="utf-8"))
+    except Exception:                                             # noqa: BLE001
+        return None
+    for key in ("%s (%s)" % (title, year) if year else "", title):
+        v = d.get(key) if key else None
+        if isinstance(v, int) or (isinstance(v, str) and v.isdigit()):
+            return int(v)
+    return None
+
+
 def tmdb_search(kind, title, year):
     ep = "movie" if kind == "movie" else "tv"
+    _ov = _tmdb_override(kind, title, year)
+    if _ov:
+        return {"src": "tmdb", "id": _ov, "name": title, "override": True}
     q = urllib.parse.urlencode({"query": title, "language": "zh-CN", **({"year": year} if year else {})})
     d = http_json(f"{TMDB_API}/search/{ep}?{q}", TMDB_TK)
     if not isinstance(d, dict) or "__err__" in d:
