@@ -243,6 +243,9 @@
   "web_lookup.py",
   "note_reconcile.py",
   "fix_tmdb_by_runtime.py",
-  "retitle_tmdb.py"
+  "retitle_tmdb.py",
+  "audit_identity.py",
+  "sweep_orphan_sidecars.py",
+  "regen_tvshow_nfo.py"
  ]
 }
