@@ -111,6 +111,28 @@ def run_probe(node, cmd_prefix, window):
         return {"error": "ssh 失败: %s" % str(e)[:120]}
 
 
+def budget_paused(max_age=2700):
+    """全局闸门是否在按设计暂停（日/月额度用尽、pacing、尾部慢跑）。
+
+    2026-12-03 实测：22:43 日额度用尽后，23:04 仍报「aws slot5 领 3 次、0 次成功」——
+    那 3 次是 22:34-22:43 领的，窗口跨过了额度耗尽点。闸门停着的时候，
+    任何 lane 的成功数都必然是 0，这条告警只会把「按设计停」报成「lane 坏了」。
+    """
+    p = os.path.join(HERE, "logs", ".budget_gate_state.json")
+    try:
+        d = json.load(open(p, encoding="utf-8"))
+    except Exception:                                        # noqa: BLE001
+        return False
+    try:
+        if time.time() - float(d.get("ts") or 0) > max_age:
+            return False
+    except (TypeError, ValueError):
+        return False
+    reason = str(d.get("reason") or "")
+    return d.get("ok") is False and reason.startswith(
+        ("daily_", "month_", "pacing", "throttle", "reserve"))
+
+
 def judge(node, d, window, findings):
     if d.get("error"):
         if node in OPTIONAL:
@@ -144,7 +166,8 @@ def judge(node, d, window, findings):
                              "%s slot%s 零进展 %d 次" % (node, slot, zero),
                              {"node": node, "slot": slot}))
 
-        if lane.get("claimed", 0) >= 3 and lane.get("done", 0) == 0:
+        if (lane.get("claimed", 0) >= 3 and lane.get("done", 0) == 0
+                and not budget_paused()):
             findings.append(("P1", "claim_no_done",
                              "%s slot%s 领 %d 次、0 次成功" %
                              (node, slot, lane["claimed"]),
