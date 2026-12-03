@@ -405,6 +405,19 @@ def run_region_once(src, offset, length, name, session=None, channel=0,
     for line in (r.stdout or "").splitlines():
         if line.startswith("MSG="):
             return int(line[4:].strip()), time.time() - _t0
+    # 2026-12-03：worker 的真实报错必须落盘。
+    # 之前只把 stderr 的最后一句塞进异常（_err_brief），「send 失败」背后到底是
+    # FloodWait、RpcCallFail 还是网络超时，全被丢掉 —— AWS 上 45 次 ZERO_PROGRESS
+    # 因此查不出根因。这里把整段 stderr 追加到 logs/worker.err.log。
+    try:
+        _eld = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+        os.makedirs(_eld, exist_ok=True)
+        with open(os.path.join(_eld, "worker.err.log"), "a", encoding="utf-8") as _fh:
+            _fh.write("### %s name=%s rc=%s\n%s\n"
+                      % (time.strftime("%F %T"), name, r.returncode,
+                         (r.stderr or "").strip()[-4000:]))
+    except Exception:                                     # noqa: BLE001
+        pass
     raise RuntimeError("worker 未返回 MSG (rc=%s): %s" % (r.returncode, _err_brief(r.stderr)))
 
 

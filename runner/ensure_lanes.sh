@@ -24,11 +24,14 @@ for k in $(sed -n 's/^\(TG_SESSION_STRING[_0-9]*\)=.*/\1/p' "$ENV" 2>/dev/null);
   # 导致 slot4 明明划给远程节点，本机 embytg-runner4 却一直跑着（今天真实撞过）。
   case " ${TG_NODE_SLOTS:-} " in
     *" $n "*)
+      # 2026-12-03 22:05：无条件 stop —— 失败重试期间状态是 "activating"，
+      # is-active --quiet 为假会被跳过，45s 后又被拉起来（实测 slot5/6 卡这里）。
       for u in "embytg-runner@$n.service" "embytg-runner$n.service"; do
-        if systemctl is-active --quiet "$u" 2>/dev/null; then
-          systemctl stop "$u" >/dev/null 2>&1
-          echo "$(date '+%F %T') stopped $u（slot$n 已划给远程节点）" >> "$LOG"
-        fi
+        was=$(systemctl is-active "$u" 2>/dev/null || true)
+        systemctl stop "$u" >/dev/null 2>&1
+        case "$was" in active|activating|reloading|deactivating)
+          echo "$(date '+%F %T') stopped $u（slot$n 已划给远程节点，was=$was）" >> "$LOG" ;;
+        esac
       done
       continue ;;
   esac
@@ -41,11 +44,16 @@ for k in $(sed -n 's/^\(TG_SESSION_STRING[_0-9]*\)=.*/\1/p' "$ENV" 2>/dev/null);
     *" $n "*)
       # 光「不启动」不够：别的路径（手工 systemctl start、旧 unit 残留、
       # 之前的 ensure 循环）可能已经把它拉起来了。这里主动收掉，做成闭环。
+      # 2026-12-03 22:05：判据从 is-active --quiet 改成无条件 stop ——
+      # Restart=always 的实例在失败重试期间状态是 "activating"，--quiet 为假，
+      # 于是被跳过、45 秒后又被拉起来（slot5/6 实测卡在这个缝里反复重启）。
+      # systemctl stop 对已停止的 unit 是幂等的，直接停。
       for u in "embytg-runner@$n.service" "embytg-runner$n.service"; do
-        if systemctl is-active --quiet "$u" 2>/dev/null; then
-          systemctl stop "$u" >/dev/null 2>&1
-          echo "$(date '+%F %T') stopped $u（slot$n 已划给远程节点）" >> "$LOG"
-        fi
+        was=$(systemctl is-active "$u" 2>/dev/null || true)
+        systemctl stop "$u" >/dev/null 2>&1
+        case "$was" in active|activating|reloading|deactivating)
+          echo "$(date '+%F %T') stopped $u（slot$n 已划给远程节点，was=$was）" >> "$LOG" ;;
+        esac
       done
       continue ;;
   esac

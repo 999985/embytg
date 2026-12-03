@@ -6,17 +6,28 @@
   · 僵尸心跳把 session 租约钉死 → 全部 no_session
   · 死租约要等 3h TTL → 号被占着不出片
   · 服务是 active，但半小时一条日志都没有
-systemd 只能看进程在不在，看不出「活着但不出活」。所以补一层：
+systemd 只能看进程在不在，看不出「活着但不出活」。所以补一层。
 
-  对每条 lane：看它最近一条日志的时间 + 是否已有上传/下载进程
-    超过 STALE_MIN（默认 30 分钟）完全没有动静 → systemctl restart
-  连续重启 3 次仍不动 → 记 P1 告警（走 alert.py），不再硬重启
+2026-12-03 修正（告警噪音根因，实测）：
+  1. **远程归属的槽不归本机看**。runner.env 的 TG_NODE_SLOTS 声明哪些号
+     在别的机器上跑（AWS 跑 3/4/5/6）。本机对这些槽既不该起服务，也不该
+     因为「本机这条 lane 没动静」去重启 —— 重启只会和远程的租约打架。
+  2. **租约在别的机器手里（LEASE_BUSY）不是故障**，重启治不好；只记录，
+     超过 LEASE_GRACE 分钟才提示（不重启）。
+  3. **额度暂停（BUDGET_WAIT/IDLE_BUDGET_PAUSE）不是故障**。日额度用完时
+     所有 lane 本来就在等，按「30 分钟没日志」判死会连环重启+告警。
+
+判据（只对**本机**lane）：
+    · 30 分钟内有动静 / 有传输进程 / 处于额度暂停 / 租约在别处 → 正常
+    · 真的活着但没动静 → systemctl restart
+    · 连续重启 3 次仍不动 → P1 告警（走 alert.py），不再硬重启
 
 用法：
     python3 watch_lanes.py            # 检查并自愈
     python3 watch_lanes.py --dry      # 只看状态
 """
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -24,6 +35,7 @@ import sys
 import time
 
 LOOP_LOG = "/opt/embytg-runner/logs/loop.log"
+ENV_FILE = "/opt/embytg-runner/runner.env"
 UNITS = {
     1: "embytg-runner.service",
     2: "embytg-runner@2.service",
@@ -31,28 +43,54 @@ UNITS = {
     4: "embytg-runner4.service",
 }
 STALE_MIN = int(os.environ.get("WATCH_STALE_MIN", "30"))
+LEASE_GRACE_MIN = int(os.environ.get("WATCH_LEASE_GRACE_MIN", "120"))
 STATE = "/opt/embytg/pipeline/.watch_lanes.json"
 
+LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}).*?\[slot(\d)\]")
 
-def last_seen():
-    """每条 lane 最后一次出现在 loop.log 的时间戳。"""
-    out = {k: 0.0 for k in UNITS}
+
+def remote_slots():
+    """runner.env 里划给远程节点的槽位（例如 "3 4 5 6"）。"""
+    try:
+        with open(ENV_FILE, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"^TG_NODE_SLOTS=(.*)$", line.strip())
+                if not m:
+                    continue
+                return {int(x) for x in re.findall(r"\d+", m.group(1))}
+    except Exception:                                        # noqa: BLE001
+        pass
+    return set()
+
+
+def last_events():
+    """每条 lane 最近一条日志：slot -> (epoch, 文本)。"""
+    out = {}
     try:
         with open(LOOP_LOG, encoding="utf-8", errors="replace") as fh:
-            for line in fh.readlines()[-4000:]:
-                m = re.match(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}).*?\[slot(\d)\]", line)
+            for line in fh.readlines()[-8000:]:
+                m = LINE_RE.match(line)
                 if not m:
                     continue
                 try:
                     ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
                 except Exception:                            # noqa: BLE001
                     continue
-                slot = int(m.group(2))
-                if slot in out and ts > out[slot]:
-                    out[slot] = ts
-    except Exception:                                       # noqa: BLE001
+                out[int(m.group(2))] = (ts, line.strip())
+    except Exception:                                        # noqa: BLE001
         pass
     return out
+
+
+def classify(text):
+    """日志行语义：paused=额度暂停，leased=号在别的机器手里，work=真干活。"""
+    if "BUDGET_WAIT" in text or "IDLE_BUDGET_PAUSE" in text:
+        return "paused"
+    if "LEASE_BUSY" in text:
+        return "leased"
+    if "LEASE_UNAVAILABLE" in text:
+        return "leased"
+    return "work"
 
 
 def has_transfer():
@@ -71,20 +109,18 @@ def active(unit):
 
 
 def load_state():
-    import json
     try:
         with open(STATE, encoding="utf-8") as fh:
             return json.load(fh)
-    except Exception:                                       # noqa: BLE001
+    except Exception:                                        # noqa: BLE001
         return {}
 
 
 def save_state(d):
-    import json
     try:
         with open(STATE, "w", encoding="utf-8") as fh:
             json.dump(d, fh, ensure_ascii=False, indent=1)
-    except Exception:                                       # noqa: BLE001
+    except Exception:                                        # noqa: BLE001
         pass
 
 
@@ -94,22 +130,41 @@ def main():
     a = ap.parse_args()
 
     now = time.time()
-    seen = last_seen()
+    events = last_events()
     xfer = has_transfer()
     st = load_state()
-    restarted, alert = [], []
+    remote = remote_slots()
+    restarted, alert, notes = [], [], []
 
     for slot, unit in UNITS.items():
-        age_min = (now - seen[slot]) / 60 if seen[slot] else 999
+        if slot in remote:
+            # 号在别的机器上：本机这条 lane 不该存在（ensure_lanes 会收掉）。
+            # 这里既不看也不重启 —— 重启只会和远程抢同一份 session 的租约。
+            st[str(slot)] = {"remote": True}
+            continue
+        ts, text = events.get(slot, (0.0, ""))
+        age_min = (now - ts) / 60 if ts else 999
+        kind = classify(text)
         up = active(unit)
+        prev = st.get(str(slot)) or {}
         # 有传输进程时不判死：大文件传两小时也可能没有新日志
         if up and (age_min < STALE_MIN or xfer > 0):
-            st[str(slot)] = {"restarts": 0, "ages": age_min}
+            st[str(slot)] = {"restarts": 0, "ages": age_min, "kind": kind}
             continue
-        n = int((st.get(str(slot)) or {}).get("restarts") or 0) + 1
-        st[str(slot)] = {"restarts": n, "ages": age_min, "ts": int(now)}
-        print("  slot%d %s：%.0f 分钟无动静（active=%s，传输进程=%d）→ 第 %d 次重启"
-              % (slot, unit, age_min, up, xfer, n))
+        # 额度暂停 / 租约在别人手里：重启治不好，不算故障
+        if up and kind in ("paused", "leased"):
+            st[str(slot)] = {"restarts": int(prev.get("restarts") or 0),
+                             "ages": age_min, "kind": kind,
+                             "suppressed_since": prev.get("suppressed_since") or int(now)}
+            since = st[str(slot)]["suppressed_since"]
+            if kind == "leased" and (now - since) / 60 >= LEASE_GRACE_MIN:
+                notes.append("slot%d 的号被其他机器占用已 %d 分钟（LEASE_BUSY）"
+                             % (slot, (now - since) / 60))
+            continue
+        n = int(prev.get("restarts") or 0) + 1
+        st[str(slot)] = {"restarts": n, "ages": age_min, "kind": kind, "ts": int(now)}
+        print("  slot%d %s：%.0f 分钟无动静（active=%s，传输进程=%d，kind=%s）→ 第 %d 次重启"
+              % (slot, unit, age_min, up, xfer, kind, n))
         if a.dry:
             continue
         subprocess.run(["systemctl", "restart", unit], capture_output=True, timeout=90)
@@ -118,19 +173,22 @@ def main():
             alert.append("slot%d 连续 %d 次重启仍不出活" % (slot, n))
 
     save_state(st)
+    for note in notes:
+        print("  注意：%s" % note)
     if alert:
         try:
             sys.path.insert(0, "/opt/embytg/pipeline")
             import alert as A
             A.alert("warn", "watch_lanes", "；".join(alert))
-        except Exception:                                   # noqa: BLE001
+        except Exception:                                    # noqa: BLE001
             pass
         print("  告警：%s" % "；".join(alert))
         return 1
     if restarted:
         print("  已重启 lane: %s" % restarted)
     else:
-        print("  四条 lane 正常（最近活动均 < %d 分钟）" % STALE_MIN)
+        print("  本机 lane 正常（远程归属槽已跳过：%s）"
+              % (sorted(remote) or "无"))
     return 0
 
 

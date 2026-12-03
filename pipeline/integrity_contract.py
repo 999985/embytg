@@ -330,9 +330,17 @@ def main():
         "select tmdb, count(*) from resource_state where kind='movie' and coalesce(tmdb,0)>0 "
         "group by tmdb having count(*)>1")]
     by_ep = {}
+    # 2026-12-03：改名/换片在途时，老 rel 和新 rel 会同时存在几秒到几分钟，
+    # C6 因此偶发「剧集 1 组」假 FAIL（复跑即消失）。改写/新落盘 30 分钟内的行
+    # 不参与重复判定 —— 和 C1 的 newcomer 宽限同一个思路。
+    _recent = {r[0] for r in con.execute(
+        "select rel from resource_state where coalesce(landed_at,0) >= ?",
+        (int(time.time()) - 1800,))}
     for rel in led:
         m = re.search(r"S(\d{1,2})E(\d{1,3})", rel)
         if m and rel.lower().endswith((".mp4", ".mkv", ".ts", ".mov", ".m4v")):
+            if rel in _recent:
+                continue
             k = (rel.rsplit("/", 1)[0], int(m.group(1)), int(m.group(2)))
             by_ep[k] = by_ep.get(k, 0) + 1
     dup_e = [[list(k), v] for k, v in by_ep.items() if v > 1]

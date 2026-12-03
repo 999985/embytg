@@ -89,8 +89,17 @@ def acquire(slot, owner, ttl=DEFAULT_TTL, note="", cred=""):
 
 def renew(slot, owner, ttl=DEFAULT_TTL, cred=""):
     c = conn()
+    key = key_for(slot, cred)
+    # 预留（note 以 reserved 开头）的 key 不能被普通续约把有效期缩回 30 分钟，
+    # 否则预留窗口一过就失效。续约只延不缩。
+    row = c.execute("select note, expires from cred_leases where key=? and owner=?",
+                    (key, owner)).fetchone()
+    if row and (row[0] or "").startswith("reserved"):
+        exp = max(float(row[1] or 0), time.time() + ttl)
+    else:
+        exp = time.time() + ttl
     n = c.execute("update cred_leases set expires=? where key=? and owner=?",
-                  (time.time() + ttl, key_for(slot, cred), owner)).rowcount
+                  (exp, key, owner)).rowcount
     c.commit()
     c.close()
     return n > 0
@@ -98,8 +107,16 @@ def renew(slot, owner, ttl=DEFAULT_TTL, cred=""):
 
 def release(slot, owner, cred=""):
     c = conn()
+    key = key_for(slot, cred)
+    # 预留的 key 不因「跑完一轮释放」而消失 —— slot1 与 teldrive 共用同一个号，
+    # 一旦放开，另一台机器的动态 lane 就会拿它登录，同 session 双登录 = 废号。
+    row = c.execute("select note from cred_leases where key=? and owner=?",
+                    (key, owner)).fetchone()
+    if row and (row[0] or "").startswith("reserved"):
+        c.close()
+        return False
     n = c.execute("delete from cred_leases where key=? and owner=?",
-                  (key_for(slot, cred), owner)).rowcount
+                  (key, owner)).rowcount
     c.commit()
     c.close()
     return n > 0
