@@ -240,6 +240,8 @@
   "upgrade_episodes.py",
   "upgrade_from_channels.py",
   "watch_lanes.py",
-  "web_lookup.py"
+  "web_lookup.py",
+  "note_reconcile.py",
+  "fix_tmdb_by_runtime.py"
  ]
 }

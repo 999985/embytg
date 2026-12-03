@@ -207,13 +207,78 @@ def main():
                 "total_missing": len(missing),
             })
 
-    # 小缺口优先（能快速出片），长连载剧按轮次推进
+    # ── 配额分桶（2026-12-03 重做）─────────────────────────────────────
+    # 原来一律「缺口小的优先」，实测后果：全库 815 个有缺口的季、31,267 集缺口，
+    # 其中 65%（20,291 集）落在「缺 50 集以上」的长连载里 —— 而这类永远排不进
+    # 前 400，因为每天都有更小的缺口冒出来（新剧开播、退档重下）。
+    # 结果：长剧永远停在开头的几集，看着像坏库；短缺口也被新缺口不断插队。
+    #
+    # 现在按「缺口大小」分三桶，固定比例分配 400 个席位，并给长连载分段推进：
+    #   小缺口 ≤10   60%  → 快速补完，剧集变完整（用户感知最强）
+    #   中缺口 11-50 30%  → 稳步推进
+    #   长缺口 >50   10%  → 每部每轮只前进 8 集，保证「每天都在长」
+    # 桶内排序：完成度高（缺得少）优先，同分按 tmdb 稳定排序。
+    import collections as _c
     if focus_items:
         items = focus_items + [x for x in items if x["tmdb"] != a.focus]
-    # focus 剧钉在最前（长连载剧专项），其余按缺口从小到大排
-    items.sort(key=lambda x: (0 if (a.focus and x["tmdb"] == a.focus) else 1,
-                              x["total_missing"], x["tmdb"], x["season"]))
-    items = items[: a.limit_series]
+
+    def _bucket(x):
+        m = x["total_missing"]
+        return "s" if m <= 10 else ("m" if m <= 50 else "l")
+
+    buckets = _c.defaultdict(list)
+    for x in items:
+        buckets[_bucket(x)].append(x)
+    for k in buckets:
+        buckets[k].sort(key=lambda x: (x["total_missing"], x["tmdb"], x["season"]))
+
+    # 长连载：本轮最多放 8 集/部，避免一部剧吃掉整个队列
+    for x in buckets["l"]:
+        x["missing"] = x["missing"][:8]
+
+    slots = {"s": int(a.limit_series * 0.60), "m": int(a.limit_series * 0.30)}
+    slots["l"] = a.limit_series - slots["s"] - slots["m"]
+    # 席位没用完的桶，把余量让给还有货的桶（空桶不浪费）
+    for k in ("s", "m", "l"):
+        if len(buckets[k]) < slots[k]:
+            spare = slots[k] - len(buckets[k])
+            slots[k] = len(buckets[k])
+            for k2 in ("s", "m", "l"):
+                if len(buckets[k2]) > slots[k2]:
+                    take = min(spare, len(buckets[k2]) - slots[k2])
+                    slots[k2] += take
+                    spare -= take
+                    if spare <= 0:
+                        break
+
+    # 交错输出，而不是「小缺口全排前面」。
+    # 这一步是必须的：队列每 2 小时重建一次，而一天只消化 30–60 集；
+    # 如果把 240 个小缺口排在前 240 位，长连载永远排在消费不到的位置 ——
+    # 分桶配额等于白做（2026-12-03 第一版就踩了这个坑）。
+    # 按席位比例轮转：约 6 小 : 3 中 : 1 长 循环，保证队头就有长连载。
+    picked = focus_items[:]
+    idx = {"s": 0, "m": 0, "l": 0}
+    _pat = []
+    for k, n in (("s", slots["s"]), ("m", slots["m"]), ("l", slots["l"])):
+        _pat += [k] * n
+    # 按比例铺开：每 10 个一组（6s/3m/1l），不足的桶按剩余比例补
+    _order, _left = [], {k: slots[k] for k in ("s", "m", "l")}
+    while sum(_left.values()) > 0:
+        for k in ("s", "s", "s", "s", "s", "s", "m", "m", "m", "l"):
+            if _left.get(k, 0) > 0:
+                _order.append(k)
+                _left[k] -= 1
+        if not any(_left.values()):
+            break
+    for k in _order:
+        if idx[k] < min(slots[k], len(buckets[k])):
+            picked.append(buckets[k][idx[k]])
+            idx[k] += 1
+    picked = picked[: a.limit_series]
+    print("  分桶：小缺口 %d 席 / 中缺口 %d 席 / 长连载 %d 席（候选 %d/%d/%d）"
+          % (slots["s"], slots["m"], slots["l"],
+             len(buckets["s"]), len(buckets["m"]), len(buckets["l"])))
+    items = picked
 
     total_eps = sum(len(x["missing"]) for x in items)
     print("  系列 %d 个 / 缺集 %d 集" % (len(items), total_eps))
