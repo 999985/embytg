@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""client_probe.py —— 在**客户端节点**（AWS / PC / 以后的任何机器）本地跑，输出一份 JSON。
+
+为什么要它（2026-12-03 用户要求）：
+  「最好是客户端的日志服务端定时检查，上传有问题及时发现。」
+  上传跑在客户端，日志也在客户端；服务端不主动去看，就只能等人发现片子没进来。
+
+  AWS 上真实发生过：20:49–21:54 合计 45 次 ZERO_PROGRESS，服务端只看到
+  「今天少了几集」，看不到「哪个 lane 在上传这一步反复失败」。
+
+输出（单行 JSON，便于 ssh 直接取）：
+  {ts, host, disk_free_gb, lanes:[{slot, unit, active, restarts, last_ts, last_event,
+   claimed, done, failed:{reason:count}, err_tail}], worker_err:{size, mtime, tail}}
+
+用法：
+  python3 client_probe.py                     # 全部 lane
+  python3 client_probe.py --window 1800       # 只看最近 30 分钟的事件
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import socket
+import subprocess
+import time
+
+BASE = os.environ.get("EMBYTG_BASE", "/opt/embytg-runner")
+LANE_DIRS = sorted(glob.glob("/opt/embytg-runner-*"))
+# 控制面才做「远程归属槽」过滤：AWS 节点上没有这个目录，且同样的
+# TG_NODE_SLOTS 在那边语义不同（它的 lane 单元叫 embytg-lane@N）。
+CONTROL_PLANE = os.path.isdir("/opt/embytg/pipeline")
+
+
+def remote_slots():
+    """控制面：runner.env 的 TG_NODE_SLOTS 声明哪些槽归别的机器。
+
+    2026-12-03：3/4/5/6 划给 AWS 后，本机日志里那几条 lane 会慢慢变陈旧，
+    探针会把它们报成 lane_dead（实际是「本机不该有这条 lane」）。
+    非控制面一律返回空集 —— 不能拿控制面的归属表去过滤 AWS 自己的 lane。
+    """
+    if not CONTROL_PLANE:
+        return set()
+    try:
+        with open(os.path.join(BASE, "runner.env"), encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("TG_NODE_SLOTS="):
+                    return {int(x) for x in re.findall(r"\d+", line.split("=", 1)[1])}
+    except Exception:                                        # noqa: BLE001
+        pass
+    return set()
+
+
+def unit_candidates(slot):
+    """同一个槽在不同机器上的 unit 名不同：控制面 embytg-runner@N，
+    AWS 节点 embytg-lane@N。按候选表逐个看 LoadState，不能写死。"""
+    if slot == 1:
+        return ["embytg-runner.service"]
+    return ["embytg-lane@%d.service" % slot,
+            "embytg-runner@%d.service" % slot,
+            "embytg-runner%d.service" % slot]
+
+
+def unit_state(slot):
+    """返回 {unit, active, restarts}：优先取真正 active 的那个候选。"""
+    fallback = None
+    for u in unit_candidates(slot):
+        out = sh("systemctl show %s -p LoadState -p ActiveState -p NRestarts 2>/dev/null" % u)
+        d = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+        if d.get("LoadState") != "loaded":
+            continue
+        info = {"unit": u, "active": d.get("ActiveState") or "unknown",
+                "restarts": int(d.get("NRestarts") or 0)}
+        if info["active"] in ("active", "activating", "reloading"):
+            return info
+        if fallback is None:
+            fallback = info
+    return fallback or {"unit": unit_candidates(slot)[0], "active": "unknown", "restarts": 0}
+
+
+def sh(cmd):
+    try:
+        return subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                              timeout=20).stdout.strip()
+    except Exception:                                       # noqa: BLE001
+        return ""
+
+
+def lane_logs():
+    """本机所有 lane 的 runner.log（slot1 在 BASE/logs，模板实例在 runner-N/logs）。"""
+    out = []
+    p = os.path.join(BASE, "logs", "runner.log")
+    if os.path.exists(p):
+        out.append(p)
+    for d in LANE_DIRS:
+        for p in glob.glob(os.path.join(d, "logs", "runner*.log")):
+            out.append(p)
+    return out
+
+
+TS = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[slot(\d+)\] (.*)$")
+
+
+def parse_log(path, since):
+    rows = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = TS.match(line)
+                if not m:
+                    continue
+                try:
+                    t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+                except Exception:                           # noqa: BLE001
+                    continue
+                rows.append((t, int(m.group(2)), m.group(3).rstrip()))
+    except Exception:                                       # noqa: BLE001
+        return []
+    # 只看尾部：日志可能几十万行
+    rows = rows[-8000:]
+    return [r for r in rows if r[0] >= since]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--window", type=int, default=1800)
+    a = ap.parse_args()
+    since = time.time() - a.window
+
+    _remote = remote_slots()
+    lanes = {}
+    for path in lane_logs():
+        for t, slot, msg in parse_log(path, since):
+            if slot in _remote:      # 本机不该有这条 lane（归远程节点）
+                continue
+            d = lanes.setdefault(slot, {"slot": slot, "events": 0, "failed": {},
+                                        "claimed": 0, "done": 0,
+                                        "last_ts": 0, "last_event": ""})
+            d["events"] += 1
+            if t >= d["last_ts"]:
+                d["last_ts"], d["last_event"] = t, msg[:120]
+            if msg.startswith("CLAIMED"):
+                d["claimed"] += 1
+            elif msg.startswith("DONE"):
+                d["done"] += 1
+            elif msg.startswith("UPLOAD_FAILED"):
+                m = re.search(r"reason=(\w+)", msg)
+                k = m.group(1) if m else "UNKNOWN"
+                d["failed"][k] = d["failed"].get(k, 0) + 1
+
+    # 全时段最后一次活动（窗口内没有也说清楚），用于判断「这条 lane 是不是死了」
+    all_last = {}
+    for path in lane_logs():
+        for t, slot, msg in parse_log(path, 0):
+            if slot in _remote:
+                continue
+            if t > all_last.get(slot, 0):
+                all_last[slot] = t
+
+    out_lanes = []
+    for slot in sorted(lanes):
+        d = lanes[slot]
+        us = unit_state(slot)
+        out_lanes.append({
+            "slot": slot, "unit": us["unit"], "active": us["active"],
+            "restarts": us["restarts"],
+            "events": d["events"], "claimed": d["claimed"], "done": d["done"],
+            "failed": d["failed"],
+            "last_event_ts": int(d["last_ts"]),
+            "last_event": d["last_event"],
+            "last_any_ts": int(all_last.get(slot, 0)),
+        })
+
+    # 窗口内一条事件都没有的 lane 也要报（它可能正在长时间上传）
+    for slot, t in all_last.items():
+        if slot not in lanes and slot not in _remote:
+            us = unit_state(slot)
+            out_lanes.append({
+                "slot": slot, "unit": us["unit"],
+                "active": us["active"], "restarts": us["restarts"],
+                "events": 0, "claimed": 0, "done": 0, "failed": {},
+                "last_event_ts": 0, "last_event": "",
+                "last_any_ts": int(t),
+            })
+
+    disk = sh("df -BG --output=avail / | tail -1 | tr -dc '0-9'") or "0"
+    werr = os.path.join(BASE, "logs", "worker.err.log")
+    werr_info = {"size": 0, "mtime": 0, "tail": ""}
+    if os.path.exists(werr):
+        st = os.stat(werr)
+        werr_info = {"size": st.st_size, "mtime": int(st.st_mtime),
+                     "tail": open(werr, encoding="utf-8", errors="replace").read()[-1200:]}
+
+    # 在传的文件 mtime 才是「真的在干活」的证据：长上传期间 lane 一行日志都不打，
+    # 只看日志会把正在跑 2 小时的大文件误判成「lane 死了」（12-03 实测误报一次）。
+    work_mtime = 0
+    for root in (os.path.join(BASE, "work"), "/opt/embytg-runner"):
+        if not os.path.isdir(root):
+            continue
+        for name in os.listdir(root):
+            p2 = os.path.join(root, name)
+            if name.startswith("media.slot") or name.startswith("2026"):
+                try:
+                    work_mtime = max(work_mtime, int(os.stat(p2).st_mtime))
+                    if os.path.isdir(p2):
+                        for sub in os.listdir(p2):
+                            work_mtime = max(work_mtime,
+                                             int(os.stat(os.path.join(p2, sub)).st_mtime))
+                except Exception:                          # noqa: BLE001
+                    pass
+
+    print(json.dumps({
+        "ts": int(time.time()), "host": socket.gethostname(),
+        "work_mtime": work_mtime,
+        "disk_free_gb": int(disk), "window": a.window,
+        "lanes": out_lanes, "worker_err": werr_info,
+    }, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

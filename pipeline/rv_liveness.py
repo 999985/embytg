@@ -64,7 +64,42 @@ def probe(rel, timeout=None, chunk=CHUNK):
                             max(8192, chunk // 4))
     if ok2:
         return True, "重试可读（首次：%s）" % err
+    # 2026-12-03：第三次判据 —— 尾部能读就不算坏片。
+    # 实例：一生所爱 (2026) 16.8GB，头读 2MB 要 >70s（TG 冷读 + 挂载重建），
+    # 3 点探针在 150s 内必死；但尾部 2MB 4.7s 就读完。这类是「慢」不是「坏」。
+    # 大文件（>=4GB）再给一次只看尾部的机会，超时放宽到 300s。
+    try:
+        size = os.path.getsize(p)
+    except OSError:
+        size = 0
+    if size >= 4 * 1024 ** 3:
+        ok3, err3 = _tail_read(p, size,
+                              int(os.environ.get("RV_LIVENESS_TAIL_TIMEOUT", "300")))
+        if ok3:
+            return True, "尾部可读（慢文件，首次：%s）" % err
+        return False, "尾部也读不出：%s（首次：%s）" % (err3, err)
     return False, "重试仍失败：%s（首次：%s）" % (err2, err)
+
+
+def _tail_read(path, size, timeout):
+    """只读最后 256KB。返回 (ok, err)。大文件冷读头/中会超时，尾部通常快得多。"""
+    code = (
+        "import sys\n"
+        "p=sys.argv[1]; sz=int(sys.argv[2])\n"
+        "f=open(p,'rb')\n"
+        "f.seek(max(0, sz-262144))\n"
+        "d=f.read(262144)\n"
+        "print('TAIL=%d' % len(d))\n"
+    )
+    try:
+        r = subprocess.run([sys.executable, "-c", code, path, str(size)],
+                           capture_output=True, text=True, timeout=timeout)
+        return r.returncode == 0 and "TAIL=" in (r.stdout or ""), \
+            (r.stderr or r.stdout or "").strip()[:80]
+    except subprocess.TimeoutExpired:
+        return False, "尾部读超时 >%ds" % timeout
+    except Exception as e:                                        # noqa: BLE001
+        return False, "%s: %s" % (type(e).__name__, str(e)[:40])
 
 
 def _probe_once(path, timeout, chunk):

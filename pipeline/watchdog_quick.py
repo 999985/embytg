@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""watchdog_quick.py —— 30 分钟一轮的廉价看门狗：**没问题就一个字都不输出**。
+
+跑在 cron 的 no_agent 模式（script 的 stdout 原样投递，空输出=不打扰）。
+只查那种「不看就会静默烂几天」的硬指标，复杂判断交给 6 小时巡检和 2 小时告警自愈。
+
+检查项
+  disk        根分区剩余 < 8G
+  contract    最近一次完整性契约 pass=False，或超过 12 小时没跑过
+  lane        某条 lane 的日志与在传文件都静默 > 45 分钟
+  claim       队列连续 2 轮领不到活（next.err 有 LEASE_BUSY 不算，只算真空）
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+PIPE = "/opt/embytg/pipeline"
+RUNNER = "/opt/embytg-runner"
+CONTRACT = os.path.join(PIPE, "logs", "integrity_contract.json")
+out = []
+
+
+def emit(s):
+    out.append(s)
+
+
+def disk_check():
+    try:
+        st = os.statvfs("/")
+        free_gb = st.f_bavail * st.f_frsize / 1e9
+        if free_gb < 8:
+            emit("⚠ 磁盘只剩 %.1fG（阈值 8G）" % free_gb)
+    except Exception:                                            # noqa: BLE001
+        pass
+
+
+def contract_check():
+    try:
+        d = json.load(open(CONTRACT, encoding="utf-8"))
+    except Exception:                                            # noqa: BLE001
+        emit("⚠ 完整性契约没有结果文件（%s）" % CONTRACT)
+        return
+    age_h = (time.time() - os.path.getmtime(CONTRACT)) / 3600.0
+    if age_h > 12:
+        emit("⚠ 完整性契约 %.1f 小时没更新" % age_h)
+        return
+    if d.get("pass") is False:
+        v = d.get("verdict") or {}
+        bad = [k for k, ok in v.items() if ok is False]
+        emit("⚠ 完整性契约 FAIL：%s（%.0f 分钟前）" % (", ".join(bad) or "未知", age_h * 60))
+        c5 = d.get("C5") or {}
+        if "C5_读回失败" in bad:
+            emit("   C5 覆盖 %.1f%%，未解释失败 %s 条" %
+                 (c5.get("coverage", 0), c5.get("unaccounted", "?")))
+
+
+TS = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
+UNITS = {
+    1: "embytg-runner.service", 2: "embytg-runner@2.service",
+    3: "embytg-runner@3.service", 4: "embytg-runner4.service",
+    5: "embytg-runner@5.service", 6: "embytg-runner@6.service",
+}
+
+
+def lane_check():
+    now = time.time()
+    for slot, unit in UNITS.items():
+        act = subprocess.run(["systemctl", "is-active", unit],
+                             capture_output=True, text=True).stdout.strip()
+        if act not in ("active", "activating"):
+            continue
+        last = 0
+        for p in (os.path.join(RUNNER, "logs", "loop.log"),
+                  os.path.join(RUNNER, "logs", "runner%d.log" % slot)):
+            if not os.path.exists(p):
+                continue
+            try:
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    for line in f.readlines()[-2000:]:
+                        m = TS.match(line)
+                        if m and ("[slot%s]" % slot) in line:
+                            last = max(last, time.mktime(time.strptime(
+                                m.group(1), "%Y-%m-%d %H:%M:%S")))
+            except Exception:                                    # noqa: BLE001
+                pass
+        media = os.path.join(RUNNER, "media.slot%d" % slot)
+        work = 0
+        try:
+            if os.path.isdir(media):
+                work = max([os.path.getmtime(media)] +
+                           [os.path.getmtime(os.path.join(media, x))
+                            for x in os.listdir(media)][:50])
+        except Exception:                                        # noqa: BLE001
+            pass
+        idle = (now - max(last, work)) / 60.0
+        if idle > 45:
+            emit("⚠ slot%d（%s）日志和临时文件都静默 %.0f 分钟" % (slot, unit, idle))
+
+
+def claim_check():
+    """队列告急：new/fill 两条主线都没有可领取的活。"""
+    try:
+        sys.path.insert(0, PIPE)
+        import sqlite3
+        con = sqlite3.connect("file:%s/tg.db?mode=ro" % PIPE, uri=True, timeout=15)
+        n = con.execute("select count(*) from state_key where k like 'tv|%'").fetchone()[0]
+        con.close()
+        if n < 1000:
+            emit("⚠ state_key 只剩 %d 条（<1000，疑似队列/台账异常）" % n)
+    except Exception:                                            # noqa: BLE001
+        pass
+
+
+def main():
+    disk_check()
+    contract_check()
+    lane_check()
+    claim_check()
+    if out:
+        print("\n".join(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

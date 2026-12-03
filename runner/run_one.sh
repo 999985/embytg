@@ -212,10 +212,59 @@ PYJ
 
 log() { printf '%s [slot%s] %s\n' "$(date '+%F %T')" "$SLOT" "$*" | tee -a "$LOG"; }
 
+# E330（2026-12-03）：每轮结构化汇总。run_one 里没有现成的 RUN_ID/BYTES/SECS/MBPS/ATTEMPTS，
+# 口径取最接近的实测量（日检按 reason 聚合就能看出「这轮干了什么、为什么停」）：
+#   run      = RUN_KEY（本轮 claim 的 run_id；没领到活时是最后一个候选 key）
+#   bytes    = UP_BYTES（本轮媒体文件大小：成功≈入 TG 的字节，失败是"尝试量"）
+#   secs     = 本进程墙钟耗时（含 idle 退避 sleep；领到活的轮次不含退避）
+#   mbps     = bytes/1048576/secs（有效吞吐；失败轮被超时摊薄属预期）
+#   attempts = UPLOAD_ATTEMPTS（gha_upload 实际尝试次数，0=没走到上传）
+#   reason   = 结束阶段 + 退出码 / 闸门名（lease_busy、upload_hold、zero_progress…）
+ROUND_T0=$(date +%s)
+ROUND_RESULT=fail
+ROUND_REASON=""
+ROUND_STAGE=init
+UPLOAD_ATTEMPTS=0
+RUN_SUMMARY_DONE=0
+run_summary() {
+  [ "${RUN_SUMMARY_DONE:-0}" = "1" ] && return 0
+  RUN_SUMMARY_DONE=1
+  local res="${ROUND_RESULT:-fail}" bytes="${UP_BYTES:-0}" secs mbps reason
+  case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+  secs=$(( $(date +%s) - ${ROUND_T0:-0} ))
+  [ "$secs" -lt 0 ] && secs=0
+  mbps=$(awk -v b="$bytes" -v s="$secs" 'BEGIN{ if (s<=0) s=1; printf "%.2f", b/1048576/s }')
+  reason="${ROUND_REASON:-}"
+  if [ -z "$reason" ]; then
+    case "${ROUND_STAGE:-init}" in
+      init)     reason="${REASON:-idle}" ;;
+      claimed)  reason="claim_setup_failed" ;;
+      download) case "${DOWNLOAD_RC:-?}" in
+                  3|124) reason="source_too_slow" ;;
+                  4)     reason="resume_scan_failed" ;;
+                  5)     reason="quality_rejected" ;;
+                  *)     reason="download_rc_${DOWNLOAD_RC:-?}" ;;
+                esac ;;
+      upload)   case "${UPLOAD_RC:-?}" in
+                  3)   reason="quota_rest" ;;
+                  6)   reason="zero_progress" ;;
+                  7)   reason="eta_too_slow" ;;
+                  124) reason="upload_timeout" ;;
+                  *)   reason="upload_rc_${UPLOAD_RC:-?}" ;;
+                esac ;;
+      finish)   reason="finish_failed" ;;
+      *)        reason="unknown" ;;
+    esac
+  fi
+  log "RUN_SUMMARY mode=$MODE run=${RUN_KEY:-none} result=$res bytes=$bytes secs=$secs mbps=$mbps attempts=${UPLOAD_ATTEMPTS:-0} reason=$reason"
+}
+
 # 账号级租约：拿到才能用这个 slot 的 session；被别的机器占着就退出，等下一轮。
 # lease_cli 自包含（不依赖 ssh_o），所以这里调用是安全的。
 if ! lease_acquire; then
   # 号被别的机器占着：退避后再试，别让 systemd 立刻重启把日志刷爆
+  ROUND_REASON=lease_busy
+  run_summary
   sleep 90
   exit 0
 fi
@@ -285,6 +334,7 @@ cleanup() {
     cancel_claim "runner_exit_rc_${rc}"
   fi
   log "EXIT ${RUN_KEY:-none} rc=$rc"
+  run_summary
   # 2026-11-24（E202）：这里原本是 `trap cleanup EXIT`，把上面第 93 行的
   # `trap release_leases EXIT` **整个覆盖掉** —— 于是 release_leases 从来没执行过：
   #   · session 租约从不释放 → 领单报 no_session（37 次的真因）
@@ -297,7 +347,7 @@ trap cleanup EXIT
 
 case "$MODE" in
   auto|new|new2|new3|new4|new5|fill|upgrade|upgrade2) ;;
-  *) log "BAD_LANE $MODE"; exit 2 ;;
+  *) ROUND_REASON=bad_lane; log "BAD_LANE $MODE"; exit 2 ;;
 esac
 
 # Only slot 1 owns failed-claim recovery. A failed finish must never be
@@ -350,6 +400,7 @@ if [ "$SLOT" = "1" ]; then
       exit 1
     fi
     log "RESUME_FINISH $CLAIM_RUN lane=$CLAIM_LANE"
+    ROUND_STAGE=finish
     FINISH_OK=0
     mkdir -p "$BASE/work/$CLAIM_RUN"
     # 2026-11-15：**收尾重试必须有上限。**
@@ -367,6 +418,7 @@ if [ "$SLOT" = "1" ]; then
     if [ "$RESUME_CYCLES" -gt "$MAX_RESUME_CYCLES" ]; then
       QDIR=/opt/embytg/pipeline/.gha_claims_quarantine
       log "RESUME_GIVE_UP $CLAIM_RUN cycles=$RESUME_CYCLES > $MAX_RESUME_CYCLES; quarantining claim"
+      ROUND_REASON=resume_give_up
       # 2026-11-21：claim 自 11-20 起按 run 分文件（<lane>.<run_id>.json）。
       # 旧的按 lane 拼文件名的 mv 永远找不到源、失败又被 || true 吞掉，
       # 于是「隔离」是空操作：claim 留在活跃集，slot1 每 15 秒重选一次，
@@ -391,6 +443,8 @@ if [ "$SLOT" = "1" ]; then
     if [ "$FINISH_OK" = "1" ]; then
       policy note --lane "$(policy_lane "$CLAIM_LANE")" --result done
       log "RESUME_FINISH DONE $CLAIM_RUN"
+      ROUND_RESULT=ok
+      ROUND_REASON=finished
       rm -rf -- "$MEDIA_DIR"
       exit 0
     fi
@@ -398,6 +452,8 @@ if [ "$SLOT" = "1" ]; then
        && grep -q '"tgdb": "ok"' "$BASE/work/$CLAIM_RUN/resume.log" 2>/dev/null \
        && grep -q 'emby_missing' "$BASE/work/$CLAIM_RUN/resume.log" 2>/dev/null; then
       log "RESUME_FINISH_PARTIAL_EMBY_PENDING $CLAIM_RUN (registered+NFO ok; released)"
+      ROUND_RESULT=ok
+      ROUND_REASON=partial_emby_pending
       release_failed_claim "$CLAIM_RUN"
       CLAIM_ACTIVE=0
       rm -rf -- "$MEDIA_DIR"
@@ -463,6 +519,7 @@ if [ "${TG_UPLOAD_BREAKER:-1}" != "0" ] && [ -f "$PIPELINE_DIR/upload_health.py"
     [ "$UB_WAIT" -lt 30 ] && UB_WAIT=30
     [ "$UB_WAIT" -gt 600 ] && UB_WAIT=600
     log "UPLOAD_HOLD slot=$SLOT wait=${UB_WAIT}s $UB_JSON"
+    ROUND_REASON=upload_hold
     sleep "$UB_WAIT"
     exit 0
   fi
@@ -480,6 +537,7 @@ if [ "${TG_SLOW_SLOT_GATE:-1}" != "0" ]; then
   SLOW_VERDICT="$("$VENV" "$BASE/slow_slot.py" "$SLOT" 2>>"$BASE/logs/slow_slot.err" | head -1)"
   if [ "$SLOW_VERDICT" = "skip" ]; then
     log "SLOW_SLOT_SKIP slot=$SLOT（本号实测过慢，让给快号；180s 后重试）"
+    ROUND_REASON=slow_slot_skip
     sleep 180
     exit 0
   fi
@@ -588,6 +646,7 @@ for L in $LANES_ORDER; do
     CLAIM_ACTIVE=1
     SELECTED=1
     ACTIVE_LANE="$L"
+    ROUND_STAGE=claimed
     SUMMARY=$($VENV -c 'import json,sys; d=json.loads(sys.argv[1])["job"]; print("%s S%02dE%02d %s %s" % (d.get("series"), int(d.get("season",0)), int(d.get("ep",0)), d.get("quality"), d.get("lane")))' "$JOB_JSON" 2>/dev/null || echo claimed)
     log "CLAIMED $SUMMARY"
     break
@@ -656,6 +715,7 @@ if [ "$SELECTED" != "1" ]; then
   # —— 那会把节流周期和预算节奏错开，等回来时窗口已经又被打满。
   if [ "$BUDGET_PAUSE" = "1" ]; then
     log "IDLE_BUDGET_PAUSE wait=${BUDGET_WAIT}s"
+    ROUND_REASON=budget_pause
     # 本机额度用尽时**先把号让出去**：别的机器有自己的出口额度，
     # 这段等待期它可以用同一个 session 干活（租约互斥保证不会撞车）。
     lease_release
@@ -664,6 +724,7 @@ if [ "$SELECTED" != "1" ]; then
   fi
   if [ "$PAUSED" = "1" ]; then
     log "IDLE_PAUSED"
+    ROUND_REASON=paused
     exit 0
   fi
   if [ "$MODE" = "new" ] || [ "$MODE" = "new2" ] || [ "$MODE" = "new3" ] || [ "$MODE" = "new4" ] || [ "$MODE" = "new5" ] || [ "$MODE" = "fill" ]; then
@@ -722,6 +783,7 @@ FREE_KB="${FREE_KB:-0}"
 NEED_KB=$(( JOB_BYTES / 1024 + 8 * 1024 * 1024 ))
 if [ "$FREE_KB" -lt "$NEED_KB" ]; then
   log "DISK_GUARD free=$((FREE_KB / 1024 / 1024))GiB need=$((NEED_KB / 1024 / 1024))GiB"
+  ROUND_REASON=disk_guard
   cancel_claim disk_guard
   CLAIM_ACTIVE=0
   exit 1
@@ -757,6 +819,7 @@ if [ "${TG_RESUME_SCAN_MODE:-strict}" = "skip" ]; then
   RESUME_ARGS="--resume --skip-resume-scan"
   log "RESUME_SCAN_SKIP name=$MEDIA_NAME (bot session, fresh name)"
 fi
+ROUND_STAGE=download
 timeout "$TG_DOWNLOAD_TIMEOUT" "$VENV" "$BASE/gha_download.py" --job "$JOB" --out-dir "$MEDIA_DIR" $RESUME_ARGS --chunk-mib 128 >"$WORK/download.log" 2>&1
 DOWNLOAD_RC=$?
 if [ "$DOWNLOAD_RC" -ne 0 ]; then
@@ -777,6 +840,7 @@ if [ "$DOWNLOAD_RC" -ne 0 ]; then
   exit 1
 fi
 
+ROUND_STAGE=upload
 UPLOAD_OK=0
 : >"$WORK/upload.log"
 UP_BYTES=0
@@ -787,6 +851,7 @@ for attempt in 1 2; do
   printf '\n=== upload attempt %s ===\n' "$attempt" >>"$WORK/upload.log"
   timeout "$UPLOAD_OUTER_TIMEOUT" "$VENV" "$BASE/gha_upload.py" --job "$JOB" --media-dir "$MEDIA_DIR" --manifest-out "$WORK/manifest.path" >>"$WORK/upload.log" 2>&1
   UPLOAD_RC=$?
+  UPLOAD_ATTEMPTS=$attempt
   if [ "$UPLOAD_RC" -eq 0 ]; then
     UPLOAD_OK=1
     break
@@ -846,6 +911,7 @@ fi
 MANIFEST=$(cat "$WORK/manifest.path" 2>/dev/null || true)
 if [ -z "$MANIFEST" ] || [ ! -f "$MANIFEST" ]; then
   log "UPLOAD produced no manifest"
+  ROUND_REASON=manifest_missing
   cancel_claim upload_manifest_missing
   CLAIM_ACTIVE=0
   exit 1
@@ -857,11 +923,13 @@ fi
 ssh_o 'mkdir -p /opt/embytg/pipeline/_gha_manifests && chmod 700 /opt/embytg/pipeline/_gha_manifests' >/dev/null 2>&1 || true
 if ! scp -i "$ORACLE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -P "$ORACLE_PORT" "$MANIFEST" "$ORACLE_USER@$ORACLE_HOST:/opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >"$WORK/scp.log" 2>&1; then
   log "SCP failed; see $WORK/scp.log"
+  ROUND_REASON=manifest_transfer_failed
   cancel_claim manifest_transfer_failed
   CLAIM_ACTIVE=0
   exit 1
 fi
 
+ROUND_STAGE=finish
 : >"$WORK/finish.log"
 FINISH_OK=0
 for attempt in 1 2; do
@@ -881,6 +949,8 @@ if [ "$FINISH_OK" != "1" ]; then
      && grep -q '"tgdb": "ok"' "$WORK/finish.log" 2>/dev/null \
      && grep -q 'emby_missing' "$WORK/finish.log" 2>/dev/null; then
     log "FINISH_PARTIAL_EMBY_PENDING $RUN_KEY (registered+NFO ok; scan will catch up)"
+    ROUND_RESULT=ok
+    ROUND_REASON=partial_emby_pending
     CLAIM_ACTIVE=0
     rm -rf -- "$MEDIA_DIR"
     exit 0
@@ -903,6 +973,8 @@ if [ "$ACTIVE_LANE" != "upgrade2" ]; then
       ;;
   esac
 fi
+ROUND_RESULT=ok
+ROUND_REASON=finished
 log "DONE $(tail -c 400 "$WORK/finish.log" | tr '\n' ' ')"
 rm -rf -- "$MEDIA_DIR"
 exit 0

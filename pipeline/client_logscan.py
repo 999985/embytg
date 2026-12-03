@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""client_logscan.py —— 服务端定时检查**客户端日志**，上传出问题当场发现。
+
+用户原话（2026-12-03）：『最好是客户端的日志服务端定时检查 上传有问题及时发现。』
+
+背景：上传跑在 AWS / PC 上，日志也在那边。甲骨文只看到「今天少了几集」，
+看不到「哪个 lane 在上传这一步反复失败」。AWS 上 20:49–21:54 连挂 45 次
+ZERO_PROGRESS，就是因为没人去翻客户端的日志。
+
+做法：
+  1. 在本机跑 client_probe.py（local）
+  2. ssh 到每个远程节点跑同一个脚本，拿回一行 JSON
+  3. 按阈值判定，命中就走 alert.py（P0/P1/P2，带去重）
+  4. 全量写 logs/client_health.json（最新）+ logs/client_health.jsonl（历史）
+
+判定规则
+  node_unreachable   ssh 超时/非 JSON            → P1
+  lane_dead          lane 不在跑且 25 分钟没动静  → P1
+  upload_fail        窗口内失败 >= 5 次          → P1（带原因分布）
+  worker_error       窗口内有新的 worker.err 行   → P1（带最后一句）
+  disk_low           客户端剩余 < 10G            → P1
+  claim_no_done      领 >= 3 次却 0 次成功        → P1
+  slow               有能力但窗口内 0 成功        → P2
+  shipped_error      上报日志里命中错误签名        → P1（每 node 每轮一条）
+
+用法：
+  python3 client_logscan.py                # 扫一轮，有问题才告警
+  python3 client_logscan.py --window 3600  # 看过去 1 小时
+  python3 client_logscan.py --json         # 只打印汇总 JSON
+"""
+import argparse
+import collections
+import glob
+import gzip
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROBE = os.path.join(HERE, "client_probe.py")
+OUT = os.path.join(HERE, "logs", "client_health.json")
+OUT_H = os.path.join(HERE, "logs", "client_health.jsonl")
+ALERT = os.path.join(HERE, "alert.py")
+
+# 客户端上报的日志落点：<SHIP_DIR>/<host>/<YYYY-MM-DD>/*.gz（client_logship.py 写的）
+SHIP_DIR = os.environ.get("EMBYTG_SHIP_DIR", "/opt/embytg/logs/clients")
+
+# 上报日志里的错误签名：显示名 → 正则。按优先级排列，同一行只算**第一个**命中的
+# 签名 —— `UPLOAD_FAILED ... reason=ZERO_PROGRESS` 这种把整条记录算成一个事件，
+# 否则一个失败会被三四个签名重复计数，Top3 全是同一件事。
+SIGS = (
+    ("Traceback", re.compile(r"Traceback \(most recent call last\)")),
+    ("UPLOAD_FAILED", re.compile(r"UPLOAD_FAILED")),
+    ("ZERO_PROGRESS", re.compile(r"ZERO_PROGRESS")),
+    ("FloodWait", re.compile(r"FloodWait|FLOOD_WAIT")),
+    ("429", re.compile(r"(?<!\d)429(?!\d)")),
+    ("send 失败", re.compile(r"send\s*失败")),
+    ("read timeout", re.compile(r"read\s*timeout|ReadTimeout|读超时", re.I)),
+)
+# runner 日志是 "2026-12-03 09:18:55 [slot3] ..."；没有时间戳的行（traceback 续行）沿用上一行
+TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
+
+# 节点表：name → ssh 命令前缀（None = 本机）
+NODES = {
+    "oracle": None,
+    "aws": "ssh -o BatchMode=yes -o ConnectTimeout=10 awsnode",
+    # PC 不可达时投递：PC 上跑
+    #   scp logs 或直接 ssh 回来执行本脚本 —— 见 docs/CLIENT_SERVER.md
+    "pc": "ssh -o BatchMode=yes -o ConnectTimeout=6 pcnode",
+}
+
+ZERO_REASONS = ("ZERO", "ZERO_PROGRESS", "ETA", "ETA_TOO_SLOW")
+# PC 是「想上传就上传」的间歇节点，连不上是常态，不算故障；
+# 它要是领了活却没交，用 claims/landings 判定，不用探针。
+OPTIONAL = {"pc"}
+
+
+def alert(level, code, msg, extra=None):
+    cmd = [sys.executable, ALERT, "--level", level, "--code", code, "--msg", msg]
+    if extra:
+        cmd += ["--json", json.dumps(extra, ensure_ascii=False)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        return (r.stdout or "").strip().splitlines()[-1] if r.stdout else ""
+    except Exception as e:                                  # noqa: BLE001
+        return "alert 失败: %s" % e
+
+
+def run_probe(node, cmd_prefix, window):
+    py = sys.executable
+    if cmd_prefix is None:
+        cmd = [py, PROBE, "--window", str(window)]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+            return json.loads(r.stdout)
+        except Exception as e:                              # noqa: BLE001
+            return {"error": "local probe 失败: %s" % e}
+    # 远程节点上没有 pipeline 目录，探针放在 runner 目录下（由部署脚本 push）
+    remote = "%s /opt/embytg-runner/client_probe.py --window %d" % (py, window)
+    cmd = cmd_prefix.split() + [remote]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if not (r.stdout or "").strip():
+            return {"error": "无输出 rc=%s %s" % (r.returncode, (r.stderr or "")[-120:])}
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception as e:                                  # noqa: BLE001
+        return {"error": "ssh 失败: %s" % str(e)[:120]}
+
+
+def judge(node, d, window, findings):
+    if d.get("error"):
+        if node in OPTIONAL:
+            return                                  # 间歇节点，离线不算故障
+        # 本机探针失败算真问题；远程节点连不上也算（它就是失联了）
+        findings.append(("P1", "node_unreachable",
+                         "%s 探针失败：%s" % (node, d["error"][:90]),
+                         {"node": node}))
+        return
+
+    if d.get("disk_free_gb", 999) < 10:
+        findings.append(("P1", "disk_low",
+                         "%s 磁盘只剩 %dG" % (node, d["disk_free_gb"]),
+                         {"node": node}))
+
+    now = int(time.time())
+    for lane in d.get("lanes", []):
+        slot = lane["slot"]
+        failed = lane.get("failed") or {}
+        nfail = sum(failed.values())
+        zero = sum(v for k, v in failed.items() if k in ZERO_REASONS)
+        last_any = lane.get("last_any_ts") or 0
+
+        if nfail >= 5:
+            findings.append(("P1", "upload_fail",
+                             "%s slot%s 窗口内失败 %d 次 %s" %
+                             (node, slot, nfail, json.dumps(failed, ensure_ascii=False)),
+                             {"node": node, "slot": slot}))
+        elif zero >= 2:
+            findings.append(("P2", "upload_zero",
+                             "%s slot%s 零进展 %d 次" % (node, slot, zero),
+                             {"node": node, "slot": slot}))
+
+        if lane.get("claimed", 0) >= 3 and lane.get("done", 0) == 0:
+            findings.append(("P1", "claim_no_done",
+                             "%s slot%s 领 %d 次、0 次成功" %
+                             (node, slot, lane["claimed"]),
+                             {"node": node, "slot": slot}))
+
+        alive = lane.get("active") in ("active", "activating", "reloading")
+        # 长上传期间既不打日志也不换文件的话，就是在干活；必须两个证据都静默才判死。
+        work_mtime = d.get("work_mtime") or 0
+        stale = (now - max(last_any, work_mtime)) if last_any else 0
+        if not alive and stale > 2400:
+            findings.append(("P1", "lane_dead",
+                             "%s slot%s 停了，日志和文件都静默 %d 分钟" %
+                             (node, slot, stale // 60),
+                             {"node": node, "slot": slot, "unit": lane.get("unit")}))
+
+    werr = d.get("worker_err") or {}
+    if werr.get("mtime", 0) >= now - window and werr.get("size", 0) > 0:
+        tail = (werr.get("tail") or "").strip().splitlines()
+        findings.append(("P1", "worker_error",
+                         "%s 有新的 worker 报错：%s" %
+                         (node, (tail[-1] if tail else "")[:100]),
+                         {"node": node, "size": werr.get("size")}))
+
+
+def _parse_ts(line):
+    """行首时间戳 → epoch；没有就 None。"""
+    m = TS_RE.match(line)
+    if not m:
+        return None
+    try:
+        return int(time.mktime(time.strptime(m.group(1).replace("T", " "),
+                                             "%Y-%m-%d %H:%M:%S")))
+    except ValueError:
+        return None
+
+
+def _file_ts(path):
+    """整份文件没有行内时间戳时的时间基准：work_YYYYMMDD_HHMMSS_* 的 run 时间，退回 mtime。"""
+    m = re.search(r"(\d{8})_(\d{6})", os.path.basename(path))
+    if m:
+        try:
+            return int(time.mktime(time.strptime(m.group(1) + m.group(2),
+                                                 "%Y%m%d%H%M%S")))
+        except ValueError:
+            pass
+    try:
+        return int(os.path.getmtime(path))
+    except OSError:
+        return None
+
+
+def scan_shipped(node, window):
+    """读 <SHIP_DIR>/<node>/<今天>/*.gz，统计窗口内命中的错误签名。
+
+    返回 (stats, finding)。同一 node 同一轮最多产出一条 finding：
+    code=shipped_error、P1，消息里带 node 和 top3 签名，extra 带全量明细。
+    """
+    daydir = os.path.join(SHIP_DIR, node, time.strftime("%Y-%m-%d"))
+    st = {"dir": daydir, "files": 0, "lines": 0, "hits": 0,
+          "counts": {}, "error": ""}
+    if not os.path.isdir(daydir):
+        st["error"] = "今日无上报"
+        return st, None
+
+    since = int(time.time()) - window
+    counts = collections.Counter()
+    by_file = {}
+    samples = {}
+
+    for path in sorted(glob.glob(os.path.join(daydir, "*.gz"))):
+        st["files"] += 1
+        base_ts = _file_ts(path)
+        last_ts = None                      # traceback 续行没有时间戳，跟随上一行
+        try:
+            fh = gzip.open(path, "rt", encoding="utf-8", errors="replace")
+            with fh:
+                for line in fh:
+                    st["lines"] += 1
+                    ts = _parse_ts(line)
+                    if ts is not None:
+                        last_ts = ts
+                        if ts < since:
+                            continue        # 有时间戳且在窗口外
+                    else:
+                        # 无行内时间戳：跟随上一行；整份文件都没有（upload.log /
+                        # next.err）就按 run 时间或 mtime 判是否落在窗口内
+                        eff = last_ts if last_ts is not None else base_ts
+                        if eff is not None and eff < since:
+                            continue
+                    for name, rx in SIGS:
+                        if rx.search(line):
+                            counts[name] += 1
+                            st["hits"] += 1
+                            by_file.setdefault(os.path.basename(path),
+                                               collections.Counter())[name] += 1
+                            if len(samples.setdefault(name, [])) < 3:
+                                samples[name].append(line.strip()[:200])
+                            break                   # 一行只归一档
+        except (OSError, EOFError) as e:            # 半截 gz 不拖死整轮
+            st["error"] = st["error"] or "解压失败 %s: %s" % (
+                os.path.basename(path), str(e)[:60])
+
+    st["counts"] = dict(counts)
+    if not counts:
+        return st, None
+
+    top = counts.most_common(3)
+    msg = "%s 上报日志命中 %d 次错误：%s" % (
+        node, sum(counts.values()),
+        "、".join("%s×%d" % (k, v) for k, v in top))
+    extra = {
+        "node": node,
+        "dir": daydir,
+        "files": st["files"],
+        "lines": st["lines"],
+        "counts": dict(counts),
+        "top": [list(t) for t in top],
+        "by_file": {k: dict(v) for k, v in sorted(by_file.items())},
+        "samples": samples,
+    }
+    return st, ("P1", "shipped_error", msg, extra)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--window", type=int, default=1800)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--only", default="", help="只扫这些节点（逗号分隔）")
+    a = ap.parse_args()
+
+    only = [x.strip() for x in a.only.split(",") if x.strip()]
+    report = {"ts": int(time.time()), "window": a.window, "nodes": {}}
+    findings = []
+
+    for node, prefix in NODES.items():
+        if only and node not in only:
+            continue
+        if node in OPTIONAL:
+            # 间歇节点：优先读它自己推过来的探针结果（PC 上执行
+            #   python3 client_probe.py > /tmp/p.json
+            #   scp /tmp/p.json root@ORACLE:/opt/embytg/pipeline/logs/client_probe_pc.json
+            # 半小时内新鲜才算数；没有就跳过，不告警。
+            push = os.path.join(HERE, "logs", "client_probe_pc.json")
+            if os.path.exists(push) and time.time() - os.path.getmtime(push) < 1800:
+                try:
+                    d = json.load(open(push, encoding="utf-8"))
+                    report["nodes"][node] = d
+                    judge(node, d, a.window, findings)
+                    continue
+                except Exception:                          # noqa: BLE001
+                    pass
+            report["nodes"][node] = {"error": "无最新推送（间歇节点，跳过）"}
+            continue
+        d = run_probe(node, prefix, a.window)
+        report["nodes"][node] = d
+        judge(node, d, a.window, findings)
+
+    # 上报日志（client_logship.py 推上来的 .gz）：探针只能看现状，
+    # 历史上「哪个 lane 反复 send 失败 / ZERO_PROGRESS」只有日志里有。
+    shipped = {}
+    for node in NODES:
+        if only and node not in only:
+            continue
+        st, finding = scan_shipped(node, a.window)
+        shipped[node] = st
+        if finding:
+            findings.append(finding)
+    report["shipped"] = shipped
+
+    summary = []
+    for level, code, msg, extra in findings:
+        line = alert(level, code, msg, extra)
+        summary.append({"level": level, "code": code, "msg": msg, "alert": line})
+
+    report["findings"] = summary
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=1)
+    with open(OUT_H, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": report["ts"],
+                            "findings": [s["code"] for s in summary]},
+                           ensure_ascii=False) + "\n")
+
+    if a.json:
+        print(json.dumps(report, ensure_ascii=False, indent=1))
+        return 0
+    for node, d in report["nodes"].items():
+        if d.get("error"):
+            print("  %-7s ✗ %s" % (node, d["error"][:80]))
+            continue
+        lanes = d.get("lanes", [])
+        bad = sum(sum((l.get("failed") or {}).values()) for l in lanes)
+        print("  %-7s 磁盘 %3dG  lane %d 条  窗口内失败 %d 次" %
+              (node, d.get("disk_free_gb", 0), len(lanes), bad))
+    for node, st in shipped.items():
+        if st.get("error") and not st.get("files"):
+            print("  %-7s 上报日志 %s" % (node, st["error"]))
+        else:
+            print("  %-7s 上报日志 %d 个 .gz / %d 行，错误命中 %d 次%s" %
+                  (node, st["files"], st["lines"], st["hits"],
+                   "（%s）" % st["error"] if st.get("error") else ""))
+    if summary:
+        print("  ── 告警 %d 条 ──" % len(summary))
+        for s in summary:
+            print("   [%s] %-16s %s" % (s["level"], s["code"], s["msg"][:88]))
+    else:
+        print("  ✓ 无异常")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
