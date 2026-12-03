@@ -32,6 +32,15 @@ def sh(cmd, timeout=15):
         return ""
 
 
+MISS = []
+
+
+def miss(msg):
+    """显式记「未取到」——留白会让模型自己猜，必须写成它看得见的缺失。"""
+    MISS.append(msg)
+    print("  " + msg)
+
+
 def sec(t):
     print("\n[%s]" % t)
 
@@ -121,27 +130,38 @@ def main():
     sec("AWS lane")
     out = sh("ssh -o BatchMode=yes -o ConnectTimeout=6 awsnode "
              "'for d in 3 4 5 6; do printf \"lane%s %s\\n\" $d $(systemctl is-active embytg-lane@$d); done'", 20)
-    print("  " + (out.replace("\n", "\n  ") if out else "连不上（报告里必须写「AWS 未取到」，不要猜）"))
+    if out:
+        print("  " + out.replace("\n", "\n  "))
+    else:
+        miss("AWS 未取到（ssh 连不上或超时）")
 
     sec("告警（近 24h）")
     ap = os.path.join(PIPE, "logs", "alerts.jsonl")
     if os.path.exists(ap):
         import collections
         c = collections.Counter()
-        tail = open(ap, encoding="utf-8").readlines()[-500:]
-        for line in tail:
+        now = time.time()
+        for line in open(ap, encoding="utf-8").readlines()[-3000:]:
             try:
                 r = json.loads(line)
             except Exception:                                  # noqa: BLE001
                 continue
-            c[r.get("level")] += 1
-        print("  最近 500 行里: " + " / ".join("%s %d" % (k, v) for k, v in sorted(c.items())))
+            try:
+                t = time.mktime(time.strptime(r.get("ts", ""), "%Y-%m-%d %H:%M:%S"))
+            except Exception:                                  # noqa: BLE001
+                continue
+            if now - t <= 86400:
+                c[r.get("level")] += 1
+        print("  近 24h: " + (" / ".join("%s %d" % (k, v) for k, v in sorted(c.items())) or "无"))
     else:
         print("  没有 alerts.jsonl")
 
     sec("客户端上报")
-    base = os.path.join(PIPE, "logs", "clients")
-    for node in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+    base = "/opt/embytg/logs/clients"   # 注意：仓库根 logs/，不是 pipeline/logs/
+    _nodes = sorted(os.listdir(base)) if os.path.isdir(base) else []
+    if not _nodes:
+        miss("未取到（目录不存在或无节点：%s）" % base)
+    for node in _nodes:
         newest = 0
         for root, _d, files in os.walk(os.path.join(base, node)):
             for f in files:
@@ -149,9 +169,15 @@ def main():
                     newest = max(newest, os.path.getmtime(os.path.join(root, f)))
                 except OSError:
                     pass
-        print("  %-6s 最后上报 %s" % (
-            node, time.strftime("%m-%d %H:%M", time.localtime(newest)) if newest else "无"))
+        if newest:
+            print("  %-6s 最后上报 %s" % (node, time.strftime("%m-%d %H:%M",
+                                                             time.localtime(newest))))
+        else:
+            # 空目录也要说出来：留白会让模型自己猜「大概没上报吧」。
+            miss("%-6s 未取到（该节点没有任何上报文件）" % node)
 
+    # 自检：有缺失就明说几项，模型只能照抄「未取到」，没得编。
+    print("\n[自检] 未取到 %d 项%s" % (len(MISS), ("：" + "；".join(MISS)) if MISS else ""))
     print("\n=== FACTS END ===")
 
     # 自检：本段之外出现的任何数字，都必须能在这里找到来源。
