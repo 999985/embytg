@@ -36,6 +36,8 @@ SRC_SLOW_MS = float(os.environ.get("EMBYTG_SRC_SLOW_MS") or 3000)
 PENALTY_MIN_ATTEMPTS = int(os.environ.get("EMBYTG_PENALTY_MIN_ATTEMPTS") or 8)
 # 每落地 1 集，该源当天至少要拿到多少次请求额度（额度与产量成正比）
 YIELD_REQ_PER_EP = int(os.environ.get("EMBYTG_YIELD_REQ_PER_EP") or 10)
+# 今天一集没出的源，只给这么多探针额度（"没被派过活"不等于"好源"）
+ZERO_YIELD_PROBE = int(os.environ.get("EMBYTG_ZERO_YIELD_PROBE") or 150)
 DEFAULT_BUDGET = {
     "daily": int(os.getenv("GHA_SRC_DAILY", "300")),
     "burst_20m": int(os.getenv("GHA_SRC_BURST_20M", "60")),
@@ -881,28 +883,35 @@ def _eff_cap_of(rec, limits, now):
             # 语义只能是：**近期零失败**（pen=1.0）才真正不限；
             # 有下载失败证据的源退回「默认日额度 × 惩罚」，用有限额度约束它。
             if pen >= 1.0:
-                return 10 ** 9
-            return _yield_floor(rec, max(1, int(int(limits["daily"]) * pen)))
+                return _yield_band(rec, 10 ** 9)
+            return _yield_band(rec, max(1, int(int(limits["daily"]) * pen)))
         if per > 0:
-            return _yield_floor(rec, max(1, int(per * pen)) if pen < 1.0 else per)
-    return _yield_floor(rec, min(400, int(int(limits["daily"]) * pen
+            return _yield_band(rec, max(1, int(per * pen)) if pen < 1.0 else per)
+    return _yield_band(rec, min(400, int(int(limits["daily"]) * pen
                                           * _source_yield_bonus(rec, now))))
 
 
-def _yield_floor(rec, cap):
-    """额度不得低于「已产出的集数 × YIELD_REQ_PER_EP」。
+def _yield_band(rec, cap):
+    """额度的上下界都由**今天真实产出**决定（这是本文件里唯一该信的证据）。
 
-    2026-12-03（自省）：`_eff_cap_of` 的日额度是**当天总量**，而惩罚额度
-    （默认 300 × pen）与**真实请求量**无关。一个已经出了 99 集、发了 592 次
-    请求的源，被判 pen=0.40 → cap=120 → `day >= cap` → 当天彻底出局。
-    惩罚的用意是「别再往零产出源里灌配额」，不是「把已证明能出片的源砍到 120 次」。
-    所以给一个按产量放大的地板：出 1 集就至少允许 10 次请求（10:1 是本项目
-    8 天实测的次/集均值）。规模上安全：额度随产量线性增长，O(1) 计算。
+    2026-12-03（自省）两条同时成立才叫对：
+
+    · `ok > 0` → 额度至少 = 集数 × YIELD_REQ_PER_EP。
+      惩罚的用意是「别再往零产出源里灌配额」，不是「把已证明能出片的源砍到 120 次」。
+      实测 lite 出了 99 集、发 592 次，被判 0.40 → cap=120 → `day >= cap` 当天出局。
+
+    · `ok == 0` → 额度最多 = ZERO_YIELD_PROBE（探针额度）。
+      「今天一集没出，但也没失败过」不等于好源 —— 它只是**还没被派过活**。
+      旧逻辑给这种源 1e9（不限），于是「不干活的源最自由」，
+      而干活的源被自己的下载量卡死。这是同一个坑的两面，必须一起堵。
+
+    另：绝不把 cap 设到 `day` 以下（除零产出外），否则 `day >= cap` 会把这个源
+    当天永久踢出队伍 —— 惩罚机制自己制造它要惩罚的状态（E104 的老教训）。
     """
     ok = int(rec.get("ok") or 0)
-    if ok <= 0:
-        return cap
-    return max(cap, ok * YIELD_REQ_PER_EP)
+    if ok > 0:
+        return max(cap, ok * YIELD_REQ_PER_EP)
+    return min(cap, ZERO_YIELD_PROBE)
 
 
 def _source_yield_bonus(rec, now):

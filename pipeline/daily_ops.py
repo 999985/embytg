@@ -1125,19 +1125,29 @@ select count(*) from tree
              "%d 源 / 请求 %d / 出片 %d / 命中 %.1f%%"
              % (len(srcs), tot_day, tot_ok,
                 (tot_ok * 100.0 / tot_day) if tot_day else 0))
+        # 台账裁剪检测（E319）：**无条件跑**，不能挂在「有零产出源」的条件下 ——
+        # 主力源被裁剪的那天，恰恰可能没有零产出源。
+        try:
+            with open(os.path.join(HERE, ".gha_src_budget.json"),
+                      encoding="utf-8") as f:
+                _b = json.load(f)
+            _bsrc = _b.get("sources") or {}
+            caps = {k: v.get("daily_cap") for k, v in _bsrc.items()
+                    if isinstance(v, dict)}
+            _bad_clip = [k for k, v in _bsrc.items()
+                         if isinstance(v, dict) and v.get("budget_clip")
+                         and v.get("daily_cap") == 0]
+            line(not _bad_clip, "台账裁剪",
+                 ("不限量源计数被裁剪：%s（E319）" % ",".join(_bad_clip[:4]))
+                 if _bad_clip else "无不限量源被裁剪")
+        except Exception:                                          # noqa: BLE001
+            caps = {}
+            _bad_clip = []
+
         if zero and tot_ok:
             # 判据跟着动作走：额度已经压到地板（20）的源，不该每天再报一次
             # 「建议降 limit」——2026-11-18 日终发现 rebalance 根本没被调度，
             # 结果这条建议在「从不执行的建议」与「已经执行完的旧话」之间反复刷屏。
-            try:
-                with open(os.path.join(HERE, ".gha_src_budget.json"),
-                          encoding="utf-8") as f:
-                    caps = {k: v.get("daily_cap")
-                            for k, v in (json.load(f).get("sources") or {}).items()
-                            if isinstance(v, dict)}
-            except Exception:                                      # noqa: BLE001
-                caps = {}
-
             def _pending(x):
                 c = caps.get(x["label"])
                 # 2026-11-23：策略已改为「源站配额不设上限，只保留频率约束」
