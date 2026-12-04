@@ -82,28 +82,32 @@ def review(days=7):
     """7 天回归复查：指标趋势 + 这段时间改过哪些脚本（验证"进化"是否真的有效）
 
     2026-11-18：指标从「成功率」换成「次/集」（quota_history 口径）。
-    旧格式的快照（`成功率 **X%**`）已经不写了，这里不再解析 —— 混着两种口径
-    画趋势会得出「成功率涨了」的假结论，而真实成本在别处。
+
+    2026-12-04：**不再从 self_review_*.md 里正则抓数**。那行是「N 天共落地 X 集」的
+    **滚动 7 天均值**，被当成「逐日值」打印 → 12-03 实际 6.96 的那天显示 12.4，
+    还得出「8.09 → 12.44（+4.35）恶化」的假结论（其实是旧事故被滚进均值）。
+    现在直接读 quota_history.jsonl —— 一天一行、口径唯一，partial 日单独标注且
+    不参与"最新 vs 此前"的比较。
     """
-    import glob
-    tr = []
-    for f in sorted(glob.glob(os.path.join(LOGS, "self_review_*.md")))[-days:]:
-        try:
-            txt = open(f, encoding="utf-8").read()
-            m = re.search(r"(\d+) 天共落地 \*\*(\d+) 集\*\*，烧 \d+ 次源请求，\*\*([\d.]+) 次/集\*\*", txt)
-            d = os.path.basename(f).replace("self_review_", "").replace(".md", "")
-            if m:
-                tr.append((d, int(m.group(2)), float(m.group(3))))
-        except Exception:                                          # noqa: BLE001
-            pass
+    import quota_history as Q
+    rows = [r for r in Q.load_hist() if r.get("day")][-days:]
     print("== 改进有效性复查（近 %d 天）==" % days)
-    if len(tr) >= 2:
-        first, last = tr[0], tr[-1]
-        print("  次/集：%s %.2f → %s %.2f（%+.2f，越低越好）"
-              % (first[0], first[2], last[0], last[2], last[2] - first[2]))
-        print("  逐日：" + "  ".join("%s=%.1f(%d集)" % (d[4:], v, n) for d, n, v in tr))
+    if len(rows) >= 2:
+        full = [r for r in rows if r.get("per_ep") and not r.get("partial")]
+        print("  逐日（次/集，* = 当天未结束）："
+              + "  ".join("%s=%.2f(%d集)%s"
+                          % (str(r["day"])[5:], r["per_ep"], int(r.get("episodes") or 0),
+                             "*" if r.get("partial") else "")
+                          for r in rows if r.get("per_ep")))
+        if len(full) >= 2:
+            prev = full[:-1]
+            base = sum(float(r["per_ep"]) for r in prev) / len(prev)
+            last = float(full[-1]["per_ep"])
+            print("  最新完整日 %s：%.2f vs 此前完整日均值 %.2f → %s"
+                  % (full[-1]["day"], last, base,
+                     "改善" if last < base else "变差"))
     else:
-        print("  快照不足（至少两天的 self_review 才能比）")
+        print("  快照不足（至少两天 quota_history 才能比）")
     try:
         out = subprocess.run(["git", "-C", "/opt/embytg", "log",
                               "--since=%d.days" % days, "--pretty=%h %ad %s",
@@ -272,19 +276,37 @@ def main():
     # ---- 5) 改进清单（影响 × 频次 ÷ 成本） ----
     bl = []
     _per_ep = rep["prod"]["per_ep"]
+    # 2026-12-04：次/集 高时必须直接说清贵在哪一段，否则清单只会写
+    # 「先量化搜索/列集占比」—— 而这个量化本身以前是错的（ParentId 列集被算进 other）。
+    _t0 = rep["prod"].get("today") or {}
+    _req_tot = int(_t0.get("requests") or 0)
+    _shr = {k: (int(_t0.get(k) or 0) * 100.0 / _req_tot if _req_tot else 0)
+            for k in ("search", "episodes_req", "catalog", "media")}
+    _split = ("今日 %d 次请求拆分：搜索 %d（%.0f%%）/ 列集 %d（%.0f%%，其中 ParentId 改写 %s）/ "
+              "目录 %d / 下载 %d"
+              % (_req_tot, _t0.get("search") or 0, _shr["search"],
+                 _t0.get("episodes_req") or 0, _shr["episodes_req"],
+                 _t0.get("ep_listing", "?"), _t0.get("catalog") or 0,
+                 _t0.get("media") or 0)) if _req_tot else ""
+    _advice = ("搜索占 %.0f%% → 用 cache/source_catalog 的 tmdb→源 索引把新剧发现"
+               "从「每剧 4.3 个源改名搜」降到 1 个点名源直取" % _shr["search"]) \
+        if _shr["search"] >= 45 else \
+        ("列集占 %.0f%% → 同一部剧多集/多 lane 复用同一份列集结果（_ep_get 已有 24h 缓存，"
+         "查为何没命中）" % _shr["episodes_req"]) \
+        if _shr["episodes_req"] >= 35 else \
+        ("目录分页占 %.0f%% → 目录（StartIndex 分页）只服务 new 队列，按天错峰即可"
+         % _shr["catalog"]) if _shr["catalog"] >= 15 else "按拆分看最大那段"
     if _per_ep is not None and _per_ep > 15:
         bl.append({"p": 1, "item": "每集消耗 %.1f 次源请求（>15，配额被烧穿）" % _per_ep,
-                   "why": "%d 集烧了 %d 次请求；配额是硬顶，次/集 高就是白烧"
-                          % (rep["prod"]["episodes"], rep["prod"]["requests"]),
-                   "fix": "查 quota_history 的 search/episodes_req 占比：search 高→加列集缓存；"
-                          "episodes_req 高→多源复用同一列集结果",
+                   "why": "%d 集烧了 %d 次请求；配额是硬顶，次/集 高就是白烧。%s"
+                          % (rep["prod"]["episodes"], rep["prod"]["requests"], _split),
+                   "fix": _advice,
                    "cost": "中"})
     elif _per_ep is not None and _per_ep > 8:
         bl.append({"p": 2, "item": "每集消耗 %.1f 次源请求（目标 ≤5）" % _per_ep,
-                   "why": "配额约 1950 次/天 → 次/集 决定日产能上限；当前 %d 集/7 天"
-                          % rep["prod"]["episodes"],
-                   "fix": "先量化 search/episodes_req 各自占比（quota_history 有字段），"
-                          "再决定加列集缓存还是多源复用",
+                   "why": "配额约 1950 次/天 → 次/集 决定日产能上限；当前 %d 集/7 天。%s"
+                          % (rep["prod"]["episodes"], _split),
+                   "fix": _advice,
                    "cost": "中"})
     if rep["ep_fail"].get("cooling_src", 0) >= 20:
         bl.append({"p": 1, "item": "%d 集在**源站缺片**退避里" % rep["ep_fail"]["cooling_src"],
@@ -350,6 +372,14 @@ def main():
         lines.append("- 今天：%s 集 / %s 次请求 / %s 次每集%s"
                      % (t.get("episodes"), t.get("requests"), t.get("per_ep"),
                         "（未结束）" if t.get("partial") else ""))
+        # 2026-12-04：次/集 高时必须能拆开看是"搜索贵"还是"列集贵"。
+        # 旧口径把 ParentId 列集算进 other，导致改进清单连续几天指错方向。
+        if t.get("ep_shows") is not None or t.get("catalog") is not None:
+            lines.append("- 今日请求拆分：搜索 %s / 列集 %s（/Shows %s + ParentId %s）/ "
+                         "目录 %s / 下载 %s / 其它 %s"
+                         % (t.get("search"), t.get("episodes_req"),
+                            t.get("ep_shows", "?"), t.get("ep_listing", "?"),
+                            t.get("catalog", "?"), t.get("media", "?"), t.get("other")))
     lines.append("- duplicate %d 条 → **%.2f 条/集**（§0.2 产能比，越低越好）"
                  % (i["duplicate"], i["dup_per_ep"] or 0))
     if i.get("non_attempt"):

@@ -49,7 +49,22 @@ HIST = os.path.join(HERE, "logs", "quota_history.jsonl")
 
 
 def count_requests(day):
-    """统计某天的请求，按类型分。口径固定在这里，不再各写一套。"""
+    """统计某天的请求，按**实际用途**分。口径固定在这里，不再各写一套。
+
+    2026-12-04（自省）：原口径只有 search / episodes(/Shows/*/Episodes) / other。
+    实测当天 1851 次请求里有 350 次是 `/Items?ParentId=...&IncludeItemTypes=Episode`
+    （lite 的列集备份端点，source_pull._ep_by_parent），**全部落进 other** ——
+    于是 self_audit 的「搜索 vs 列集」占比少算 19%，改进清单连续几天把
+    「列集贵」误判成「搜索贵」。判据错在分类，不是阈值。
+
+    新口径（互斥，和 = 总请求数）：
+        search   按剧名搜（SearchTerm）
+        shows    /Shows/{id}/Episodes
+        listing  /Items?...IncludeItemTypes=Episode（ParentId / SeriesId 两种列集）
+        catalog  整目录分页（StartIndex，给 new 队列找新剧）
+        media    下载流（/Videos/{id}/stream）
+        other    其它（/System/Info、/Users/Me 等）
+    """
     c = collections.Counter()
     if not os.path.exists(REQ_LOG):
         return c
@@ -64,7 +79,13 @@ def count_requests(day):
         if "SearchTerm" in p:
             c["search"] += 1
         elif "/Episodes" in p:
-            c["episodes"] += 1
+            c["shows"] += 1
+        elif "IncludeItemTypes=Episode" in p:
+            c["listing"] += 1
+        elif "StartIndex=" in p:
+            c["catalog"] += 1
+        elif "/Videos/" in p and "stream" in p:
+            c["media"] += 1
         else:
             c["other"] += 1
     return c
@@ -137,12 +158,23 @@ def build(day):
     # 今天还没过完 → 标 partial。**不能拿半天的 per_ep 和整天的比**，
     # 这是本轮差点得出的错误结论（今天 30.92 vs 昨天 8.05，其实只差在没跑完）。
     partial = (day == datetime.date.today().strftime("%Y-%m-%d"))
+    _shows = req.get("shows", 0)
+    _listing = req.get("listing", 0)
     return {
         "day": day,
         "partial": partial,
+        # 2 = 2026-12-04 起的分法（search/shows/listing/catalog/media/other）。
+        # 旧行没有本字段，其 episodes_req 只含 /Shows，不能与新行横向比列集数。
+        "split_v": 2,
         "requests": tot,
         "search": req.get("search", 0),
-        "episodes_req": req.get("episodes", 0),
+        # episodes_req = **所有列集请求**（/Shows 直取 + ParentId/SeriesId 改写）。
+        # 2026-12-04 前只算 /Shows，漏掉 lite 的 ParentId 改写（当天 19%）。
+        "episodes_req": _shows + _listing,
+        "ep_shows": _shows,
+        "ep_listing": _listing,
+        "catalog": req.get("catalog", 0),
+        "media": req.get("media", 0),
         "other": req.get("other", 0),
         "episodes": ep,
         # per_ep 是核心指标：每出一集花几次请求。越小越好。
@@ -151,6 +183,30 @@ def build(day):
         "queue": queue_state() if not partial else queue_state(),
         "ts": int(time.time()),
     }
+
+
+def _finalize_row(day, old):
+    """把一条历史行按**完整日志**定稿（partial=False），保留当日快照字段。
+
+    2026-12-04（自省）：`partial` 只在 build 当天为 True，而历史行**从来没人重算** ——
+    实测 11-25..12-03 全是 partial=True，于是 self_audit 的「完整日基线」
+    连续三周是空的（full_days=0），趋势也永远跳过这些天，判断只能看一个
+    被旧事故污染的 8 天均值（12.42），把已经是 6.6 的现状判成「仍在恶化」。
+
+    定稿只重算**日志可重建**的字段（请求数/拆分/落地集数）；`queue` 与
+    `sources_ok` 是当天快照，重算会拿今天的值覆盖历史 → 必须保留旧值。
+    """
+    rec = build(day)
+    if not int(rec.get("requests") or 0):
+        return old                      # 日志已轮转 → 没有可信数据，保留原行
+    # 旧行是当天某个时刻的快照，**全天的请求只会更多**；重算结果反而明显更少，
+    # 说明日志有缺口/轮转，宁可保留原快照，也不要用残缺数据覆盖。
+    if int(old.get("requests") or 0) and int(rec["requests"]) < int(old["requests"]) * 0.6:
+        return old
+    for k in ("queue", "sources_ok"):
+        if (old or {}).get(k):
+            rec[k] = old[k]
+    return rec
 
 
 def load_hist():
@@ -205,6 +261,14 @@ def print_trend(rows, limit=10):
         print("  趋势（仅完整日，* = 当天未结束）：最新 %.2f，此前均值 %.2f → %s"
               % (vals[-1], sum(vals[:-1]) / (len(vals) - 1),
                  "改善" if vals[-1] < sum(vals[:-1]) / (len(vals) - 1) else "变差"))
+    # 2026-12-04：最近一天的**请求拆分**必须能一眼看见 —— 否则「次/集 高」只能靠猜
+    # 是搜索贵还是列集贵（改进清单就是在这里指错方向的）。
+    last = rows[-1]
+    if last.get("ep_shows") is not None or last.get("catalog") is not None:
+        print("  最近一天拆分：搜索 %d / 列集 %d（/Shows %s + ParentId %s）/ 目录 %s / 下载 %s / 其它 %s"
+              % (last.get("search") or 0, last.get("episodes_req") or 0,
+                 last.get("ep_shows", "?"), last.get("ep_listing", "?"),
+                 last.get("catalog", "?"), last.get("media", "?"), last.get("other") or 0))
 
 
 def main():
@@ -231,6 +295,18 @@ def main():
                   % (d, rec["requests"], rec["search"], rec["episodes_req"],
                      rec["episodes"],
                      ("%.2f" % rec["per_ep"]) if rec["per_ep"] else "—"))
+    # 2026-12-04：**顺手把已经过完、却还挂着 partial 的旧行定稿。**
+    # 「昨天」的日志在 source_requests.log 里是完整的，tg.db 的 landed_at 也是终值，
+    # 只有 queue/sources_ok 是快照（_finalize_row 会保留）。不定稿的话
+    # full_days 永远是 0，完整日基线永远算不出来。
+    _today = datetime.date.today().strftime("%Y-%m-%d")
+    n_fin = 0
+    for i, r in enumerate(list(rows)):
+        if str(r.get("day")) < _today and r.get("partial"):
+            rows[i] = _finalize_row(r["day"], r)
+            n_fin += 1
+    if n_fin and not a.json:
+        print("  定稿 %d 个历史日（partial → 完整）" % n_fin)
     rows = save(rows)
 
     if a.json:
