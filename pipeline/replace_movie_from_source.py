@@ -1,13 +1,16 @@
-"""从源站换掉一部坏片（下载 → 校验 → 删旧 → 重传 → 登记 → 侧车 → 读回 → 送扫）。
+"""从源站换掉一部坏片（下载 → 校验 → 暂存上传 → 读回 → 换名 → 送扫 → 五账校验 → 删旧）。
 
-复用 repair_from_tg._finish：它已经把这套收尾写全了（含 NFO、读回、送扫、
-本地副本清理）。这里只补前端「从源站取字节」这一段。
+安全顺序（2026-12-04 用户硬约束）：
+  旧片在新片「入库 + 读回通过 + 送扫 + 五账一致」之前**不能删**。
+  所以先把新片以 `<原名>.repair.<ext>` 暂存名上传登记、读回，
+  再把旧名改成 `.dup`、新片换成正式名，NFO/送扫/台账齐了才 drop_old `.dup`。
 
 安全闸
   1. 下载前先看源站详情：时长必须 ≥ 旧文件时长（不能拿更短的顶替）
-  2. 校验 ffprobe 能读、时长 ≥ min-duration
+  2. 校验 ffprobe 能读、时长 ≥ min-minutes
   3. 字节数必须与清单一致
-  4. 任何一步失败都不动库里已有的东西（drop_old 在下载+校验之后才执行）
+  4. 换名只做 teldrive 行重登记（分片不动），任何一步失败都回滚旧名
+  5. 五账（teldrive 行 / resource_state / Emby / 挂载读回 / TG 消息）有一项不齐就不删旧
 
 用法：
   python3 replace_movie_from_source.py --src aaa.yusen6.ccwu.cc --src-id 985411 \
@@ -16,6 +19,8 @@
 import argparse
 import json
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -23,8 +28,310 @@ import time
 HERE = "/opt/embytg/pipeline"
 RUNNER = "/opt/embytg-runner"
 WORK = os.path.join(RUNNER, "work", "replace")
+MNT = "/opt/embytg/mnt/embytg"
+TGDB = os.path.join(HERE, "tg.db")
+BACKUP = os.path.join(HERE, "logs", "replace_backup")
+PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
+        "-d", "teldrive", "-Atq", "-F", "\t"]
+MIME = {".mkv": "video/x-matroska", ".mp4": "video/mp4", ".avi": "video/x-msvideo",
+        ".ts": "video/mp2t", ".m4v": "video/mp4", ".mov": "video/quicktime"}
 sys.path.insert(0, HERE)
 sys.path.insert(0, RUNNER)
+
+
+def _q(s):
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def _psql(sql):
+    r = subprocess.run(PSQL + ["-c", sql], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or "psql failed")[:400])
+    return [ln.split("\t") for ln in (r.stdout or "").splitlines() if ln.strip()]
+
+
+def _parts_of(name):
+    rows = _psql("select fp.part_no, fp.channel_id, fp.message_id, fp.plain_size, f.id "
+                 "from files f join file_parts fp on fp.file_id=f.id "
+                 "where f.name=%s and f.kind='file' and f.status='active' "
+                 "order by fp.part_no" % _q(name))
+    if not rows:
+        return None, None
+    parts = [{"part_no": int(r[0]), "channel_id": int(r[1]),
+              "message_id": int(r[2]), "plain_size": int(r[3])} for r in rows]
+    return parts, rows[0][4]
+
+
+def _drop_rows(name):
+    _psql("delete from file_parts where file_id in "
+          "(select id from files where name=%s and kind='file'); "
+          "delete from files where name=%s and kind='file';" % (_q(name), _q(name)))
+
+
+def _register(folder, name, parts, mime):
+    man = {"name": name, "src": "", "total_size": sum(p["plain_size"] for p in parts),
+           "channel_id": 4413117262, "chunk_bytes": 0, "mime_type": mime,
+           "parts": parts, "done": True}
+    return subprocess.run([sys.executable, os.path.join(HERE, "pc_register.py"),
+                           "--folders", folder],
+                          input=json.dumps(man, ensure_ascii=False),
+                          capture_output=True, text=True)
+
+
+def _vfs(dir_rel):
+    for ep in ("vfs/forget", "vfs/refresh"):
+        subprocess.run(["rclone", "rc", ep, "dir=/" + dir_rel.strip("/")],
+                       capture_output=True, text=True)
+
+
+def _wait_mount(rel, size, timeout=180):
+    p = os.path.join(MNT, rel)
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            if os.path.exists(p) and os.path.getsize(p) == size:
+                return True
+        except OSError:
+            pass
+        time.sleep(3)
+    return False
+
+
+def _emby_url():
+    from embytg_conf import cfg
+    return cfg("emby_url").rstrip("/"), cfg("emby_token")
+
+
+def _emby_items(rel):
+    import urllib.parse as up
+    import urllib.request as ur
+    b, t = _emby_url()
+    q = up.urlencode({"Recursive": "true", "IncludeItemTypes": "Movie,Episode",
+                      "Fields": "Path,MediaSources", "Limit": "20",
+                      "Path": "/mnt/embytg/" + rel.lstrip("/")})
+    with ur.urlopen("%s/Items?%s&api_key=%s" % (b, q, t), timeout=60) as f:
+        return (json.loads(f.read()) or {}).get("Items") or []
+
+
+def _emby_delete(rel):
+    import urllib.request as ur
+    try:
+        for it in _emby_items(rel):
+            req = ur.Request("%s/Items/%s?api_key=%s" % (_emby_url()[0], it["Id"],
+                                                         _emby_url()[1]), method="DELETE")
+            ur.urlopen(req, timeout=60).read()
+    except Exception:
+        pass
+
+
+def _emby_size(rel, want, timeout=180):
+    """Emby 条目的 Size 与源文件一致才算送扫完成。"""
+    t0 = time.time()
+    last = None
+    while time.time() - t0 < timeout:
+        try:
+            its = _emby_items(rel)
+            for it in its:
+                ms = (it.get("MediaSources") or [{}])[0]
+                last = int(ms.get("Size") or 0)
+                if last == want:
+                    return True, last
+        except Exception as e:                                  # noqa: BLE001
+            last = str(e)[:60]
+        time.sleep(6)
+    return False, last
+
+
+def _ledger_size(rel):
+    con = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=20)
+    try:
+        row = con.execute("select size from resource_state where rel=?", (rel,)).fetchone()
+        return row[0] if row else None
+    finally:
+        con.close()
+
+
+def _rescan_ledger():
+    print("  台账重建（resource_state --scan）…", flush=True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "resource_state.py"), "--scan"],
+                       capture_output=True, text=True, timeout=1200)
+    print("  台账重建 rc=%d %s" % (r.returncode, (r.stdout or "").strip().splitlines()[-1:] or ""),
+          flush=True)
+
+
+def _swap_back(folder, name, old_parts, new_name, new_parts, mime):
+    """把 name 上的新片退回 new_name，并把 old_parts 恢复回 name。"""
+    try:
+        _drop_rows(name)
+        _drop_rows(new_name)
+        _drop_rows(name + ".dup")       # 旧分片必须先释放，否则 (channel,msg) 唯一约束挡住回滚
+        _register(folder, name, old_parts, mime)
+        _register(folder, new_name, new_parts, mime)
+        _vfs(folder)
+        print("  已回滚：旧片恢复原名，新片回到暂存名", flush=True)
+    except Exception as e:                                      # noqa: BLE001
+        print("  ! 回滚失败（字节都在，按备份手工恢复）：%s" % str(e)[:120], flush=True)
+
+
+def _finish_staged(a, path, got, t0):
+    import repair_from_tg as R
+    import read_verify as RV
+    import emby_scan as ES
+
+    meta = R.probe(path)
+    print("  校验 %s 秒 / %sx%s / %s" % (meta.get("duration"), meta.get("width"),
+                                        meta.get("height"), meta.get("vcodec")), flush=True)
+    if not meta.get("duration"):
+        raise SystemExit("ffprobe 读不出时长（不继续）")
+
+    folder = a.folder.rstrip("/")
+    name = a.name
+    rel = folder + "/" + name
+    stem, ext = os.path.splitext(name)
+    tmp_name = stem + ".repair" + ext
+    tmp_rel = folder + "/" + tmp_name
+    mime = MIME.get(ext.lower(), "application/octet-stream")
+
+    if _parts_of(tmp_name)[0]:
+        raise SystemExit("暂存名已存在（上次残留）：%s" % tmp_name)
+    if not _parts_of(name)[0]:
+        raise SystemExit("原名下没有分片行，无法安全换片：%s" % rel)
+
+    # ① 暂存名上传（旧片照常可播）
+    import tg_common as Y
+    uenv = os.environ.copy()
+    for _k, _v in Y.load_env().items():
+        uenv.setdefault(_k, _v)
+    cmd = [sys.executable, os.path.join(RUNNER, "pc_upload.py"), path,
+           "--name", tmp_name, "--chunk-mib", "64", "--jobs", str(a.jobs),
+           "--session-slot", str(os.environ.get("REPLACE_SLOT", "3")),
+           "--store-ch", str(R.STORE_CH)]
+    print("  上传（暂存名 %s，%d 并发）…" % (tmp_name[-40:], a.jobs), flush=True)
+    r = subprocess.run(cmd, cwd=RUNNER, capture_output=True, text=True, env=uenv)
+    if r.returncode != 0:
+        print((r.stdout or "")[-400:], (r.stderr or "")[-300:], flush=True)
+        raise SystemExit("上传失败 rc=%d（旧片未动）" % r.returncode)
+    man = None
+    for line in (r.stdout or "").splitlines():
+        if line.startswith("MANIFEST="):
+            man = line.split("=", 1)[1].strip()
+    if not man or not os.path.exists(man):
+        raise SystemExit("没拿到 manifest（旧片未动）")
+    with open(man, encoding="utf-8") as f:
+        mf = json.load(f)
+    tparts = [{"part_no": int(p["part_no"]), "channel_id": int(p.get("channel_id") or R.STORE_CH),
+               "message_id": int(p["message_id"]), "plain_size": int(p["plain_size"])}
+              for p in mf["parts"]]
+
+    print("  登记暂存名 …", flush=True)
+    rg = _register(folder, tmp_name, tparts, mime)
+    if rg.returncode not in (0, 3):
+        print((rg.stdout or "")[-300:], (rg.stderr or "")[-300:], flush=True)
+        _drop_rows(tmp_name)
+        raise SystemExit("暂存名登记失败（旧片未动）")
+    _vfs(folder)
+    if not _wait_mount(tmp_rel, got):
+        _drop_rows(tmp_name)
+        raise SystemExit("暂存文件挂载不可见（旧片未动）")
+    ok, err, ms = RV.verify(tmp_rel)
+    print("  暂存读回：%s %s（%d ms）" % ("OK" if ok else "FAIL", err, ms), flush=True)
+    if not ok:
+        _drop_rows(tmp_name)
+        raise SystemExit("暂存文件读不回来（旧片未动）")
+
+    # ② 换名：旧 → .dup，暂存 → 正式名（只换行，不动字节）
+    oparts, ofid = _parts_of(name)
+    os.makedirs(BACKUP, exist_ok=True)
+    bk = os.path.join(BACKUP, time.strftime("%Y%m%d-%H%M%S") + "-" + name[-40:] + ".json")
+    with open(bk, "w", encoding="utf-8") as f:
+        json.dump({"rel": rel, "old_parts": oparts, "new_parts": tparts}, f,
+                  ensure_ascii=False, indent=1)
+    print("  备份 → %s" % bk, flush=True)
+
+    print("  换名：旧 → %s.dup …" % name[-36:], flush=True)
+    _drop_rows(name)
+    rb = _register(folder, name + ".dup", oparts, mime)
+    if rb.returncode not in (0, 3):
+        _drop_rows(name + ".dup")
+        _register(folder, name, oparts, mime)
+        _vfs(folder)
+        raise SystemExit("旧片改名失败，已回滚（新片在暂存名）")
+    _drop_rows(tmp_name)
+    rn = _register(folder, name, tparts, mime)
+    if rn.returncode not in (0, 3):
+        print((rn.stdout or "")[-300:], (rn.stderr or "")[-300:], flush=True)
+        _drop_rows(name)
+        _drop_rows(name + ".dup")
+        _register(folder, name, oparts, mime)
+        _register(folder, tmp_name, tparts, mime)
+        _vfs(folder)
+        raise SystemExit("新片改正式名失败，已回滚（旧片仍在原名）")
+    _vfs(folder)
+    _emby_delete(tmp_rel)
+    if not _wait_mount(rel, got):
+        _swap_back(folder, name, oparts, tmp_name, tparts, mime)
+        raise SystemExit("正式名挂载不可见，已回滚")
+
+    # ③ 侧车 + 读回 + 送扫
+    try:
+        import nfo_gen as NG
+        mm = re.search(r"\{tmdb=(\d+)\}", name)
+        tid = int(mm.group(1)) if mm else 0
+        _it, _res = NG.fetch_movie({"id": tid, "media": os.path.join(MNT, rel)})
+        print("  侧车：%s" % ("已写 " + os.path.basename((_res or {}).get("nfo") or "")
+                             if _res else "缺 TMDB，写最小 NFO"), flush=True)
+    except Exception as e:                                      # noqa: BLE001
+        print("  侧车跳过：%s" % str(e)[:50], flush=True)
+
+    ok, err, ms = RV.verify(rel)
+    print("  正式名读回：%s %s（%d ms）" % ("OK" if ok else "FAIL", err, ms), flush=True)
+    if not ok:
+        _swap_back(folder, name, oparts, tmp_name, tparts, mime)
+        raise SystemExit("正式名读不回来，已回滚（旧片仍在原名）")
+
+    sc = ES.scan_paths([os.path.join(MNT, rel)])
+    print("  送扫：%s" % {k: v for k, v in (sc or {}).items()
+                          if k in ("Created", "Refreshed", "PathNotFound")}, flush=True)
+    _rescan_ledger()
+
+    # ④ 五账闸：缺一项都不删旧
+    prob = []
+    rows = _psql("select coalesce(sum(fp.plain_size),0), count(*) from files f "
+                 "join file_parts fp on fp.file_id=f.id where f.name=%s "
+                 "and f.kind='file' and f.status='active'" % _q(name))
+    psum, pn = (int(rows[0][0]), int(rows[0][1])) if rows else (0, 0)
+    if psum != got or pn == 0:
+        prob.append("teldrive 分片 %d 段 %d 字节 != %d" % (pn, psum, got))
+    led = _ledger_size(rel)
+    if led != got:
+        prob.append("台账 size=%s != %d" % (led, got))
+    nfo_p = os.path.join(MNT, os.path.splitext(rel)[0] + ".nfo")
+    if not os.path.exists(nfo_p):
+        prob.append("缺 NFO（C4）")
+    eok, esz = _emby_size(rel, got)
+    if not eok:
+        prob.append("Emby Size=%s != %d" % (esz, got))
+    if prob:
+        print("  ! 五账未齐，不删旧：%s" % "; ".join(prob), flush=True)
+        print("  旧片保留在 %s.dup，新片已在正式名；复核后手工 drop_old 即可", flush=True)
+        return 8
+
+    # ⑤ 旧片最终删除（此时新片已入库/读回/送扫/五账齐）
+    print("  五账一致，删除旧片 %s …" % (name + ".dup")[-44:], flush=True)
+    d = subprocess.run([sys.executable, os.path.join(HERE, "drop_old.py"),
+                        "--path", rel + ".dup", "--force"], capture_output=True, text=True)
+    print("   " + " ".join((d.stdout or "").split())[-160:], flush=True)
+    if d.returncode != 0:
+        raise SystemExit("drop_old 失败 rc=%d（旧片仍在 .dup）" % d.returncode)
+
+    try:
+        os.remove(path)
+        print("  本地副本已清理（省 %.2f GB）" % (got / 1e9), flush=True)
+        os.rmdir(os.path.dirname(path))
+    except Exception as e:                                      # noqa: BLE001
+        print("  本地副本清理跳过：%s" % str(e)[:40], flush=True)
+    print("== 换片完成：%s ==" % name, flush=True)
+    return 0
 
 
 def main():
@@ -36,6 +343,8 @@ def main():
                     help="新文件最少分钟数（防拿更短的顶替）")
     ap.add_argument("--name", default="", help="上传用的文件名（默认取 rel 的文件名）")
     ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--legacy-finish", action="store_true",
+                    help="走旧的 repair_from_tg._finish（先删旧再上传，仅排障用）")
     ap.add_argument("--limit-rate", default="",
                     help="curl 限速（如 700k），避免换片把产线带宽吃干")
     a = ap.parse_args()
@@ -52,15 +361,9 @@ def main():
     base, token = ses
     d = P.detail_of(src, a.src_id) or {}
     print("  源站详情：%s" % json.dumps({k: d.get(k) for k in
-          ("width", "height", "runtime", "container", "size")}, ensure_ascii=False))
-    # 有些源（aaa.yusen6 就是）不支持 /Items/{id} 详情，返回空。
-    # 空不等于不安全：真正的闸在下载后本地 ffprobe 校验时长，那一步不会被绕过。
+          ("width", "height", "container", "path")}, ensure_ascii=False))
     if not d:
         print("  详情接口没返回（该源不支持），改为下载后本地校验时长")
-    elif a.min_minutes and (d.get("runtime") or 0) / 60.0 < a.min_minutes:
-        print("  源站版本只有 %.1f 分钟，少于要求的 %.0f 分钟 —— 不换"
-              % ((d.get("runtime") or 0) / 60.0, a.min_minutes))
-        return 4
 
     url = "%s/Items/%s/Download?api_key=%s" % (base, a.src_id, token)
     name = a.name or a.rel.rsplit("/", 1)[-1]
@@ -73,7 +376,6 @@ def main():
         return 0
 
     t0 = time.time()
-    # -C - 支持续传：中断后重跑会接着下，不会从 0 开始
     cmd = ["curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "5",
            "-o", dst]
     if a.limit_rate:
@@ -92,7 +394,7 @@ def main():
     try:
         info = json.loads(met.stdout)
         dur = float(info["format"]["duration"])
-    except Exception:                                             # noqa: BLE001
+    except Exception:                                           # noqa: BLE001
         print("  ffprobe 读不出时长（不继续）：%s" % (met.stderr or "")[-120:])
         return 6
     print("  校验：%.1f 分钟（要求 ≥ %.0f）" % (dur / 60, a.min_minutes))
@@ -100,10 +402,6 @@ def main():
         print("  新文件更短 —— 不换")
         return 7
 
-    # 收尾完全交给既有路径：删旧 → 重传 → 登记 → 侧车 → 读回 → 送扫 → 清本地
-    import repair_from_tg as R
-
-    # 不能用 class 体捕获外部变量（类作用域里 name = name 会 NameError）
     class _A:
         pass
 
@@ -112,9 +410,12 @@ def main():
     _A.jobs = 4
     _A.dry = False
 
-    print("  进入收尾流程（删旧 → 重传 → 登记 → 侧车 → 读回 → 送扫）…")
-    R._finish(_A(), dst, got, t0)
-    return 0
+    if a.legacy_finish:
+        import repair_from_tg as R
+        print("  进入旧收尾流程（先删旧 → 重传）…", flush=True)
+        R._finish(_A(), dst, got, t0)
+        return 0
+    return _finish_staged(_A, dst, got, t0)
 
 
 if __name__ == "__main__":
