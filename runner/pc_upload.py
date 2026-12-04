@@ -1361,7 +1361,12 @@ def main():
             _i3 = int(session_no or 1)
             _sn3 = (_slot_of_idx[_i3 - 1]
                     if 1 <= _i3 <= len(_slot_of_idx) else _i3)
-            TP.report(_sn3, False, None, "eta_too_slow")
+            # 2026-12-04（E348）：失败也要带上**实测速率**。
+            # 旧代码传 None → 池子只做半衰，从不学习真实值：slot4 实测 1.44GB/480s
+            # = 2.86MB/s，池里却被衰到 0.066 → slow_slot 按 0.066 判「慢号让路」，
+            # 一条 2.86MB/s 的 lane 被自己的假数据停掉（04:06 实测 slow_slot_skip）。
+            _mb3 = done_bytes[0] / max(1.0, time.time() - t0) / 1e6
+            TP.report(_sn3, False, _mb3 if _mb3 > 0 else None, "eta_too_slow")
         except Exception:                                  # noqa: BLE001
             pass
         _kill_workers()

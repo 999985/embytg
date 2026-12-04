@@ -18,14 +18,22 @@
 
 落盘：config/tg_pool.json（可读、可手改、可纳入备份）。
 """
+import contextlib
 import json
 import os
 import re
 import threading
 import time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-POOL = os.path.join(HERE, "config", "tg_pool.json")
+# 2026-12-04（E348 的根）：**必须按真源路径定位池表。**
+# 远端每条 lane 跑在 /opt/embytg-runner-N/，里面的 *.py 都是指向 /opt/embytg-runner
+# 的符号链接。`abspath(__file__)` 不解析符号链接 → HERE=/opt/embytg-runner-N →
+# POOL=-N/config/tg_pool.json —— 而那个文件**不存在**（只有 -N/config/channel_caps.json）。
+# 于是远端 lane 读到的池子是空的：没有吞吐样本 → jobs_for_rate 不收窄并发（slot3
+# 用 4 并发把 0.66MB/s 的单连接切成 0.27MB/s）、没有冷却、slow_slot 没有尺寸上限，
+# 最后表现成"号很慢、每小时 6 次 upload_fail"。用 realpath 后全机共用一个池表。
+HERE = os.path.dirname(os.path.realpath(__file__))
+POOL = os.getenv("EMBYTG_TG_POOL") or os.path.join(HERE, "config", "tg_pool.json")
 
 # 慢于这个速度视为「已被限速」，权重压到下限但仍保留在池里
 SLOW_MBPS = 1.5
@@ -162,9 +170,42 @@ def report(slot, ok, mbps=None, err=None):
     原来 _load() 在锁外，8 个线程各自读到同一份旧快照，
     各改自己的一格再整份覆盖回去 → 后写的把先写的抹掉。
     实测 8 次并发只留下 2 条记录，池子学到的数据是残缺的。
+
+    2026-12-04（E348）：现在四条 lane 共用同一张池表（见 POOL 的注释），
+    线程锁管不了别的进程 —— 各 lane 同时收尾时同样是「读旧快照→整份覆盖」。
+    再加一把 flock（锁文件另开，POOL 本身会被 os.replace 换掉）。
     """
     with _get_lock():
-        return _report_locked(slot, ok, mbps, err)
+        with _cross_lock():
+            return _report_locked(slot, ok, mbps, err)
+
+
+@contextlib.contextmanager
+def _cross_lock():
+    """跨进程互斥；拿不到锁也照常写（宁可偶发丢一格，不可因为锁坏了不上传）。"""
+    try:
+        import fcntl
+    except Exception:                                      # noqa: BLE001
+        yield
+        return
+    os.makedirs(os.path.dirname(POOL), exist_ok=True)
+    fh = None
+    try:
+        fh = open(POOL + ".lock", "a+")
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    except Exception:                                      # noqa: BLE001
+        if fh:
+            fh.close()
+        fh = None
+    try:
+        yield
+    finally:
+        if fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:                              # noqa: BLE001
+                pass
+            fh.close()
 
 
 def _report_locked(slot, ok, mbps=None, err=None):
@@ -182,13 +223,22 @@ def _report_locked(slot, ok, mbps=None, err=None):
     else:
         e["fails"] = int(e.get("fails") or 0) + 1
         e["last_err"] = (err or "")[:120]
+        # 2026-12-04（E348）：**失败只要真的搬了字节，就按实测速率更新，不许半衰。**
+        # 旧逻辑只有 ok=True 才学速率，失败一律半衰 → slot4 把 1.44GB 传完用了 480s
+        # （2.86MB/s）却因为 ETA 判据没过被记成「失败」，池子把它一路衰到 0.066，
+        # 于是 slow_slot 认定它是慢号并让它让路 —— 一条 2.86MB/s 的通道被假数据停摆。
+        _mb = float(mbps or 0)
+        if _mb > 0:
+            _old = float(e.get("mbps") or 0)
+            e["mbps"] = round(_mb if _old <= 0 else (ALPHA * _mb + (1 - ALPHA) * _old), 3)
+            e["last_mbps"] = round(_mb, 3)
         # 2026-11-27（E224）：**失败也必须让「这个号有多快」的估计往下走。**
         # 零进展/超时/超额度的失败不产生吞吐样本，旧版 mbps 就永远停在乐观值：
         # 实测 slot2 真实 0.02MB/s，池里记着 2.232 → gha_next3.rate_limited_max_gb
         # 按 2.232 放行 1.4–3.1GB 的集，每一轮都物理上传不完，再空转 11 分钟。
         # 半衰而不是清零：健康号偶发一次抖动，一个任务内十几片 ok 样本就能把
         # EWMA（ALPHA=0.3）拉回真值，不会被一次误判长期压低。
-        if RATE_ERR_RE.search(str(err or "")):
+        elif RATE_ERR_RE.search(str(err or "")):
             _old = float(e.get("mbps") or 0)
             if _old > 0:
                 e["mbps"] = round(max(MIN_MBPS, _old * 0.5), 3)
