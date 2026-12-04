@@ -1,34 +1,40 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""client_logship.py —— 客户端把自己的日志**按天压缩上报**给服务端，两端各留 14 天。
+"""client_logship.py —— 客户端日志**增量**上报：一次 SSH、只传变化的文件。
 
-用户要求（2026-12-03）：『以后客户端都得上报日志 有问题也及时发现，日志可以保存
-最近14天 不然可能太大了 日志要详细』。
+2026-12-04 改版（用户反馈：PC 每 30 分钟上报一次要 8 分钟，太浪费）：
+  旧版逐个文件 gzip、**每个文件一条 ssh** —— 647 个文件就是 647 次握手，
+  而且每轮重传当天全部日志。8 分钟基本都花在这上面。
 
-设计取舍
---------
-* 按天一个包：`<host>/<YYYY-MM-DD>/<name>.gz`。同一天重复上报会覆盖同名文件，
-  所以不需要增量协议，服务端拿到的一定是当天最新的完整日志。
-* 只传白名单文件（runner 日志、worker 报错、上传日志），不传 media/、不传 session。
-* 两端都裁：客户端留 14 天，服务端留 14 天（服务端由 prune 定时器做）。
-* 传输：`ssh + cat > file`，不依赖 rsync；失败只记一行，不阻塞上传。
+新版：
+  1. 用 <BASE>/.logship_state.json 记住每个文件的 (mtime, size)，
+     只挑变化过的（增量）；
+  2. 打成一个 tar.gz，**一条 ssh** 流式送到服务端解包；
+  3. 没有变化 → 0 秒退出；
+  4. 两端仍各留 14 天。
 
-用法（客户端）
-  python3 client_logship.py --dest root@132.145.125.171 --port 22323 \
-      --key /root/.ssh/oracle_ed25519 --keep-days 14
-  python3 client_logship.py --local-only      # 只做本地裁剪，不上报
+落盘路径不变：/opt/embytg/logs/clients/<host>/<YYYY-MM-DD>/<原文件名>
+（服务端读取见 client_logscan.scan_shipped，兼容旧的 .gz 文件）
 
-服务端目录：/opt/embytg/logs/clients/<host>/<date>/
+用法（与旧版参数兼容）：
+  python3 client_logship.py --host pc --dest root@132.145.125.171 --port 22323 \
+      --key /root/.ssh/oracle_ed25519 [--keep-days 14] [--force] [--dry]
+  python3 client_logship.py --local-only      # 只做本地裁剪
 """
 import argparse
 import glob
-import gzip
+import io
+import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import time
+
+BASE = os.environ.get("EMBYTG_BASE", "/opt/embytg-runner")
+SERVER_DIR = "/opt/embytg/logs/clients"
+STATE = os.path.join(BASE, ".logship_state.json")
 
 # 白名单：相对 BASE 的 glob。只收「出问题要看」的东西。
 PATTERNS = [
@@ -45,52 +51,50 @@ PATTERNS = [
     "work/*/next.err",
 ]
 
-BASE = os.environ.get("EMBYTG_BASE", "/opt/embytg-runner")
-SERVER_DIR = "/opt/embytg/logs/clients"
+
+# work/ 下每轮一个目录，一天几百个；只带最近这些轮的日志，否则单日就上千文件。
+WORK_RUNS_KEEP = int(os.environ.get("LOG_SHIP_WORK_RUNS", "40"))
 
 
-def sh(cmd):
-    return subprocess.run(cmd, shell=True, capture_output=True, text=True)
+def _work_globs():
+    """返回 work/ 下最近 WORK_RUNS_KEEP 轮的 run 目录前缀。"""
+    runs = sorted((d for d in glob.glob(os.path.join(BASE, "work", "*"))
+                   if os.path.isdir(d)), key=os.path.getmtime, reverse=True)
+    return runs[:WORK_RUNS_KEEP]
 
 
 def collect():
-    """返回 [(本地绝对路径, 归档内相对名)]，跳过 media 与空文件。"""
+    """返回 [(绝对路径, 归档内名字, mtime, size)]，跳过空文件。"""
     out = []
+    recent_runs = _work_globs()
     for pat in PATTERNS:
-        for p in glob.glob(os.path.join(BASE, pat)):
+        if pat.startswith("work/"):
+            tail = pat.split("/", 1)[1]
+            paths = [os.path.join(r, tail) for r in recent_runs]
+        else:
+            paths = glob.glob(os.path.join(BASE, pat))
+        for p in paths:
             if not os.path.isfile(p):
                 continue
             try:
-                if os.path.getsize(p) == 0:
-                    continue
+                st = os.stat(p)
             except OSError:
                 continue
+            if st.st_size == 0:
+                continue
             rel = os.path.relpath(p, BASE).replace(os.sep, "_")
-            out.append((p, rel))
+            out.append((p, rel, int(st.st_mtime), st.st_size))
     return out
 
 
-def ship_one(path, rel, host, day, dest, port, key, dry):
-    """单个文件：gzip 后 ssh 写过去。返回 (ok, bytes_sent)。"""
-    remote = "%s/%s/%s/%s.gz" % (SERVER_DIR, host, day, rel)
-    if dry:
-        return True, 0
-    data = gzip.compress(open(path, "rb").read(), compresslevel=6)
-    ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
-           "-o", "StrictHostKeyChecking=accept-new"]
-    if key:
-        ssh += ["-i", key]
-    if port:
-        ssh += ["-p", str(port)]
-    user_host = dest
-    cmd = ssh + [user_host, "mkdir -p %s && cat > %s" % (
-        os.path.dirname(remote), remote)]
-    r = subprocess.run(cmd, input=data, capture_output=True)
-    return (r.returncode == 0), len(data)
+def load_state():
+    try:
+        return json.load(open(STATE, encoding="utf-8"))
+    except Exception:                                          # noqa: BLE001
+        return {}
 
 
 def prune_local(keep_days):
-    """本地日志按天归档文件不留，直接裁「按天目录」；本机只做老文件删除。"""
     cutoff = time.time() - keep_days * 86400
     killed = 0
     for pat in ("logs/*.log.[0-9]*", "logs/archived/*", "work/*/download.log",
@@ -105,6 +109,31 @@ def prune_local(keep_days):
     return killed
 
 
+def ship(files, host, day, dest, port, key, dry):
+    """一条 ssh，把变化文件打成 tar.gz 流给远端。返回 (ok, 字节数)。"""
+    if dry:
+        return True, 0
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tar:
+        for path, rel, _m, _s in files:
+            tar.add(path, arcname=rel)
+    data = buf.getvalue()
+
+    ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+           "-o", "StrictHostKeyChecking=accept-new"]
+    if key:
+        ssh += ["-i", key]
+    if port:
+        ssh += ["-p", str(port)]
+    remote_dir = "%s/%s/%s" % (SERVER_DIR, host, day)
+    cmd = ssh + [dest, "mkdir -p '%s' && tar xzf - -C '%s'" % (remote_dir, remote_dir)]
+    r = subprocess.run(cmd, input=data, capture_output=True)
+    if r.returncode != 0:
+        print("  ✗ 上报失败: %s"
+              % (r.stderr or b"").decode("utf-8", "replace").strip()[-200:])
+    return r.returncode == 0, len(data)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dest", default=os.environ.get("LOG_SHIP_DEST", ""))
@@ -112,32 +141,51 @@ def main():
     ap.add_argument("--key", default=os.environ.get("LOG_SHIP_KEY", ""))
     ap.add_argument("--keep-days", type=int, default=14)
     ap.add_argument("--host", default=os.environ.get("LOG_SHIP_HOST", ""),
-                    help="归档用的节点名（AWS/PC 的 hostname 都叫 localhost，必须显式给）")
+                    help="归档节点名（AWS/PC 的 hostname 都是 localhost，必须显式给）")
     ap.add_argument("--local-only", action="store_true")
+    ap.add_argument("--force", action="store_true", help="忽略增量状态，全量重传一次")
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
 
     host = a.host or socket.gethostname().split(".")[0]
     day = time.strftime("%Y-%m-%d")
-    files = collect()
 
     if a.local_only or not a.dest:
         killed = prune_local(a.keep_days)
         print("  本地裁剪 %d 个过期文件（保留 %d 天），未上报" % (killed, a.keep_days))
         return 0
 
-    total = 0
-    ok_n = 0
-    for path, rel in files:
-        ok, n = ship_one(path, rel, host, day, a.dest, a.port, a.key, a.dry)
-        total += n
-        ok_n += 1 if ok else 0
-        if not ok:
-            print("  ✗ %s 上报失败" % rel)
+    t0 = time.time()
+    state = {} if a.force else load_state()
+    all_files = collect()
+    todo = []
+    for path, rel, mtime, size in all_files:
+        st = state.get(rel)
+        if not a.force and st and st[0] == mtime and st[1] == size:
+            continue
+        todo.append((path, rel, mtime, size))
+
+    if not todo:
+        killed = prune_local(a.keep_days)
+        print("  没有变化，跳过上报（%.1fs，本地裁剪 %d 个）" % (time.time() - t0, killed))
+        return 0
+
+    ok, n = ship(todo, host, day, a.dest, a.port, a.key, a.dry)
+    if ok and not a.dry:
+        for _p, rel, mtime, size in todo:
+            state[rel] = [mtime, size, int(time.time())]
+        try:
+            tmp = STATE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(state, f)
+            os.replace(tmp, STATE)
+        except Exception:                                      # noqa: BLE001
+            pass
+
     killed = prune_local(a.keep_days)
-    print("  %s: 上报 %d/%d 个文件，%.1f KB；本地裁剪 %d 个"
-          % (host, ok_n, len(files), total / 1024.0, killed))
-    return 0 if ok_n == len(files) else 1
+    print("  %s: %d 个变化 / 共 %d 个，%.1f KB，用时 %.1fs；本地裁剪 %d 个"
+          % (host, len(todo), len(all_files), n / 1024.0, time.time() - t0, killed))
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

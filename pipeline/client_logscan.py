@@ -247,7 +247,10 @@ def scan_shipped(node, window):
     by_file = {}
     samples = {}
 
-    for path in sorted(glob.glob(os.path.join(daydir, "*.gz"))):
+    # 2026-12-04：新版上报是 tar.gz 直接解包成**原始日志文件**（不再逐个 .gz），
+    # 这里两种都认：.gz 解压读，其余直接读 —— 否则新版上报会被整批跳过。
+    _paths = sorted(glob.glob(os.path.join(daydir, "*")))
+    for path in _paths:
         st["files"] += 1
         base_ts = _file_ts(path)
         last_ts = None                      # traceback 续行没有时间戳，跟随上一行
