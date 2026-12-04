@@ -707,22 +707,37 @@ def sense():
         audit("sense_error", where="reconcile", err=str(e)[:120])
 
     # 缺口 & 预算
+    # 2026-12-05（E359，口径统一）：300/9900 是**甲骨文本机出口**的自限，不是全局
+    # 限额。budget_gate 量的是本机网卡 tx（与计费一致）；ingest_quota.usage 量的是
+    # 「全机器落地字节」。旧代码拿台账去比 safety，于是每轮都打印
+    # 「预算余 -1643.5GB」，还把 autoingest 路由永久判成「预算不足」——
+    # 口径错的数字比没有更糟（docs/CRON_COMMON.md 第九节）。
+    # 现在 used/left 一律取 budget_gate；台账只作为参考字段保留。
     try:
         import ingest_quota as Q
         c = Q.cfg()
-        d_gb, _, m_gb, _ = Q.usage()
-        # 2026-11-16（E153 附）：日上限的唯一真源是闸门 —— 它读
-        # /opt/embytg-runner/runner.env 的 TG_BUDGET_DAILY_GB（当前 500），
-        # 而 .ingest_budget.json 还是 300。两边不一致时，「预算余 -25GB」和
-        # 「闸门全速跑」会同时存在，看日志的人（和下一轮的 agent）会判错。
-        _gs = _budget_state()
-        _fresh = bool(_gs) and time.time() - float((_gs or {}).get("ts") or 0) < 1800
-        _daily = float((_gs or {}).get("daily_gb") or c["daily_gb"]) if _fresh else c["daily_gb"]
+        led_d, _, led_m, _ = Q.usage()
+        d_gb, m_gb = led_d, led_m
+        _daily, _safety, _gate_ok = float(c["daily_gb"]), float(c["safety_gb"]), False
+        try:
+            sys.path.insert(0, "/opt/embytg-runner")
+            import budget_gate as BG
+            g = BG.evaluate("new")
+            d_gb = float(g.get("used_today_gb") or 0)
+            m_gb = float(g.get("used_month_gb") or 0)
+            _daily = float(g.get("daily_gb") or _daily)
+            _safety = float(BG.cfg().get("safety_gb") or _safety)
+            _gate_ok = True
+        except Exception as _e:                                    # noqa: BLE001
+            # 取不到闸门就放行（监控坏了不许停产），但必须留痕，不能当「正常」。
+            audit("sense_error", where="budget_gate", err=str(_e)[:120])
         f["quota"] = {"today": round(d_gb, 1), "month": round(m_gb, 1),
-                      "daily_gb": round(_daily, 1),
-                      "left": round(min(_daily - d_gb, c["safety_gb"] - m_gb), 1)}
+                      "daily_gb": round(_daily, 1), "safety_gb": round(_safety, 1),
+                      "gate": _gate_ok,
+                      "left": round(min(_daily - d_gb, _safety - m_gb), 1) if _gate_ok else 999999.0,
+                      "ledger_today": round(led_d, 1), "ledger_month": round(led_m, 1)}
     except Exception:                                              # noqa: BLE001
-        f["quota"] = {"today": 0, "month": 0, "left": 0}
+        f["quota"] = {"today": 0, "month": 0, "left": 0, "gate": False}
 
     # 垃圾目录体积
     tr = 0
@@ -1419,9 +1434,13 @@ def cycle(dry=False):
     t0 = time.time()
     print("== autoops cycle #%d %s ==" % (st["cycle"], "(dry)" if dry else ""))
     f = sense()
-    print("  感知: 磁盘 %.1fGB(%.0f%%) 挂载=%s 容器=%s unhealthy=%s 扫描=%s %.0f%% 集=%s 缺口库=%s 预算余=%.1fGB 回收=%.1fGB"
+    _q = f["quota"]
+    _left_s = ("%.1fGB" % _q.get("left", 0)) if _q.get("gate") else "未取到"
+    print("  感知: 磁盘 %.1fGB(%.0f%%) 挂载=%s 容器=%s unhealthy=%s 扫描=%s %.0f%% 集=%s 缺口库=%s "
+          "本机出口余=%s（今日 %.1f/%.0fGB，台账今日 %.1fGB）回收=%.1fGB"
           % (f["disk_free_gb"], f["disk_used_pct"], f["mount_ok"], f["containers"], f["unhealthy"] or "-",
-             f.get("scan_state"), f.get("scan_pct") or 0, f.get("emby_ep"), f.get("lib_diff"), f["quota"].get("left", 0),
+             f.get("scan_state"), f.get("scan_pct") or 0, f.get("emby_ep"), f.get("lib_diff"),
+             _left_s, _q.get("today", 0), _q.get("daily_gb", 0), _q.get("ledger_today", 0),
              f.get("trash_gb", 0)))
     findings = analyze(f, st)
     print("  分析: %d 条" % len(findings))
