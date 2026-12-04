@@ -583,6 +583,45 @@ def md5_file(path):
     return h.hexdigest()
 
 
+def _lease_gate(session_slot, sess_str):
+    """跨机凭据闸门（E349）：同一 session 只允许一台机器在用。
+
+    租约账本在控制面（Oracle）的 pipeline 目录；客户端节点（AWS/PC）没有这个
+    目录，也没有跨机共用的号（AWS 的 lane 全绑自己那份 session），所以
+    ImportError 就跳过 —— 不能让它把客户端所有上传打断（E354 部署时实测）。
+    """
+    _pipe = "/opt/embytg/pipeline"
+    if os.path.isdir(_pipe) and _pipe not in sys.path:
+        sys.path.insert(0, _pipe)
+    try:
+        import slot_lease as _SL
+    except ImportError:
+        return True
+    import socket as _socket
+    _cred = _SL.cred_of(sess_str)
+    _key = _SL.key_for(int(session_slot), _cred)
+    _c = _SL.conn()
+    _row = _c.execute("select owner, host, expires from cred_leases where key=?",
+                      (_key,)).fetchone()
+    _c.close()
+    _host = _socket.gethostname()
+    _now = time.time()
+    if _row and float(_row[2] or 0) > _now and _row[1] != _host:
+        print("SESSION_LEASED_ELSEWHERE slot=%s 凭据 %s 正被 %s 持有，拒绝上传"
+              "（同一 session 双 IP 登录会让账号永久失效）"
+              % (session_slot, _cred, _row[1]), flush=True)
+        raise SystemExit(9)
+    if not _row or float(_row[2] or 0) <= _now:
+        _ok, _r = _SL.acquire(int(session_slot),
+                              owner="pc_upload-%d" % os.getpid(),
+                              ttl=1800, cred=_cred, note="pc_upload")
+        if not _ok:
+            print("SESSION_LEASE_DENIED slot=%s 凭据 %s 被 %s 持有，拒绝上传"
+                  % (session_slot, _cred, (_r[2] if _r else "?")), flush=True)
+            raise SystemExit(9)
+    return True
+
+
 def _log_worker_failure(name, rc, stderr, logdir=None):
     """把 worker 的真实报错落盘；主动停机的 SIGKILL 不算报错。
 
@@ -972,32 +1011,7 @@ def main():
         # 判据放在入口：按凭据指纹查 cred_leases，别的机器持有就拒绝上传。
         _sess_str = (active_sessions[0] if active_sessions else "") or ""
         if _sess_str:
-            _pipe = "/opt/embytg/pipeline"
-            if _pipe not in sys.path:
-                sys.path.insert(0, _pipe)
-            import socket as _socket
-            import slot_lease as _SL
-            _cred = _SL.cred_of(_sess_str)
-            _key = _SL.key_for(int(a.session_slot), _cred)
-            _c = _SL.conn()
-            _row = _c.execute("select owner, host, expires from cred_leases where key=?",
-                              (_key,)).fetchone()
-            _c.close()
-            _host = _socket.gethostname()
-            _now = time.time()
-            if _row and float(_row[2] or 0) > _now and _row[1] != _host:
-                print("SESSION_LEASED_ELSEWHERE slot=%s 凭据 %s 正被 %s 持有，拒绝上传"
-                      "（同一 session 双 IP 登录会让账号永久失效）"
-                      % (a.session_slot, _cred, _row[1]), flush=True)
-                raise SystemExit(9)
-            if not _row or float(_row[2] or 0) <= _now:
-                _ok, _r = _SL.acquire(int(a.session_slot),
-                                      owner="pc_upload-%d" % os.getpid(),
-                                      ttl=1800, cred=_cred, note="pc_upload")
-                if not _ok:
-                    print("SESSION_LEASE_DENIED slot=%s 凭据 %s 被 %s 持有，拒绝上传"
-                          % (a.session_slot, _cred, (_r[2] if _r else "?")), flush=True)
-                    raise SystemExit(9)
+            _lease_gate(int(a.session_slot), _sess_str)
     # 2026-12-03：开传前先确认「这个号能在哪个存储频道发言」。
     # job 的 store_channel_id 是服务端轮询分的，不保证本号是频道管理员；
     # 分到没权限的频道时 8 个 worker 全部 ChatAdminRequiredError（每片白试 5 次），

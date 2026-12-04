@@ -35,6 +35,20 @@ def keys(path):
     return d
 
 
+def slot_of(key):
+    """TG_SESSION_STRING → 1，TG_SESSION_STRING_N → N。"""
+    return 1 if key == "TG_SESSION_STRING" else int(key.rsplit("_", 1)[1])
+
+
+def allowed_slots(sealed_keys, remote):
+    """本机允许持有的槽 = 封存副本里出现的槽 − 远程节点持有的槽。
+
+    不能反过来把 TG_NODE_SLOTS 当白名单：ensure_lanes / replace / acc_perm /
+    daily_ops 都按「远程名单」读它，docs/NODES.md 也是这么写的。
+    """
+    return {slot_of(k) for k in sealed_keys} - set(remote)
+
+
 def log(msg):
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, "a", encoding="utf-8") as f:
@@ -63,27 +77,48 @@ def main():
     # 20:20 我把它们摘掉做隔离，20:23 / 20:38 这个守卫又照封存副本补了回来，
     # 隔离被自己抵消。任何扫全部 session 的脚本都会用远程号登录 →
     # AuthKeyDuplicated 废号。
-    # TG_NODE_SLOTS 是「本机允许持有的号」，不在表里的号守卫**不补、也不认封存里的**。
-    allowed = set()
+    #
+    # 语义以 docs/NODES.md 为准：TG_NODE_SLOTS 是**远程节点持有的槽**。
+    # 21:01 曾把它反向解释成「本机白名单」并把值改成 "1 2"，结果 ensure_lanes
+    # 反而认为 1/2 该跳过、replace 认为本机无号可用 —— 一个变量四种读法，
+    # 只有一个对的。这里统一回「远程名单」，本机允许 = 封存里的号 − 远程名单。
+    remote = set()
     try:
         for line in open(ENV, encoding="utf-8"):
             if line.startswith("TG_NODE_SLOTS="):
-                allowed = {int(x) for x in line.split("=", 1)[1].replace('"', "")
-                           .replace(",", " ").split() if x.isdigit()}
+                remote = {int(x) for x in line.split("=", 1)[1].replace('"', "")
+                          .replace(",", " ").split() if x.isdigit()}
                 break
     except Exception:                                          # noqa: BLE001
-        allowed = set()
+        remote = set()
 
     def slot_of(key):
         return 1 if key == "TG_SESSION_STRING" else int(key.rsplit("_", 1)[1])
 
-    denied = [k for k in sealed if allowed and slot_of(k) not in allowed]
+    allowed = allowed_slots(sealed, remote)
+    denied = [k for k in sealed if slot_of(k) in remote]
     if denied:
-        print("  跳过非本机号（属于远程节点）：%s" % ", ".join(sorted(denied)))
+        print("  跳过远程号（属于别的机器）：%s" % ", ".join(sorted(denied)))
         log("skip_remote %s" % ",".join(sorted(denied)))
 
+    # 结构闸：本机 env 里出现远程号的 session 时直接摘掉，而不是只告警。
+    # 20:23 add_session.py 就把 3-6 号写了回来，靠人记得复查不可靠。
+    leaked = [k for k in live if slot_of(k) in remote]
+    if leaked:
+        lines = [l for l in open(ENV, encoding="utf-8").read().splitlines()
+                 if not re.match(r"^(%s)=" % "|".join(re.escape(k) for k in leaked), l)]
+        shutil.copy2(ENV, ENV + ".bak.strip_%s" % time.strftime("%Y%m%d_%H%M%S"))
+        tmp = ENV + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ENV)
+        live = keys(ENV)
+        print("  已摘除远程号 session：%s" % ", ".join(sorted(leaked)))
+        log("strip_remote %s" % ",".join(sorted(leaked)))
+
     missing = [k for k in sealed
-               if k not in live and (not allowed or slot_of(k) in allowed)]
+               if k not in live and slot_of(k) in allowed]
     changed = [k for k in sealed if k in live and live[k] != sealed[k]]
     print("  live %d 条 / 封存 %d 条 / 缺失 %d / 值变了 %d"
           % (len(live), len(sealed), len(missing), len(changed)))

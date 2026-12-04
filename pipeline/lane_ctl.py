@@ -64,6 +64,16 @@ def _resolve_shell(slot):
             'then echo "$u"; break; fi; done' % cands)
 
 
+def start_cmd(unit):
+    """start 的 shell 命令：先把 enable 补回来（stop --disable 会摘掉自启）。
+
+    停机只走 lane_ctl，起机也只走它 —— 否则「重登完 systemctl start」
+    会把一个 disabled 的 unit 起起来，下次重启又悄悄没了。
+    """
+    q = shlex.quote(unit)
+    return "systemctl enable %s >/dev/null 2>&1 || true; systemctl start %s" % (q, q)
+
+
 def stop_cmd(unit, disable):
     """stop（可选 disable）的 shell 命令。独立出来是为了能测 —— 第一版把
     `systemctl stop` 和 `systemctl disable` 拼成一句，丢了 unit 名，
@@ -134,7 +144,7 @@ def cmd_stop(a):
 def cmd_start(a):
     unit = resolve_unit(a.node, a.slot)
     path = clear_marker(a.node, a.slot)
-    rc, out, err = run(a.node, "systemctl start %s" % shlex.quote(unit), timeout=120)
+    rc, out, err = run(a.node, start_cmd(unit), timeout=120)
     time.sleep(2)
     _, act, _ = run(a.node, "systemctl is-active %s || true" % shlex.quote(unit))
     print(json.dumps({"ok": act.strip() in ("active", "activating"), "node": a.node,

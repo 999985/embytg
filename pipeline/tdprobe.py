@@ -28,6 +28,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import sys
 import time
 import urllib.error
@@ -171,6 +172,41 @@ def probe_file(fid, size=None, timeout=PROBE_TIMEOUT, retries=PROBE_RETRIES, ext
 
 
 STATE_FILE = os.path.join(HERE, "logs", "td_bad_state.json")
+# 通过过的文件缓存（fid -> 最近一次探测成功的时间戳）。
+# 文件落地后内容不可变，探过一次就没必要每天重读；72h 窗口每天重探全量
+# 是 2026-12-04 05:42 那轮被 systemd 1h 超时杀掉的直接原因（1187 个候选只探到 1106）。
+# 有这份缓存，夜间任务只探「新落地 + 上次没验过」的文件。
+OK_CACHE = os.path.join(HERE, "logs", "td_probe_ok.json")
+OK_SAVE_EVERY = int(os.environ.get("TD_PROBE_SAVE_EVERY", "25"))
+_OK_CACHE = {}
+_OK_DIRTY = 0
+
+
+def _load_ok():
+    try:
+        return json.load(open(OK_CACHE, encoding="utf-8"))
+    except Exception:                                       # noqa: BLE001
+        return {}
+
+
+def _save_ok(cache):
+    try:
+        os.makedirs(os.path.dirname(OK_CACHE), exist_ok=True)
+        tmp = OK_CACHE + ".tmp"
+        json.dump(cache, open(tmp, "w", encoding="utf-8"))
+        os.replace(tmp, OK_CACHE)
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
+def note_ok(fid, flush_every=None):
+    """记一条「通过」并按批落盘；进程被 TERM 时由 handler 再 flush 一次。"""
+    global _OK_DIRTY
+    _OK_CACHE[str(fid)] = int(time.time())
+    _OK_DIRTY += 1
+    if _OK_DIRTY >= (flush_every or OK_SAVE_EVERY):
+        _save_ok(_OK_CACHE)
+        _OK_DIRTY = 0
 
 
 def failure_kind(detail):
@@ -273,6 +309,12 @@ def main():
     ap.add_argument("--id")
     ap.add_argument("--rel")
     ap.add_argument("--sweep", action="store_true")
+    ap.add_argument("--recheck-hours", type=float, default=168,
+                    help="通过过的文件多少小时内不再重探（默认 168h）")
+    ap.add_argument("--recheck-all", action="store_true",
+                    help="忽略 OK 缓存，全量重探（排障用）")
+    ap.add_argument("--max-files", type=int, default=900,
+                    help="单轮最多探多少个（0=不限），防止再被 TimeoutStartSec 砍在半路")
     ap.add_argument("--since-hours", type=float, default=48)
     ap.add_argument("--min-mb", type=int, default=100,
                     help="只探大于该体积的文件（MB）")
@@ -323,15 +365,51 @@ def main():
                " from files f join up u on f.id=u.parent_id)"
                " select distinct on (u.id) u.id||'|'||u.path"
                " from up u join targets t on t.id=u.id"
-               " order by u.id, u.lvl desc"
+               " order by u.id desc, u.lvl desc"
                % (a.min_mb * 1048576, cut))
         out = subprocess.run(
             ["docker", "exec", "teldrive-postgres", "psql", "-U", "teldrive",
              "-d", "teldrive", "-tAc", sql],
             capture_output=True, text=True, timeout=600)
-        rows = [l for l in (out.stdout or "").strip().splitlines() if "|" in l]
-        print("候选 %d 个（>%dMB / 近 %.0f 小时）" % (len(rows), a.min_mb, a.since_hours),
-              flush=True)
+        rows_all = [l for l in (out.stdout or "").strip().splitlines() if "|" in l]
+        now = int(time.time())
+        recheck_cut = now - int(a.recheck_hours * 3600)
+        prune_cut = now - max(int(a.recheck_hours * 2), 720) * 3600
+        cache = {k: int(v) for k, v in _load_ok().items() if int(v) >= prune_cut}
+        bad_state = _load_state()
+        rows, skipped = [], 0
+        for line in rows_all:
+            fid0 = line.split("|", 1)[0].strip()
+            # 上次确认坏的要重探（攒到第 2 次才隔离）；其它已验过的直接跳过
+            if (not a.recheck_all and cache.get(fid0, 0) >= recheck_cut
+                    and fid0 not in bad_state):
+                skipped += 1
+                continue
+            rows.append(line)
+        if a.max_files and len(rows) > a.max_files:
+            print("候选 %d 个（>%dMB / 近 %.0f 小时），已验跳过 %d，本轮取前 %d"
+                  % (len(rows_all), a.min_mb, a.since_hours, skipped, a.max_files),
+                  flush=True)
+            rows = rows[:a.max_files]
+        else:
+            print("候选 %d 个（>%dMB / 近 %.0f 小时），已验跳过 %d"
+                  % (len(rows_all), a.min_mb, a.since_hours, skipped), flush=True)
+        global _OK_DIRTY
+        _OK_CACHE.clear()
+        _OK_CACHE.update(cache)
+        _OK_DIRTY = 0
+
+        def _flush_ok(*_a):
+            global _OK_DIRTY
+            if _OK_CACHE:
+                _save_ok(_OK_CACHE)
+                _OK_DIRTY = 0
+
+        def _on_term(signum, frame):
+            _flush_ok()                      # TimeoutStartSec 的 TERM 不再丢进度
+            raise SystemExit(0)
+
+        signal.signal(signal.SIGTERM, _on_term)
         bad = []
         for line in rows:
             fid, rel = line.split("|", 1)
@@ -345,6 +423,7 @@ def main():
             if ok:
                 if a.quarantine:
                     clear_state(fid)
+                note_ok(fid)
                 continue
             item = {"id": fid, "rel": rel, **d}
             if a.quarantine:
@@ -357,7 +436,9 @@ def main():
                 st.pop(fid, None)
                 _save_state(st)
             bad.append(item)
-        print("\n扫描 %d 个，坏件 %d 个" % (len(rows), len(bad)))
+        _flush_ok()
+        print("\n扫描 %d 个，坏件 %d 个，已验缓存 %d 条"
+              % (len(rows), len(bad), len(_OK_CACHE)))
         if bad:
             p = os.path.join(HERE, "logs", "td_bad_files_%s.json"
                              % time.strftime("%Y%m%d_%H%M%S"))

@@ -269,6 +269,7 @@
   "library_census.py",
   "ops_lock.py",
   "probe_lowq_sources.py",
-  "source_caps_probe.py"
+  "source_caps_probe.py",
+  "lane_ctl.py"
  ]
 }
