@@ -73,6 +73,53 @@ def check_cron_expr(expr):
     return None
 
 
+def unit_syntax_problems(dirs=None):
+    """7) systemd unit 的「静默失效」检查（2026-12-05 E361）
+
+    为什么需要：systemd 对写错的键**不报错、只 ignore**，任务照常跑，能力悄悄消失。
+    实测两例（都在本文档同一台机上）：
+      - `Documentation=/opt/embytg/docs/INDEX.md` → 每次启动刷一行
+        `Invalid URL, ignoring`（rsscan 一天 96 次）；Documentation 只收 URI。
+      - `StartLimitIntervalSec/Burst` 写在 [Service] → 被忽略，真实值退回默认
+        10s/5 次：崩溃 5 次即永久 failed，本该是 600s 窗口。
+    判据只认「机读可验证」的两种，避免误报。
+    """
+    dirs = dirs or [d for d in (os.environ.get("EMBYTG_UNIT_DIR") or
+                                "/etc/systemd/system:/etc/systemd/system/multi-user.target.wants").split(":") if d]
+    unit_only = {"StartLimitIntervalSec", "StartLimitBurst", "StartLimitAction"}
+    uri_re = re.compile(r"^(https?|file|info|man):", re.I)
+    out = []
+    seen = set()
+    for d in dirs:
+        for f in sorted(glob.glob(os.path.join(d, "embytg-*.service")) +
+                        glob.glob(os.path.join(d, "txquota*.service"))):
+            real = os.path.realpath(f)
+            if real in seen:
+                continue
+            seen.add(real)
+            sec = None
+            with open(real, encoding="utf-8", errors="ignore") as fh:
+                lines = fh.read().splitlines()
+            for ln in lines:
+                ln = ln.strip()
+                if ln.startswith("["):
+                    sec = ln
+                    continue
+                if ln.startswith("#") or "=" not in ln:
+                    continue
+                k, v = ln.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if k == "Documentation":
+                    for tok in v.split():
+                        if not uri_re.match(tok):
+                            out.append({"job": os.path.basename(real), "kind": "unit_bad_doc_uri",
+                                        "detail": "Documentation=%s 会被 systemd 忽略（需 http:/file: 前缀）" % tok})
+                elif sec == "[Service]" and k in unit_only:
+                    out.append({"job": os.path.basename(real), "kind": "unit_key_misplaced",
+                                "detail": "%s 在 [Service] 无效（应放 [Unit]），systemd 静默忽略" % k})
+    return out
+
+
 def main():
     js = hermes_jobs()
     problems = []
@@ -146,6 +193,9 @@ def main():
                       os.path.join("/opt/embytg-runner/venv/bin", s)]
             if not any(os.path.exists(x) for x in _cands):
                 problems.append({"job": os.path.basename(unit), "kind": "missing_script", "detail": s})
+
+    # 7) systemd unit 静默失效
+    problems.extend(unit_syntax_problems())
 
     # 6) 同刻同会话
     slots = {}
