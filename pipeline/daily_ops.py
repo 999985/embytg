@@ -1571,6 +1571,25 @@ select count(*) from tree
     # 5.9) teldrive part 完整性（2026-11-24 升级后新增）
     # plain_size 缺失会让 teldrive 的偏移计算错位 → 播放到某个位置就断。
     # 2.0.14 提供了 backfill-part-sizes 命令，这里只做体检，不自动改数据。
+    sec("5.92) 凭据隔离（本机 env 不得持有远程 lane 的 session）")
+    _env = {}
+    try:
+        for _l in open("/opt/embytg-runner/runner.env", encoding="utf-8"):
+            _l = _l.strip()
+            if _l and not _l.startswith("#") and "=" in _l:
+                _k, _v = _l.split("=", 1)
+                _env[_k] = _v.strip().strip('"')
+    except OSError:
+        _env = {}
+    _remote = {int(x) for x in _env.get("TG_NODE_SLOTS", "").replace(",", " ").split()
+               if x.isdigit()}
+    _leak = ["slot%d" % n for n in sorted(_remote)
+             if _env.get("TG_SESSION_STRING_%d" % n)]
+    line(not _leak, "本机 session 隔离",
+         ("未持有远程号 session（远程 %s）" % (sorted(_remote) or "无")) if not _leak else
+         "本机 env 仍有远程号 %s 的 session：任何本地脚本都可能双 IP 登录 → 号永久吊销，立刻删除"
+         % ",".join(_leak))
+
     sec("5.9) teldrive 分片完整性")
     try:
         import subprocess as _sp

@@ -12,7 +12,9 @@ REMOTE_SLOTS="3,4,5,6"
 
 fail=0
 echo "=== 本机 ==="
-$PY "$SCAN" --slots "$LOCAL_SLOTS" 2>&1 | tee /tmp/accperm_local.log || fail=1
+$PY "$SCAN" --slots "$LOCAL_SLOTS" 2>&1 | tee /tmp/accperm_local.log
+lrc=${PIPESTATUS[0]}
+[ "$lrc" -ne 0 ] && fail=1
 
 echo "=== AWS ==="
 out=$(timeout 400 ssh -o BatchMode=yes -o ConnectTimeout=10 awsnode \
@@ -23,6 +25,15 @@ echo "$out"
 
 if [ $fail -ne 0 ]; then
   detail=$(printf '%s\n%s\n' "$(cat /tmp/accperm_local.log 2>/dev/null)" "$out" | grep -a "✗\|异常" | head -5)
+  if [ -z "$detail" ]; then
+    # 2026-12-04：18:50 那条告警只有「六号体检异常：;」——detail 为空，因为
+    # 失败的是 ssh/脚本本身（输出里没有 ✗/异常 字样），而脚本只 grep 这两类。
+    # 告警的价值全在「能不能一眼看出谁坏了」，所以 detail 为空时必须把
+    # 真因（rc + 输出尾巴）写进去，而不是发一句空话。
+    detail="local_rc=$lrc aws_rc=$rc | $(printf '%s\n%s\n' \
+      "$(tail -3 /tmp/accperm_local.log 2>/dev/null)" \
+      "$(printf '%s' "$out" | tail -3)" | tr '\n' ' ' | cut -c1-170)"
+  fi
   $PY "$ALERT" --level P1 --code acc_perm \
       --msg "六号体检异常：$(echo "$detail" | tr '\n' ';' | cut -c1-180)" >/dev/null 2>&1 || true
 fi

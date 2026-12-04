@@ -46,7 +46,7 @@ FIXED_UA = "Hills Windows/1.5.1 (windows; 19041.vb_release.191206-1406)"
 MAGIC = (b"\x1aE\xdf\xa3", b"RIFF", b"\xff\xd8")
 PART_RE = re.compile(r"\.part(\d+)$")
 NAME_QUALITY_RE = re.compile(
-    r"(?i)(\s+-\s+)(2160p|1440p|1080p|720p|480p|sd)(\.[^.]+)$")
+    r"(?i)(\s+-\s+)(2160p|1440p|1080p|720p|480p|sd)(?:-hq)?(\.[^.]+)$")
 Q_RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "480p": 0, "sd": 0}
 PARTIAL_DIR = os.getenv(
     "TG_PARTIAL_DIR",
@@ -834,10 +834,20 @@ def main():
                 old_rank = Q_RANK.get(
                     str(job.get("old_quality") or "sd").lower(), 0)
                 if actual_rank <= old_rank:
-                    raise QualityRejected(
-                        "洗版实测画质未提升：%s <= %s (%dx%d)" % (
-                            probe["quality"], job.get("old_quality"),
-                            probe["width"], probe["height"]))
+                    # 2026-12-04：low_bitrate 的替换是**同档位**（2160p→2160p），
+                    # 分辨率不可能提升。判据改成「同档且新体积 ≥ 旧 ×1.3」——
+                    # 同集同片长，体积比即码率比（任务口径：码率 >1.3× 才算换）。
+                    _old_size = int(job.get("old_size") or 0)
+                    _same_rank_ok = (
+                        str(job.get("reason") or "") == "low_bitrate"
+                        and actual_rank == old_rank
+                        and _old_size > 0
+                        and os.path.getsize(target) >= 1.3 * _old_size)
+                    if not _same_rank_ok:
+                        raise QualityRejected(
+                            "洗版实测画质未提升：%s <= %s (%dx%d)" % (
+                                probe["quality"], job.get("old_quality"),
+                                probe["width"], probe["height"]))
             try:
                 target = apply_actual_quality(a.job, payload, job, target, probe)
             except Exception as e:  # noqa: BLE001

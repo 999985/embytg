@@ -945,6 +945,38 @@ def main():
         else:
             raise SystemExit("--session-slot %d 在本机不存在（有：%s）"
                              % (a.session_slot, sorted(SESSIONS_BY_SLOT)))
+        # E349（2026-12-04）：同一 session 从两个 IP 登录 = 号被永久吊销
+        # （AuthKeyDuplicated）。当天甲骨文上的换片脚本直接传 --session-slot 3/5，
+        # 而 AWS 的 lane3/lane5 正用同一份 session 上传，两个号当场作废。
+        # 判据放在入口：按凭据指纹查 cred_leases，别的机器持有就拒绝上传。
+        _sess_str = (active_sessions[0] if active_sessions else "") or ""
+        if _sess_str:
+            _pipe = "/opt/embytg/pipeline"
+            if _pipe not in sys.path:
+                sys.path.insert(0, _pipe)
+            import socket as _socket
+            import slot_lease as _SL
+            _cred = _SL.cred_of(_sess_str)
+            _key = _SL.key_for(int(a.session_slot), _cred)
+            _c = _SL.conn()
+            _row = _c.execute("select owner, host, expires from cred_leases where key=?",
+                              (_key,)).fetchone()
+            _c.close()
+            _host = _socket.gethostname()
+            _now = time.time()
+            if _row and float(_row[2] or 0) > _now and _row[1] != _host:
+                print("SESSION_LEASED_ELSEWHERE slot=%s 凭据 %s 正被 %s 持有，拒绝上传"
+                      "（同一 session 双 IP 登录会让账号永久失效）"
+                      % (a.session_slot, _cred, _row[1]), flush=True)
+                raise SystemExit(9)
+            if not _row or float(_row[2] or 0) <= _now:
+                _ok, _r = _SL.acquire(int(a.session_slot),
+                                      owner="pc_upload-%d" % os.getpid(),
+                                      ttl=1800, cred=_cred, note="pc_upload")
+                if not _ok:
+                    print("SESSION_LEASE_DENIED slot=%s 凭据 %s 被 %s 持有，拒绝上传"
+                          % (a.session_slot, _cred, (_r[2] if _r else "?")), flush=True)
+                    raise SystemExit(9)
     # 2026-12-03：开传前先确认「这个号能在哪个存储频道发言」。
     # job 的 store_channel_id 是服务端轮询分的，不保证本号是频道管理员；
     # 分到没权限的频道时 8 个 worker 全部 ChatAdminRequiredError（每片白试 5 次），
@@ -1389,6 +1421,19 @@ def main():
             pass
         # 池子必须学到「这个号刚才一段都没传上去」：零进展不产生吞吐样本，
         # 不显式记失败，它的旧 mbps 会一直把它排在最前面（本次事故的成因）。
+        #
+        # 2026-12-04（E350）：**零落地本身就是一个速率上界**。worker 在 _el3 秒
+        # 里连一个 chunk 都没传完 → 单连接速率必然 < chunk/_el3。旧代码传 None，
+        # 池子只做半衰（2.65→1.32→0.66），每次都还比真实值高一个数量级，于是
+        # 下一轮继续按 0.66 选 79MiB 分片、2 并发 → 单连接被切到 0.12MB/s →
+        # 又撞 600s 闸门。slot2 20:01–20:12 连撞三次，每次白烧 10 分钟 +
+        # 一次源站下载。上界直接压到 min(旧值, chunk/T)，下一轮才可能选
+        # 16MiB/1 并发，在闸门内真正落地。
+        _bound = 0.0
+        try:
+            _bound = (float(chunk) / max(1.0, float(_el3))) / 1e6
+        except Exception:                                  # noqa: BLE001
+            _bound = 0.0
         _reported = set()
         try:
             for _fu3, (_i3, _l3, _s3) in futs.items():
@@ -1400,7 +1445,9 @@ def main():
                 if _sl3 in _reported:
                     continue
                 _reported.add(_sl3)
-                TP.report(_sl3, False, None, "stall_no_part")
+                TP.report(_sl3, False, _bound,
+                          "stall_no_part chunk=%dMiB/%ds bound=%.3fMB/s"
+                          % (a.chunk_mib, int(_el3), _bound), cap=True)
         except Exception:                                  # noqa: BLE001
             pass
         if _eta_parts <= 0:

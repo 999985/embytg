@@ -163,8 +163,15 @@ def weights(now=None):
     return out
 
 
-def report(slot, ok, mbps=None, err=None):
+def report(slot, ok, mbps=None, err=None, cap=False):
     """记一次结果。ok=True 记吞吐；ok=False 累计失败，到阈值进冷却。
+
+    cap=True（E350，2026-12-04）：mbps 是**上界**而不是测量值 —— 例如「区段
+    字节 ÷ 僵死闸门时长」：worker 在 T 秒里连一个 chunk 都没传完，那它的真实
+    速率必然 < chunk/T。这种时候 EWMA 会把硬事实稀释掉（0.66 与 0.14 混合后
+    还留 0.5，下一轮照样按 0.5 选 60MiB 分片，再撞一次闸门）。上界必须直接
+    取 min(旧值, 上界)：宁可低估（分片变小、并发变 1），也不要再把一轮
+    27 分钟白烧。
 
     2026-11-14（E093）：**读-改-写必须整段加锁。**
     原来 _load() 在锁外，8 个线程各自读到同一份旧快照，
@@ -177,7 +184,7 @@ def report(slot, ok, mbps=None, err=None):
     """
     with _get_lock():
         with _cross_lock():
-            return _report_locked(slot, ok, mbps, err)
+            return _report_locked(slot, ok, mbps, err, cap)
 
 
 @contextlib.contextmanager
@@ -208,7 +215,7 @@ def _cross_lock():
             fh.close()
 
 
-def _report_locked(slot, ok, mbps=None, err=None):
+def _report_locked(slot, ok, mbps=None, err=None, cap=False):
     d = _load()
     e = _entry(d, slot)
     now = _now()
@@ -230,7 +237,11 @@ def _report_locked(slot, ok, mbps=None, err=None):
         _mb = float(mbps or 0)
         if _mb > 0:
             _old = float(e.get("mbps") or 0)
-            e["mbps"] = round(_mb if _old <= 0 else (ALPHA * _mb + (1 - ALPHA) * _old), 3)
+            if cap:
+                # E350：上界不是样本，是硬事实 —— 不混 EWMA，直接压低到 min。
+                e["mbps"] = round(min(_old, _mb) if _old > 0 else _mb, 3)
+            else:
+                e["mbps"] = round(_mb if _old <= 0 else (ALPHA * _mb + (1 - ALPHA) * _old), 3)
             e["last_mbps"] = round(_mb, 3)
         # 2026-11-27（E224）：**失败也必须让「这个号有多快」的估计往下走。**
         # 零进展/超时/超额度的失败不产生吞吐样本，旧版 mbps 就永远停在乐观值：

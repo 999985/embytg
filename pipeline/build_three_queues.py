@@ -98,7 +98,8 @@ def load_upgrade(limit):
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
     con.row_factory = sqlite3.Row
     rows = con.execute(
-        "select tmdb, lib, title, rel, width, height, size from resource_state "
+        "select tmdb, lib, title, rel, width, height, size, coalesce(dur_sec,0) as dur "
+        "from resource_state "
         "where kind='episode' and tmdb is not null and rel is not null"
     ).fetchall()
     con.close()
@@ -121,24 +122,47 @@ def load_upgrade(limit):
         s["eps"][(season, ep)] = {
             "quality": q, "rank": rank, "rel": r["rel"],
             "size": int(r["size"] or 0),
+            "dur": float(r["dur"] or 0),
         }
     # 2026-11-19：低码率集（标着 2160p 但实测只有 1-2 Mbps）原来永远进不了 upgrade
     # 队列 —— 判据只看 rank>=4 就跳过。这里把它们注入，标记 reason=low_bitrate。
     # 默认关闭（UPGRADE_LOWQ=1 开启），因为下游还要配合「同画质更高码率」替换逻辑。
-    lowq = set()
+    #
+    # 2026-12-04：两处修正（都在 UPGRADE_LOWQ=1 下才生效）：
+    #   ① 键必须带季号。.lowq_library.json 有 rel，按 (剧, 季, 集) 精确匹配；
+    #      旧代码只按 (剧, 集)，一部剧多季时会把 S02E05 也当成低码率
+    #      （实测多注入 26 集），给普通集白开同档位替换的口子。
+    #   ② 只注入「现在仍然低码率」的集：改写过的集已换成大文件，
+    #      再按静态清单注入只会每轮白搜一次源站。判据用资源台账的实测体积/时长。
+    lowq, lowq_any = set(), set()
     if os.environ.get("UPGRADE_LOWQ") == "1":
         try:
-            import json as _j
-            for x in _j.load(open(os.path.join(HERE, ".lowq_library.json"), encoding="utf-8")):
-                lowq.add(((x.get("series") or "").strip(), int(x.get("ep") or 0)))
+            for x in json.load(open(os.path.join(HERE, ".lowq_library.json"),
+                                    encoding="utf-8")):
+                _s = (x.get("series") or "").strip()
+                _e = int(x.get("ep") or 0)
+                _sm = re.search(r"/Season\s*(\d+)/", x.get("rel") or "", re.I)
+                if _sm:
+                    lowq.add((_s, int(_sm.group(1)), _e))
+                else:
+                    lowq_any.add((_s, _e))
         except Exception:                                  # noqa: BLE001
-            lowq = set()
+            lowq, lowq_any = set(), set()
+    try:
+        import quality_gate as _QG
+        _LOWQ_STOCK = _QG.STOCK_MIN_MBPS.get("2160p", 2.0)
+    except Exception:                                      # noqa: BLE001
+        _LOWQ_STOCK = 2.0
     candidates = []
     for sid, s in series.items():
         eps = s.pop("eps")
         qmax = max((v["rank"] for v in eps.values()), default=0)
         for (season, ep), v in sorted(eps.items()):
-            _is_lowq = (s["series"].strip(), ep) in lowq
+            _name = s["series"].strip()
+            _hit = ((_name, season, ep) in lowq) or ((_name, ep) in lowq_any)
+            _mbps = (float(v.get("size") or 0) * 8 / float(v["dur"]) / 1e6
+                     if v.get("dur") and v.get("size") else 0.0)
+            _is_lowq = bool(_hit and (_mbps <= 0 or _mbps < _LOWQ_STOCK))
             if v["rank"] >= 4 and not _is_lowq:
                 continue
             candidates.append({
@@ -150,7 +174,11 @@ def load_upgrade(limit):
                 "current_size": v.get("size") or 0,
                 "target_quality": "2160p",
                 "reason": "low_bitrate" if _is_lowq else "resolution",
-                "priority": (2 if qmax < 4 else 1, v["rank"], -season, -ep),
+                # 低码率集排最前：它们是「标 4K 却糊」的最差存量，
+                # 而且每部剧 PER_SERIES 只放 3 条 —— 排在 resolution 后面
+                # 就永远挤不进队列（实测 740 条只有 179 条进得去）。
+                "priority": (0 if _is_lowq else (2 if qmax < 4 else 1),
+                             v["rank"], -season, -ep),
             })
     candidates.sort(key=lambda x: (x["priority"], x["tmdb"], x["season"], x["ep"]))
     # 2026-11-19：原来直接 candidates[:limit]，把「整部剧都没有 2160p」的剧（priority=2）

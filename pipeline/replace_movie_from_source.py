@@ -176,6 +176,48 @@ def _swap_back(folder, name, old_parts, new_name, new_parts, mime):
         print("  ! 回滚失败（字节都在，按备份手工恢复）：%s" % str(e)[:120], flush=True)
 
 
+def _upload_slot_for_this_machine():
+    """这台机器能用来上传的号（E349）。
+
+    2026-12-04 事故：本脚本默认 `--session-slot 3`，而 3 号归 AWS。甲骨文用
+    AWS 的号登录 = 同一个 auth key 两个公网 IP 并发 → Telegram 直接吊销
+    （AuthKeyDuplicated），号要人工重登才能救。account3 01:45 就是这么废的，
+    20:09 夜王换片又从本机试了一次。
+
+    规则：远程归属槽（runner.env 的 TG_NODE_SLOTS）一律不许在本机登录；
+    没指定 REPLACE_SLOT 时用本机池子里实测最快的那个号。
+    """
+    import tg_common as Y
+    env = Y.load_env()
+    remote = {int(x) for x in str(env.get("TG_NODE_SLOTS", "")).replace('"', " ")
+              .replace(",", " ").split() if x.isdigit()}
+    total = len([k for k in env if k.startswith("TG_SESSION_STRING")])
+    local = [s for s in range(1, max(total, 1) + 1) if s not in remote]
+    return local, remote
+
+
+def _pick_upload_slot():
+    req = int(os.environ.get("REPLACE_SLOT", "0") or 0)
+    local, remote = _upload_slot_for_this_machine()
+    if req and req in remote:
+        raise SystemExit(
+            "REPLACE_SLOT=%d 归远程节点（%s），本机登录会与远程双 IP 并发 → 永久废号；"
+            "本机可用：%s（换 REPLACE_SLOT 或到对应节点上跑）"
+            % (req, sorted(remote), local or "无"))
+    if req:
+        return req
+    best, best_mb = (local[0] if local else 1), -1.0
+    try:
+        sys.path.insert(0, RUNNER)
+        import tg_pool as TP
+        for r in TP.snapshot():
+            if int(r.get("slot") or 0) in local and float(r.get("mbps") or 0) > best_mb:
+                best, best_mb = int(r["slot"]), float(r.get("mbps") or 0)
+    except Exception:                                          # noqa: BLE001
+        pass
+    return best
+
+
 def _finish_staged(a, path, got, t0):
     import repair_from_tg as R
     import read_verify as RV
@@ -205,10 +247,19 @@ def _finish_staged(a, path, got, t0):
     uenv = os.environ.copy()
     for _k, _v in Y.load_env().items():
         uenv.setdefault(_k, _v)
+    _slot = _pick_upload_slot()
+    # 结构闸：把归远程节点的 session 从这个子进程的环境里彻底摘掉。
+    # 只靠 --session-slot 是"约定"，env 里还留着 _3.._6，任何一次多会话回退
+    # （--session-slot 0）都会本机登录远程号 → 双 IP 废号（E349）。
+    _local, _remote = _upload_slot_for_this_machine()
+    for _n in _remote:
+        uenv.pop("TG_SESSION_STRING_%d" % _n, None)
+    print("  上传会话 slot=%d（本机可用 %s，远程 %s 已从环境摘除）"
+          % (_slot, _local, sorted(_remote)), flush=True)
     cmd = [sys.executable, os.path.join(RUNNER, "pc_upload.py"), path,
            "--name", tmp_name, "--chunk-mib", str(getattr(a, "chunk", 64)),
            "--jobs", str(a.jobs),
-           "--session-slot", str(os.environ.get("REPLACE_SLOT", "3")),
+           "--session-slot", str(_slot),
            "--store-ch", str(R.STORE_CH)]
     print("  上传（暂存名 %s，%d 并发）…" % (tmp_name[-40:], a.jobs), flush=True)
     r = subprocess.run(cmd, cwd=RUNNER, capture_output=True, text=True, env=uenv)

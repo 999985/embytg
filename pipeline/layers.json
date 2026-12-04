@@ -267,6 +267,7 @@
   "movie_upgrade_run.py",
   "daily_brief.py",
   "library_census.py",
-  "ops_lock.py"
+  "ops_lock.py",
+  "probe_lowq_sources.py"
  ]
 }

@@ -1326,6 +1326,20 @@ def _filter_upscale_risk(cands, cur_mbps, cur_codec="", ratio=None):
     return keep, drop
 
 
+def _cand_mbps(c):
+    """候选真实码率（Mbps）：优先源站 BitRate，其次体积 ÷ 时长。取不到返回 0。"""
+    q = c.get("quality") or {}
+    b = float(q.get("bitrate") or 0)
+    if b > 0:
+        return b / 1e6
+    dur = float(q.get("runtime") or 0)
+    if not dur:
+        dur = float((c.get("episode") or {}).get("duration") or 0)
+    if not dur:
+        return 0.0
+    return QG.mbps(int(c.get("size") or 0), dur)
+
+
 def upgrade_target(item, cands, min_bytes, max_bytes):
     current_rank = rank_of(item.get("current_quality"))
     good = [c for c in cands if rank_of(c["quality"]["label"]) > current_rank]
@@ -1344,15 +1358,43 @@ def upgrade_target(item, cands, min_bytes, max_bytes):
                  if rank_of(c["quality"]["label"]) == current_rank
                  and same_label_better(c, item.get("current_size"))]
         good.sort(key=lambda c: -(c.get("size") or 0))
+    # 2026-12-04（low_bitrate 专项）：**存量假 4K 的替换必须允许同档位。**
+    # 假 4K 的 current_quality 已经是 2160p —— 全库最高档，按
+    # `rank > current_rank` 永远筛不出候选，这条路以前 100% no_higher_quality。
+    # 这里只对 reason=low_bitrate（build_three_queues 从 .lowq_library.json 注入）
+    # 放开「同分辨率、码率 ≥ 旧版 ×1.3」；resolution 路径完全不受影响。
+    # 落地名带 `-hq`（见下方 _suffix）：不同名 → gha_finish 先把旧片改名 .dup，
+    # 新片验证通过后 drop_old 删旧 → Emby 始终只有一条路径（不产生重复条目）。
+    _lowq_same = []
+    _cur_mbps, _cur_codec = _current_mbps(item)
+    if str(item.get("reason") or "") == "low_bitrate":
+        try:
+            _lowq_ratio = float(os.environ.get("UPGRADE_LOWQ_RATIO", "1.3"))
+        except (TypeError, ValueError):
+            _lowq_ratio = 1.3
+        _cur_size = int(item.get("current_size") or 0)
+        for c in cands:
+            if rank_of(c["quality"]["label"]) != current_rank:
+                continue
+            _m = _cand_mbps(c)
+            _ok = (_m >= _lowq_ratio * _cur_mbps) if _cur_mbps > 0 else \
+                same_label_better(c, _cur_size, ratio=_lowq_ratio)
+            if _ok:
+                _lowq_same.append(c)
+        if _lowq_same:
+            good += _lowq_same
     # 2026-11-30（E247）：**2160p 不等于更好。**
     # 实测：恋爱小行星 S01E10 旧 1080p 635MB/1421s = 3.57Mbps，
     # 新 2160p 427MB = 2.40Mbps —— 单位像素信息量只有旧的 1/5，
     # 大概率是 1080p 插值上去的「高分低码」，换过去反而更糊。
     # 规则：档位更高但码率不足旧版 60% 的候选一律不接（判 upscale_risk），
     # 让这一集留在原版本；真正该升的（原生 4K）码率不会比 1080p 低这么多。
-    _cur_mbps, _cur_codec = _current_mbps(item)
+    # 同档位的 low_bitrate 候选已由上面按 1.3× 旧码率筛过，不再吃这条 1.8× 闸。
     if _cur_mbps > 0:
-        good, _dropped = _filter_upscale_risk(good, _cur_mbps, _cur_codec)
+        _same_ids = {id(c) for c in _lowq_same}
+        _cross = [c for c in good if id(c) not in _same_ids]
+        _cross, _dropped = _filter_upscale_risk(_cross, _cur_mbps, _cur_codec)
+        good = _cross + [c for c in good if id(c) in _same_ids]
         for _c, _mbps in _dropped[:3]:
             print("upgrade: 跳过疑似插值版 %s E%s（%.2fMbps < 旧版 %.2fMbps 的 60%%）"
                   % (str(item.get("series"))[:18], item.get("ep"), _mbps, _cur_mbps),
@@ -2323,6 +2365,10 @@ def make_job(lane, item, season, ep, target, candidate, key, store_ch, store_cha
         job["upgrade"] = True
         job["old_rel"] = item.get("current_rel")
         job["old_quality"] = item.get("current_quality")
+        # 2026-12-04：同档位（low_bitrate）替换需要旧体积做 1.3× 码率判据 ——
+        # 下载器的「画质未提升」闸只看分辨率，同分辨率会被它一票否决。
+        job["old_size"] = int(item.get("current_size") or 0)
+        job["reason"] = item.get("reason") or ""
     return job
 
 
@@ -3237,14 +3283,22 @@ def main():
     # _unsharded 就未定义。用 locals() 取，避免 NameError。
     _unsharded = locals().get("_unsharded") or list(items)
     if a.lane in ("upgrade", "upgrade2"):
-        shard = 1 if a.lane == "upgrade2" else 0
+        # 2026-12-04：**只有一个 upgrade lane 时不能分片。**
+        # 分片器把队列按 upgrade_shard() 一分为二（0/1），只有 upgrade2 存在时
+        # 才有人消费 1 那一半。config/scale.json 里 upgrade2 未启用，
+        # 于是 `upgrade` 只领 shard=0 —— 实测当前队列 11225 条里 5613 条
+        # 永远不会被任何 lane 领到（含本任务要换的 2160p 假 4K 近一半）。
+        # 并发安全本来就靠 claim + state_key，不靠分片，所以单 lane 时不分片。
         full_items = len(items)
-        items = [item for item in items if upgrade_shard(item) == shard]
-        if not items:
-            emit({"ok": False, "reason": "no_job", "lane": a.lane,
-                  "detail": "upgrade_shard_empty",
-                  "queue_remaining": full_items})
-            return 0
+        _up_lanes = {"upgrade", "upgrade2"} & set(LANES)
+        if "upgrade2" in _up_lanes:
+            shard = 1 if a.lane == "upgrade2" else 0
+            items = [item for item in items if upgrade_shard(item) == shard]
+            if not items:
+                emit({"ok": False, "reason": "no_job", "lane": a.lane,
+                      "detail": "upgrade_shard_empty",
+                      "queue_remaining": full_items})
+                return 0
     start = load_cursor(a.lane) % len(items)
     items = items[start:] + items[:start]
 
