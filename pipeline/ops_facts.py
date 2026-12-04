@@ -35,6 +35,27 @@ def sh(cmd, timeout=15):
 MISS = []
 
 
+def node_last_seen(node_dir):
+    """节点最后落盘时间：取「文件 mtime」与「目录 mtime」的最大值。
+
+    为什么不能只看文件：客户端用 rsync -a 推送，文件 mtime 保留的是**源端生成时间**，
+    目录 mtime 才是推送到达时间。只看文件会把「15:50 还在推」误报成「11:10 就断了」，
+    上次连「AWS 失联」的假象就是从这来的（2026-12-04）。
+    """
+    newest = 0
+    for root, _dirs, files in os.walk(node_dir):
+        try:
+            newest = max(newest, os.path.getmtime(root))
+        except OSError:
+            pass
+        for f in files:
+            try:
+                newest = max(newest, os.path.getmtime(os.path.join(root, f)))
+            except OSError:
+                pass          # 断链/已删文件：跳过，不因一条坏链丢掉整节点的时间
+    return newest
+
+
 def miss(msg):
     """显式记「未取到」——留白会让模型自己猜，必须写成它看得见的缺失。"""
     MISS.append(msg)
@@ -162,13 +183,7 @@ def main():
     if not _nodes:
         miss("未取到（目录不存在或无节点：%s）" % base)
     for node in _nodes:
-        newest = 0
-        for root, _d, files in os.walk(os.path.join(base, node)):
-            for f in files:
-                try:
-                    newest = max(newest, os.path.getmtime(os.path.join(root, f)))
-                except OSError:
-                    pass
+        newest = node_last_seen(os.path.join(base, node))
         if newest:
             print("  %-6s 最后上报 %s" % (node, time.strftime("%m-%d %H:%M",
                                                              time.localtime(newest))))
