@@ -63,20 +63,23 @@ def unit_candidates(slot):
 
 
 def unit_state(slot):
-    """返回 {unit, active, restarts}：优先取真正 active 的那个候选。"""
+    """返回 {unit, active, restarts, file_state}：优先取真正 active 的那个候选。"""
     fallback = None
     for u in unit_candidates(slot):
-        out = sh("systemctl show %s -p LoadState -p ActiveState -p NRestarts 2>/dev/null" % u)
+        out = sh("systemctl show %s -p LoadState -p ActiveState -p NRestarts "
+                 "-p UnitFileState 2>/dev/null" % u)
         d = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
         if d.get("LoadState") != "loaded":
             continue
         info = {"unit": u, "active": d.get("ActiveState") or "unknown",
-                "restarts": int(d.get("NRestarts") or 0)}
+                "restarts": int(d.get("NRestarts") or 0),
+                "file_state": d.get("UnitFileState") or "unknown"}
         if info["active"] in ("active", "activating", "reloading"):
             return info
         if fallback is None:
             fallback = info
-    return fallback or {"unit": unit_candidates(slot)[0], "active": "unknown", "restarts": 0}
+    return fallback or {"unit": unit_candidates(slot)[0], "active": "unknown",
+                        "restarts": 0, "file_state": "unknown"}
 
 
 def sh(cmd):
@@ -140,20 +143,49 @@ def in_flight(last_claim_ts, last_exit_ts, now=None, max_age=2700):
     return ((now if now is not None else time.time()) - lc) < float(max_age)
 
 
-def offline_slots():
-    """计划内停机的槽：lane 目录里有 `.lane_offline` 标记。
+def offline_reasons():
+    """计划内停机的槽 → 原因。
 
-    2026-12-04：slot3 的账号被 AuthKeyDuplicated 永久吊销，人工重登前必须
-    systemctl stop/disable；但日志静默 40 分钟后探针会一直报 lane_dead。
-    计划内停机不该当故障 —— 由节点本地的标记文件声明，恢复时删标记即可。
+    标记有两种落点：独占目录（runner-N）里用 `.lane_offline`；本机多槽共用的
+    BASE 目录（slot1/2 都在 /opt/embytg-runner）里用 `.lane_offline.<slot>`，
+    否则单文件分不清是哪个槽。
     """
-    out = set()
+    out = {}
     for d in [BASE] + LANE_DIRS:
-        if not os.path.exists(os.path.join(d, ".lane_offline")):
-            continue
         m = re.search(r"-(\d+)$", d)
-        out.add(int(m.group(1)) if m else 1)
+        dir_slot = int(m.group(1)) if m else None
+        for name in os.listdir(d) if os.path.isdir(d) else []:
+            mm = re.match(r"^\.lane_offline(?:\.(\d+))?$", name)
+            if not mm:
+                continue
+            slot = int(mm.group(1)) if mm.group(1) else (dir_slot or 1)
+            try:
+                with open(os.path.join(d, name), encoding="utf-8",
+                          errors="replace") as fh:
+                    txt = fh.read().strip()
+            except Exception:                                # noqa: BLE001
+                txt = ""
+            out[slot] = txt.splitlines()[0][:160] if txt else ""
     return out
+
+
+def offline_slots():
+    """计划内停机的槽集合（兼容旧调用）。"""
+    return set(offline_reasons())
+
+
+def planned_offline(slot, unit, reasons):
+    """这个槽现在算不算「计划内停机」。
+
+    两个来源：`.lane_offline` 标记（lane_ctl.py 起停时自动维护），以及 unit
+    被 disable（停机是刻意的，重启后也不会自己起来）。
+
+    **只对确实没在跑的 unit 生效**：标记忘删、lane 又被拉起来时必须按正常
+    lane 判，否则一个陈旧标记会把真实故障藏起来（2026-12-04 slot3 的教训）。
+    """
+    if (unit or {}).get("active") in ("active", "activating", "reloading"):
+        return False
+    return slot in reasons or (unit or {}).get("file_state") == "disabled"
 
 
 def main():
@@ -163,7 +195,7 @@ def main():
     since = time.time() - a.window
 
     _remote = remote_slots()
-    _offline = offline_slots()
+    _offline = offline_reasons()
     lanes = {}
     for path in lane_logs():
         for t, slot, msg in parse_log(path, since):
@@ -214,7 +246,8 @@ def main():
             "last_event_ts": int(d["last_ts"]),
             "last_event": d["last_event"],
             "last_any_ts": int(all_last.get(slot, 0)),
-            "offline": slot in _offline,
+            "offline": planned_offline(slot, us, _offline),
+            "offline_reason": _offline.get(slot, ""),
         })
 
     # 窗口内一条事件都没有的 lane 也要报（它可能正在长时间上传）
@@ -228,7 +261,8 @@ def main():
                 "done": 0, "failed": {},
                 "last_event_ts": 0, "last_event": "",
                 "last_any_ts": int(t),
-                "offline": slot in _offline,
+                "offline": planned_offline(slot, us, _offline),
+                "offline_reason": _offline.get(slot, ""),
             })
 
     disk = sh("df -BG --output=avail / | tail -1 | tr -dc '0-9'") or "0"

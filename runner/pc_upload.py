@@ -125,6 +125,13 @@ def _iter_completed(futs, stall_sec=0, poll=5.0):
                 % (time.time() - last, len(pending)))
 
 
+# E354（2026-12-04 21:05）：ETA 早停/尾巴僵死时主动 SIGKILL 掉在传的 worker，
+# 它们的 returncode 是 -9，被 run_region_once 当「worker 报错」写进 worker.err.log，
+# client_logscan 再把这条当新故障喊 P1 —— 明明是闸门按设计早停。
+# 主动停机期间置真，写日志时跳过 rc<0 的收尾噪音。
+_STOP = {"deliberate": False}
+
+
 class JobTooSlow(RuntimeError):
     """E216：整单 ETA 超过墙钟预算 —— 不是「文件坏了」，是「这个号现在跑不完」。"""
 
@@ -576,6 +583,28 @@ def md5_file(path):
     return h.hexdigest()
 
 
+def _log_worker_failure(name, rc, stderr, logdir=None):
+    """把 worker 的真实报错落盘；主动停机的 SIGKILL 不算报错。
+
+    E354（2026-12-04 21:05）：ETA 早停/尾巴僵死会 SIGKILL 在传的 worker，
+    rc=-9 且 stderr 为空。旧写法照单落 worker.err.log，client_logscan 于是把
+    「闸门按设计早停」当新故障报 P1。计划内 kill 不落盘。
+    返回是否写了文件（测试用）。
+    """
+    if _STOP["deliberate"] and int(rc) < 0:
+        return False
+    try:
+        _eld = logdir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+        os.makedirs(_eld, exist_ok=True)
+        with open(os.path.join(_eld, "worker.err.log"), "a", encoding="utf-8") as _fh:
+            _fh.write("### %s name=%s rc=%s\n%s\n"
+                      % (time.strftime("%F %T"), name, rc,
+                         (stderr or "").strip()[-4000:]))
+        return True
+    except Exception:                                     # noqa: BLE001
+        return False
+
+
 def run_region_once(src, offset, length, name, session=None, channel=0,
                     timeout=900):
     env = os.environ.copy()
@@ -615,15 +644,7 @@ def run_region_once(src, offset, length, name, session=None, channel=0,
     # 之前只把 stderr 的最后一句塞进异常（_err_brief），「send 失败」背后到底是
     # FloodWait、RpcCallFail 还是网络超时，全被丢掉 —— AWS 上 45 次 ZERO_PROGRESS
     # 因此查不出根因。这里把整段 stderr 追加到 logs/worker.err.log。
-    try:
-        _eld = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
-        os.makedirs(_eld, exist_ok=True)
-        with open(os.path.join(_eld, "worker.err.log"), "a", encoding="utf-8") as _fh:
-            _fh.write("### %s name=%s rc=%s\n%s\n"
-                      % (time.strftime("%F %T"), name, r.returncode,
-                         (r.stderr or "").strip()[-4000:]))
-    except Exception:                                     # noqa: BLE001
-        pass
+    _log_worker_failure(name, r.returncode, r.stderr)
     raise RuntimeError("worker 未返回 MSG (rc=%s): %s" % (r.returncode, _err_brief(r.stderr)))
 
 
@@ -1401,6 +1422,7 @@ def main():
             TP.report(_sn3, False, _mb3 if _mb3 > 0 else None, "eta_too_slow")
         except Exception:                                  # noqa: BLE001
             pass
+        _STOP["deliberate"] = True
         _kill_workers()
         sys.stdout.flush()
         sys.stderr.flush()
@@ -1459,6 +1481,7 @@ def main():
                   "%d 个 worker 仍挂着）—— 尾巴僵死，manifest 保留交回 claim 续传"
                   % (_el3, _eta_parts, _pend), flush=True)
             _rc = 7
+        _STOP["deliberate"] = True
         _kill_workers()
         sys.stdout.flush()
         sys.stderr.flush()

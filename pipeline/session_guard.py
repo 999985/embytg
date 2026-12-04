@@ -59,7 +59,31 @@ def main():
         print("  没有封存副本，先跑 --seal")
         return 2
 
-    missing = [k for k in sealed if k not in live]
+    # 2026-12-04 事故：本机 runner.env 里的 3-6 号是远程节点（AWS）的凭据，
+    # 20:20 我把它们摘掉做隔离，20:23 / 20:38 这个守卫又照封存副本补了回来，
+    # 隔离被自己抵消。任何扫全部 session 的脚本都会用远程号登录 →
+    # AuthKeyDuplicated 废号。
+    # TG_NODE_SLOTS 是「本机允许持有的号」，不在表里的号守卫**不补、也不认封存里的**。
+    allowed = set()
+    try:
+        for line in open(ENV, encoding="utf-8"):
+            if line.startswith("TG_NODE_SLOTS="):
+                allowed = {int(x) for x in line.split("=", 1)[1].replace('"', "")
+                           .replace(",", " ").split() if x.isdigit()}
+                break
+    except Exception:                                          # noqa: BLE001
+        allowed = set()
+
+    def slot_of(key):
+        return 1 if key == "TG_SESSION_STRING" else int(key.rsplit("_", 1)[1])
+
+    denied = [k for k in sealed if allowed and slot_of(k) not in allowed]
+    if denied:
+        print("  跳过非本机号（属于远程节点）：%s" % ", ".join(sorted(denied)))
+        log("skip_remote %s" % ",".join(sorted(denied)))
+
+    missing = [k for k in sealed
+               if k not in live and (not allowed or slot_of(k) in allowed)]
     changed = [k for k in sealed if k in live and live[k] != sealed[k]]
     print("  live %d 条 / 封存 %d 条 / 缺失 %d / 值变了 %d"
           % (len(live), len(sealed), len(missing), len(changed)))

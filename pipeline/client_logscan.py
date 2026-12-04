@@ -33,6 +33,7 @@ import argparse
 import collections
 import glob
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -44,6 +45,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROBE = os.path.join(HERE, "client_probe.py")
 OUT = os.path.join(HERE, "logs", "client_health.json")
 OUT_H = os.path.join(HERE, "logs", "client_health.jsonl")
+# worker_err 的已报水位：size 记到哪，只对**新增内容**报警（E354）
+WERR_SEEN = os.path.join(HERE, "logs", ".worker_err_seen.json")
 ALERT = os.path.join(HERE, "alert.py")
 
 # 客户端上报的日志落点：<SHIP_DIR>/<host>/<YYYY-MM-DD>/*.gz（client_logship.py 写的）
@@ -90,6 +93,29 @@ def alert(level, code, msg, extra=None):
         return "alert 失败: %s" % e
 
 
+def ensure_remote_probe(cmd_prefix):
+    """远程节点上的 client_probe.py 必须与本机同一版本，不一致就推过去。
+
+    2026-12-04：AWS 那份是 12-03 22:07 手工 scp 的，之后判据改过两次
+    （E343 在飞不算失败、计划内停机），远程还在跑老逻辑 —— 服务端拿旧字段
+    做新判定。以 `pipeline/client_probe.py` 为唯一源，md5 不一致就覆盖，
+    不再依赖「记得手动 push」。
+    """
+    host = cmd_prefix.split()[-1]
+    try:
+        local = hashlib.md5(open(PROBE, "rb").read()).hexdigest()
+        r = subprocess.run(cmd_prefix.split() +
+                           ["md5sum /opt/embytg-runner/client_probe.py"],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode == 0 and local in (r.stdout or ""):
+            return
+        subprocess.run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                        PROBE, "%s:/opt/embytg-runner/client_probe.py" % host],
+                       capture_output=True, text=True, timeout=90)
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
 def run_probe(node, cmd_prefix, window):
     py = sys.executable
     if cmd_prefix is None:
@@ -99,7 +125,8 @@ def run_probe(node, cmd_prefix, window):
             return json.loads(r.stdout)
         except Exception as e:                              # noqa: BLE001
             return {"error": "local probe 失败: %s" % e}
-    # 远程节点上没有 pipeline 目录，探针放在 runner 目录下（由部署脚本 push）
+    # 远程节点上没有 pipeline 目录，探针放 runner 目录；先对齐版本再跑
+    ensure_remote_probe(cmd_prefix)
     remote = "%s /opt/embytg-runner/client_probe.py --window %d" % (py, window)
     cmd = cmd_prefix.split() + [remote]
     try:
@@ -109,6 +136,24 @@ def run_probe(node, cmd_prefix, window):
         return json.loads(r.stdout.strip().splitlines()[-1])
     except Exception as e:                                  # noqa: BLE001
         return {"error": "ssh 失败: %s" % str(e)[:120]}
+
+
+def _werr_seen():
+    try:
+        with open(WERR_SEEN, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:                                       # noqa: BLE001
+        return {}
+
+
+def _werr_save(d):
+    try:
+        tmp = WERR_SEEN + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(d, fh, ensure_ascii=False)
+        os.replace(tmp, WERR_SEEN)
+    except Exception:                                       # noqa: BLE001
+        pass
 
 
 def budget_paused(max_age=2700):
@@ -193,13 +238,26 @@ def judge(node, d, window, findings):
                              (node, slot, stale // 60),
                              {"node": node, "slot": slot, "unit": lane.get("unit")}))
 
+    # worker_error 只在**文件长出新内容**时报一次。
+    # 旧写法只看「mtime 在窗口内」，于是同一条报错在 30 分钟里每 10 分钟喊一次
+    # （2026-12-04 21:05 实测：ETA 闸门 kill 掉的 worker 写下的 rc=-9 被连报）。
+    # 首次见到某节点时只记基线、不补报历史，避免上线这个判据时翻旧账。
     werr = d.get("worker_err") or {}
-    if werr.get("mtime", 0) >= now - window and werr.get("size", 0) > 0:
-        tail = (werr.get("tail") or "").strip().splitlines()
-        findings.append(("P1", "worker_error",
-                         "%s 有新的 worker 报错：%s" %
-                         (node, (tail[-1] if tail else "")[:100]),
-                         {"node": node, "size": werr.get("size")}))
+    wsize = int(werr.get("size") or 0)
+    wmtime = int(werr.get("mtime") or 0)
+    if wmtime >= now - window and wsize > 0:
+        seen = _werr_seen()
+        first = node not in seen
+        prev = int((seen.get(node) or {}).get("size") or 0)
+        if wsize > prev and (not first or wmtime >= now - 300):
+            tail = (werr.get("tail") or "").strip().splitlines()
+            findings.append(("P1", "worker_error",
+                             "%s 有新的 worker 报错：%s" %
+                             (node, (tail[-1] if tail else "")[:100]),
+                             {"node": node, "size": wsize}))
+        if wsize != prev:
+            seen[node] = {"size": wsize, "mtime": wmtime}
+            _werr_save(seen)
 
 
 def _parse_ts(line):

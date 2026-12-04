@@ -449,7 +449,11 @@ def main():
         if not d:
             print("  详情接口没返回（该源不支持），改为下载后本地校验时长")
 
-        url = "%s/Items/%s/Download?api_key=%s" % (base, a.src_id, token)
+        # 2026-12-04：改用 stream 接口。实测 emby.chapanda.site / emby.bangumi.ca 的
+        # Download 返回 403「User does not have access to DownloadContent feature」，
+        # 而 /Videos/<id>/stream?Static=true 返回 206 正常出字节。
+        # 入库路径（tgpipe.pull）本来就走 stream，这里跟它对齐。
+        url = "%s/Videos/%s/stream?Static=true&api_key=%s" % (base, a.src_id, token)
         print("  下载 → %s" % dst)
         if a.dry:
             r = subprocess.run(["curl", "-sS", "-I", url], capture_output=True, text=True)

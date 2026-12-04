@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""lane_ctl.py —— 上传 lane 起停的唯一入口：systemd 状态与「计划内停机」标记一起动。
+
+为什么要有它（2026-12-04 20:40 告警）：
+  slot5 的 session 被 AuthKeyDuplicated 吊销后，只执行了
+  `systemctl stop embytg-lane@5`，没写 `.lane_offline`。半小时后
+  client_logscan 把停机前那 3 次失败照旧判成「领 3 次、0 次成功」，
+  同一件事又喊了一遍 —— 并且会每 6 小时继续喊。
+
+  约定成两条腿的东西（systemd 停了 / 探针知道这是计划内停机）必须一起做，
+  所以收成一个入口；以后停 lane 只走这里，别再手敲 systemctl。
+
+用法：
+  python3 lane_ctl.py stop  --node aws --slot 5 --reason "session 被吊销，待人工重登" --disable
+  python3 lane_ctl.py start --node aws --slot 5
+  python3 lane_ctl.py status --node aws --slot 5
+"""
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+import time
+
+# 节点 → ssh 前缀（与 client_logscan.NODES 保持一致；None = 本机）
+NODES = {
+    "oracle": None,
+    "aws": "ssh -o BatchMode=yes -o ConnectTimeout=10 awsnode",
+    "pc": "ssh -o BatchMode=yes -o ConnectTimeout=6 pcnode",
+}
+BASE = "/opt/embytg-runner"
+
+
+def unit_candidates(slot):
+    if slot == 1:
+        return ["embytg-runner.service"]
+    return ["embytg-lane@%d.service" % slot,
+            "embytg-runner@%d.service" % slot,
+            "embytg-runner%d.service" % slot]
+
+
+def marker_name(slot, pair_dir_exists):
+    """独占目录（runner-N）用 .lane_offline；共用 BASE 用 .lane_offline.<slot>。"""
+    return ".lane_offline" if pair_dir_exists else ".lane_offline.%d" % slot
+
+
+def marker_path(slot, pair_dir_exists):
+    d = "%s-%d" % (BASE, slot) if pair_dir_exists else BASE
+    return "%s/%s" % (d, marker_name(slot, pair_dir_exists))
+
+
+def _probe_shell(slot):
+    """在目标机器上判断目录形态并给出 marker 路径（lane 目录可能未建）。"""
+    return ('if [ -d %s-%d ]; then echo %s-%d/.lane_offline; '
+            'else echo %s/.lane_offline.%d; fi'
+            % (BASE, slot, BASE, slot, BASE, slot))
+
+
+def _resolve_shell(slot):
+    cands = " ".join(shlex.quote(u) for u in unit_candidates(slot))
+    return ('for u in %s; do '
+            'if systemctl show "$u" -p LoadState 2>/dev/null | grep -q "^LoadState=loaded"; '
+            'then echo "$u"; break; fi; done' % cands)
+
+
+def stop_cmd(unit, disable):
+    """stop（可选 disable）的 shell 命令。独立出来是为了能测 —— 第一版把
+    `systemctl stop` 和 `systemctl disable` 拼成一句，丢了 unit 名，
+    真跑时报 "Too few arguments."。"""
+    q = shlex.quote(unit)
+    cmd = "systemctl stop %s" % q
+    if disable:
+        cmd += " && systemctl disable %s" % q
+    return cmd
+
+
+def run(node, cmd, timeout=90):
+    prefix = NODES[node]
+    # 远程：ssh 会把参数用空格拼成一条命令交给远端 shell，所以 cmd 作为**单个**
+    # 参数传过去，内部的引号原样保留。本机：显式 bash -c。
+    argv = (shlex.split(prefix) + [cmd]) if prefix else ["bash", "-c", cmd]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+
+
+def resolve_unit(node, slot):
+    rc, out, err = run(node, _resolve_shell(slot))
+    if rc != 0 or not out:
+        raise SystemExit("找不到 slot%d 对应的 systemd unit（%s）：%s"
+                         % (slot, node, err or out or "rc=%d" % rc))
+    return out.splitlines()[-1].strip()
+
+
+def marker_path_remote(node, slot):
+    rc, out, err = run(node, _probe_shell(slot))
+    if rc != 0 or not out:
+        raise SystemExit("取 marker 路径失败（%s slot%d）：%s" % (node, slot, err or out))
+    return out.splitlines()[-1].strip()
+
+
+def write_marker(node, slot, reason):
+    path = marker_path_remote(node, slot)
+    payload = "%s (lane_ctl %s, node=%s, slot=%d)" % (
+        reason or "planned offline", time.strftime("%F %T"), node, slot)
+    rc, out, err = run(node, "printf '%%s\\n' %s > %s && cat %s"
+                       % (shlex.quote(payload), shlex.quote(path), shlex.quote(path)))
+    if rc != 0:
+        raise SystemExit("写停机标记失败：%s" % (err or out))
+    return path
+
+
+def clear_marker(node, slot):
+    path = marker_path_remote(node, slot)
+    run(node, "rm -f %s" % shlex.quote(path))
+    # 兼容旧位置（两种形态都清，避免陈旧标记把重启后的 lane 藏起来）
+    run(node, "rm -f %s-%d/.lane_offline %s/.lane_offline.%d %s/.lane_offline"
+        % (BASE, slot, BASE, slot, BASE if slot == 1 else "%s-%d" % (BASE, slot)))
+    return path
+
+
+def cmd_stop(a):
+    unit = resolve_unit(a.node, a.slot)
+    rc, out, err = run(a.node, stop_cmd(unit, a.disable), timeout=120)
+    if rc != 0:
+        raise SystemExit("systemctl stop %s 失败：%s" % (unit, err or out))
+    path = write_marker(a.node, a.slot, a.reason)
+    rc2, act, _ = run(a.node, "systemctl is-active %s || true" % shlex.quote(unit))
+    print(json.dumps({"ok": act.strip() != "active", "node": a.node, "slot": a.slot,
+                      "unit": unit, "active": act.strip(), "marker": path,
+                      "reason": a.reason}, ensure_ascii=False))
+
+
+def cmd_start(a):
+    unit = resolve_unit(a.node, a.slot)
+    path = clear_marker(a.node, a.slot)
+    rc, out, err = run(a.node, "systemctl start %s" % shlex.quote(unit), timeout=120)
+    time.sleep(2)
+    _, act, _ = run(a.node, "systemctl is-active %s || true" % shlex.quote(unit))
+    print(json.dumps({"ok": act.strip() in ("active", "activating"), "node": a.node,
+                      "slot": a.slot, "unit": unit, "active": act.strip(),
+                      "marker_cleared": path, "err": (err or "")[:200]}, ensure_ascii=False))
+    return 0 if act.strip() in ("active", "activating") else 1
+
+
+def cmd_status(a):
+    unit = resolve_unit(a.node, a.slot)
+    _, act, _ = run(a.node, "systemctl is-active %s || true" % shlex.quote(unit))
+    _, en, _ = run(a.node, "systemctl is-enabled %s || true" % shlex.quote(unit))
+    path = marker_path_remote(a.node, a.slot)
+    _, have, _ = run(a.node, "test -f %s && cat %s || true"
+                     % (shlex.quote(path), shlex.quote(path)))
+    print(json.dumps({"node": a.node, "slot": a.slot, "unit": unit,
+                      "active": act.strip(), "enabled": en.strip(),
+                      "marker": path, "marker_text": have.strip()[:200]},
+                     ensure_ascii=False))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="上传 lane 起停（systemd + 停机标记）")
+    ap.add_argument("action", choices=["stop", "start", "status"])
+    ap.add_argument("--node", default="oracle", choices=sorted(NODES))
+    ap.add_argument("--slot", type=int, required=True)
+    ap.add_argument("--reason", default="", help="停机原因（写进 .lane_offline）")
+    ap.add_argument("--disable", action="store_true", help="同时 disable，重启后不自起")
+    a = ap.parse_args()
+    if a.action == "stop":
+        cmd_stop(a)
+        return 0
+    if a.action == "start":
+        return cmd_start(a)
+    cmd_status(a)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
