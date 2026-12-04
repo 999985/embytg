@@ -111,6 +111,13 @@ async def main():
                 con.execute("INSERT INTO read_verify(path,ok_at,fail_at,err,tries) VALUES(?,0,?,?,1) "
                             "ON CONFLICT(path) DO UPDATE SET fail_at=excluded.fail_at, err=excluded.err",
                             (row[0], now, "平台已删消息（哨兵发现）"))
+                # 2026-12-04：只写 read_verify 不挂账 → 契约 C5 把「哨兵自己刚确认已删」
+                # 当成「未解释失败」，每次日检都拿 FUSE 去探一批永远读不出的字节
+                # （6 条就吃满 600s，契约每天红）。已删消息 = 字节确实没了，
+                # 按 check_parts_alive 既有口径挂 bytes_lost，C5 才会记为已知欠账。
+                con.execute("UPDATE resource_state SET note = trim(coalesce(note,'') || ' bytes_lost') "
+                            "WHERE rel = ? AND coalesce(note,'') NOT LIKE '%bytes_lost%'",
+                            (row[0],))
         con.commit()
     con.close()
     return 0

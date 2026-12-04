@@ -66,8 +66,33 @@ UNITS = {
 }
 
 
+def _busy_slots():
+    """正在跑 run_one.sh 的 slot 号（读 /proc/<pid>/environ 的 SLOT=）。
+
+    长上传期间 lane 一行日志都不打，media.slotN 也不再变化（文件是下载阶段写的），
+    只按「日志+文件静默」判死会误报——12-04 就误报过 slot1 静默 72 分钟，
+    实际它正在传一个 29 分钟的大文件。有活进程就不该报死。
+    """
+    busy = set()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            cmd = open("/proc/%s/cmdline" % pid, "rb").read().decode("utf-8", "replace")
+            if "run_one.sh" not in cmd:
+                continue
+            env = open("/proc/%s/environ" % pid, "rb").read().decode("utf-8", "replace")
+        except Exception:                                    # noqa: BLE001
+            continue
+        m = re.search(r"\bSLOT=(\d+)", env)
+        if m:
+            busy.add(int(m.group(1)))
+    return busy
+
+
 def lane_check():
     now = time.time()
+    busy = _busy_slots()
     for slot, unit in UNITS.items():
         act = subprocess.run(["systemctl", "is-active", unit],
                              capture_output=True, text=True).stdout.strip()
@@ -97,6 +122,8 @@ def lane_check():
         except Exception:                                        # noqa: BLE001
             pass
         idle = (now - max(last, work)) / 60.0
+        if slot in busy:
+            continue                      # 有活进程，静默是正常的（长上传）
         if idle > 45:
             emit("⚠ slot%d（%s）日志和临时文件都静默 %.0f 分钟" % (slot, unit, idle))
 

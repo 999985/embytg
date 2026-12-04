@@ -307,7 +307,12 @@ def main():
         if unknown:
             try:
                 from rv_liveness import split as _rv_split
-                alive, _dead = _rv_split([u[0] for u in unknown])
+                # 2026-12-04：契约里探针必须有硬上限。默认 MAX_PROBE=8、每条最坏
+                # 315s（90 首探+15 等+150 复读+60 收尾），2 轮就 630s，daily_ops
+                # 的 600s 子进程预算直接「运行失败」——契约天天红，不是因为片子坏。
+                # 只探 3 条（并发 3 → 最坏一轮 315s）；多出来的如实记未解释，
+                # 交给 daily_ops §4.795（有缓存、有更大预算）继续定性。
+                alive, _dead = _rv_split([u[0] for u in unknown], limit=3)
                 transient = [a[0] for a in alive]
                 unknown = [u for u in unknown if u[0] not in set(transient)]
             except Exception:                                  # noqa: BLE001
