@@ -113,7 +113,7 @@ def status(explain=False):
     m_left = max(0.0, c["safety_gb"] - m_gb)
     d_left = max(0.0, c["daily_gb"] - d_gb)
     per_day = m_left / left_days if left_days else 0
-    print("== 入库流量预算 ==")
+    print("== 入库流量（台账口径 = 全机器落地；本机出口另见末行）==")
     if not enabled():
         print("  ⛔ 入库已停用（ingest_enabled=false）：上片由 runner 队列负责，本机不再拉片")
     print("  今日 %s  %7.1f / %.0f GB  (剩 %.1f GB, %d 个文件)" % (today, d_gb, c["daily_gb"], d_left, d_n))
@@ -121,6 +121,18 @@ def status(explain=False):
           % (c["month_start"], m_gb, c["monthly_gb"], c["safety_gb"], m_left, m_n))
     print("  本月剩 %d 天 → 均摊每天还能下 %.1f GB" % (left_days, per_day))
     print("  今天最多可再下: %.1f GB" % min(d_left, m_left))
+    # 2026-12-04：上面两行是**台账口径**——所有 lane（本机 + AWS + PC）落进 tg.db 的字节合计，
+    # 300/9900 却是**甲骨文本机出口**的自限。两个数放一起会被读成「越线 2.7 倍」，
+    # 历史上真发生过（E 系列：把本机自限当全局限额）。真闸门量的是 enp0s6 tx = budget_gate。
+    try:
+        sys.path.insert(0, "/opt/embytg-runner")
+        import budget_gate as _BG
+        _g = _BG.evaluate("new")
+        print("  本机出口(真闸门 budget_gate) 今日 %.1f/%.0f GB，本月 %.1f/%.0f GB"
+              % (_g.get("used_today_gb", 0), _g.get("daily_gb", 0),
+                 _g.get("used_month_gb", 0), _BG.cfg().get("safety_gb", 9900)))
+    except Exception as e:                                          # noqa: BLE001
+        print("  本机出口(真闸门 budget_gate)：未取到（%s）" % str(e)[:40])
     if explain:
         print("  依据: 用户 2026-11-10 「入库不要无限入库，一天两百多g就行了，因为我一个月只有1t流量」")
         print("  记账: tg.db resource_state(size, landed_at)；month_start 之前的存量不计入（首次全库 21.6TB）")
