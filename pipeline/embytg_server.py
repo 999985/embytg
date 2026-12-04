@@ -77,7 +77,12 @@ def cmd_session(a):
     sess = _slot_session(a.slot)
     cred = L.cred_of(sess) if sess else ""
     rows = L.listing()
-    hold = [r for r in rows if r["key"] == L.key_for(a.slot, cred)]
+    # 2026-12-04 修：slot1 的租约行是 **slot:1**（reserved:teldrive，10 年），
+    # 但这里只按 acct:<指纹> 查（因为会话存在 → cred 非空），永远查不到 →
+    # 领活报 no_session（日志累计 12,423 次），slot1 只能空转。
+    # 两个 key 都认：凭据 key 优先，退回到槽位 key。
+    keys = {L.key_for(a.slot, cred), L.key_for(a.slot, "")}
+    hold = [r for r in rows if r["key"] in keys]
     if not hold:
         print(json.dumps({"ok": False, "err": "no_lease", "key": L.key_for(a.slot, cred)}))
         return 1

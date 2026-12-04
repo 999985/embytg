@@ -1236,6 +1236,15 @@ def dedupe(items, state, idx=None):
         _r = _qr.get(str(_q).lower(), 0)
         if _r > _st_best.get((_a, _s, _e), -1):
             _st_best[(_a, _s, _e)] = _r
+    # 2026-12-04（E355）：**电影也要同一道守卫**。事故：库里已有《黑球》1080p
+    # (2592x1080)，源站又来一条标 720p 的同片（1658x1080），因为 tail=() 把整段
+    # 守卫跳过 → 白落 2.6GB、Emby 多一条、契约 C6 FAIL，最后靠 dedupe_movies 兜底
+    # 删掉。电影同样「只留最优」，导入前就该拦，别等落地后再洗。
+    _st_mv_best = {}
+    for (_a, _q) in st_mv:
+        _r = _qr.get(str(_q).lower(), 0)
+        if _r > _st_mv_best.get(_a, -1):
+            _st_mv_best[_a] = _r
     kept, seen = [], set()
     for it in items:
         if it.get("skip"):
@@ -1254,18 +1263,18 @@ def dedupe(items, state, idx=None):
         if _has(cur, anchors, qual, tail) or _has(st_cur, anchors, qual, tail):
             it["skip"] = "库内已有同画质"
             continue
-        if tail:
-            _mine = _qr.get(qual, 0)
-            for _a in anchors:
-                _best_rank = _st_best.get((_a, tail[0], tail[1]), -1)
-                for _hi_q in [q for q in _qr if _qr[q] > _mine]:
-                    if _has(cur, [_a], _hi_q, tail):
-                        _best_rank = max(_best_rank, _qr[_hi_q])
-                if _best_rank > _mine:
-                    it["skip"] = "库里已有更高画质"
-                    break
-            if it.get("skip"):
-                continue
+        _mine = _qr.get(qual, 0)
+        _best_rank = -1
+        for _a in anchors:
+            _best_rank = max(_best_rank,
+                             _st_best.get((_a, tail[0], tail[1]), -1) if tail
+                             else _st_mv_best.get(_a, -1))
+            for _hi_q in [q for q in _qr if _qr[q] > _mine]:
+                if _has(cur, [_a], _hi_q, tail):
+                    _best_rank = max(_best_rank, _qr[_hi_q])
+        if _best_rank > _mine:
+            it["skip"] = "库里已有更高画质"
+            continue
         seen.add(key)
         kept.append(it)
     return kept

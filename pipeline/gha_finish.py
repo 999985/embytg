@@ -533,8 +533,18 @@ def align_claim_with_manifest(job, manifest, claim_path):
             except Exception:                              # noqa: BLE001
                 pass
         if Q_RANK.get(actual, 0) <= old_rank:
-            raise RuntimeError("洗版实测画质未提升：%s <= %s" % (
-                actual, job.get("old_quality") or "sd"))
+            # 2026-12-04：low_bitrate 的替换是**同档位**（2160p→2160p），
+            # 分辨率不可能再提升。判据改成「同档 + 新体积 ≥ 旧 ×1.3」——
+            # 同集同片长，体积比即码率比（任务口径：码率 >1.3× 才换）。
+            _old_size = int(job.get("old_size") or 0)
+            _new_size = int(manifest.get("total_size") or 0)
+            _same_rank_ok = (
+                str(job.get("reason") or "") == "low_bitrate"
+                and Q_RANK.get(actual, 0) == old_rank
+                and _old_size > 0 and _new_size >= 1.3 * _old_size)
+            if not _same_rank_ok:
+                raise RuntimeError("洗版实测画质未提升：%s <= %s" % (
+                    actual, job.get("old_quality") or "sd"))
     elif str(job.get("lane") or "").startswith("new") and Q_RANK.get(actual, 0) < 2:
         raise RuntimeError("新增剧实测画质低于 1080p：%s" % actual)
     elif job.get("lane") == "fill" and Q_RANK.get(actual, 0) < 1:
