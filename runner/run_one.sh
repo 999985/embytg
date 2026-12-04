@@ -200,6 +200,37 @@ PYJ
 
 log() { printf '%s [slot%s] %s\n' "$(date '+%F %T')" "$SLOT" "$*" | tee -a "$LOG"; }
 
+# 2026-12-04（E357）：_keep 只做「下一单硬链接复用」，不是仓库。
+# 事故：AWS 四条 lane 的 _keep 一天攒到 41G（最老 12-03），磁盘 91%，
+# DISK_GUARD 让每条 lane 都「领到单、0 字节成功」（client_logscan 误报成掉号）。
+# 规则：①超过 KEEP_TTL_MIN（默认 48h）必删；②本 slot 合计超过 KEEP_MAX_GB
+# （默认 8G）按 mtime 从旧到新删。protect = 本单要复用的那份，绝不删。
+KEEP_MAX_GB="${KEEP_MAX_GB:-8}"
+KEEP_TTL_MIN="${KEEP_TTL_MIN:-2880}"
+prune_keep() {
+  local protect="${1:-}" f sz total max_bytes oldest
+  [ -d "$KEEP_DIR" ] || return 0
+  find "$KEEP_DIR" -maxdepth 1 -type f -mmin +"$KEEP_TTL_MIN" -print0 2>/dev/null \
+    | while IFS= read -r -d '' f; do
+        [ "$(basename "$f")" = "$protect" ] && continue
+        sz=$(stat -c %s "$f" 2>/dev/null || echo 0)
+        rm -f -- "$f" && log "KEEP_PRUNE name=$(basename "$f") bytes=$sz reason=ttl"
+      done
+  max_bytes=$(( KEEP_MAX_GB * 1024 * 1024 * 1024 ))
+  total=$(du -sb "$KEEP_DIR" 2>/dev/null | cut -f1); total=${total:-0}
+  while [ "$total" -gt "$max_bytes" ]; do
+    oldest=$(ls -1t "$KEEP_DIR" 2>/dev/null | tail -1)
+    [ -n "$oldest" ] || break
+    if [ "$oldest" = "$protect" ]; then
+      oldest=$(ls -1t "$KEEP_DIR" 2>/dev/null | sed -n '2p')
+    fi
+    [ -n "$oldest" ] || break
+    sz=$(stat -c %s "$KEEP_DIR/$oldest" 2>/dev/null || echo 0)
+    rm -f -- "$KEEP_DIR/$oldest" && log "KEEP_PRUNE name=$oldest bytes=$sz reason=cap"
+    total=$(( total - sz ))
+  done
+}
+
 # E330（2026-12-03）：每轮结构化汇总。run_one 里没有现成的 RUN_ID/BYTES/SECS/MBPS/ATTEMPTS，
 # 口径取最接近的实测量（日检按 reason 聚合就能看出「这轮干了什么、为什么停」）：
 #   run      = RUN_KEY（本轮 claim 的 run_id；没领到活时是最后一个候选 key）
@@ -795,6 +826,10 @@ if [ "$SELECTED" != "1" ]; then
 fi
 
 JOB_BYTES=$($VENV -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print(int((d.get("job") or d).get("size") or 0))' "$JOB" 2>/dev/null || echo 0)
+MEDIA_NAME=$($VENV -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print((d.get("job") if d.get("ok") else d).get("name") or "")' "$JOB" 2>/dev/null || echo "")
+# 下传前先给 _keep 减重（E357）：磁盘被历史缓存吃满时，DISK_GUARD 会让
+# 「领到单」变成 0 字节失败。protect 传本单要复用的文件名，别把复用件删了。
+prune_keep "$MEDIA_NAME"
 FREE_KB=$(df -Pk "$BASE" | awk 'NR==2 {print $4}')
 FREE_KB="${FREE_KB:-0}"
 NEED_KB=$(( JOB_BYTES / 1024 + 8 * 1024 * 1024 ))
