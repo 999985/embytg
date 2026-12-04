@@ -12,11 +12,28 @@ title/season/episode 的 NFO，结果同一部剧里新旧两批的刮削结果�
     from nfo_std import write_episode_nfo
     write_episode_nfo("/mnt/embytg/TV/…/S01E05 - 2160p.mp4", series_tmdb=279155, season=1, ep=5)
 """
+import html
 import json
 import os
+import re
 import sys
 import urllib.request
 from xml.sax.saxutils import escape as _esc
+
+_TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S | re.I)
+
+
+def title_of(text):
+    """从 NFO 全文取 <title>，并解码 XML 实体后再返回。
+
+    2026-12-05 事故：NFO 是按 XML 规则转义的（`&` → `&amp;`，`"` → `&quot;`），
+    而多个脚本用裸正则 `re.search(r"<title>(.*?)</title>")` 直接取文本、不解码：
+      - 拿它跟 Emby 的 Name（已解码）比较 → 永远不等 → 误判刮削失败（post_ingest FAIL）；
+      - 甚至把转义串原样写进 Emby Name / 缓存 → 客户端显示 `R&amp;B`。
+    取标题一律走这里，不要再在别处手写正则。
+    """
+    m = _TITLE_RE.search(text or "")
+    return html.unescape(m.group(1)).strip() if m else ""
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _CACHE_P = os.path.join(HERE, ".nfo_tmdb_cache.json")

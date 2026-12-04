@@ -437,8 +437,10 @@ def _nfo_old_title(path):
     if hit:
         return title
     body = TT._safe_read(path) or ""
-    m = re.search(r"<title>(.*?)</title>", body, re.S)
-    title = (m.group(1).strip() if m else "")
+    # 用 nfo_std.title_of 解码 XML 实体，否则缓存会存下 `R&amp;B` 并原样写回 Emby
+    # （E360：5 集 Emby Name 被这种转义串污染）。
+    import nfo_std
+    title = nfo_std.title_of(body)
     if body:                       # 读到内容才缓存（读失败不要缓存空值）
         _nfo_title_store(path, title)
     return title

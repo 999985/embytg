@@ -311,8 +311,8 @@ _PLACEHOLDER = re.compile(r"^第\s*\d+\s*集$")
 def _existing_title(nfo):
     try:
         with open(nfo, encoding="utf-8") as f:
-            m = re.search(r"<title>([^<]*)</title>", f.read())
-        return (m.group(1).strip() if m else "")
+            import nfo_std
+            return nfo_std.title_of(f.read())      # 解码 XML 实体（E360）
     except Exception:                                        # noqa: BLE001
         return ""
 

@@ -42,6 +42,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from ingest_review import source_placeholders  # noqa: E402
 import nfo_gen  # noqa: E402
+import nfo_std  # noqa: E402
 MNT = "/opt/embytg/mnt/embytg/TV"
 CFG = json.load(open("/opt/embytg/config.json", encoding="utf-8"))
 EMBY = (CFG.get("emby_url") or "http://127.0.0.1:8096").rstrip("/")
@@ -686,14 +687,15 @@ def verify(series_list, sample=10, strict_emby=False, only_file=None):
                     continue
                 m = None
                 try:
-                    m = re.search(r"<title>(.*?)</title>",
-                                  read_text(nfo), re.S)
+                    nfo_text = read_text(nfo)
                 except OSError as e:
                     # FUSE/teldrive 读回失败（Errno 5）不能让整轮验收崩掉：
                     # 记成坏项、报路径，由 read_verify/diagnose_readfail 去查那一条。
                     bad["nfo_io"].append("%s: %s" % (os.path.relpath(nfo, MNT), e))
                     continue
-                title = (m.group(1).strip() if m else "")
+                # NFO 里的 <title> 是 XML 转义的（&quot; / &amp;），Emby 的 Name 是解码后的，
+                # 必须解码再比，否则同一标题被判成不一致（E360）。
+                title = nfo_std.title_of(nfo_text)
                 if not title or PLACEHOLDER.match(title):
                     _m2 = SE.search(f)
                     _season = int(_m2.group(1)) if _m2 else None

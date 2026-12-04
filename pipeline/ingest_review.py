@@ -192,9 +192,11 @@ def check_files(day):
             res["no_nfo"].append(os.path.basename(tgt))
             continue
         title = ""
-        m = re.search(r"<title>(.*?)</title>", open(nfo, encoding="utf-8", errors="ignore").read(), re.S)
-        if m:
-            title = m.group(1).strip()
+        try:
+            import nfo_std
+            title = nfo_std.title_of(open(nfo, encoding="utf-8", errors="ignore").read())
+        except Exception:                                      # noqa: BLE001
+            title = ""
         if not title or PLACEHOLDER.match(title):
             res["placeholder"].append(os.path.basename(tgt))
         # Emby 侧

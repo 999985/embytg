@@ -95,8 +95,8 @@ def main():
                     nfo = os.path.splitext(os.path.join(dp, fn))[0] + ".nfo"
                     old = ""
                     if os.path.exists(nfo):
-                        m = re.search(r"<title>(.*?)</title>", open(nfo, encoding="utf-8", errors="ignore").read(), re.S)
-                        old = (m.group(1) if m else "").strip()
+                        import nfo_std
+                        old = nfo_std.title_of(open(nfo, encoding="utf-8", errors="ignore").read())
                     if old == title:
                         continue
                     todo.append((nfo, s, e, title, old))

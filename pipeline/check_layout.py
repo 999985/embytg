@@ -49,6 +49,29 @@ def find_stray():
     return sorted(set(out))
 
 
+def find_raw_title_readers():
+    """NFO 的 <title> 只能经 `nfo_std.title_of()` 读（会解码 XML 实体）。
+
+    E360 根因：NFO 里的标题是按 XML 转义的（`&` → `&amp;`、`"` → `&quot;`），
+    各处手写 `re.search(r"<title>(.*?)</title>")` 取出的是转义串：
+    与 Emby Name（已解码）比 → 永远不等（post_ingest 假 FAIL）；
+    写回 Emby/缓存 → 客户端显示 `R&amp;B`。允许的唯一实现就在 nfo_std.py 里。
+    """
+    bad = []
+    for f in glob.glob(os.path.join(HERE, "*.py")):
+        n = os.path.basename(f)
+        if n in ("nfo_std.py", "check_layout.py"):
+            continue
+        try:
+            src = open(f, encoding="utf-8", errors="ignore").read()
+        except OSError:
+            continue
+        for i, line in enumerate(src.splitlines(), 1):
+            if "<title>" in line and "re.search" in line and "nfo_std" not in line:
+                bad.append("%s:%d" % (n, i))
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fix", action="store_true")
@@ -57,9 +80,16 @@ def main():
     py = [f for f in glob.glob(os.path.join(HERE, "*.py"))]
     print("== 布局检查 ==")
     print("  pipeline/ 脚本 %d 个，一次性脚本 %d 个" % (len(py), len(stray)))
+    raw = find_raw_title_readers()
+    if raw:
+        print("  ✘ %d 处裸读 NFO <title>（应改用 nfo_std.title_of 解码实体，E360）" % len(raw))
+        for x in raw[:10]:
+            print("     %s" % x)
+    else:
+        print("  ✅ NFO 标题读取统一走 nfo_std.title_of")
     if not stray:
         print("  ✅ PASS：没有一次性脚本残留（规则：放 /tmp）")
-        return 0
+        return 1 if raw else 0
     for f in stray:
         print("  ✘ %s" % os.path.basename(f))
     if a.fix:
@@ -68,7 +98,7 @@ def main():
         for f in stray:
             shutil.move(f, os.path.join(dst, os.path.basename(f)))
         print("  ↪ 已移到 %s（临时目录，重启后系统会清）" % dst)
-        return 0
+        return 1 if raw else 0
     print("  → 处理：删掉（git 有历史）或 `python3 check_layout.py --fix` 移到 /tmp")
     return 1
 

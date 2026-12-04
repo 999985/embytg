@@ -570,6 +570,11 @@ def main():
         stray = keep
         line(not stray, "一次性脚本", ("%d 个残留: %s" % (len(stray), ", ".join(os.path.basename(x) for x in stray[:4])))
              if stray else "无（规则：放 /tmp）")
+        # E360：NFO 的 <title> 必须经 nfo_std.title_of 解码实体后再比较/落库，
+        # 裸正则会把 &amp;/&quot; 当成标题内容（假 FAIL + Emby Name 污染）。
+        rawt = CL.find_raw_title_readers()
+        line(not rawt, "NFO 标题读取", ("%d 处裸读: %s" % (len(rawt), ", ".join(rawt[:4])))
+             if rawt else "统一走 nfo_std.title_of")
     except Exception as e:                                          # noqa: BLE001
         line(False, "布局检查", str(e)[:50])
 

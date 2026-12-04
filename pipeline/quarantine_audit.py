@@ -104,8 +104,12 @@ def check_claim(d, db=DB, mnt=MNT):
             body = open(nfo, encoding="utf-8", errors="ignore").read()
         except Exception:                                   # noqa: BLE001
             body = ""
-        m = re.search(r"<title>(.*?)</title>", body, re.S)
-        if not m or not m.group(1).strip():
+        try:
+            import nfo_std
+            _t = nfo_std.title_of(body)
+        except Exception:                                   # noqa: BLE001
+            _t = ""
+        if not _t:
             bad.append("NFO 无标题")
     return (not bad), bad
 

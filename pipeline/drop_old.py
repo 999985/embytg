@@ -145,15 +145,35 @@ def main():
     _stem = os.path.splitext(name)[0]
     _side = [_stem + e for e in (".nfo", "-poster.jpg", ".jpg", "-thumb.jpg")]
 
-    def _msgs_for(names):
-        out = []
+    def _rows_for(names):
+        """返回 [(id, name)]，**同名多行时保留最新那行**。
+
+        2026-12-05 根因：换片的新旧文件同名（都是 `… - 720p.mp4`）时，
+        原来按 `delete from files where name=…` 删，把自己刚上传的新片一起删了
+        （喊·山、彗星来的那一夜各中一次，都是 30 天内可恢复才没丢）。
+        现在只删「除最新一行之外」的行，新上传的那行永远留。
+        """
+        drop = []
         for n in names:
-            r = _psql("select pp.message_id from files f join file_parts pp on pp.file_id=f.id "
-                      "where f.name=%s and f.deleted_at is null" % ("'" + n.replace("'", "''") + "'"))
+            q = "'" + n.replace("'", "''") + "'"
+            r = _psql("select id from files where name=%s and deleted_at is null "
+                      "order by created_at desc" % q)
+            ids = [x.strip() for x in (r.stdout or "").splitlines() if x.strip()]
+            if len(ids) > 1:
+                print("  同名 %s 有 %d 行，保留最新 %s，删其余 %d 行"
+                      % (n, len(ids), ids[0][:8], len(ids) - 1))
+            drop += ids[1:] if len(ids) > 1 else ids
+        return drop
+
+    def _msgs_for(ids):
+        out = []
+        for fid in ids:
+            r = _psql("select message_id from file_parts where file_id='%s'" % fid)
             out += [int(x) for x in (r.stdout or "").strip().splitlines() if x.strip().isdigit()]
         return out
 
-    msgs = _msgs_for([name]) + _msgs_for(_side)
+    _drop_ids = _rows_for([name] + _side)
+    msgs = _msgs_for(_drop_ids)
     if msgs:
         try:
             import asyncio
@@ -181,12 +201,15 @@ def main():
         except Exception as e:                               # noqa: BLE001
             print("  TG 删除失败（继续清台账）: %s" % str(e)[:60])
 
-    # ② teldrive 行（媒体 + 侧车）
-    for _n in [name] + _side:
-        _q = "'" + _n.replace("'", "''") + "'"
-        _psql("delete from file_parts where file_id in (select id from files where name=%s);"
-              "delete from files where name=%s;" % (_q, _q))
-    print("  teldrive 行已删（含侧车 %d 个候选）" % len(_side))
+    # ② teldrive 行（媒体 + 侧车）—— **按 id 删，不按名字删**
+    # 同名新旧共存时按名字删会把刚上传的新片一起带走（2026-12-05 两次事故）。
+    if _drop_ids:
+        _ids_sql = ",".join("'%s'" % i.replace("'", "''") for i in _drop_ids)
+        _psql("delete from file_parts where file_id in (%s);"
+              "delete from files where id in (%s);" % (_ids_sql, _ids_sql))
+        print("  teldrive 行已删 %d 条（含侧车候选）" % len(_drop_ids))
+    else:
+        print("  teldrive 无可删行（可能已被回收）")
 
     # ③ 台账 + state_key
     con = sqlite3.connect(DB, timeout=30)
