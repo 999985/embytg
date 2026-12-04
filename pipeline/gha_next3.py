@@ -282,7 +282,7 @@ def refresh_new_queue(limit=500, cooldown=3600):
 def broadcast(msg):
     try:
         subprocess.run([sys.executable, os.path.join(HERE, "agent_log.py"), "note",
-                        "--name", AGENT, "--task", "韩国双槽上片",
+                        "--name", AGENT, "--task", "五路 runner 上片",
                         "--broadcast", msg],
                        capture_output=True, text=True, timeout=30)
     except Exception:                                      # noqa: BLE001

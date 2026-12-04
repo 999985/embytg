@@ -1513,8 +1513,8 @@ select count(*) from tree
     except Exception as e:                                          # noqa: BLE001
         line(False, "源优先级", str(e)[:60])
 
-    # 5) 入库（GHA，2026-11-11 起媒体数据面移交 GitHub Actions）
-    sec("5) 入库（韩国 runner）")
+    # 5) 入库（数据面 = 甲骨文本机 slot1/2 + AWS lane3-6 + PC bot 池；GHA/韩国节点均已退役）
+    sec("5) 入库（远程五路 runner）")
     try:
         import subprocess as _sp
         r = _sp.run([sys.executable, os.path.join(HERE, "runner_report.py"), "--json"],

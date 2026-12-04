@@ -115,7 +115,7 @@ def status(explain=False):
     per_day = m_left / left_days if left_days else 0
     print("== 入库流量预算 ==")
     if not enabled():
-        print("  ⛔ 入库已停用（ingest_enabled=false）：上片由韩国 runner 负责，本机不再拉片")
+        print("  ⛔ 入库已停用（ingest_enabled=false）：上片由 runner 队列负责，本机不再拉片")
     print("  今日 %s  %7.1f / %.0f GB  (剩 %.1f GB, %d 个文件)" % (today, d_gb, c["daily_gb"], d_left, d_n))
     print("  本月(自 %s) %7.1f / %.0f GB  (安全线 %.0f, 剩 %.1f GB, %d 个文件)"
           % (c["month_start"], m_gb, c["monthly_gb"], c["safety_gb"], m_left, m_n))
