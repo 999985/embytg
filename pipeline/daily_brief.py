@@ -13,6 +13,7 @@ import glob
 import json
 import os
 import re
+import sys
 import socket
 import sqlite3
 import subprocess
@@ -150,6 +151,18 @@ def contract():
     return bool(d.get("pass"))
 
 
+def quality():
+    sec("画质（库体检）")
+    try:
+        import subprocess as sp
+        out = sp.run([sys.executable, os.path.join(PIPE, "library_census.py")],
+                     capture_output=True, text=True, timeout=300).stdout
+        for row in (out or "").splitlines()[:4]:
+            line("  " + row.strip())
+    except Exception as e:                                     # noqa: BLE001
+        line("  体检失败: %s" % str(e)[:60])
+
+
 def unrecognized(limit=5):
     sec("未识别/不一致")
     try:
@@ -218,6 +231,7 @@ def main():
     errs = emby_log()
     n_in = ingests()
     ok = contract()
+    quality()
     unrecognized()
     al = alerts()
     n_opt = optimizations()

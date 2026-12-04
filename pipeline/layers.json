@@ -14,7 +14,8 @@
   "ops1_selfwake.py",
   "runner_report.py",
   "self_audit.py",
-  "status_now.py"
+  "status_now.py",
+  "acc_perm_all.sh"
  ],
  "generated": "2026-11-21",
  "legacy": [
@@ -264,6 +265,8 @@
   "log_prune.py",
   "acc_perm_check.py",
   "movie_upgrade_run.py",
-  "daily_brief.py"
+  "daily_brief.py",
+  "library_census.py",
+  "ops_lock.py"
  ]
 }

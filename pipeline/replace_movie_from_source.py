@@ -206,7 +206,8 @@ def _finish_staged(a, path, got, t0):
     for _k, _v in Y.load_env().items():
         uenv.setdefault(_k, _v)
     cmd = [sys.executable, os.path.join(RUNNER, "pc_upload.py"), path,
-           "--name", tmp_name, "--chunk-mib", "64", "--jobs", str(a.jobs),
+           "--name", tmp_name, "--chunk-mib", str(getattr(a, "chunk", 64)),
+           "--jobs", str(a.jobs),
            "--session-slot", str(os.environ.get("REPLACE_SLOT", "3")),
            "--store-ch", str(R.STORE_CH)]
     print("  上传（暂存名 %s，%d 并发）…" % (tmp_name[-40:], a.jobs), flush=True)
@@ -260,6 +261,19 @@ def _finish_staged(a, path, got, t0):
         _vfs(folder)
         raise SystemExit("旧片改名失败，已回滚（新片在暂存名）")
     _vfs(HOLD)
+    # 旧文件搬走后，同名电影目录可能被 teldrive 软删（E309）；登记新片前恢复父链
+    try:
+        _parts_ = folder.strip("/").split("/")
+        _r = subprocess.run(PSQL + ["-c", "update files set status='active', deleted_at=null "
+                                    "where kind='folder' and status<>'active' and name in (%s) "
+                                    "returning name" %
+                                    ",".join(_q(x) for x in _parts_)],
+                            capture_output=True, text=True)
+        if (_r.stdout or "").strip():
+            print("  恢复被软删的父目录：%s" % ",".join(
+                x.strip() for x in _r.stdout.split() if x.strip())[:80], flush=True)
+    except Exception:                                           # noqa: BLE001
+        pass
     _drop_rows(tmp_name)
     rn = _register(folder, name, tparts, mime)
     if rn.returncode not in (0, 3):
@@ -350,6 +364,8 @@ def main():
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--reuse-local", action="store_true",
                     help="本地已有完整副本时跳过源站登录/下载（源站临时不可达时用）")
+    ap.add_argument("--jobs", type=int, default=4, help="pc_upload 并发数")
+    ap.add_argument("--chunk-mib", type=int, default=64, help="分片 MiB")
     ap.add_argument("--legacy-finish", action="store_true",
                     help="走旧的 repair_from_tg._finish（先删旧再上传，仅排障用）")
     ap.add_argument("--limit-rate", default="",
@@ -421,7 +437,8 @@ def main():
 
     _A.folder = a.rel.rsplit("/", 1)[0]
     _A.name = name
-    _A.jobs = 4
+    _A.jobs = a.jobs
+    _A.chunk = a.chunk_mib
     _A.dry = False
 
     if a.legacy_finish:

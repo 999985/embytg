@@ -84,9 +84,10 @@ def _busy_slots():
             env = open("/proc/%s/environ" % pid, "rb").read().decode("utf-8", "replace")
         except Exception:                                    # noqa: BLE001
             continue
-        m = re.search(r"\bSLOT=(\d+)", env)
+        # run_one.sh 用的是 RUNNER_SLOT（已导出）；SLOT 只是 shell 变量，不在 environ 里。
+        m = re.search(r"\b(RUNNER_SLOT|SLOT)=(\d+)", env)
         if m:
-            busy.add(int(m.group(1)))
+            busy.add(int(m.group(2)))
     return busy
 
 
