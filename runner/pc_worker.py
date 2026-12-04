@@ -31,6 +31,11 @@ from telethon.tl.functions.channels import GetChannelsRequest
 from telethon.tl.types import (InputChannel, InputPeerChannel, InputFileBig,
                                DocumentAttributeFilename)
 from telethon.errors import FloodWaitError, RPCError, ChatAdminRequiredError
+try:                                    # E347：新构造器解析失败时的兜底
+    from telethon.errors.common import TypeNotFoundError
+except Exception:                       # noqa: BLE001
+    class TypeNotFoundError(Exception):  # 老版本没有这个类
+        pass
 
 def required_env(name):
     value = os.getenv(name, "").strip()
@@ -95,6 +100,46 @@ async def _save(client, fid, idx, pc, data, tries=6):
         except (RPCError, OSError):
             await asyncio.sleep(2)
     raise RuntimeError("part %d 失败" % idx)
+
+
+async def _recover_sent(client, peer, name, size, window_sec=1800, limit=40):
+    """E347：send_file 的响应解析不了时，回查频道确认这条是否其实已经落地。
+
+    判据必须严：**同名 + 同大小 + 时间窗内**。只用来救「已经发出去了」的情况，
+    绝不为了凑成功放过没落地的东西 —— 找不到就返回 None，让上层如实失败。
+    """
+    import datetime
+    try:
+        from telethon.tl.functions.messages import GetHistoryRequest
+        res = await asyncio.wait_for(client(GetHistoryRequest(
+            peer=peer, offset_id=0, offset_date=None, add_offset=0,
+            limit=limit, max_id=0, min_id=0, hash=0)), timeout=60)
+    except Exception as e:                                # noqa: BLE001
+        print("  回查失败: %s" % repr(e)[:80], file=sys.stderr, flush=True)
+        return None
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for m in (res.messages or []):
+        doc = getattr(m, "document", None)
+        if not doc or int(getattr(doc, "size", -1)) != int(size):
+            continue
+        fn = ""
+        for a in getattr(doc, "attributes", []) or []:
+            if isinstance(a, DocumentAttributeFilename):
+                fn = a.file_name
+        if fn != name:
+            continue
+        d = getattr(m, "date", None)
+        if d is not None:
+            try:
+                age = (now - d.replace(tzinfo=d.tzinfo or datetime.timezone.utc)).total_seconds()
+                if age > window_sec:
+                    continue
+            except Exception:                             # noqa: BLE001
+                pass
+        print("  响应解析失败但频道已有同名同大小消息 msg=%d，按成功记账" % m.id,
+              file=sys.stderr, flush=True)
+        return m.id
+    return None
 
 
 async def main():
@@ -178,6 +223,16 @@ async def main():
                 raise RuntimeError("send FloodWait %ss 超过上限 %ss" % (
                     e.seconds, MAX_FLOOD_WAIT))
             await asyncio.sleep(e.seconds + 3)
+        except TypeNotFoundError as _e:
+            # 2026-12-04（E347）：Telegram 用了比 telethon 1.46 更新的构造器时，
+            # send_file 的**响应**解析不了，但消息通常已经落到频道里。
+            # 盲目重试 = 同一区段再传一份（频道里两份字节、台账只认一份）。
+            # 所以不重试，先回查频道：同名同大小且在最近 30 分钟内 → 认这条。
+            _mid = await _recover_sent(peer, a.name, a.length)
+            if _mid:
+                print("MSG=%d" % _mid, flush=True)
+                break
+            raise RuntimeError("send 响应无法解析且频道里查不到落地消息（TLObject 未知构造器）")
         except ChatAdminRequiredError:
             # 2026-12-03：这是**权限**问题，重试 5 次只浪费 15 秒并把真因
             # 埋进通用的「send 失败」里（AWS 上 53 次 ZERO_PROGRESS 就是这么来的：

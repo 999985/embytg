@@ -21,16 +21,50 @@ from tg_common import GENRE_LIB_PRIO  # E215：类型→库 唯一真源
 
 API_ID = cfg("tg_api_id")
 API_HASH = cfg("tg_api_hash")
-SESS = cfg("tg_session")
+# 2026-12-04（E347）：转存账号必须是**专用于 ingest 的身份**，不能是任何上传
+# lane 的 session。事故：tgpipe 原来读 `tg_session`(=.tg_string)，而 .tg_string
+# 与 runner.env 的 TG_SESSION_STRING_3 是同一个号（account3）。该号同时又归属
+# AWS lane3 —— 同一 auth key 从甲骨文与 AWS 两个 IP 同时登录 → Telegram 永久
+# 吊销（AuthKeyDuplicated），转存链路从 03:24 起连续 7 小时 0 条，且 lane3 一起废。
+# 现在独立成 .tg_ingest，并把「凭据不得被别的机器持有」做成连接前的硬闸。
+SESS = cfg("tg_ingest_session") or cfg("tg_session")
 
-# 2026-11-14（E081）：tgpipe 与上传侧共用同一个 TG 账号池，
-# 必须像 gha_next3 一样**先拿租约再用账号**，否则同一账号从两个进程
-# 同时连接 → TG 报 AuthKeyDuplicated 并永久作废授权（当天已发生两次）。
-# 转存本身是 forwardMessages，1 秒就结束，所以租约是**短时借用**，
-# 不长期占用上传槽位。
-TGPIPE_SLOT = int(os.environ.get("TGPIPE_SLOT", "3"))
+# 本地共用凭据（默认开）：.tg_ingest 与 teldrive / 本机 slot1 是同一个号，
+# 同机同 IP 多连接是 Telegram 允许的；此时不再抢独占 slot 租约（抢也抢不到，
+# teldrive 常驻 reservation），改为只校验「这份凭据没被别的机器占用」。
+TGPIPE_SHARED_CRED = os.environ.get("TGPIPE_SHARED_CRED", "1") == "1"
+TGPIPE_SLOT = int(os.environ.get("TGPIPE_SLOT", "1"))
 # 扫描期跳过统计（用于收尾打印，避免「静默丢弃」）
 SKIP_STATS = {}
+
+
+def _cred_cross_host_guard():
+    """E347 硬闸：这份 session 的凭据，是否正被**别的机器**持有。
+
+    今天的根因不是一个 bug 写错了，而是「没人检查同一份 auth key 在哪台机器上」：
+    tgpipe 借的是 slot3 的号，slot3 同时归属 AWS lane3；本地文件锁管不到 AWS，
+    Telegram 直接以 AuthKeyDuplicated 永久吊销。所以连接前先读 cred_leases
+    （DB 是跨机器真源）—— 有别的 host 持着它，就不连。
+    返回 (ok, why)。
+    """
+    try:
+        import socket
+        import slot_lease as SL
+        sess = open(SESS, encoding="utf-8").read().strip()
+        key = SL.cred_of(sess)
+        me = socket.gethostname()
+        now = time.time()
+        for row in SL.listing():
+            if row.get("key") != key:
+                continue
+            if row.get("host") and row["host"] != me and float(row.get("expires") or 0) > now:
+                return False, ("凭据 %s 正被 %s 持有（本机 %s）——同一 auth key 双机登录会永久废号"
+                               % (key, row.get("host"), me))
+    except SystemExit:
+        raise
+    except Exception:                                       # noqa: BLE001
+        pass                                                # 读不到 DB 不阻断（本地单机场景）
+    return True, ""
 
 
 def _lease_or_die(wait_sec=None):
@@ -42,6 +76,12 @@ def _lease_or_die(wait_sec=None):
     现在改成在 wait_sec 内轮询，抢到上传任务的间隙就干（转存是
     forwardMessages，1 秒级），本来就该短借而不是长期占号。
     """
+    if TGPIPE_SHARED_CRED:
+        ok, why = _cred_cross_host_guard()
+        if not ok:
+            print("# 拒绝连接：%s" % why, file=sys.stderr, flush=True)
+            return None
+        return ("shared", None)          # 同机共用：不抢独占租约，_release 会跳过
     try:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import gha_state as GS
@@ -85,6 +125,8 @@ def _lease_or_die(wait_sec=None):
 
 def _release(held):
     if not held:
+        return
+    if isinstance(held, tuple) and held[0] == "shared":   # E347：共用模式无独占锁可还
         return
     GS, rid = held
     try:
@@ -1431,6 +1473,19 @@ async def apply(items, state, dry=False, c=None, dst=None):
                 lib_dir = ensure_folder(lib, TV_DIR)
                 show = ensure_folder(folder, lib_dir)
                 parent = ensure_folder(f"Season {it['season']:02d}", show)
+            # E347：**发之前先查库**。register() 是幂等的（同名已存在就返回旧 id），
+            # 但那时消息已经发出去了 —— 频道里多一份没人引用的字节，台账只认旧的。
+            # 实测今天就有 2 条：同名不同大小（同集不同源文件）→ 白占 4.5GB，
+            # 而且以后任何按名字的检查都会看到两份。先查再发，零成本（一次 select）。
+            # 判据用**全库同名**而不是「同目录同名」：源条目的剧集目录会因年份/元数据
+            # 差异建成第二个目录（实测 0000），同目录比不出来，照样多一份字节。
+            _dup = sql(f"select id from teldrive.files where kind='file' "
+                       f"and name={qq(fname)} and user_id={USER_ID} "
+                       f"and status='active' limit 1")
+            if _dup:
+                it["err"] = "已在库(同名)，跳过转存避免重复字节"
+                print(f'  - 已在库跳过 {fname}（避免重复字节）', flush=True)
+                continue
             if it["ch"] not in ents:
                 ents[it["ch"]] = await c.get_entity(it["ch"])
             src = ents[it["ch"]]
