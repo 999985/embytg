@@ -255,7 +255,14 @@ def scan_shipped(node, window):
         base_ts = _file_ts(path)
         last_ts = None                      # traceback 续行没有时间戳，跟随上一行
         try:
-            fh = gzip.open(path, "rt", encoding="utf-8", errors="replace")
+            # 2026-12-04：新版上报 tar 解出来的是**原始文件**（无 .gz），
+            # 只有旧的逐个压缩文件才用 gzip 打开。原来无条件 gzip.open，
+            # 于是原始文件全被记成「解压失败 logs_runner.log: Not a gzipped file」。
+            import gzip as _gz
+            if path.endswith(".gz"):
+                fh = _gz.open(path, "rt", encoding="utf-8", errors="replace")
+            else:
+                fh = open(path, encoding="utf-8", errors="replace")
             with fh:
                 for line in fh:
                     st["lines"] += 1
@@ -279,6 +286,10 @@ def scan_shipped(node, window):
                             if len(samples.setdefault(name, [])) < 3:
                                 samples[name].append(line.strip()[:200])
                             break                   # 一行只归一档
+        except FileNotFoundError:
+            # 2026-12-04：清理（log_prune 按 400 个/天裁剪）和巡检同时发生，
+            # glob 之后文件被删是正常的；别把它记成「解压失败」误导排查。
+            continue
         except (OSError, EOFError) as e:            # 半截 gz 不拖死整轮
             st["error"] = st["error"] or "解压失败 %s: %s" % (
                 os.path.basename(path), str(e)[:60])
