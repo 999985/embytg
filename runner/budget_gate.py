@@ -81,33 +81,69 @@ def db_path():
     return os.environ.get("TG_BUDGET_DB") or os.path.join(PIPE, "tg.db")
 
 
+def _slot_tokens(raw):
+    """TG_BUDGET_SLOTS 的两种写法都要认：`1,2` 与 `slot1,slot2`。
+
+    2026-12-03 E325 引入归属过滤时把 runner.env 的 `TG_BUDGET_SLOTS="1,2"`
+    直接拿去和 .landings 的 `worker="slot1"` 比 —— 一个字都对不上，
+    **本机归属恒为 0**，窗口/月度台账口径全部失效（只有 egress 口径在兜底）。
+    """
+    toks = set()
+    for s in (raw or "").replace(" ", ",").split(","):
+        s = s.strip().lower()
+        if not s:
+            continue
+        if s.startswith("slot"):
+            s = s[4:]
+        s = s.lstrip("-")
+        if s:
+            toks.add(s)
+    return toks
+
+
+def _worker_in(worker, slots):
+    w = (worker or "").strip().lower()
+    if w.startswith("slot"):
+        w = w[4:]
+    return w.lstrip("-") in slots
+
+
 def _sum_between(con, t_from, t_to=None):
     # 2026-12-03：**只算本机上传的部分。**
     # 原来直接 sum(resource_state.size)，而这张表是全库台账 —— PC 和 AWS 上传的
     # 也一并算进来，甲骨文被自己的闸门按 3 倍量卡住（实测今日全库 392GB，
     # 甲骨文本机只有 slot1 81.6 + slot2 43.7 = 125GB）。
     # 归属数据在 .landings/<day>.jsonl（gha_finish 落），按 worker=slotN 过滤。
-    slots = [s.strip() for s in (os.environ.get("TG_BUDGET_SLOTS") or "").split(",") if s.strip()]
+    slots = _slot_tokens(os.environ.get("TG_BUDGET_SLOTS"))
     if slots:
         import json as _json
         import time as _time
+        base = os.path.join(PIPE, ".landings")
+        d0 = datetime.date.fromtimestamp(t_from)
+        d1 = datetime.date.fromtimestamp(t_to if t_to is not None else time.time())
         total = 0
         n = 0
-        day = _time.strftime("%Y-%m-%d", _time.localtime(t_from))
-        p = os.path.join(PIPE, ".landings", "%s.jsonl" % day)
-        if os.path.exists(p):
+        seen_file = False
+        for day in (d0 + datetime.timedelta(days=i) for i in range((d1 - d0).days + 1)):
+            p = os.path.join(base, "%s.jsonl" % day.isoformat())
+            if not os.path.exists(p):
+                continue
+            seen_file = True
             for line in open(p, encoding="utf-8"):
                 try:
                     r = _json.loads(line)
                 except Exception:                                 # noqa: BLE001
                     continue
-                if (r.get("worker") or "") not in slots:
+                if not _worker_in(r.get("worker"), slots):
                     continue
                 ts = r.get("ts") or 0
                 if ts < t_from or (t_to is not None and ts >= t_to):
                     continue
                 total += r.get("size") or 0
                 n += 1
+        if seen_file:
+            # 只算**本机**的落地字节。区间内一个归因文件都没有（新机器/新一天刚开始）
+            # 才退回全库台账，宁可多算也不少算。
             return total / 1e9, n
         # 没有归因文件（当天还没落过片）→ 退回旧算法，绝不因为缺文件就放开闸门
     q = ("select coalesce(sum(size),0), count(*) from resource_state "
