@@ -305,18 +305,33 @@ def main():
             transient = [u[0] for u in unknown]
             unknown = []
         if unknown:
-            try:
-                from rv_liveness import split as _rv_split
-                # 2026-12-04：契约里探针必须有硬上限。默认 MAX_PROBE=8、每条最坏
-                # 315s（90 首探+15 等+150 复读+60 收尾），2 轮就 630s，daily_ops
-                # 的 600s 子进程预算直接「运行失败」——契约天天红，不是因为片子坏。
-                # 只探 3 条（并发 3 → 最坏一轮 315s）；多出来的如实记未解释，
-                # 交给 daily_ops §4.795（有缓存、有更大预算）继续定性。
-                alive, _dead = _rv_split([u[0] for u in unknown], limit=3)
-                transient = [a[0] for a in alive]
-                unknown = [u for u in unknown if u[0] not in set(transient)]
-            except Exception:                                  # noqa: BLE001
-                transient = []
+            # 2026-12-04：契约不再自己探字节 —— 它是「零字节结构不变量」，探针在
+            # 挂载忙时会进 D 状态（SIGKILL 都收不掉），单条实测 5 分钟、两条就超
+            # daily_ops 的 600s 子进程预算，于是契约每天「运行失败」，掩盖了真结论。
+            # 能复用 daily_ops §4.795 的实测缓存就复用；没有缓存就如实记「未解释」，
+            # 由 §4.795 用它的预算定性。只有显式 IC_PROBE=1 才允许契约内探（排查用）。
+            transient = []
+            if os.environ.get("IC_PROBE") == "1":
+                try:
+                    os.environ.setdefault("RV_LIVENESS_RETRY_TIMEOUT", "90")
+                    from rv_liveness import split as _rv_split
+                    alive, _dead = _rv_split([u[0] for u in unknown], limit=2, timeout=45)
+                    transient = [a[0] for a in alive]
+                    unknown = [u for u in unknown if u[0] not in set(transient)]
+                except Exception:                                  # noqa: BLE001
+                    transient = []
+            else:
+                try:
+                    import rv_liveness as _RV
+                    _c = _RV._cache_load()
+                    _now = time.time()
+                    transient = [u[0] for u in unknown
+                                 if isinstance(_c.get(u[0]), dict)
+                                 and _c[u[0]].get("ok")
+                                 and _now - float(_c[u[0]].get("ts", 0)) < _RV.CACHE_TTL]
+                    unknown = [u for u in unknown if u[0] not in set(transient)]
+                except Exception:                                  # noqa: BLE001
+                    transient = []
         n_known = sum(1 for f in
                       con.execute("select path from read_verify where fail_at>ok_at")
                       if f[0] in known)

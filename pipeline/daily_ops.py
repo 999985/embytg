@@ -1444,8 +1444,13 @@ select count(*) from tree
             _bf_run = False
         if _un and not _bf_run:
             try:
+                # 2026-12-04：探针预算必须显式小而硬。默认 8 条 × 最坏 315s（90 首探
+                # +15 等 +150 复读 +60 收尾）在挂载被上传占满时单条实测 5 分钟，
+                # 本节曾把整轮日检拖过看门狗；3 条并发探同一批文件还会互相抢 rclone。
+                # 2 条 / 45s 首探 / 60s 复读 = 最坏 ~180s；命中缓存的直接复用。
+                os.environ.setdefault("RV_LIVENESS_RETRY_TIMEOUT", "60")
                 from rv_liveness import split as _rv_split
-                _alive, _dead = _rv_split(_un)
+                _alive, _dead = _rv_split(_un, limit=2, timeout=45)
             except Exception:                                      # noqa: BLE001
                 _dead = [(p, "探针不可用") for p in _un]
         _unknown = len(_dead)
