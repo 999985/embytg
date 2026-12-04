@@ -176,7 +176,10 @@ def main():
     ap.add_argument("--json", default="")
     a = ap.parse_args()
 
-    srcs = [s for s in P.sources() if not s.get("disabled")]
+    # 2026-12-04：allow_download=False 的源（实测 403"无下载权限"）只能搜、不能拉，
+    # 选进计划只会白跑一趟，直接在候选阶段排除。
+    srcs = [s for s in P.sources()
+            if not s.get("disabled") and s.get("allow_download", True)]
     if a.rel:
         rels = [a.rel]
     elif a.floor_bad:

@@ -62,6 +62,14 @@ def main():
     a = ap.parse_args()
 
     items = build_plan()
+    # 体积闸：候选比现有文件大很多时，磁盘（/opt 约 20G 可用）会不够。
+    # 12GB 是当前可用空间的安全上限；超出的记下来，等扩容或换机再做。
+    MAX_GB = float(os.environ.get("MOVIE_UPGRADE_MAX_GB", "12"))
+    for x in items:
+        p0 = x.get("pick") or {}
+        if p0.get("size") and p0["size"] / 1e9 > MAX_GB:
+            x["verdict"] = "候选超规格跳过"
+            x["note"] = "候选 %.1fGB > 上限 %.0fGB（磁盘可用约 20G）" % (p0["size"] / 1e9, MAX_GB)
     todo = [x for x in items if (x.get("pick") or {}).get("id")
             and ("换" in str(x.get("verdict") or "") or "升级" in str(x.get("verdict") or ""))]
     print("  计划 %d 条，建议换 %d 条" % (len(items), len(todo)))

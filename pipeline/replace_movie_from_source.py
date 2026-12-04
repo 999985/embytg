@@ -35,6 +35,9 @@ PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
         "-d", "teldrive", "-Atq", "-F", "\t"]
 MIME = {".mkv": "video/x-matroska", ".mp4": "video/mp4", ".avi": "video/x-msvideo",
         ".ts": "video/mp2t", ".m4v": "video/mp4", ".mov": "video/quicktime"}
+# 旧片换下来后放这里，不放进 Emby 库（否则 drop_old 删它的 Emby 条目会按同名级联，
+# 把已换好的新片一起软删 —— 2026-12-04 喊·山 实测）。
+HOLD = "_holding/replace"
 sys.path.insert(0, HERE)
 sys.path.insert(0, RUNNER)
 
@@ -248,14 +251,15 @@ def _finish_staged(a, path, got, t0):
                   ensure_ascii=False, indent=1)
     print("  备份 → %s" % bk, flush=True)
 
-    print("  换名：旧 → %s.dup …" % name[-36:], flush=True)
+    print("  换名：旧 → %s/%s.dup …" % (HOLD, name[-36:]), flush=True)
     _drop_rows(name)
-    rb = _register(folder, name + ".dup", oparts, mime)
+    rb = _register(HOLD, name + ".dup", oparts, mime)
     if rb.returncode not in (0, 3):
         _drop_rows(name + ".dup")
         _register(folder, name, oparts, mime)
         _vfs(folder)
         raise SystemExit("旧片改名失败，已回滚（新片在暂存名）")
+    _vfs(HOLD)
     _drop_rows(tmp_name)
     rn = _register(folder, name, tparts, mime)
     if rn.returncode not in (0, 3):
@@ -317,9 +321,10 @@ def _finish_staged(a, path, got, t0):
         return 8
 
     # ⑤ 旧片最终删除（此时新片已入库/读回/送扫/五账齐）
-    print("  五账一致，删除旧片 %s …" % (name + ".dup")[-44:], flush=True)
+    dup_rel = HOLD + "/" + name + ".dup"
+    print("  五账一致，删除旧片 %s …" % dup_rel[-44:], flush=True)
     d = subprocess.run([sys.executable, os.path.join(HERE, "drop_old.py"),
-                        "--path", rel + ".dup", "--force"], capture_output=True, text=True)
+                        "--path", dup_rel, "--force"], capture_output=True, text=True)
     print("   " + " ".join((d.stdout or "").split())[-160:], flush=True)
     if d.returncode != 0:
         raise SystemExit("drop_old 失败 rc=%d（旧片仍在 .dup）" % d.returncode)
@@ -343,6 +348,8 @@ def main():
                     help="新文件最少分钟数（防拿更短的顶替）")
     ap.add_argument("--name", default="", help="上传用的文件名（默认取 rel 的文件名）")
     ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--reuse-local", action="store_true",
+                    help="本地已有完整副本时跳过源站登录/下载（源站临时不可达时用）")
     ap.add_argument("--legacy-finish", action="store_true",
                     help="走旧的 repair_from_tg._finish（先删旧再上传，仅排障用）")
     ap.add_argument("--limit-rate", default="",
@@ -354,39 +361,46 @@ def main():
     if not src:
         print("  找不到源 %s" % a.src)
         return 2
-    ses = P._login(src)
-    if not ses:
-        print("  登录 %s 失败" % a.src)
-        return 3
-    base, token = ses
-    d = P.detail_of(src, a.src_id) or {}
-    print("  源站详情：%s" % json.dumps({k: d.get(k) for k in
-          ("width", "height", "container", "path")}, ensure_ascii=False))
-    if not d:
-        print("  详情接口没返回（该源不支持），改为下载后本地校验时长")
-
-    url = "%s/Items/%s/Download?api_key=%s" % (base, a.src_id, token)
     name = a.name or a.rel.rsplit("/", 1)[-1]
     os.makedirs(WORK, exist_ok=True)
     dst = os.path.join(WORK, name)
-    print("  下载 → %s" % dst)
-    if a.dry:
-        r = subprocess.run(["curl", "-sS", "-I", url], capture_output=True, text=True)
-        print("  [dry] HEAD %s" % (r.stdout.strip().splitlines()[:1] or "无响应"))
-        return 0
 
-    t0 = time.time()
-    cmd = ["curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "5",
-           "-o", dst]
-    if a.limit_rate:
-        cmd += ["--limit-rate", a.limit_rate]
-    cmd.append(url)
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        print("  下载失败 rc=%d %s" % (r.returncode, (r.stderr or "")[-160:]))
-        return 5
-    got = os.path.getsize(dst)
-    print("  下载完成 %.2f GB，用时 %.0f 分" % (got / 1e9, (time.time() - t0) / 60))
+    reuse = bool(a.reuse_local and os.path.exists(dst))
+    if reuse:
+        print("  复用本地已下载副本：%s（%.2f GB）" % (dst, os.path.getsize(dst) / 1e9))
+        t0 = time.time()
+        got = os.path.getsize(dst)
+    else:
+        ses = P._login(src)
+        if not ses:
+            print("  登录 %s 失败" % a.src)
+            return 3
+        base, token = ses
+        d = P.detail_of(src, a.src_id) or {}
+        print("  源站详情：%s" % json.dumps({k: d.get(k) for k in
+              ("width", "height", "container", "path")}, ensure_ascii=False))
+        if not d:
+            print("  详情接口没返回（该源不支持），改为下载后本地校验时长")
+
+        url = "%s/Items/%s/Download?api_key=%s" % (base, a.src_id, token)
+        print("  下载 → %s" % dst)
+        if a.dry:
+            r = subprocess.run(["curl", "-sS", "-I", url], capture_output=True, text=True)
+            print("  [dry] HEAD %s" % (r.stdout.strip().splitlines()[:1] or "无响应"))
+            return 0
+
+        t0 = time.time()
+        cmd = ["curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "5",
+               "-o", dst]
+        if a.limit_rate:
+            cmd += ["--limit-rate", a.limit_rate]
+        cmd.append(url)
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            print("  下载失败 rc=%d %s" % (r.returncode, (r.stderr or "")[-160:]))
+            return 5
+        got = os.path.getsize(dst)
+        print("  下载完成 %.2f GB，用时 %.0f 分" % (got / 1e9, (time.time() - t0) / 60))
 
     met = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
                           "format=duration:stream=width,height,codec_name",

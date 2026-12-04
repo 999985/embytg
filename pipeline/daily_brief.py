@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""daily_brief.py —— Emby 私服每日简报（确定性输出，不靠模型归纳）。
+
+用户 2026-12-04 定的每日强制任务：
+  容器状态 / Emby 日志 24h 错误 / 磁盘 / 新入库 / 未识别文件 /
+  转码失败 / 缓存增长；简报必须含：今日新入库、磁盘使用率、失败与异常、
+  需立即处理、今日已做的优化。
+
+全部数字由本脚本从系统与台账直接算出，cron 用 no_agent 原样投递。
+"""
+import glob
+import json
+import os
+import re
+import socket
+import sqlite3
+import subprocess
+import time
+
+PIPE = "/opt/embytg/pipeline"
+TGDB = os.path.join(PIPE, "tg.db")
+TODAY = time.strftime("%F")
+OUT = []
+
+
+def sh(cmd, timeout=30):
+    try:
+        return subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                              timeout=timeout).stdout.strip()
+    except Exception:                                          # noqa: BLE001
+        return ""
+
+
+def line(s=""):
+    OUT.append(s)
+
+
+def sec(t):
+    line("")
+    line("【%s】" % t)
+
+
+def disk():
+    sec("磁盘")
+    out = sh("df -P / 2>/dev/null | tail -n +2")
+    worst = 0
+    seen = set()
+    for row in out.splitlines():
+        parts = row.split()
+        if len(parts) < 6:
+            continue
+        pct = int(parts[4].rstrip("%"))
+        worst = max(worst, pct)
+        if parts[5] in seen:
+            continue
+        seen.add(parts[5])
+        line("  %s 已用 %.0fG / 共 %.0fG（%d%%，剩 %.0fG）"
+             % (parts[5], int(parts[2]) / 1048576, int(parts[1]) / 1048576,
+                pct, int(parts[3]) / 1048576))
+    big = []
+    for d in ("/opt/embytg/cache", "/opt/embytg/logs", "/var/lib/docker/volumes"):
+        s = sh("du -sh %s 2>/dev/null | cut -f1" % d, 60)
+        if s:
+            big.append("%s %s" % (d, s))
+    if big:
+        line("  主要占用: " + " | ".join(big))
+    return worst
+
+
+def containers():
+    sec("容器")
+    ps = sh("docker ps -a --format '{{.Names}}\t{{.Status}}\t{{.RunningFor}}'")
+    bad = []
+    for row in ps.splitlines():
+        p = row.split("\t")
+        if len(p) < 3:
+            continue
+        name, status, ran = p[0], p[1], p[2]
+        mark = ""
+        if not status.startswith("Up"):
+            mark = "  ← 不在运行"
+            bad.append(name)
+        elif "unhealthy" in status:
+            mark = "  ← 不健康"
+            bad.append(name)
+        line("  %-18s %-28s %s%s" % (name, status[:28], ran, mark))
+    return bad
+
+
+def emby_log():
+    sec("Emby 日志（24h）")
+    f = sh("docker exec emby sh -c 'ls -t /config/logs/*.txt 2>/dev/null | head -1'")
+    if not f:
+        line("  读不到日志文件")
+        return 0
+    cnt = sh("docker exec emby sh -c \"grep -acE '\\[ERR\\]|database is locked|Permission denied' %s 2>/dev/null\"" % f)
+    line("  最新日志 %s：ERR/锁/权限 共 %s 行" % (os.path.basename(f), cnt or "0"))
+    tail = sh("docker exec emby sh -c \"grep -aE '\\[ERR\\]|database is locked|Permission denied' %s 2>/dev/null | tail -3\"" % f)
+    for t in (tail or "").splitlines()[:3]:
+        line("   ! %s" % t[:110])
+    trans = sh("docker exec emby sh -c \"grep -ac 'Transcode.*fail\\|Error processing request' %s 2>/dev/null\"" % f)
+    line("  转码失败相关: %s 行" % (trans or "0"))
+    return int(cnt or 0)
+
+
+def ingests():
+    sec("今日新入库")
+    p = os.path.join(PIPE, ".landings", "%s.jsonl" % TODAY)
+    if not os.path.exists(p):
+        line("  今天还没有落片记录")
+        return 0
+    n = 0
+    gb = 0.0
+    by = {}
+    last = 0
+    for row in open(p, encoding="utf-8"):
+        try:
+            r = json.loads(row)
+        except Exception:                                      # noqa: BLE001
+            continue
+        n += 1
+        gb += (r.get("size") or 0) / 1e9
+        w = r.get("worker") or "?"
+        by[w] = by.get(w, 0) + 1
+        last = max(last, r.get("ts") or 0)
+    line("  %d 条 / %.1f GB" % (n, gb))
+    line("  分布: " + " ".join("%s %d" % (k, v) for k, v in sorted(by.items())))
+    if last:
+        line("  最后一次: %s" % time.strftime("%H:%M", time.localtime(last)))
+    return n
+
+
+def contract():
+    sec("完整性契约")
+    p = os.path.join(PIPE, "logs", "integrity_contract.json")
+    try:
+        d = json.load(open(p, encoding="utf-8"))
+    except Exception:                                          # noqa: BLE001
+        line("  没有结果文件（今天还没跑）")
+        return None
+    age = (time.time() - os.path.getmtime(p)) / 3600
+    bad = [k for k, v in (d.get("verdict") or {}).items() if v is False]
+    c1 = d.get("C1") or {}
+    c5 = d.get("C5") or {}
+    line("  %s（%.1f 小时前）  失败项: %s" % ("PASS" if d.get("pass") else "FAIL", age,
+                                             ",".join(bad) or "无"))
+    line("  三方 teldrive %s / 台账 %s / Emby %s；读回覆盖 %.1f%%"
+         % (c1.get("teldrive"), c1.get("ledger"), c1.get("emby"), c5.get("coverage", 0)))
+    return bool(d.get("pass"))
+
+
+def unrecognized(limit=5):
+    sec("未识别/不一致")
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=20)
+        n = con.execute("select count(*) from resource_state where coalesce(emby_at,0)=0").fetchone()[0]
+        line("  台账有、Emby 尚未收录: %d 条" % n)
+        con.close()
+    except Exception as e:                                     # noqa: BLE001
+        line("  查询失败: %s" % str(e)[:60])
+    miss = glob.glob("/opt/embytg/mnt/embytg/Movies/*/*.mkv") + \
+        glob.glob("/opt/embytg/mnt/embytg/Movies/*/*.mp4")
+    if miss:
+        line("  磁盘可见电影文件: %d 个（抽样最大 %d）" % (len(miss), limit))
+
+
+def alerts():
+    sec("告警（24h）")
+    p = os.path.join(PIPE, "logs", "alerts.jsonl")
+    if not os.path.exists(p):
+        line("  无 alerts.jsonl")
+        return {}
+    cnt = {}
+    now = time.time()
+    for row in open(p, encoding="utf-8").readlines()[-600:]:
+        try:
+            r = json.loads(row)
+            t = time.mktime(time.strptime(r.get("ts", ""), "%Y-%m-%d %H:%M:%S"))
+        except Exception:                                      # noqa: BLE001
+            continue
+        if now - t > 86400:
+            continue
+        k = "%s %s" % (r.get("level"), r.get("code"))
+        cnt[k] = cnt.get(k, 0) + 1
+    if not cnt:
+        line("  无")
+    for k, v in sorted(cnt.items(), key=lambda x: -x[1])[:6]:
+        line("  %-24s %d" % (k, v))
+    return cnt
+
+
+def optimizations():
+    sec("今日已做的优化")
+    log = os.path.join(os.path.dirname(PIPE), "docs", "ops-log.md")
+    n = 0
+    if os.path.exists(log):
+        today = time.strftime("%F")
+        for row in open(log, encoding="utf-8"):
+            if row.startswith("- ") and today in row:
+                line("  " + row[2:].strip()[:110])
+                n += 1
+    git = sh("cd /opt/embytg && git log --since='24 hours ago' --oneline 2>/dev/null | head -8")
+    for g in (git or "").splitlines():
+        line("  · %s" % g[:100])
+        n += 1
+    if not n:
+        line("  无（今天还没留下改进痕迹）")
+    return n
+
+
+def main():
+    line("📋 Emby 私服日报 %s" % time.strftime("%F %H:%M"))
+    line("主机 %s  负载 %s" % (socket.gethostname(),
+                              open("/proc/loadavg").read().split()[0]))
+    worst = disk()
+    bad = containers()
+    errs = emby_log()
+    n_in = ingests()
+    ok = contract()
+    unrecognized()
+    al = alerts()
+    n_opt = optimizations()
+
+    sec("需要立即处理")
+    todo = []
+    if worst >= 85:
+        todo.append("磁盘使用率 %d%%（≥85%%）" % worst)
+    if bad:
+        todo.append("容器异常：%s" % ",".join(bad))
+    if ok is False:
+        todo.append("完整性契约 FAIL")
+    p1 = sum(v for k, v in al.items() if k.startswith("P1"))
+    if p1 >= 5:
+        todo.append("P1 告警 %d 条（看上面分类）" % p1)
+    if errs >= 20:
+        todo.append("Emby 日志错误 %d 行" % errs)
+    if not todo:
+        line("  ✅ 无需立即处理")
+    for t in todo:
+        line("  ⚠ " + t)
+
+    line("")
+    line("—— 今日 %d 条入库 / 磁盘 %d%% / 优化动作 %d 项 ——" % (n_in, worst, n_opt))
+    print("\n".join(OUT))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

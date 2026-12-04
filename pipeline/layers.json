@@ -262,6 +262,8 @@
   "watchdog_quick.py",
   "ops_facts.py",
   "log_prune.py",
-  "acc_perm_check.py"
+  "acc_perm_check.py",
+  "movie_upgrade_run.py",
+  "daily_brief.py"
  ]
 }
