@@ -48,6 +48,7 @@ STORE_CH = int(_store_ch) if _store_ch.isdigit() else 0
 # 于是 slot4（Carlis）每集都上传失败重试两次后放弃，账号白加。
 # 改成动态扫描所有 TG_SESSION_STRING[_N]，按 N 排序，不能写死。
 SESSIONS = []
+SESSIONS_BY_SLOT = {}
 _extra = []
 for _k, _v in os.environ.items():
     if not _k.startswith("TG_SESSION_STRING"):
@@ -64,6 +65,7 @@ for _k, _v in os.environ.items():
         continue                      # 形如 TG_SESSION_STRING_X 的噪声键，跳过
     _extra.append((_idx, _v))
 for _idx, _v in sorted(_extra):
+    SESSIONS_BY_SLOT.setdefault(_idx, _v)
     if _v not in SESSIONS:
         SESSIONS.append(_v)
 
@@ -931,16 +933,18 @@ def main():
     store_ch = store_cands[0]
     active_sessions = list(SESSIONS)
     if a.session_slot:
-        if a.session_slot < 1 or a.session_slot > len(SESSIONS):
-            # 2026-12-03：远程节点上一个 lane 只有 1 个号（slot 号仍是全局唯一的 3/5/6），
-            # 但它会按全局 slot 号传 --session-slot，于是永远越界。
-            # 单会话环境里没有歧义可挑，直接用唯一那个号。
-            if len(SESSIONS) == 1:
-                active_sessions = [SESSIONS[0]]
-            else:
-                raise SystemExit("--session-slot 超出可用会话数: %d" % len(SESSIONS))
+        # 2026-12-04：**按名字取，不按位置取。**
+        # 原来用 SESSIONS[slot-1]，而 SESSIONS 只是「本机 env 里出现的会话列表」，
+        # 在只配了 2 个会话的节点上 --session-slot 3 直接越界 →
+        # 「超出可用会话数: 2」，slot3 每集白跑（12-04 实测 8 次）。
+        _sess = SESSIONS_BY_SLOT.get(int(a.session_slot))
+        if _sess:
+            active_sessions = [_sess]
+        elif len(SESSIONS) == 1:
+            active_sessions = [SESSIONS[0]]
         else:
-            active_sessions = [SESSIONS[a.session_slot - 1]]
+            raise SystemExit("--session-slot %d 在本机不存在（有：%s）"
+                             % (a.session_slot, sorted(SESSIONS_BY_SLOT)))
     # 2026-12-03：开传前先确认「这个号能在哪个存储频道发言」。
     # job 的 store_channel_id 是服务端轮询分的，不保证本号是频道管理员；
     # 分到没权限的频道时 8 个 worker 全部 ChatAdminRequiredError（每片白试 5 次），

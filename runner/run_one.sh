@@ -518,14 +518,31 @@ BUDGET_WAIT=600
 # 传 20 分钟、按实测剩余 280MB 要 8453s > 预算 6000s → 放弃。
 # 放弃没错，但这一集本该落到能跑的号上。判据见 slow_slot.py：
 # 本号 < 0.08MB/s 且别的号 ≥ 0.30MB/s 才让路（都慢时照常领，避免全停）。
+# 2026-12-04（E348）：**慢号只能领它传得完的片。**
+# 原来只有「够不够快」一条判据（0.08 地板）。slot3 实测 0.27MB/s 比地板高 →
+# 判 go → 领 2.2–2.8GB 的集 → 整集从源站下完（配额硬顶）→ ETA 闸门发现
+# 剩余 1887MB ÷ 0.27 = 6998s > 6000s 预算 → 放弃，落 0 字节。
+# 一小时 6 次，白烧 >12GB 源站下载 + 6 条 P1。判据改成「预算内能传多大」：
+# slow_slot.py 现在输出 `go <cap_gb>`，这里原样交给 claim 的 --max-size-gb。
+SIZE_ARG=""
 if [ "${TG_SLOW_SLOT_GATE:-1}" != "0" ]; then
   SLOW_VERDICT="$("$VENV" "$BASE/slow_slot.py" "$SLOT" 2>>"$BASE/logs/slow_slot.err" | head -1)"
-  if [ "$SLOW_VERDICT" = "skip" ]; then
-    log "SLOW_SLOT_SKIP slot=$SLOT（本号实测过慢，让给快号；180s 后重试）"
-    ROUND_REASON=slow_slot_skip
-    sleep 180
-    exit 0
-  fi
+  case "$SLOW_VERDICT" in
+    skip)
+      log "SLOW_SLOT_SKIP slot=$SLOT（本号实测过慢，让给快号；180s 后重试）"
+      ROUND_REASON=slow_slot_skip
+      sleep 180
+      exit 0
+      ;;
+    "go "*)
+      SLOW_CAP="${SLOW_VERDICT#go }"
+      case "$SLOW_CAP" in
+        ''|*[!0-9.]*) ;;
+        *) SIZE_ARG="--max-size-gb $SLOW_CAP"
+           log "SLOW_SLOT_CAP slot=$SLOT 本轮只领 <=${SLOW_CAP}GB（按实测吞吐推预算）" ;;
+      esac
+      ;;
+  esac
 fi
 # 2026-12-04（E341）：断流闸门放在慢号让路之后 —— 让路的 lane 不消耗 probe 令牌。
 if [ "${TG_UPLOAD_BREAKER:-1}" != "0" ] && [ -f "$PIPELINE_DIR/upload_health.py" ]; then
@@ -623,7 +640,7 @@ for L in $LANES_ORDER; do
   # gha_next3 落到默认值 "local" —— job_claim 里所有本机记录都是同一个
   # worker，worker_stat 的成功率/连续失败就分不清是哪条 lane，
   # 不健康剔除也就无从谈起（PC 之所以能看到 slot5，是因为它另外传了）。
-  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $SOURCE_ARG" >"$JOB" 2>"$WORK/next.err"; then
+  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $SOURCE_ARG $SIZE_ARG" >"$JOB" 2>"$WORK/next.err"; then
     log "CLAIM_TRANSPORT_FAILED lane=$L"
     sleep 2
     if ! ssh_o "pgrep -af 'gha_next3.py.*$RUN_KEY' >/dev/null 2>&1"; then
@@ -877,7 +894,10 @@ if [ "$UPLOAD_OK" != "1" ]; then
   # 2026-11-27（E224）：ZERO_PROGRESS / STALL_NO_PART 是 E221 僵死闸门的**结论行**，
   # 原正则只认 error/failed/timeout… → 零进展的整单在 loop.log 里永远记
   # `reason=unknown`，08:05 那 39 条失败事后根本分不清是僵死还是别的原因。
-  _last_err="$(grep -iE "ZERO_PROGRESS|STALL_NO_PART|NO_ADMIN_CHANNEL|error|failed|timeout|FloodWait|limit|ETA_TOO_SLOW" "$WORK/upload.log" 2>/dev/null | tail -1 | cut -c1-140)"
+  # 2026-12-04（E348）：`--session-slot 超出可用会话数` / `在本机不存在` 是
+  # SystemExit 的中文文案，不在旧正则里 → slot3 六次失败全部记成 reason=unknown
+  # （12:00 的两条 P1 就是靠这个盲区才显得「无因可查」）。SystemExit 一律要留因。
+  _last_err="$(grep -iE "ZERO_PROGRESS|STALL_NO_PART|NO_ADMIN_CHANNEL|SystemExit|超出可用会话数|在本机不存在|error|failed|timeout|FloodWait|limit|ETA_TOO_SLOW" "$WORK/upload.log" 2>/dev/null | tail -1 | cut -c1-140)"
   log "UPLOAD_FAILED run=$RUN_KEY rc=${UPLOAD_RC:-?} reason=${_last_err:-unknown}"
 fi
 if [ "$UPLOAD_OK" = "1" ]; then
