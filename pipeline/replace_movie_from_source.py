@@ -468,8 +468,26 @@ def main():
         cmd.append(url)
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
-            print("  下载失败 rc=%d %s" % (r.returncode, (r.stderr or "")[-160:]))
-            return 5
+            # 2026-12-04：部分源（如 ct.cdn.bgp.yt）对**不带 Range** 的整档 GET 返回 413，
+            # curl 报 rc=22（HTTP error）。改为固定窗长分段拉取（每段自带 Range → 206）。
+            size = int((d or {}).get("size") or 0)
+            if not size:
+                h = subprocess.run(["curl", "-sSIL", url], capture_output=True, text=True)
+                for line in (h.stdout or "").splitlines():
+                    if line.lower().startswith("content-length:"):
+                        try:
+                            size = int(line.split(":", 1)[1].strip())
+                        except ValueError:
+                            size = 0
+            if r.returncode in (22, 56) and size > 0:
+                print("  整档 GET 被拒（rc=%d），改分段拉取 size=%.2f GB" % (r.returncode, size / 1e9))
+                import chunked_fetch
+                if chunked_fetch.fetch(url, dst, size, a.chunk_mib * 1024 * 1024) != 0:
+                    print("  分段拉取失败")
+                    return 5
+            else:
+                print("  下载失败 rc=%d %s" % (r.returncode, (r.stderr or "")[-160:]))
+                return 5
         got = os.path.getsize(dst)
         print("  下载完成 %.2f GB，用时 %.0f 分" % (got / 1e9, (time.time() - t0) / 60))
 

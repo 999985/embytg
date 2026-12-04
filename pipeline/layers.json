@@ -37,6 +37,7 @@
   "autoingest.py",
   "autoops.py",
   "build_new_queue_from_sources.py",
+  "chunked_fetch.py",
   "claim_quarantine.py",
   "claim_reap.py",
   "emby_reconcile.py",
