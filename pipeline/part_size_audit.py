@@ -96,6 +96,15 @@ def main():
     print("  不一致 %d 条" % len(bad), flush=True)
     for b in bad[:15]:
         print("   ✗ %-40s 第%d片 %s" % (b["name"][:40], b["part_no"], b["why"]), flush=True)
+    # 「消息不存在」= 字节真没了，必须当场交给修复链（read_verify + bytes_lost +
+    # msg_alive）。原来这里只发告警，抽到的那条要等 15 分钟哨兵随机撞上
+    # （全库 2.4 天一轮）才进 read_verify —— 期间用户点开就是转圈。
+    dead = [(b["name"], b["channel_id"], b["message_id"])
+            for b in bad if b["why"] == "消息不存在"]
+    if dead:
+        sys.path.insert(0, PIPE)
+        import dead_msg_watch as W
+        print("  已挂账 %d 条 → requeue_dead 会捡到" % W.mark_lost(dead), flush=True)
     json.dump({"ts": asyncio.get_event_loop().time() if False else 0,
                "sampled": len(rows), "bad": bad}, open(OUT, "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)

@@ -37,8 +37,13 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$ORACLE_HOST" ] || { echo "需要 --oracle <ip>"; exit 2; }
 
+# 2026-12-05（E362）：与 run_one.sh 同一套 SSH 连接复用，避免每次 RPC 重新握手。
+SSH_MUX_DIR="${EMBYTG_SSH_MUX_DIR:-/run/embytg-ssh}"
+mkdir -p "$SSH_MUX_DIR" 2>/dev/null && chmod 700 "$SSH_MUX_DIR" 2>/dev/null || true
+SSH_MUX_OPTS="-o ControlMaster=auto -o ControlPath=$SSH_MUX_DIR/cm-%h-%p-%r -o ControlPersist=300"
+
 api() {
-  ssh -i "$ORACLE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+  ssh -i "$ORACLE_KEY" $SSH_MUX_OPTS -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
       -o ConnectTimeout=15 -p "$ORACLE_PORT" "root@$ORACLE_HOST" \
       "cd /opt/embytg/pipeline && /usr/bin/python3 embytg_server.py $*"
 }

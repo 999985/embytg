@@ -145,6 +145,21 @@ def load_have():
     return have
 
 
+def _rotate(seq, limit, span=7200):
+    """按轮次旋转窗口，保证每一集都会轮到，而不是永远只补最前面几集。
+
+    2026-12-05（谜案拼图 S01E21）：被平台删消息退回的集，集号往往排在缺口
+    列表靠后（前面还有更早的洞），而长连载桶每轮只放 8 集、普通季只放 50 集，
+    固定从头取 → 靠后的集永远排不进 → 「退回重下」实际上永远等不到。
+    按 2 小时间隔轮转起点，ceil(len/limit) 轮内每一集都必然出现在窗口里。
+    """
+    if not seq or limit <= 0 or limit >= len(seq):
+        return list(seq)
+    off = ((int(time.time()) // span) * limit) % len(seq)
+    rot = list(seq)[off:] + list(seq)[:off]
+    return rot[:limit]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit-series", type=int, default=400)
@@ -160,6 +175,7 @@ def main():
     _DEADLINE[0] = time.time() + a.time_budget
     have = load_have()
     items = []
+    full_missing = {}
     # focus 剧必须最先算：否则 800 部剧的扫描会先把 TMDB 预算吃光，
     # 轮到它时预算为 0 → 算出「无缺口」（2026-11-19 实测踩到）。
     focus_items = []
@@ -203,9 +219,10 @@ def main():
             items.append({
                 "tmdb": tmdb, "lib": s["lib"], "dir": s["title"],
                 "series": (s["title"] or "").split(" (")[0],
-                "season": season, "missing": missing[: a.limit_missing_per_series],
+                "season": season, "missing": _rotate(missing, a.limit_missing_per_series),
                 "total_missing": len(missing),
             })
+            full_missing[(tmdb, season)] = missing
 
     # ── 配额分桶（2026-12-03 重做）─────────────────────────────────────
     # 原来一律「缺口小的优先」，实测后果：全库 815 个有缺口的季、31,267 集缺口，
@@ -232,9 +249,10 @@ def main():
     for k in buckets:
         buckets[k].sort(key=lambda x: (x["total_missing"], x["tmdb"], x["season"]))
 
-    # 长连载：本轮最多放 8 集/部，避免一部剧吃掉整个队列
+    # 长连载：本轮最多放 8 集/部，避免一部剧吃掉整个队列。
+    # 窗口按轮次旋转（_rotate），否则第 9 集以后的洞永远补不到。
     for x in buckets["l"]:
-        x["missing"] = x["missing"][:8]
+        x["missing"] = _rotate(full_missing.get((x["tmdb"], x["season"]), x["missing"]), 8)
 
     slots = {"s": int(a.limit_series * 0.60), "m": int(a.limit_series * 0.30)}
     slots["l"] = a.limit_series - slots["s"] - slots["m"]

@@ -27,6 +27,16 @@ set -a
 . "$ENV"
 set +a
 
+# 2026-12-05（E362）：远端 RPC 复用同一条 SSH 连接（ControlMaster）。
+# 现状：远端每条 lane 的心跳每 60s、lease renew 每 300s、claim/cancel/finish 各 ssh 一次，
+# 控制面 12 小时里建立 4,821 次 sshd session（journal 多出 4.8 万行），每次都是完整的
+# TCP + 密钥交换 + PAM —— 重复握手，不传递任何新信息。
+# 只改传输层：命令、参数、返回码都不变；master 掉了 auto 会自己重连。
+# 被控端必须支持 -O mux（OpenSSH >= 4.0，实测 9.6）。
+SSH_MUX_DIR="${EMBYTG_SSH_MUX_DIR:-/run/embytg-ssh}"
+mkdir -p "$SSH_MUX_DIR" 2>/dev/null && chmod 700 "$SSH_MUX_DIR" 2>/dev/null || true
+SSH_MUX_OPTS="-o ControlMaster=auto -o ControlPath=$SSH_MUX_DIR/cm-%h-%p-%r -o ControlPersist=300"
+
 MODE="${SYSTEM_LANE:-${LANE:-auto}}"
 # 2026-11-15（E105）：默认交给池子决定，不再写死 3。
 # gha_next3 会用 min(传入值, 可用账号槽位数) 作为真正的并发上限 ——
@@ -98,7 +108,7 @@ lease_cli() {
     if [ "${EMBYTG_LOCAL_CONTROL:-0}" = "1" ]; then
         "$SYSPY" "$PIPELINE_DIR/slot_lease.py" "$@" 2>>"$BASE/logs/slot_lease.err"
     else
-        ssh -i "$ORACLE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+        ssh -i "$ORACLE_KEY" $SSH_MUX_OPTS -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
             -o ConnectTimeout=15 -o ConnectionAttempts=2 \
             -p "$ORACLE_PORT" "$ORACLE_USER@$ORACLE_HOST" \
             "cd $PIPELINE_DIR && $SYSPY slot_lease.py $*" 2>>"$BASE/logs/slot_lease.err"
@@ -310,7 +320,7 @@ ssh_o() {
     bash -c "$*"
     return $?
   fi
-  ssh -i "$ORACLE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+  ssh -i "$ORACLE_KEY" $SSH_MUX_OPTS -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
       -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=12 \
       -o ConnectionAttempts=3 -o TCPKeepAlive=yes \
       -p "$ORACLE_PORT" "$ORACLE_USER@$ORACLE_HOST" "$@"
@@ -976,7 +986,7 @@ if [ -n "$MEDIA_NAME" ]; then
   printf '%s\t%s\n' "$(date -Is)" "$MEDIA_NAME" >>"$UPLOAD_LEDGER"
 fi
 ssh_o 'mkdir -p /opt/embytg/pipeline/_gha_manifests && chmod 700 /opt/embytg/pipeline/_gha_manifests' >/dev/null 2>&1 || true
-if ! scp -i "$ORACLE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -P "$ORACLE_PORT" "$MANIFEST" "$ORACLE_USER@$ORACLE_HOST:/opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >"$WORK/scp.log" 2>&1; then
+if ! scp -i "$ORACLE_KEY" $SSH_MUX_OPTS -o BatchMode=yes -o StrictHostKeyChecking=accept-new -P "$ORACLE_PORT" "$MANIFEST" "$ORACLE_USER@$ORACLE_HOST:/opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >"$WORK/scp.log" 2>&1; then
   log "SCP failed; see $WORK/scp.log"
   ROUND_REASON=manifest_transfer_failed
   cancel_claim manifest_transfer_failed

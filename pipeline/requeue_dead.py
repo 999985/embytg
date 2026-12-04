@@ -27,6 +27,9 @@ import time
 HERE = "/opt/embytg/pipeline"
 BK = os.path.join(HERE, "logs", "dead_requeue_backup")
 PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive", "-d", "teldrive", "-Atq"]
+FILL_QUEUE = os.path.join(HERE, ".gha_queue_fill.json")
+AUTO_QUEUE = os.path.join(HERE, ".autoingest_queue.json")
+FILL_CURSOR = os.path.join(HERE, ".gha_cursor_fill")
 
 
 def psql(sql):
@@ -160,6 +163,66 @@ def purge_emby(rel):
         return 0
 
 
+def requeue_into_fill(rel, name):
+    """把退回的这一集立刻并回现役 fill 队列，而不是等下一次规划。
+
+    2026-12-05（谜案拼图 S01E21）：台账删了、字节没了，但 fill 队列是
+    build_fill_targets 定时重建的 —— 这中间最长一个周期（数小时）里这一集
+    根本不在队列里，日志却打印「下次轮到该集时会重新下载」，用户看到的是
+    「账清了、片没回来」。这里只把集号并进对应季的 missing（其余字段不动），
+    下一次重建会按台账算出同样的结论，不会漂移。
+    """
+    m = re.search(r"\{tmdb=(\d+)\}", rel)
+    ep = re.search(r"[Ss](\d{1,2})[Ee](\d{1,4})", name)
+    if not (m and ep):
+        return 0
+    tmdb, season, num = int(m.group(1)), int(ep.group(1)), int(ep.group(2))
+    parts = rel.split("/")
+    n = 0
+    for p in (FILL_QUEUE, AUTO_QUEUE):
+        try:
+            q = json.load(open(p, encoding="utf-8"))
+            mode = os.stat(p).st_mode & 0o777
+        except Exception:                                       # noqa: BLE001
+            continue
+        items = q.setdefault("items", [])
+        hit = None
+        for x in items:
+            try:
+                if int(x.get("tmdb") or 0) == tmdb and int(x.get("season") or 0) == season:
+                    hit = x
+                    break
+            except Exception:                                   # noqa: BLE001
+                continue
+        if hit is None:
+            d = parts[2] if len(parts) > 2 else name.split(" - ")[0]
+            items.append({"lane": "fill", "tmdb": tmdb, "lib": parts[1] if len(parts) > 1 else "",
+                          "dir": d, "series": d.split(" (")[0], "season": season,
+                          "missing": [num], "total_missing": 1})
+        else:
+            try:
+                hit["missing"] = sorted(set(int(e) for e in (hit.get("missing") or [])) | {num})
+                hit["total_missing"] = max(int(hit.get("total_missing") or 0), len(hit["missing"]))
+            except Exception:                                   # noqa: BLE001
+                continue
+            # 排到队头：fill 是游标扫描（max_attempts=8/轮），排在 300+ 位要等半天。
+            items.remove(hit)
+            items.insert(0, hit)
+        if p == FILL_QUEUE:
+            # 游标归零，下一轮领单就从队头这集开始（重复集有按集冷却，不会白扫）
+            try:
+                with open(FILL_CURSOR, "w", encoding="utf-8") as f:
+                    f.write("0")
+            except Exception:                                   # noqa: BLE001
+                pass
+        tmp = p + ".tmp"
+        json.dump(q, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
+        os.chmod(tmp, mode)
+        os.replace(tmp, p)
+        n += 1
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rel", action="append", default=[])
@@ -251,7 +314,9 @@ def main():
             n = max(n, _n2)
         con.execute("delete from read_verify where path=?", (rel,))
         _purged += purge_emby(rel)
-        print("  已退回：%s（台账行 %d，去重键 %d）" % (name[:44], n, nk))
+        _nf = requeue_into_fill(rel, name)
+        print("  已退回：%s（台账行 %d，去重键 %d，fill 队列 %d 个文件）"
+              % (name[:44], n, nk, _nf))
     con.commit()
     con.close()
     print("  Emby 幽灵条目删除：%d 条" % _purged)

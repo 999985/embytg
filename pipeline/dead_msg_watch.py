@@ -37,6 +37,45 @@ CREATE INDEX IF NOT EXISTS idx_msg_alive_checked ON msg_alive(checked_at);
 """
 
 
+def mark_lost(pairs):
+    """把「消息已不存在」的文件挂成已知欠账，供 repair/requeue 自动捡到。
+
+    一次判定必须同时写三处，缺任何一处就会漏进修复链：
+      · msg_alive    —— dead_at，下一轮抽样不再把它当正常样本；
+      · read_verify  —— requeue_dead --from read_verify 的口径；
+      · 台账 bytes_lost —— 契约 C5 才会当「已知欠账」而不是新故障。
+
+    2026-12-05（part_size 告警 谜案拼图 S01E21）：核对脚本只发告警不回写，
+    那一条要等 15 分钟哨兵随机撞上（全库 2.4 天一轮）才进 read_verify，
+    期间用户点开就是「转圈」。凡检测点已确认字节没了，必须当场交给修复链。
+
+    pairs: [(name, channel, msg_id), ...]；返回挂上 read_verify 的条数。
+    """
+    con = sqlite3.connect(DB, timeout=30)
+    con.executescript(DDL)
+    now = int(time.time())
+    n = 0
+    for name, ch, mid in pairs:
+        con.execute("INSERT INTO msg_alive(name,channel,msg_id,dead_at,checked_at) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
+                    "dead_at=excluded.dead_at, checked_at=excluded.checked_at",
+                    (name, str(ch), int(mid), now, now))
+        row = con.execute("select rel from resource_state where rel like ?",
+                          ("%" + name,)).fetchone()
+        if row:
+            con.execute("INSERT INTO read_verify(path,ok_at,fail_at,err,tries) "
+                        "VALUES(?,0,?,?,1) ON CONFLICT(path) DO UPDATE SET "
+                        "fail_at=excluded.fail_at, err=excluded.err",
+                        (row[0], now, "平台已删消息（核对发现）"))
+            con.execute("UPDATE resource_state SET note = trim(coalesce(note,'') || ' bytes_lost') "
+                        "WHERE rel = ? AND coalesce(note,'') NOT LIKE '%bytes_lost%'",
+                        (row[0],))
+            n += 1
+    con.commit()
+    con.close()
+    return n
+
+
 def candidates(limit):
     """最久没查过的文件（首分片）。"""
     sql = ("select f.name, fp.channel_id, fp.message_id from files f "
@@ -94,32 +133,20 @@ async def main():
                                     "ok_at=excluded.ok_at, checked_at=excluded.checked_at, dead_at=0",
                                     (name, ch, mid, now, now))
                     else:
-                        dead.append(name)
+                        dead.append((name, ch, mid))
                         con.execute("INSERT INTO msg_alive(name,channel,msg_id,dead_at,checked_at) "
                                     "VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
                                     "dead_at=excluded.dead_at, checked_at=excluded.checked_at",
                                     (name, ch, mid, now, now))
                 con.commit()
     print("  查了 %d 个文件，消息不存在 %d 个" % (len(rows), len(dead)))
-    if dead:
-        for n in dead[:10]:
-            print("   ✗ %s" % n[-50:])
-        # 同步进 read_verify，让 repair/requeue 立刻能捡到
-        for n in dead:
-            row = con.execute("select rel from resource_state where rel like ?", ("%" + n,)).fetchone()
-            if row:
-                con.execute("INSERT INTO read_verify(path,ok_at,fail_at,err,tries) VALUES(?,0,?,?,1) "
-                            "ON CONFLICT(path) DO UPDATE SET fail_at=excluded.fail_at, err=excluded.err",
-                            (row[0], now, "平台已删消息（哨兵发现）"))
-                # 2026-12-04：只写 read_verify 不挂账 → 契约 C5 把「哨兵自己刚确认已删」
-                # 当成「未解释失败」，每次日检都拿 FUSE 去探一批永远读不出的字节
-                # （6 条就吃满 600s，契约每天红）。已删消息 = 字节确实没了，
-                # 按 check_parts_alive 既有口径挂 bytes_lost，C5 才会记为已知欠账。
-                con.execute("UPDATE resource_state SET note = trim(coalesce(note,'') || ' bytes_lost') "
-                            "WHERE rel = ? AND coalesce(note,'') NOT LIKE '%bytes_lost%'",
-                            (row[0],))
-        con.commit()
     con.close()
+    if dead:
+        for n, _ch, _mid in dead[:10]:
+            print("   ✗ %s" % n[-50:])
+        # 判定当场交给修复链（msg_alive + read_verify + 台账 bytes_lost），
+        # 口径统一在 mark_lost 里，别再各写一份。
+        print("  已挂账 %d 条 → requeue_dead 会捡到" % mark_lost(dead))
     return 0
 
 
