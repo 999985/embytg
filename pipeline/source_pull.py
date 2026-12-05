@@ -42,6 +42,10 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import src_guard as SG          # noqa: E402
 import ingest_quota as Q        # noqa: E402
+try:
+    import source_index as SI   # noqa: E402  tmdb→(源,sid) 索引：免搜索直取
+except Exception:               # noqa: BLE001
+    SI = None
 
 TMP = "/opt/embytg/tmp"
 CHUNK = 262144
@@ -1045,25 +1049,103 @@ def search_series(g, st, series):
     return items
 
 
-def resolve_all(g, series, season, ep, host_pref=None):
+def _idx_sid(tmdb, label, year=0):
+    if not SI or not tmdb or not label:
+        return ""
+    try:
+        return SI.sid_for(tmdb, label, year)
+    except Exception:                                          # noqa: BLE001
+        return ""
+
+
+def _idx_prefer(order, tmdb):
+    if not SI or not tmdb or not order:
+        return order
+    try:
+        return SI.prefer(order, tmdb)
+    except Exception:                                          # noqa: BLE001
+        return order
+
+
+def _idx_bad(tmdb, label):
+    if not SI or not tmdb:
+        return
+    try:
+        SI.mark_bad(tmdb, label)
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
+def _source_season(g, st, series, season, tmdb=0, year=0, strict=False):
+    """取一个源某一季的集：**优先 tmdb→sid 索直取，索引 sid 失效时同轮回落搜索**。
+
+    返回 (eps, err, meta)：
+      eps  列集结果（空列表 = 源答了「这一季没集」）；失败是 None
+      err  "" / search_fail / series_search_empty / series_filtered / ep_list_fail
+      meta {via, sid, name, year, provider_ids}
+
+    为什么回落要在**同一轮**做：sid 过期（源站重建条目）时若直接 `continue`，
+    这一轮就白丢一个源；下一轮又是 29 分钟后。同轮回落只多花一次搜索。
+    """
+    label = getattr(st, "label", "")
+    sid = _idx_sid(tmdb, label, year)
+    q = urllib.parse.urlencode({"Season": season,
+                                "Fields": "MediaSources,RunTimeTicks,ProviderIds"})
+    if sid:
+        try:
+            eps = _ep_get(g, st, "/Shows/%s/Episodes?%s" % (sid, q)).get("Items", [])
+            if os.environ.get("EMBYTG_SOURCE_INDEX_VERBOSE"):
+                print("  · %-24s 索引直取 %s（免搜索）" % (label, sid))
+            return eps, "", {"via": "index", "sid": sid, "name": series, "year": 0,
+                             "provider_ids": {"Tmdb": str(tmdb)}}
+        except Exception as e:                                 # noqa: BLE001
+            _idx_bad(tmdb, label)      # 本进程内不再信这个 sid
+            print("  ! %-24s 索引 sid %s 列集失败（%s），回落搜索"
+                  % (label, sid, str(e)[:40]))
+    try:
+        items = search_series(g, st, series)
+    except Exception as e:                                     # noqa: BLE001
+        print("  × %-24s 搜索失败 %s" % (label, str(e)[:40]))
+        return None, "search_fail", {}
+    if not items:
+        return None, "series_search_empty", {}
+    if strict:
+        target_norm = _norm_title(series)
+        items.sort(key=lambda x: (
+            0 if _norm_title(x.get("Name")) == target_norm else 1,
+            abs(int(x.get("ProductionYear") or 0) - int(year or 0)) if year else 0,
+            str(x.get("Id") or ""),
+        ))
+        # 2026-12-02（E299）：有证据表明是另一部剧就不算「源有这部剧」。
+        items = [x for x in items if not _series_identity_conflict(x, year, tmdb)]
+        if not items:
+            return None, "series_filtered", {}
+    chosen = items[0]
+    sid = chosen["Id"]
+    try:
+        eps = _ep_get(g, st, "/Shows/%s/Episodes?%s" % (sid, q)).get("Items", [])
+    except Exception:                                          # noqa: BLE001
+        return None, "ep_list_fail", {}
+    return eps, "", {"via": "search", "sid": sid,
+                     "name": chosen.get("Name") or series,
+                     "year": int(chosen.get("ProductionYear") or 0),
+                     "provider_ids": chosen.get("ProviderIds") or {}}
+
+
+def resolve_all(g, series, season, ep, host_pref=None, tmdb=0, year=0):
     """返回**所有**提供该集的源 [(st,item,size)]，按负载均衡顺序。
     改进#1（2026-11-10 自审）：原先只取第一个源，一旦该源直链 404 就整单失败；
-    自动入库实测 6 次里 5 次是这种 404 → 改成"拿到候选列表，失败换下一个源"。"""
+    自动入库实测 6 次里 5 次是这种 404 → 改成"拿到候选列表，失败换下一个源"。
+
+    2026-12-05：tmdb 已知时用 source_index 的 tmdb→sid 直取（跳过搜索请求）。
+    """
     out = []
     order = [s for s in g.order() if (not host_pref or s.label.startswith(host_pref))]
     order = _prefer_cached(order, series)
+    order = _idx_prefer(order, tmdb)
     for st in order:
-        try:
-            items = search_series(g, st, series)
-        except Exception as e:                                     # noqa: BLE001
-            print("  × %-24s 搜索失败 %s" % (st.label, str(e)[:40]))
-            continue
-        if not items:
-            continue
-        sid = items[0]["Id"]
-        try:
-            eps = _ep_get(g, st, "/Shows/%s/Episodes?Fields=MediaSources,RunTimeTicks&Season=%d" % (sid, season)).get("Items", [])
-        except Exception:                                          # noqa: BLE001
+        eps, _err, _meta = _source_season(g, st, series, season, tmdb=tmdb, year=year)
+        if eps is None:
             continue
         _list_mem_put(st.label, series, len(eps))          # E301：记住这个源列不列得出集
         hit = [x for x in eps if x.get("IndexNumber") == ep]
@@ -1089,6 +1171,7 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
     后者绝不能给整集落 6h 冷却 —— 那是把源站故障记成缺片。
     """
     order = _ordered_sources(g, exclude, max_hosts, order_labels, series=series)
+    order = _idx_prefer(order, tmdb)
     out = []
     _hosts_with_hit = 0          # E132：真正「贡献了候选」的源数
     _errs = 0                    # 搜索/列集抛异常的源数（坏应答、超时、401…）
@@ -1099,42 +1182,28 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
     _listed = 0                  # 列集成功的源数（答过话）
     _empty = 0                   # 列集成功但这一集没命中的源数
     _parked = 0                  # E239：因 (剧, 源) 负缓存直接跳过的源数
+    _idx_hits = 0                # 2026-12-05：索引直取（免搜索）的源数
     for st in order:
         # 2026-11-30（E239）：这个源对这一部剧已明确"没有集"（E233 停泊过），
         # 到期前不必再搜一次 —— 零请求跳过。
         if skip_pairs and tmdb and (str(tmdb), str(getattr(st, "label", ""))) in skip_pairs:
             _parked += 1
             continue
-        try:
-            items = search_series(g, st, series)
-        except Exception as e:                                     # noqa: BLE001
-            _errs += 1
-            print("  × %-24s 搜索失败 %s" % (st.label, str(e)[:40]))
+        # 2026-12-05：索引直取（tmdb 相等即同一部剧）→ 命中就不发搜索请求。
+        eps, _why, _meta = _source_season(g, st, series, season, tmdb=tmdb,
+                                          year=year, strict=True)
+        if eps is None:
+            if _why in ("search_fail", "ep_list_fail"):
+                _errs += 1
+            elif _why in ("series_filtered", "series_search_empty"):
+                _empty += 1
             continue
-        if not items:
-            continue
-        target_norm = _norm_title(series)
-        items.sort(key=lambda x: (
-            0 if _norm_title(x.get("Name")) == target_norm else 1,
-            abs(int(x.get("ProductionYear") or 0) - int(year or 0)) if year else 0,
-            str(x.get("Id") or ""),
-        ))
-        # 2026-12-02（E299）：先剔掉「证据表明是另一部剧」的搜索结果。
-        items = [x for x in items if not _series_identity_conflict(x, year, tmdb)]
-        if not items:
-            _empty += 1
-            continue
-        sid = items[0]["Id"]
-        provider = items[0].get("ProviderIds") or {}
-        try:
-            q = urllib.parse.urlencode({
-                "Season": season,
-                "Fields": "MediaSources,RunTimeTicks,ProviderIds",
-            })
-            eps = _ep_get(g, st, "/Shows/%s/Episodes?%s" % (sid, q)).get("Items", [])
-        except Exception:                                          # noqa: BLE001
-            _errs += 1
-            continue
+        if _meta.get("via") == "index":
+            _idx_hits += 1
+        sid = _meta.get("sid")
+        provider = _meta.get("provider_ids") or {}
+        src_name = _meta.get("name") or series
+        src_year = int(_meta.get("year") or 0)
         _listed += 1
         _list_mem_put(st.label, series, len(eps))          # E301：列集结果记忆
         hit = [x for x in eps if x.get("IndexNumber") == ep]
@@ -1153,8 +1222,8 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
             continue
         out.append({
             "st": st, "episode": e, "size": int(quality["size"] or 0),
-            "series_id": sid, "series_name": items[0].get("Name") or series,
-            "year": int(items[0].get("ProductionYear") or 0),
+            "series_id": sid, "series_name": src_name,
+            "year": src_year,
             "provider_ids": provider, "quality": quality,
         })
         _hosts_with_hit += 1
@@ -1174,6 +1243,7 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
             stats["listed"] = _listed
             stats["empty"] = _empty
             stats["parked_skip"] = _parked
+            stats["index_hit"] = _idx_hits
         except Exception:                                      # noqa: BLE001
             pass
     return out
@@ -1355,35 +1425,25 @@ def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
 
 
 def resolve(g, series, season, ep, host_pref=None, exclude=None, notes=None,
-            order_labels=None):
+            order_labels=None, tmdb=0, year=0):
     """兼容旧调用：只返回第一个候选。
 
     notes：可选列表，逐源记录未命中原因
     （series_missing / ep_missing / ep_list_fail / search_fail）。
     调用方据此区分「所有源都没有这部剧」与「有剧但缺这一集」——
     前者是系列级问题，逐集重试纯属浪费（11-10 实测 24 集连撞同一堵墙）。
+
+    2026-12-05：tmdb 已知时索引直取（tmdb→源 sid），跳过搜索请求。
     """
     order = _ordered_sources(g, exclude, 0, order_labels, host_pref, series=series)
+    order = _idx_prefer(order, tmdb)
     for st in order:
-        try:
-            items = search_series(g, st, series)
-        except Exception as e:                                     # noqa: BLE001
-            print("  × %-24s 搜索失败 %s" % (st.label, str(e)[:40]))
+        eps, _why, _meta = _source_season(g, st, series, season, tmdb=tmdb, year=year)
+        if eps is None:
             if notes is not None:
-                notes.append((st.label, "search_fail"))
-            continue
-        if not items:
-            print("  - %-24s 搜索无命中（未判定无此剧；可能是别名/类型/权限）" % st.label)
-            if notes is not None:
-                notes.append((st.label, "series_search_empty"))
-            continue
-        sid = items[0]["Id"]
-        try:
-            eps = _ep_get(g, st, "/Shows/%s/Episodes?Fields=MediaSources,RunTimeTicks&Season=%d" % (sid, season)).get("Items", [])
-        except Exception as e:                                     # noqa: BLE001
-            print("  × %-24s 取集失败 %s" % (st.label, str(e)[:40]))
-            if notes is not None:
-                notes.append((st.label, "ep_list_fail"))
+                notes.append((st.label, _why or "search_fail"))
+            if _why == "series_search_empty":
+                print("  - %-24s 搜索无命中（未判定无此剧；可能是别名/类型/权限）" % st.label)
             continue
         hit = [x for x in eps if x.get("IndexNumber") == ep]
         if not hit:

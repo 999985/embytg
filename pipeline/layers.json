@@ -71,6 +71,7 @@
   "series_nfo_heal.py",
   "slot_lease.py",
   "source_ingest_loop.sh",
+  "source_index.py",
   "source_pull.py",
   "src_guard.py",
   "stall_watch.py",

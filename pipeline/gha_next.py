@@ -93,7 +93,8 @@ def invalid_candidate(episode, size, min_bytes, max_bytes):
 def resolve_valid(g, item, ep, target, min_bytes, max_bytes):
     """先走项目现有 resolve；命中的源明显无效时，再用 resolve_all 找同集其它源。"""
     with contextlib.redirect_stdout(sys.stderr):
-        st, episode, size = SP.resolve(g, item["series"], int(item["season"]), ep)
+        st, episode, size = SP.resolve(g, item["series"], int(item["season"]), ep,
+                                        tmdb=item.get("tmdb") or 0)
     why = invalid_candidate(episode, size, min_bytes, max_bytes) if st else ""
     if st and not why:
         return st, episode, size, ""
@@ -101,7 +102,8 @@ def resolve_valid(g, item, ep, target, min_bytes, max_bytes):
     tried = {st.label} if st else set()
     reasons = ["%s:%s" % (st.label, why)] if st else []
     with contextlib.redirect_stdout(sys.stderr):
-        cands = SP.resolve_all(g, item["series"], int(item["season"]), ep)
+        cands = SP.resolve_all(g, item["series"], int(item["season"]), ep,
+                                   tmdb=item.get("tmdb") or 0)
     for cst, cep, csize in cands:
         if cst.label in tried:
             continue
