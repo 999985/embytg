@@ -156,6 +156,27 @@ def _werr_save(d):
         pass
 
 
+RST_SEEN = os.path.join(HERE, "logs", ".lane_restarts_seen.json")
+
+
+def _rst_seen():
+    try:
+        with open(RST_SEEN, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:                                       # noqa: BLE001
+        return {}
+
+
+def _rst_save(d):
+    try:
+        tmp = RST_SEEN + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(d, fh, ensure_ascii=False)
+        os.replace(tmp, RST_SEEN)
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
 def budget_paused(max_age=2700):
     """全局闸门是否在按设计暂停（日/月额度用尽、pacing、尾部慢跑）。
 
@@ -227,6 +248,29 @@ def judge(node, d, window, findings):
                              "%s slot%s 领 %d 次、0 次成功" %
                              (node, slot, lane.get("claimed", 0)),
                              {"node": node, "slot": slot}))
+
+        # crash-loop（2026-12-05）：systemd 反复拉起一个很快退出的进程时，
+        # ActiveState 在 active↔activating 之间跳 —— 旧的 alive 判据把它算成
+        # 「活着」，于是 lane3 两小时重启 268 次、日志全是重启行，告警一声没有。
+        # 判据用 NRestarts 的真实增量并按扫描间隔归一（扫描周期会变）：
+        # 每分钟 >=1 次重启就只可能是崩溃重启；正常 lane 一小时都不涨一次。
+        rst = lane.get("restarts")
+        if isinstance(rst, int):
+            key = "%s|%s" % (node, slot)
+            seen = _rst_seen()
+            prev = seen.get(key) or {}
+            pn, pts = prev.get("n"), prev.get("ts")
+            if isinstance(pn, int) and isinstance(pts, int) and rst >= pn:
+                mins = max(1.0 / 60.0, (now - pts) / 60.0)
+                delta, rate = rst - pn, (rst - pn) / mins
+                if delta >= 5 and rate >= 1.0:
+                    findings.append(("P2", "lane_crashloop",
+                                     "%s slot%s 崩溃重启：%d 分钟内 %d 次（%d→%d）" %
+                                     (node, slot, int((now - pts) / 60), delta, pn, rst),
+                                     {"node": node, "slot": slot, "rate_per_min": round(rate, 1)}))
+            if rst != pn:
+                seen[key] = {"n": rst, "ts": now}
+                _rst_save(seen)
 
         alive = lane.get("active") in ("active", "activating", "reloading")
         # 长上传期间既不打日志也不换文件的话，就是在干活；必须两个证据都静默才判死。

@@ -756,6 +756,16 @@ for L in $LANES_ORDER; do
     no_job)
       log "NOJOB lane=$L reason=$REASON"
       ;;
+    no_session)
+      # 2026-12-05：号池只有 slot1/2 两个号，远端 lane（3-6）必须租到其中一个；
+      # 本机两条 lane 都在跑时远端必然 no_session。这是「等地」不是故障 ——
+      # 按失败退出会让 systemd 每 45 秒重启一轮（实测 lane3 一小时内 268 次，
+      # 真错误全被重启噪音埋掉）。空等一轮后正常退出，systemd 下轮再来。
+      log "NOJOB lane=$L reason=$REASON"
+      lease_release
+      sleep 120
+      exit 0
+      ;;
     session_too_slow)
       # E234（2026-11-29 08:05「整单失败×44」）：号被限速到连最小一集都传不完。
       # 不领片是**正确行为**，不是错误（旧版让它领片 → 白跑 11 分钟 + 整片下载）。
