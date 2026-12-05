@@ -252,9 +252,16 @@ def judge(node, d, window, findings):
         # crash-loop（2026-12-05）：systemd 反复拉起一个很快退出的进程时，
         # ActiveState 在 active↔activating 之间跳 —— 旧的 alive 判据把它算成
         # 「活着」，于是 lane3 两小时重启 268 次、日志全是重启行，告警一声没有。
-        # 判据用 NRestarts 的真实增量并按扫描间隔归一（扫描周期会变）：
-        # 每分钟 >=1 次重启就只可能是崩溃重启；正常 lane 一小时都不涨一次。
+        # 判据用 NRestarts 的真实增量并按扫描间隔归一（扫描周期会变），
+        # 并用 Result 区分「崩溃重启」和「rc=0 正常退出后被 Restart=always 再拉起」：
+        # 正常 lane 干活时一小时都不涨一次，空闲排队才会每分钟涨一轮。
         rst = lane.get("restarts")
+        # 只有「非正常退出」的重启才是崩溃。run_one 干完一单/没活可干时 rc=0 退出，
+        # unit 是 Restart=always —— systemd 会立刻再拉起，NRestarts 一样每分钟涨。
+        # 2026-12-05 实测：AWS lane3 空闲等产能（CAPACITY_FULL，sleep 20 + RestartSec 45）
+        # 被这条判据报成「重启风暴」，其实是排队，不是火灾。
+        _res = lane.get("last_result")
+        _ok_exit = (_res == "success")
         if isinstance(rst, int):
             key = "%s|%s" % (node, slot)
             seen = _rst_seen()
@@ -264,10 +271,21 @@ def judge(node, d, window, findings):
                 mins = max(1.0 / 60.0, (now - pts) / 60.0)
                 delta, rate = rst - pn, (rst - pn) / mins
                 if delta >= 5 and rate >= 1.0:
-                    findings.append(("P2", "lane_crashloop",
-                                     "%s slot%s 重启风暴：%d 分钟内 %d 次（%d→%d）" %
-                                     (node, slot, int((now - pts) / 60), delta, pn, rst),
-                                     {"node": node, "slot": slot, "rate_per_min": round(rate, 1)}))
+                    if _ok_exit and rate < 6.0:
+                        # 干净退出（Result=success）后按 RestartSec 正常再启：
+                        # 空闲排队，不是崩溃。但轮转过快（>=6 次/分）仍要报 ——
+                        # 那说明退出路径的 sleep 被绕过，在打控制面。
+                        pass
+                    elif _ok_exit:
+                        findings.append(("P2", "lane_spin",
+                                         "%s slot%s 空转太快：%d 分钟内 %d 次干净重启（%d→%d）" %
+                                         (node, slot, int((now - pts) / 60), delta, pn, rst),
+                                         {"node": node, "slot": slot, "rate_per_min": round(rate, 1)}))
+                    else:
+                        findings.append(("P2", "lane_crashloop",
+                                         "%s slot%s 重启风暴：%d 分钟内 %d 次（%d→%d）" %
+                                         (node, slot, int((now - pts) / 60), delta, pn, rst),
+                                         {"node": node, "slot": slot, "rate_per_min": round(rate, 1)}))
             if rst != pn:
                 seen[key] = {"n": rst, "ts": now}
                 _rst_save(seen)

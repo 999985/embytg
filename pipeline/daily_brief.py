@@ -66,6 +66,19 @@ def disk():
             big.append("%s %s" % (d, s))
     if big:
         line("  主要占用: " + " | ".join(big))
+    # 未轮转大日志（E366：/var/log/messages 130M 不在 logrotate 清单，三周无人发现）
+    bl = sh("find /var/log -maxdepth 1 -type f -size +100M -printf '%f:%s\\n' 2>/dev/null")
+    if bl:
+        items = []
+        for r in bl.splitlines():
+            n, _, sz = r.partition(":")
+            if sz.isdigit():
+                items.append("%s %.0fM" % (n, int(sz) / 1048576))
+        if items:
+            txt = ", ".join(items)
+            line("  ⚠ 未轮转大日志: " + txt)
+            sh("%s %s/alert.py --level P2 --code log_unrotated --msg \"未轮转大日志: %s\""
+               % (sys.executable, PIPE, txt), 60)
     return worst
 
 

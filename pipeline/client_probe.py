@@ -66,20 +66,26 @@ def unit_state(slot):
     """返回 {unit, active, restarts, file_state}：优先取真正 active 的那个候选。"""
     fallback = None
     for u in unit_candidates(slot):
+        # 2026-12-05：Result/ExecMainStatus 用来区分「崩溃重启」和「干完活正常
+        # 退出后被 Restart=always 再拉起」。只给 NRestarts 的话，一条空闲 lane
+        # 每 65 秒一轮 rc=0 的正常再启会被服务端误判成崩溃风暴。
         out = sh("systemctl show %s -p LoadState -p ActiveState -p NRestarts "
-                 "-p UnitFileState 2>/dev/null" % u)
+                 "-p UnitFileState -p Result -p ExecMainStatus 2>/dev/null" % u)
         d = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
         if d.get("LoadState") != "loaded":
             continue
         info = {"unit": u, "active": d.get("ActiveState") or "unknown",
                 "restarts": int(d.get("NRestarts") or 0),
+                "last_result": d.get("Result") or "unknown",
+                "exec_status": d.get("ExecMainStatus") or "",
                 "file_state": d.get("UnitFileState") or "unknown"}
         if info["active"] in ("active", "activating", "reloading"):
             return info
         if fallback is None:
             fallback = info
     return fallback or {"unit": unit_candidates(slot)[0], "active": "unknown",
-                        "restarts": 0, "file_state": "unknown"}
+                        "restarts": 0, "last_result": "unknown", "exec_status": "",
+                        "file_state": "unknown"}
 
 
 def sh(cmd):
@@ -239,6 +245,8 @@ def main():
         out_lanes.append({
             "slot": slot, "unit": us["unit"], "active": us["active"],
             "restarts": us["restarts"],
+            "last_result": us.get("last_result"),
+            "exec_status": us.get("exec_status"),
             "events": d["events"], "claimed": d["claimed"],
             "ended": max(0, d["claimed"] - (1 if _inflight else 0)),
             "in_flight": _inflight, "done": d["done"],
@@ -257,6 +265,8 @@ def main():
             out_lanes.append({
                 "slot": slot, "unit": us["unit"],
                 "active": us["active"], "restarts": us["restarts"],
+                "last_result": us.get("last_result"),
+                "exec_status": us.get("exec_status"),
                 "events": 0, "claimed": 0, "ended": 0, "in_flight": False,
                 "done": 0, "failed": {},
                 "last_event_ts": 0, "last_event": "",
