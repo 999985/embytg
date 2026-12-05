@@ -296,6 +296,9 @@ def collect():
     # 结果读取方永远读 11-10 那份，报告一天天变旧（观测到 STALE 76h），
     # 缺口数字其实是四天前的。改为按日期倒序取最新一份，任何一份都没有才算缺报告。
     _nfo_dir = os.path.join(PIPE, "docs")
+    # 阈值必须跟生成方对齐：daily_ops 4.72 只在报告 >12h 时重建。原来这里写 6h，
+    # 于是每次重建后 6~12 小时里状态视图都挂着「NFO缺口=STALE」——看起来像刮削
+    # 盲区，实际只是还没到重建周期（2026-12-05 连续两轮都是这个假信号）。
     _cands = sorted(glob.glob(os.path.join(_nfo_dir, "NFO_GAPS_*.md")))
     gap = _cands[-1] if _cands else None
     d["nfo_gap"] = None
@@ -306,7 +309,7 @@ def collect():
             age_h = (time.time() - mt) / 3600.0
             d["nfo_gap"] = {"missing": int(m.group(1)), "series": int(m.group(2)),
                             "report_mtime": time.strftime("%F %T", time.localtime(mt)),
-                            "age_h": round(age_h, 1), "stale": age_h > 6.0}
+                            "age_h": round(age_h, 1), "stale": age_h > 12.5}
 
     # 4) 入库状态（tg.db 只读）
     try:

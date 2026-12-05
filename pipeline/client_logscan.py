@@ -265,7 +265,7 @@ def judge(node, d, window, findings):
                 delta, rate = rst - pn, (rst - pn) / mins
                 if delta >= 5 and rate >= 1.0:
                     findings.append(("P2", "lane_crashloop",
-                                     "%s slot%s 崩溃重启：%d 分钟内 %d 次（%d→%d）" %
+                                     "%s slot%s 重启风暴：%d 分钟内 %d 次（%d→%d）" %
                                      (node, slot, int((now - pts) / 60), delta, pn, rst),
                                      {"node": node, "slot": slot, "rate_per_min": round(rate, 1)}))
             if rst != pn:
