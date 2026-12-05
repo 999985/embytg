@@ -43,6 +43,11 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBE = os.path.join(HERE, "client_probe.py")
+# 2026-12-05 E367：远程 acc_perm_check.py 也必须与本机同一版本。
+# acc_perm_all.sh 在 AWS 上跑的是 /opt/embytg-runner/acc_perm_check.py，
+# 只是「某次手工 scp」的副本；判据一变（离线号降噪）不同步就会回退成
+# 老逻辑，slot5/6 又变 failed 单元。这里按 md5 自动对齐，不再靠记得。
+REMOTE_FILES = (PROBE, os.path.join(HERE, "acc_perm_check.py"))
 OUT = os.path.join(HERE, "logs", "client_health.json")
 OUT_H = os.path.join(HERE, "logs", "client_health.jsonl")
 # worker_err 的已报水位：size 记到哪，只对**新增内容**报警（E354）
@@ -93,6 +98,24 @@ def alert(level, code, msg, extra=None):
         return "alert 失败: %s" % e
 
 
+def ensure_remote_files(cmd_prefix):
+    """把 REMOTE_FILES 里每个脚本按 md5 对齐到远程 runner 目录。"""
+    host = cmd_prefix.split()[-1]
+    for path in REMOTE_FILES:
+        try:
+            local = hashlib.md5(open(path, "rb").read()).hexdigest()
+            remote_path = "/opt/embytg-runner/%s" % os.path.basename(path)
+            r = subprocess.run(cmd_prefix.split() + ["md5sum %s" % remote_path],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and local in (r.stdout or ""):
+                continue
+            subprocess.run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                            path, "%s:%s" % (host, remote_path)],
+                           capture_output=True, text=True, timeout=90)
+        except Exception:                                   # noqa: BLE001
+            pass
+
+
 def ensure_remote_probe(cmd_prefix):
     """远程节点上的 client_probe.py 必须与本机同一版本，不一致就推过去。
 
@@ -101,19 +124,7 @@ def ensure_remote_probe(cmd_prefix):
     做新判定。以 `pipeline/client_probe.py` 为唯一源，md5 不一致就覆盖，
     不再依赖「记得手动 push」。
     """
-    host = cmd_prefix.split()[-1]
-    try:
-        local = hashlib.md5(open(PROBE, "rb").read()).hexdigest()
-        r = subprocess.run(cmd_prefix.split() +
-                           ["md5sum /opt/embytg-runner/client_probe.py"],
-                           capture_output=True, text=True, timeout=60)
-        if r.returncode == 0 and local in (r.stdout or ""):
-            return
-        subprocess.run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                        PROBE, "%s:/opt/embytg-runner/client_probe.py" % host],
-                       capture_output=True, text=True, timeout=90)
-    except Exception:                                       # noqa: BLE001
-        pass
+    ensure_remote_files(cmd_prefix)
 
 
 def run_probe(node, cmd_prefix, window):

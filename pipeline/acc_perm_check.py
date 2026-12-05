@@ -33,6 +33,64 @@ CHANNELS = [4413117262, 4302394874, 4399400532]      # emby / emby-2 / emby-3
 SLOTS = [(1, "TG_SESSION_STRING"), (2, "TG_SESSION_STRING_2"), (3, "TG_SESSION_STRING_3"),
          (4, "TG_SESSION_STRING_4"), (5, "TG_SESSION_STRING_5"), (6, "TG_SESSION_STRING_6")]
 
+# 2026-12-05 E367：计划内离线的号不算「异常」。
+# 事故：slot5 被 AuthKeyDuplicated 吊销、slot6 被冻结，lane_ctl 已在节点上写下
+# `.lane_offline`（待人工），可体检仍把「离线标记 + 已知封号错误」计入 bad：
+# 每 6h 一次 P1、unit 每次 exit 1 → `systemctl --failed` 常红，
+# timer_audit 的「新增单元失败」也被这几条噪音灌满，真坏号反而看不出来。
+# 判据：有离线标记 **且** 错误是已知的封号/session 类 → 待人工（不告警、rc=0）；
+# 有标记但错误不是封号类（脚本坏了/网络/依赖缺失）→ 照报，别让标记掩盖新故障。
+AUTH_BLOCK = ("AuthKeyDuplicated", "FrozenMethodInvalid", "UserDeactivated",
+              "SessionRevoked", "SessionExpired", "AUTH_KEY_UNREGISTERED",
+              "AuthKeyUnregistered", "无 session")
+
+
+def offline_reason(slot, env_path=None):
+    """lane_ctl stop 时写的标记文件内容；没有标记返回空串。"""
+    cands = []
+    if env_path:
+        d = os.path.dirname(env_path)
+        cands += [os.path.join(d, ".lane_offline"),
+                  os.path.join(d, ".lane_offline.%d" % slot)]
+    cands += ["/opt/embytg-runner-%d/.lane_offline" % slot,
+              "/opt/embytg-runner/.lane_offline.%d" % slot]
+    for p in cands:
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    txt = f.read().strip()
+            except OSError:
+                txt = ""
+            return (txt or "planned offline (lane_ctl stop)")[:160]
+    return ""
+
+
+def classify(res):
+    """三档：bad=真异常（告警、rc=1）/ expected=计划内待人工 / recover=号已恢复。
+
+    2026-12-05 E367：分档逻辑单独成函数，便于单测；也保证「离线标记」只能
+    **降噪已知封号**，不能吞掉权限丢失、脚本崩溃这类新问题。
+    """
+    bad, expected, recover = [], [], []
+    for r in res:
+        if r.get("skipped"):
+            continue
+        err = r.get("error", "") or ""
+        miss = [c for c, ok in (r.get("channels") or {}).items() if not ok]
+        if r.get("ok") and not miss:
+            if r.get("offline"):
+                recover.append(r)          # 标记还在但号已经好了 → 可以 start
+            continue
+        if r.get("ok"):                    # 在线却没发言权 = 权限丢了，必须报
+            bad.append("slot%s(%s) 在 %s 无发言权"
+                       % (r["slot"], r.get("name", ""), ",".join(miss)))
+            continue
+        if r.get("offline") and (not err or any(k in err for k in AUTH_BLOCK)):
+            expected.append(r)
+            continue
+        bad.append("slot%s 不可用（%s）" % (r["slot"], err[:60]))
+    return bad, expected, recover
+
 sys.path.insert(0, "/opt/embytg-runner")
 from telethon import TelegramClient                                  # noqa: E402
 from telethon.sessions import StringSession                          # noqa: E402
@@ -108,8 +166,11 @@ async def main_async(no_guard=False):
             out.append({"slot": slot, "ok": True, "skipped": "归属远程节点，不在本机登录",
                         "channels": {}})
             continue
-        env = load_env(slot_env_path(slot, ENV))
-        out.append(await check_slot(env, slot, key))
+        env_path = slot_env_path(slot, ENV)
+        env = load_env(env_path)
+        rec = await check_slot(env, slot, key)
+        rec["offline"] = offline_reason(slot, env_path)
+        out.append(rec)
     return out
 
 
@@ -144,16 +205,10 @@ def main():
               open(OUT, "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
 
-    bad = []
-    for r in res:
-        if not r.get("ok"):
-            bad.append("slot%s 不可用（%s）" % (r["slot"], r.get("error", "")[:60]))
-            continue
-        miss = [c for c, ok in (r.get("channels") or {}).items() if not ok]
-        if miss:
-            bad.append("slot%s(%s) 在 %s 无发言权"
-                       % (r["slot"], r.get("name", ""), ",".join(miss)))
+    bad, expected, recover = classify(res)
 
+    exp_ids = {id(x) for x in expected}
+    rec_ids = {id(x) for x in recover}
     for r in res:
         if r.get("skipped"):
             print("  slot%-2s 跳过（%s）" % (r["slot"], r["skipped"]))
@@ -163,13 +218,28 @@ def main():
                 r["slot"], (r.get("name") or "")[:10],
                 " ".join("%s=%s" % (c, "OK" if v else "NO") for c, v in
                          (r.get("channels") or {}).items())))
+        elif id(r) in exp_ids:
+            print("  slot%-2s 待人工（计划内离线）：%s" % (r["slot"], r.get("offline", "")[:70]))
         else:
             print("  slot%-2s ✗ %s" % (r["slot"], r.get("error", "")[:70]))
+        if id(r) in rec_ids:
+            print("           ↑ 离线标记仍在但 session 已有效，可 lane_ctl start %d" % r["slot"])
 
     if bad and not a.quiet:
         alert("P1", "acc_perm", "账号异常：" + "；".join(bad),
               {"count": len(bad), "detail": bad})
-    print("  %s" % ("全部正常" if not bad else "异常 %d 项（已告警）" % len(bad)))
+    if recover and not a.quiet:
+        slots = ",".join(str(r["slot"]) for r in recover)
+        alert("P2", "acc_perm_recover",
+              "slot%s 的 session 已恢复（离线标记仍在），可 lane_ctl start" % slots,
+              {"slots": [r["slot"] for r in recover]})
+    if bad:
+        print("  异常 %d 项（已告警）" % len(bad))
+    elif expected:
+        print("  全部正常（计划内待人工 %d：slot%s）" % (
+            len(expected), ",".join(str(r["slot"]) for r in expected)))
+    else:
+        print("  全部正常")
     return 0 if not bad else 1
 
 
