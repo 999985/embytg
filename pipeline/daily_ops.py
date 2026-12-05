@@ -1545,6 +1545,30 @@ select count(*) from tree
     except Exception as e:                                          # noqa: BLE001
         line(False, "远程上片", str(e)[:60])
 
+    # 5.05) runner 代码一致性（2026-12-05：控制面修好、节点还是旧版 → slot3 空转）
+    sec("5.05) runner 代码一致性")
+    try:
+        import subprocess as _sp2
+        _r2 = _sp2.run([sys.executable, os.path.join(HERE, "runner_parity.py"),
+                        "--json"], capture_output=True, text=True, timeout=120)
+        _o2 = _r2.stdout or ""
+        _s2 = _o2.find("{")
+        _g2 = json.loads(_o2[_s2:] if _s2 >= 0 else "{}")
+        _nodes2 = _g2.get("nodes") or {}
+        _drift = {n: x for n, x in _nodes2.items()
+                  if (x.get("missing") or x.get("stale"))}
+        _skip = [n for n, x in _nodes2.items() if x.get("error")]
+        line(not _drift, "runner 代码一致",
+             ("节点与控制面一致" if not _drift else
+              "漂移（控制面修好的判据在节点等于没修，先同步再谈产能）：" +
+              "; ".join("%s 缺%s 旧%s" % (n, ",".join(x["missing"]) or "-",
+                                         ",".join(x["stale"]) or "-")
+                        for n, x in _drift.items()))
+             + (("｜跳过 %s（%s）" % (",".join(_skip), _nodes2[_skip[0]]["error"]))
+                if _skip else ""))
+    except Exception as e:                                          # noqa: BLE001
+        line(False, "runner 代码一致", str(e)[:60])
+
     # 5.5) 流量（本机已停用，仅手工兜底时参考）
     sec("5.5) 本机流量闸门")
     # 2026-11-13：本机（Oracle 控制面）已不再承担上传，ingest_quota 的计数器

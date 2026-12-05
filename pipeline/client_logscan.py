@@ -509,6 +509,30 @@ def main():
             findings.append(finding)
     report["shipped"] = shipped
 
+    # runner 代码一致性（2026-12-05，slot3 零进展连环的直接成因）：
+    # 控制面把判据修好、测试全绿，但 AWS 上的 tg_pool.py 还是旧版，
+    # `report(..., cap=True)` 抛 TypeError 被吞 → 池子永远学不到真实速率 →
+    # 拿 4.05MB/s 的旧值选 486MiB 分片，13 分钟一次 ZERO_PROGRESS，产出 0。
+    # 每 15 分钟的这轮扫描顺手比一次 md5，漂移当场进告警队列。
+    try:
+        import runner_parity as RP
+        _nodes = [(n, p) for n, p in NODES.items()
+                  if (not only or n in only) and n not in OPTIONAL]
+        _rep = RP.compare(nodes=_nodes)
+        _bad = RP.drift(_rep)
+        if _bad:
+            findings.append((
+                "P2", "runner_code_drift",
+                "runner 代码漂移：" + "; ".join(
+                    "%s 缺%s 旧%s" % (n, ",".join(r["missing"]) or "-",
+                                     ",".join(r["stale"]) or "-")
+                    for n, r in _bad.items()),
+                {"nodes": _bad}))
+        report["parity"] = {n: {"missing": r["missing"], "stale": r["stale"],
+                                "error": r["error"]} for n, r in _rep.items()}
+    except Exception as e:                                      # noqa: BLE001
+        report["parity"] = {"error": str(e)[:120]}
+
     summary = []
     for level, code, msg, extra in findings:
         line = alert(level, code, msg, extra)
