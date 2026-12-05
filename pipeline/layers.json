@@ -231,6 +231,7 @@
     "restore_fetchers.py",
     "restore_to_new_host.sh",
     "retitle_tmdb.py",
+    "runner_parity.py",
     "scan_watch.py",
     "sched_status.py",
     "seed_fill_from_gap.py",
