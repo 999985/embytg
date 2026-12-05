@@ -32,6 +32,12 @@ DB = os.path.join(HERE, "tg.db")
 ROOT = os.path.join(os.path.dirname(HERE), "mnt", "embytg")
 CHUNK = 64 * 1024
 READ_TIMEOUT = int(os.environ.get("READ_VERIFY_TIMEOUT", "25"))
+# E376：挂载单元被 pipeline 重启（一天十几次，ExecStop 到挂回约 6s）时，
+# 落在窗口里的探针必然拿到 ENOTCONN。这不是文件的问题，不能记成 fail_at。
+MOUNT_ERR_MARKS = ("Errno 107", "Transport endpoint is not connected",
+                   "Transport endpoint is not connected")
+MOUNT_RETRY_WAIT = int(os.environ.get("RV_MOUNT_RETRY_WAIT", "5"))
+MOUNT_RETRY_N = int(os.environ.get("RV_MOUNT_RETRY_N", "3"))
 
 DDL = """
 CREATE TABLE IF NOT EXISTS read_verify(
@@ -83,24 +89,12 @@ def conn(write=False):
     return c
 
 
-def verify(rel, c=None):
-    """验一条。返回 (ok, err, ms)。写 read_verify。"""
-    own = c is None
-    if own:
-        c = conn(True)
-    p = os.path.join(ROOT, rel)
-    # 2026-12-02（E299 后续）：文件已被删掉的路径不该在 read_verify 里留下「失败」。
-    # 删片/洗版（drop_old、rclone purge）只清 teldrive+台账，不碰这张表 →
-    # 下一轮 backfill 把它当「待重验」，验出来是「幽灵（路径不存在）」，
-    # 契约 C5 于是把**已经删掉的文件**算成读回失败（大长今 2276 E01/E02 就是这样）。
-    # 不存在 = 没有字节可验，直接删行；将来若同名文件再入库，backfill 会重新收录。
-    if not os.path.exists(p):
-        c.execute("DELETE FROM read_verify WHERE path=?", (rel,))
-        c.commit()
-        if own:
-            c.close()
-        return True, "已删除（清掉读回行）", 0
-    t0 = time.time()
+def _is_mount_err(err):
+    return any(m in (err or "") for m in MOUNT_ERR_MARKS)
+
+
+def _probe_once(p):
+    """三窗口读一次（头/中/尾）。返回 (ok, err)。"""
     ok, err = True, ""
     # 必须用子进程 + 硬超时：FUSE 上的读会永久阻塞，进程内 read() 没法超时，
     # 线程也救不了（线程卡在内核态）。2026-12-01 窗口审计因此卡死 12 分钟。
@@ -131,6 +125,38 @@ def verify(rel, c=None):
             ok, err = False, "读超时 >%ds（复读仍挂死）" % (READ_TIMEOUT * 6)
     except Exception as e:                                   # noqa: BLE001
         ok, err = False, type(e).__name__ + ": " + str(e)[:50]
+    return ok, err
+
+
+def verify(rel, c=None):
+    """验一条。返回 (ok, err, ms)。写 read_verify。"""
+    own = c is None
+    if own:
+        c = conn(True)
+    p = os.path.join(ROOT, rel)
+    # 2026-12-02（E299 后续）：文件已被删掉的路径不该在 read_verify 里留下「失败」。
+    # 删片/洗版（drop_old、rclone purge）只清 teldrive+台账，不碰这张表 →
+    # 下一轮 backfill 把它当「待重验」，验出来是「幽灵（路径不存在）」，
+    # 契约 C5 于是把**已经删掉的文件**算成读回失败（大长今 2276 E01/E02 就是这样）。
+    # 不存在 = 没有字节可验，直接删行；将来若同名文件再入库，backfill 会重新收录。
+    if not os.path.exists(p):
+        c.execute("DELETE FROM read_verify WHERE path=?", (rel,))
+        c.commit()
+        if own:
+            c.close()
+        return True, "已删除（清掉读回行）", 0
+    t0 = time.time()
+    ok, err = _probe_once(p)
+    if not ok and _is_mount_err(err):
+        # E376：挂载重挂是秒级事件（05:00:05 stop → 05:00:11 起来）。等一小会儿
+        # 再探，最多 3 次；仍挂死才记账（那种情况 mount 单元/daily_ops 会报）。
+        for _ in range(MOUNT_RETRY_N):
+            time.sleep(MOUNT_RETRY_WAIT)
+            if not os.path.exists(p):
+                break
+            ok, err = _probe_once(p)
+            if ok or not _is_mount_err(err):
+                break
     ms = int((time.time() - t0) * 1000)
     now = int(time.time())
     if ok:
@@ -194,8 +220,11 @@ def targets(c, mode, n):
         "SELECT r.rel FROM resource_state r LEFT JOIN read_verify v ON v.path=r.rel "
         "WHERE (r.rel LIKE '%.mp4' OR r.rel LIKE '%.mkv' OR r.rel LIKE '%.ts' "
         "OR r.rel LIKE '%.mov' OR r.rel LIKE '%.m4v') AND "
-        "(v.path IS NULL OR (v.ok_at=0 AND coalesce(v.fail_at,0) < ?)) "
-        "ORDER BY coalesce(v.ok_at,0) ASC LIMIT ?",
+        # E376：ENOTCONN 是挂载重挂的瞬时状态，和「坏文件要 25-60s」不同类 ——
+        # 不受 6h 冷却限制，下一轮就重验（挂载已在，读一次 0.1s）。
+        "(v.path IS NULL OR (v.ok_at=0 AND (coalesce(v.fail_at,0) < ? "
+        " OR v.err LIKE '%Errno 107%'))) "
+        "ORDER BY (v.err LIKE '%Errno 107%') DESC, coalesce(v.ok_at,0) ASC LIMIT ?",
         (int(time.time()) - 6 * 3600, n)).fetchall()
     if rows:
         return [r[0] for r in rows]

@@ -39,6 +39,25 @@ PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
         "-d", "teldrive", "-Atq", "-F", "\x01"]
 
 
+# E376：ENOTCONN（errno 107）只可能来自「挂载不在」，与文件字节无关。
+# pipeline 一天十几次 restart embytg-mount（ExecStop→挂回约 6s），撞进窗口的探针
+# 会把它记成 C5 失败 → P1 假红，还得等 6h 冷却才重验。挂载类错误单独归类。
+MOUNT_ERR_MARKS = ("Errno 107", "Transport endpoint is not connected")
+
+
+def _is_mount_err(err):
+    return any(m in (err or "") for m in MOUNT_ERR_MARKS)
+
+
+def _mount_active():
+    try:
+        return subprocess.run(["systemctl", "is-active", "embytg-mount"],
+                              capture_output=True, text=True,
+                              timeout=5).stdout.strip() == "active"
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
 def psql(sql):
     p = subprocess.run(PSQL + ["-c", sql], capture_output=True, text=True)
     if p.returncode != 0:
@@ -332,6 +351,13 @@ def main():
                     unknown = [u for u in unknown if u[0] not in set(transient)]
                 except Exception:                                  # noqa: BLE001
                     transient = []
+        # 挂载当时不在（ENOTCONN）：只要 mount 单元现在是 active，就只能是重挂窗口，
+        # 不是丢字节。单列 mount_hiccup 让人看得到次数，但不判 C5 失败；
+        # 挂载现在 still 不 active 则保留在 unknown（那是真故障，红得有道理）。
+        mount_hic = [u for u in unknown if _is_mount_err(u[1])]
+        if mount_hic and _mount_active():
+            transient += [u[0] for u in mount_hic]
+            unknown = [u for u in unknown if not _is_mount_err(u[1])]
         n_known = sum(1 for f in
                       con.execute("select path from read_verify where fail_at>ok_at")
                       if f[0] in known)
@@ -339,9 +365,10 @@ def main():
         rv = okv = badv = 0
         fails, unknown, n_known = [], [], 0
         transient = []
+        mount_hic = []
     res["C5"] = {"verified": rv, "ok": okv, "failed": badv,
                  "known_debt": n_known, "unaccounted": len(unknown),
-                 "transient": len(transient),
+                 "transient": len(transient), "mount_hiccup": len(mount_hic),
                  "coverage": round(100.0 * okv / len(led), 1) if led else 0.0,
                  "sample": unknown[:20]}
 
@@ -413,7 +440,7 @@ def main():
                           "C5_coverage": res["C5"]["coverage"],
                           "C5": {k: res["C5"][k] for k in
                                  ("verified", "ok", "failed", "known_debt",
-                                  "unaccounted", "transient")},
+                                  "unaccounted", "transient", "mount_hiccup")},
                           "C1": {k: v for k, v in c1.items() if k.startswith("n_")},
                           "C2_bad": len(res["C2"]["bad"]),
                           "C3_bad": len(bad3), "C4_missing": len(missing_nfo),

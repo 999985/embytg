@@ -136,18 +136,40 @@ def load_upgrade(limit):
     #      再按静态清单注入只会每轮白搜一次源站。判据用资源台账的实测体积/时长。
     lowq, lowq_any = set(), set()
     if os.environ.get("UPGRADE_LOWQ") == "1":
-        try:
-            for x in json.load(open(os.path.join(HERE, ".lowq_library.json"),
-                                    encoding="utf-8")):
+        # 2026-12-06：静态清单 .lowq_library.json 是一次性扫描的快照（mtime 12-04），
+        # 之后新落地的低码率集只会进 logs/lowq_repair_queue.json（audit_bitrate_backfill
+        # 记账时排队），旧代码从不读它 —— 实测 12 条待修里 7 条永远进不了 upgrade：
+        # 720p 的被 PER_SERIES 每剧 3 条挤掉、已是 2160p 的按 rank>=4 直接跳过。
+        # 现在两个来源取并集，待修队列（state=pending*）是动态真源。
+        def _feed_lowq(rows):
+            for x in rows:
+                if not isinstance(x, dict):
+                    continue
                 _s = (x.get("series") or "").strip()
-                _e = int(x.get("ep") or 0)
+                try:
+                    _e = int(x.get("ep") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not _s or not _e:
+                    continue
                 _sm = re.search(r"/Season\s*(\d+)/", x.get("rel") or "", re.I)
                 if _sm:
                     lowq.add((_s, int(_sm.group(1)), _e))
                 else:
                     lowq_any.add((_s, _e))
+        try:
+            _feed_lowq(json.load(open(os.path.join(HERE, ".lowq_library.json"),
+                                     encoding="utf-8")))
         except Exception:                                  # noqa: BLE001
-            lowq, lowq_any = set(), set()
+            pass
+        try:
+            _pending = [v for v in (json.load(open(
+                os.path.join(HERE, "logs", "lowq_repair_queue.json"),
+                encoding="utf-8")) or {}).values()
+                if str((v or {}).get("state") or "").startswith("pending")]
+            _feed_lowq(_pending)
+        except Exception:                                  # noqa: BLE001
+            pass
     try:
         import quality_gate as _QG
         _LOWQ_STOCK = _QG.STOCK_MIN_MBPS.get("2160p", 2.0)
