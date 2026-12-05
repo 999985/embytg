@@ -39,12 +39,14 @@ def main():
     min_viable = float(os.environ.get("EMBYTG_MIN_VIABLE_JOB_GB", "0.25"))
     try:
         import tg_pool as TP
-        rows = {int(r.get("slot") or 0): float(r.get("mbps") or 0) for r in TP.snapshot()}
+        snap = {int(r.get("slot") or 0): r for r in TP.snapshot()}
     except Exception:                                          # noqa: BLE001
         print("go")            # 读不到池表就照常领，绝不因为监控坏了停产
         return 0
-    me = rows.get(slot, 0.0)
-    others = [v for k, v in rows.items() if k != slot]
+    mine = snap.get(slot) or {}
+    me = float(mine.get("mbps") or 0)            # 池表 EWMA（对突发限速滞后）
+    last = float(mine.get("last_mbps") or 0)     # 最近一次真实上传速率
+    others = [float(r.get("mbps") or 0) for k, r in snap.items() if k != slot]
     best = max(others) if others else 0.0
     if me <= 0:
         print("go")
@@ -55,6 +57,7 @@ def main():
     # 「不设上限」，否则每 3 小时仍会白下一整集 2.8GB。
     # 小片传成功后 mbps 被真实值覆盖，上限自然变宽，两轮内回到正常档。
     stale = float(os.environ.get("SLOW_SLOT_STALE_SEC", str(3 * 3600)))
+    stale_hit = False
     try:
         import json
         import time
@@ -62,6 +65,7 @@ def main():
         _e = ((_d.get("nodes") or {}).get(str(slot)) or {})
         _upd = float(_e.get("updated") or 0)
         if _upd and stale > 0 and (time.time() - _upd) > stale:
+            stale_hit = True
             _last = float(_e.get("last_mbps") or 0)
             if _last > me:
                 print("  slot%d 样本已过期 %.1fh，按最近一次实测 %.2fMB/s 重测"
@@ -69,6 +73,17 @@ def main():
                 me = _last
     except Exception:                                          # noqa: BLE001
         pass
+    # 2026-12-06（E374）：**样本新鲜，但 EWMA 追不上突发限速。**
+    # 现场：aws slot4 池表 mbps=0.175（半衰自 3.87），最近一次真实上传只有
+    # 0.098MB/s → 按 0.175 算上限 0.82GB，而 0.098 在 6000s 预算里只能传
+    # 0.47GB → 领 0.8GB 的集必撞 ETA_TOO_SLOW，白下一次整集源站流量。
+    # 代价不对称：上限估高 = 一次整集下载 + 一条 P1；估低 = 只领小片。
+    # 所以新鲜样本取 min(EWMA, 最近实测)；估低的一轮传成功后 mbps/last_mbps
+    # 立刻被真实值覆盖，不会把快号长期关在笼子里。
+    if not stale_hit and 0 < last < me:
+        print("  slot%d 池表 %.2fMB/s 滞后于最近实测 %.2fMB/s → 按 %.2f 算上限"
+              % (slot, me, last, last), file=sys.stderr)
+        me = last
     cap = me * max(60.0, budget) * margin / 1000.0
     if cap < min_viable:
         print("skip")
