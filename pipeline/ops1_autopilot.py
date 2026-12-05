@@ -101,6 +101,7 @@ DRY_L2 = not L2_ENABLED
 # 兼容旧名（日志/外部脚本可能引用）：DRY_ONLY == 「L3 只预演」
 DRY_ONLY = DRY_L3
 CACHE = os.path.join(ROOT, "cache")
+ORPHAN_DAYS = int(os.environ.get("OPS1_ORPHAN_DAYS", "7"))   # 协作日志超期归档门槛
 DISK_WARN_PCT = 80       # 13:12 实测 82%/余18G；85% 太宽，等不到自愈就满了
 DISK_CRIT_PCT = 88
 MIN_FREE_MB = 15000      # 余<15G 即介入（disk_watch 的 12G 是最后防线，autopilot 要更早）
@@ -426,9 +427,20 @@ def main():
     # L1-4 磁盘
     if dinfo["pct"] >= DISK_WARN_PCT or dinfo["avail_mb"] < MIN_FREE_MB:
         decisions.append(("L1", "disk_guard 分级清理", "pct=%d avail=%dMB" % (dinfo["pct"], dinfo["avail_mb"])))
-    # L1-5 日志闭环（不代别人结，只告警）
-    if d["open_tasks"]:
-        decisions.append(("L1", "告警: 未闭环条目(不代结)", "%d 条" % len(d["open_tasks"])))
+    # L1-5 日志闭环
+    # 2026-12-06（self-improve）：旧行为对**任何**未闭环条目都只打一条「不代结」，
+    # 结果 Codex-Root-Box 11-12 的三条 box2/box3 任务（云电脑已下线、agent 早没了）
+    # 每 15 分钟被念一遍，4,816 行日志换来零闭环 —— 典型的「报告代替处置」。
+    # 现在分两档：agent 超 N 天无新留痕 → 机械归档为「中止」（不冒充完成，agent_log sweep，
+    # 幂等，写过一次下轮就不再出现）；仍在门槛内 → 保留原样告警，那才是真在跑的任务。
+    _orphan = [t for t in d["open_tasks"]
+               if t.get("age_h", 0) >= ORPHAN_DAYS * 24]
+    if _orphan:
+        decisions.append(("L1", "归档超期未续协作任务(中止)",
+                          "%d 条 age>=%dd" % (len(_orphan), ORPHAN_DAYS)))
+    _live = [t for t in d["open_tasks"] if t not in _orphan]
+    if _live:
+        decisions.append(("L1", "告警: 未闭环条目(不代结)", "%d 条" % len(_live)))
     # L1-6 AI 自醒兜底：连续 2 天没有「自醒完成」留痕 → 脚本提醒 AI 没醒来
     # （用户 13:26：全靠脚本靠不住；AI 没醒时脚本要能发现，但不代替 AI 自省）
     try:
@@ -595,6 +607,15 @@ def main():
         elif lvl == "L1" and "disk_guard" in what:
             acts, res = disk_guard(dinfo, dry_l1)
             res = "%s | %s" % (res, "; ".join(acts[:6]))
+        elif lvl == "L1" and "归档超期未续" in what:
+            if dry_l1:
+                res = "[DRY] 会 agent_log.py sweep --days %d（%d 条超期未结 → 中止归档）" % (
+                    ORPHAN_DAYS, len(_orphan))
+            else:
+                rc, out, err = sh("cd %s && /usr/bin/python3 agent_log.py sweep --days %d --json"
+                                  % (PIPE, ORPHAN_DAYS), 60)
+                _last = [x for x in (out or err).strip().splitlines() if x.strip()]
+                res = "rc=%d %s" % (rc, (_last[-1][:220] if _last else "无输出"))
         elif lvl == "L1" and "告警" in what:
             res = ("只告警不代结（§7.3）；AI 自醒 stale 需查 Hermes cron 状态 / 模型 provider"
                    if "selfwake" in what else "只告警不代结（§7.3）")

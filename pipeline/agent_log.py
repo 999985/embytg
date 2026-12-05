@@ -27,6 +27,9 @@
 默认日志路径 `/opt/embytg/AgentCommunication.log`，可用 AGENT_LOG 覆盖。
 """
 import argparse
+import contextlib
+import io
+import json
 import os
 import re
 import subprocess
@@ -243,6 +246,112 @@ def verify():
     return 0
 
 
+# ---- 2026-12-06（self-improve）：超期未续协作任务归档 ----
+# 事故：Codex-Root-Box 2026-11-12 的三条「进行中 | box2/box3 …」没有任何后继 完成/中止，
+# 于是 status_now.open_tasks 永远把它们算成「未闭环 3 条」→ ops1_autopilot 每 15 分钟
+# 打一条「告警: 未闭环条目(不代结)」= 96 条/天纯噪音（实测日志里 4,816 行）。
+# 这些任务对应的云电脑早已下线，永远不会有 agent 回来结 —— 靠「提醒」等不来闭环。
+# 判据必须机械可验：**某个 agent 超过 N 天没有任何新留痕 = 这个会话已经没了**，
+# 它留下的 开始/进行中 以「中止」归档（状态是中止，不是完成，不冒充别人做完了）。
+# 写入口仍是 append()（flock + 服务器时间），可重复执行，第二次就是 0 条。
+# 注意：本文件原 HEAD_RE 只认「分:秒」精确到分钟的时间戳，历史里有 3 条带秒
+# （`## [2026-11-12 23:27:39] …`）被 verify 静默跳过 —— 归档用宽松正则，别让
+# 「解析不了」又变成「看不见」。
+FLEX_HEAD_RE = re.compile(r"^## \[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?)\] ([^|]+)\| ([^|]+)\| (.*)$")
+ORPHAN_DAYS = int(os.environ.get("AGENT_LOG_ORPHAN_DAYS", "7"))
+
+
+def _parse_ts(s):
+    s = (s or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=CST)
+        except ValueError:
+            continue
+    return None
+
+
+def _entries():
+    out = []
+    if not os.path.exists(LOG):
+        return out
+    with open(LOG, encoding="utf-8", errors="ignore") as fh:
+        for ln in fh:
+            m = FLEX_HEAD_RE.match(ln.rstrip("\n"))
+            if m:
+                out.append(m.groups())
+    return out
+
+
+def open_tasks(entries=None):
+    """未闭环的 开始/进行中；同名 agent 的后继 完成/中止 结掉它之前所有（同 verify R2）。
+
+    返回 [(ts, name, status, task)]。带秒的时间戳也认。
+    """
+    entries = _entries() if entries is None else entries
+    norm = [(ts, nm.strip(), st.strip(), task.strip()) for ts, nm, st, task in entries]
+    out = []
+    for i, (ts, nm, st, task) in enumerate(norm):
+        if st not in ("开始", "进行中"):
+            continue
+        if st == "进行中" and task == "广播":      # 纯广播不占「进行中」这一格（E157）
+            continue
+        if any(e[1] == nm and e[2] in ("完成", "中止") for e in norm[i + 1:]):
+            continue
+        out.append((ts, nm, st, task))
+    return out
+
+
+def sweep(days=None, dry=False, as_json=False):
+    """把「agent N 天无新留痕」的悬空任务以 中止 归档；返回归档条数。"""
+    days = ORPHAN_DAYS if days is None else days
+    if not os.path.exists(LOG):
+        if as_json:
+            print(json.dumps({"ok": False, "error": "日志不存在"}))
+        else:
+            print("日志不存在")
+        return 1
+    entries = _entries()
+    last = {}
+    for ts, nm, _st, _t in entries:
+        d = _parse_ts(ts)
+        nm = nm.strip()
+        if d and (nm not in last or d > last[nm]):
+            last[nm] = d
+    cutoff = datetime.now(CST) - timedelta(days=days)
+    todo, kept = [], []
+    for ts, nm, st, task in open_tasks(entries):
+        d = _parse_ts(ts) or datetime(1970, 1, 1, tzinfo=CST)
+        silent_since = last.get(nm, d)
+        (todo if silent_since < cutoff else kept).append((ts, nm, st, task, silent_since))
+    archived = []
+    buf = io.StringIO()
+    for ts, nm, st, task, silent_since in todo:
+        block = build(nm, "中止", task, resources="无",
+                      result=("超期未续归档：该 agent 自 %s 起无任何新留痕（超 %d 天），"
+                              "本任务 %s 悬空且已无执行者；状态=中止，不是完成"
+                              % (silent_since.strftime("%Y-%m-%d %H:%M"), days, ts)))
+        if dry:
+            archived.append({"name": nm, "task": task, "since": ts, "dry": True})
+            continue
+        with contextlib.redirect_stdout(buf):
+            append(block)
+        archived.append({"name": nm, "task": task, "since": ts})
+    if as_json:
+        print(json.dumps({"ok": True, "days": days, "dry": dry,
+                          "archived": len(archived), "kept": len(kept),
+                          "items": archived}, ensure_ascii=False))
+    else:
+        print("== 超期未续任务归档（门槛 %d 天）==" % days)
+        print("   悬空未结 %d 条：超期归档 %d 条，仍在门槛内 %d 条%s"
+              % (len(todo) + len(kept), len(archived), len(kept), "（DRY 只列不写）" if dry else ""))
+        for a in archived:
+            print("   %s | %s | %s" % (a["since"], a["name"], a["task"][:70]))
+        if not archived:
+            print("   （无可归档）")
+    return 0
+
+
 def show_tz():
     """打印各处时间，明确谁和谁差 8 小时"""
     host = subprocess.run(["date", "+%F %T %Z %z"], capture_output=True, text=True).stdout.strip()
@@ -277,6 +386,10 @@ def main():
     sub.add_parser("who")
     sub.add_parser("verify")
     sub.add_parser("tz")
+    p = sub.add_parser("sweep")
+    p.add_argument("--days", type=int, default=ORPHAN_DAYS)
+    p.add_argument("--dry", action="store_true")
+    p.add_argument("--json", action="store_true")
     a = ap.parse_args()
     if a.cmd == "who":
         return who()
@@ -284,6 +397,8 @@ def main():
         return verify()
     if a.cmd == "tz":
         return show_tz()
+    if a.cmd == "sweep":
+        return sweep(a.days, a.dry, a.json)
     task = a.task or {"note": "广播", "done": "（补结果）", "abort": "（中止）"}.get(a.cmd, "")
     status = {"start": "开始", "done": "完成", "abort": "中止", "note": "广播"}[a.cmd]
     block = build(a.name, status, task, a.files, a.resources, a.eta, a.broadcast, a.result)
