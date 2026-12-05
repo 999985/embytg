@@ -34,7 +34,9 @@ import time
 
 BASE = os.environ.get("EMBYTG_BASE", "/opt/embytg-runner")
 SERVER_DIR = "/opt/embytg/logs/clients"
-STATE = os.path.join(BASE, ".logship_state.json")
+# 2026-12-05：AWS 的 BASE 是 _logship_stage（每轮 rm -rf 重建），state 放在
+# 里面会被一起删掉 → 每 30 分钟全量重传。允许用 LOG_SHIP_STATE 指到稳定路径。
+STATE = os.environ.get("LOG_SHIP_STATE") or os.path.join(BASE, ".logship_state.json")
 
 # 白名单：相对 BASE 的 glob。只收「出问题要看」的东西。
 PATTERNS = [

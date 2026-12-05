@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""autofix_watch.py —— 30 分钟一次的「独立处置」薄壳（cron job f39de4e042ca）
+
+为什么要有这一层（2026-12-05）：
+  用户 2026-12-04 要求「报告不能只是给我看，任务要自己处置」。autofix.py 是处置手，
+  但它挂在每个 LLM 任务的 prompt 里 —— LLM 任务可能没跑、可能跑偏、可能忘了调用。
+  于是 Cron 里加了一个 no_agent 脚本任务，每 30 分钟无条件跑一次 autofix，
+  不依赖任何 LLM 是否照做（CRON_COMMON §13.5）。
+
+本脚本的契约：
+  · 只在**真的动了手**（fixed > 0）或**有 blocker** 时输出；否则 stdout 为空 = 静默。
+  · 任何写动作前抢 ops_lock（CRON_COMMON §十，单写者）；抢不到就一行说明并退出 0。
+  · 全部结果写 logs/autofix_watch.log（每次一行 JSON），autofix.py 自己写 logs/autofix.jsonl。
+  · 退出码恒为 0：定时任务不该因为「没活可干」记失败。
+
+用法：
+  python3 autofix_watch.py            # 生产用法（= autofix.py --apply）
+  python3 autofix_watch.py --dry      # 只看会动什么，不动手
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+AUTOFIX = os.path.join(HERE, "autofix.py")
+LOCK = os.path.join(HERE, "ops_lock.py")
+LOG = os.path.join(HERE, "logs", "autofix_watch.log")
+OWNER = "autofix-watch"
+
+# 白名单与 CRON_COMMON §13 / 任务 prompt 完全一致，改这里必须同步那两处
+ITEMS = ["stale_lock", "trashed_newer", "disk", "lanes", "cache_cap", "contract"]
+
+# 每类处置在报告里怎么称呼（用项目里的说法，不写英文 key）
+LABEL = {
+    "stale_lock": "僵尸 slot 锁/心跳",
+    "trashed_newer": "被级联软删的新片",
+    "disk": "磁盘冷缓存回收",
+    "lanes": "lane 服务重起",
+    "cache_cap": "缓存上限压回",
+    "contract": "契约红项补 NFO/补扫",
+}
+
+
+def log(rec):
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    rec["ts"] = time.strftime("%F %T")
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def lock(action, why=None):
+    cmd = [sys.executable, LOCK, action, "--owner", OWNER]
+    if why:
+        cmd += ["--why", why]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    return r.returncode, (r.stdout or r.stderr or "").strip()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry", action="store_true", help="只检查，不动手")
+    ap.add_argument("--items", default=",".join(ITEMS), help="覆盖白名单（逗号分隔）")
+    a = ap.parse_args()
+
+    items = [x.strip() for x in a.items.split(",") if x.strip()]
+    if a.dry:
+        cmd = [sys.executable, AUTOFIX, "--only", ",".join(items)]
+    else:
+        rc, out = lock("acquire", "autofix_watch 白名单自动处置")
+        if rc != 0:
+            # 别人正在改生产：本轮不动手，说一句就退（不重试、不绕过，CRON_COMMON §十）
+            log({"skipped": "lock_busy", "detail": out[:200]})
+            print("自动处置跳过：ops_lock 被占用（%s）" % (out[:120] or "unknown"))
+            return 0
+        cmd = [sys.executable, AUTOFIX, "--apply", "--only", ",".join(items)]
+
+    cmd += ["--json"]
+
+    try:
+        # 一次调用拿全部信息：--json 输出机器可读结果，--apply 时才动手（autofix.py 自己写 autofix.jsonl）
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1500)
+    finally:
+        if not a.dry:
+            lock("release")
+
+    if r.returncode != 0:
+        log({"rc": r.returncode, "stderr": (r.stderr or "")[-400:]})
+        print("自动处置异常：autofix.py rc=%d %s" % (r.returncode, (r.stderr or "").strip()[-160:]))
+        return 0
+
+    try:
+        results = json.loads((r.stdout or "").strip() or "[]")
+    except json.JSONDecodeError:
+        results = []
+
+    fixed_total, blocked_total, errs, lines = 0, 0, [], []
+    for res in results:
+        name = res.get("name")
+        if res.get("error"):
+            errs.append("%s: %s" % (name, str(res["error"])[:80]))
+            continue
+        fixed = res.get("fixed") or []
+        blocked = res.get("blocked") or []
+        fixed_total += len(fixed)
+        blocked_total += len(blocked)
+        if fixed:
+            lines.append("%s 处置 %d 项（%s）" % (LABEL.get(name, name), len(fixed),
+                                                ", ".join(str(x)[:40] for x in fixed[:3])))
+        for b in blocked[:2]:
+            lines.append("%s blocker：%s" % (LABEL.get(name, name), str(b)[:110]))
+
+    log({"dry": a.dry, "fixed": fixed_total, "blocked": blocked_total,
+         "errors": errs, "results": results})
+
+    if a.dry:
+        for line in lines or ["无"]:
+            print("dry-run " + line)
+        print("dry-run：将处置 %d 项" % fixed_total)
+        return 0
+
+    if not lines and not errs:
+        return 0  # 静默：没有需要处置的项
+
+    print("自动处置：%d 项已处置 / %d 项 blocker" % (fixed_total, blocked_total))
+    for line in lines[:6]:
+        print("  " + line)
+    for e in errs[:2]:
+        print("  检查异常 " + e)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
