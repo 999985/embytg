@@ -908,6 +908,15 @@ def main():
                           % (sys.executable, HERE, tid), timeout=900)
             print("  ① NFO(TODB) %-22s rc=%d %s" % (
                 name[:22], rc, (out.splitlines() or [""])[-1][:70]))
+            # 2026-12-05（E364）：TODB 实时 API 挂掉时（实测 Cloudflare 530/1033，
+            # 源站隧道断），标题其实早已在本地 todb_episode 缓存里。
+            # 以前这一步只有「联网 todb_resolve + TMDB 兜底」，API 一挂就 no_nfo
+            # → 整单 FAIL → runner 反复重试同一集。加一步用**本地缓存**写 NFO，
+            # 让入库不再依赖实时 API；API 恢复后 todb_resolve 照常刷新。
+            rc1b, out1b = run('%s %s/nfo_episodes.py --series "%s" --workers 8'
+                              % (sys.executable, HERE, tid), timeout=900)
+            print("  ① NFO(本地缓存) %-16s rc=%d %s" % (
+                name[:16], rc1b, (out1b.splitlines() or [""])[-1][:70]))
             rc2, out2 = run('%s %s/nfo_episodes_tmdb.py --apply --allow-placeholder --series "%s" --workers 8'
                             % (sys.executable, HERE, tid), timeout=900)
             print("  ① NFO(TMDB兜底) %-16s rc=%d %s" % (

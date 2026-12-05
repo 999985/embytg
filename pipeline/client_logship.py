@@ -69,8 +69,14 @@ def collect():
     recent_runs = _work_globs()
     for pat in PATTERNS:
         if pat.startswith("work/"):
-            tail = pat.split("/", 1)[1]
-            paths = [os.path.join(r, tail) for r in recent_runs]
+            # tail 形如 "*/download.log"（PATTERNS 里带通配符），必须对每个 run
+            # 目录再 glob 一次。2026-12-05 之前直接 os.path.join(r, tail)，把
+            # "*" 当字面量 → 三个 work 模式一个文件都没收到，AWS 每轮只报
+            # 「4 个变化」（全是 runner.log 软链），下载/上传日志从未上报。
+            tail = pat.rsplit("/", 1)[-1]      # "work/*/download.log" → "download.log"
+            paths = []
+            for r in recent_runs:
+                paths.extend(glob.glob(os.path.join(r, tail)))
         else:
             paths = glob.glob(os.path.join(BASE, pat))
         for p in paths:
@@ -110,13 +116,26 @@ def prune_local(keep_days):
 
 
 def ship(files, host, day, dest, port, key, dry):
-    """一条 ssh，把变化文件打成 tar.gz 流给远端。返回 (ok, 字节数)。"""
+    """一条 ssh，把变化文件打成 tar.gz 流给远端。
+
+    返回 (ok, 字节数, 真正打进包的 rel 列表)。dereference=True 是硬要求：
+    AWS 的 logship_stage.sh 把 lane 日志软链成单 BASE 视图，tar 默认把软链
+    存成「绝对路径 + 0 字节」，落盘后就是断链 —— 控制面看到「4 个 .gz / 0 行」，
+    实际一条 lane 日志都没拿到（2026-12-05 修）。
+    """
     if dry:
-        return True, 0
+        return True, 0, []
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tar:
+    added = []
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6,
+                      dereference=True) as tar:
         for path, rel, _m, _s in files:
-            tar.add(path, arcname=rel)
+            try:
+                tar.add(path, arcname=rel)
+                added.append(rel)
+            except OSError:
+                # 收集与打包之间文件被轮转/裁剪掉：跳过，不占 state，下一轮重试
+                continue
     data = buf.getvalue()
 
     ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
@@ -131,7 +150,7 @@ def ship(files, host, day, dest, port, key, dry):
     if r.returncode != 0:
         print("  ✗ 上报失败: %s"
               % (r.stderr or b"").decode("utf-8", "replace").strip()[-200:])
-    return r.returncode == 0, len(data)
+    return r.returncode == 0, len(data), added
 
 
 def main():
@@ -170,10 +189,16 @@ def main():
         print("  没有变化，跳过上报（%.1fs，本地裁剪 %d 个）" % (time.time() - t0, killed))
         return 0
 
-    ok, n = ship(todo, host, day, a.dest, a.port, a.key, a.dry)
+    ok, n, added = ship(todo, host, day, a.dest, a.port, a.key, a.dry)
     if ok and not a.dry:
         for _p, rel, mtime, size in todo:
-            state[rel] = [mtime, size, int(time.time())]
+            if rel in added:                 # 没打进去的不记 state，下一轮重试
+                state[rel] = [mtime, size, int(time.time())]
+        # state 里每条都带 (mtime,size,ts)；按 run 命名的 rel 每天新增几百条，
+        # 不裁剪会无限长。超过 keep-days 的条目直接丢，最坏只是重传一次。
+        cutoff = time.time() - a.keep_days * 86400
+        state = {k: v for k, v in state.items()
+                 if not (isinstance(v, list) and len(v) >= 3 and v[2] < cutoff)}
         try:
             tmp = STATE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:

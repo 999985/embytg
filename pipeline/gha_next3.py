@@ -30,6 +30,50 @@ import urllib.parse
 import requests
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+RUNNER_ENV = "/opt/embytg-runner/runner.env"
+
+
+def remote_slots():
+    """远程节点持有的 TG 槽号（语义见 docs/NODES.md：TG_NODE_SLOTS = 远程槽）。
+
+    2026-12-05（E364）：外部判据原来写死 `slot([5-9])`，把 AWS 的 slot3/slot4
+    当成「本机槽」，于是去本机 runner.env 找 session → 永远 no_session，
+    lane3/lane4 从 12-03 起空转 74 次重启（acc_perm 实测两号 ok=true）。
+    槽号归属改成读配置：加一台机器/换一个槽号只改 TG_NODE_SLOTS，不再改代码。
+    """
+    v = os.environ.get("EMBYTG_REMOTE_SLOTS")
+    if v is None:
+        try:
+            with open(RUNNER_ENV, encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if line.startswith("TG_NODE_SLOTS="):
+                        v = line.split("=", 1)[1].strip().strip('"').strip("'")
+                        break
+        except OSError:
+            v = None
+    if v is None:          # 配置缺失：保持 PC（slot5+）能跑的历史行为
+        return {5, 6, 7, 8, 9}
+    return {int(x) for x in re.findall(r"\d+", v)}
+
+
+def is_external_run(run_id=None):
+    """这个 claim 是否用「调用方自己的 session」（远端节点/PC），而不是本机槽。
+
+    判据顺序：EMBYTG_EXTERNAL 显式声明 → EMBYTG_RUN_SLOT → run_id 里的 slotN。
+    """
+    if os.environ.get("EMBYTG_EXTERNAL") == "1":
+        return True
+    slot = 0
+    try:
+        slot = int(os.environ.get("EMBYTG_RUN_SLOT") or 0)
+    except (TypeError, ValueError):
+        slot = 0
+    if not slot:
+        m = re.search(r"slot(\d+)", str(run_id or ""))
+        slot = int(m.group(1)) if m else 0
+    return slot in remote_slots()
+
 sys.path.insert(0, HERE)
 import autoingest as A          # noqa: E402
 import gha_state as GS          # noqa: E402
@@ -3117,12 +3161,13 @@ def main():
                             if w.get("enabled", True))
     except Exception:                                          # noqa: BLE001
         _ext_declared = 0
-    _local_names = {"slot1", "slot2", "slot3", "slot4", "local"}
+    _local_names = {"local"} | {"slot%d" % n for n in range(1, 9)
+                                if n not in remote_slots()}
     _ext_seen = set()
     for _c in active:
         _w = str(_c.get("worker") or "")
         _rid = str(_c.get("run_id") or "")
-        for _tok in list(_local_names) + ["slot5", "slot6", "slot7", "slot8"]:
+        for _tok in list(_local_names) + ["slot%d" % n for n in sorted(remote_slots())]:
             if _tok and _tok != "local" and (_tok in _rid or _w.startswith(_tok)):
                 if _tok not in _local_names:
                     _ext_seen.add(_tok)
@@ -3147,8 +3192,7 @@ def main():
     # 2026-11-21：--max-active 只管本机 worker（默认 2）。外部 worker（GHA/PC）
     # 自带 session，不该被这个本机旋钮挡住——否则「来了就跑」永远跑不起来：
     # 实测 active=4、cap=2、pool_cap=3，外部单子被本机上限卡死。
-    _is_ext_early = (os.environ.get("EMBYTG_EXTERNAL") == "1"
-                     or bool(re.search(r"slot([5-9])", str(getattr(a, "run_id", "") or ""))))
+    _is_ext_early = is_external_run(getattr(a, "run_id", ""))
     if _is_ext_early:
         _cap = _total_cap
     else:
@@ -3331,8 +3375,7 @@ def main():
     # GHA 在 GitHub 的网络里，出口 IP 完全不同，源站看到的是另一个客户端，
     # 所以本机占着某个源不代表 GHA 不能用它。
     # 实测：3 个本机 worker 占满快源后，GHA 永远 source_budget: queue_sources_throttled。
-    _is_ext_now = (os.environ.get("EMBYTG_EXTERNAL") == "1"
-                   or bool(re.search(r"slot([5-9])", str(getattr(a, "run_id", "") or ""))))
+    _is_ext_now = is_external_run(getattr(a, "run_id", ""))
     leased = set() if _is_ext_now else GS.leased_sources(active)
     leased_load = GS.leased_source_load(active)
     probe = SG.Guard(verbose=False)
@@ -3354,12 +3397,12 @@ def main():
     # 硬领只会让两台机器用同一个 TG 账号从不同 IP 上传 → AuthKeyDuplicatedError
     # → TG 作废授权（要人工重新登录才能恢复）。宁可空转等，也不能撞。
     _rid = getattr(a, "run_id", None) or ("next3-%d" % os.getpid())
-    # 2026-11-20：**外部 worker 用自己的 session，不租本机的 1-4 号。**
-    # 之前只加了容量计算，领任务仍要 session_slot —— 本机四号全忙时 PC 照样 no_session，
-    # "多一台机器多一份产量"就是句空话。判据：EMBYTG_EXTERNAL=1 或 run_id 含 slot5+。
-    import re as _re_x
-    _is_ext = (os.environ.get("EMBYTG_EXTERNAL") == "1"
-               or bool(_re_x.search(r"slot([5-9])", str(_rid))))
+    # 2026-11-20：**外部 worker 用自己的 session，不租本机的 1-N 号。**
+    # 之前只加了容量计算，领任务仍要 session_slot —— 本机号全忙时 PC 照样 no_session，
+    # "多一台机器多一份产量"就是句空话。
+    # 2026-12-05（E364）：判据从写死 slot5+ 改成 TG_NODE_SLOTS 里的远程槽
+    # （AWS=3 4 5 6），见 is_external_run()。写死会让 slot3/4 去本机 env 找 session。
+    _is_ext = is_external_run(_rid)
     if _is_ext:
         slot = 0          # 0 = 用调用方自己的账号，不占本机租约
         print("  外部 worker（%s）：跳过本机 session 租约，使用自带 session"

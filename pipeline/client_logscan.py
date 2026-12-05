@@ -339,7 +339,7 @@ def scan_shipped(node, window):
     """
     daydir = os.path.join(SHIP_DIR, node, time.strftime("%Y-%m-%d"))
     st = {"dir": daydir, "files": 0, "lines": 0, "hits": 0,
-          "counts": {}, "error": ""}
+          "counts": {}, "error": "", "broken": 0}
     if not os.path.isdir(daydir):
         st["error"] = "今日无上报"
         return st, None
@@ -354,6 +354,12 @@ def scan_shipped(node, window):
     _paths = sorted(glob.glob(os.path.join(daydir, "*")))
     for path in _paths:
         st["files"] += 1
+        # 断链 = 上报链路把软链当文件传了（tar 默认不 dereference）。
+        # 2026-12-05 前这里 open() 抛 FileNotFoundError 被静默 continue，
+        # 于是 AWS 四条 lane 的 runner.log 全是 0 字节断链，巡检还报「无异常」。
+        if os.path.islink(path) and not os.path.exists(path):
+            st["broken"] += 1
+            continue
         base_ts = _file_ts(path)
         last_ts = None                      # traceback 续行没有时间戳，跟随上一行
         try:
@@ -397,13 +403,23 @@ def scan_shipped(node, window):
                 os.path.basename(path), str(e)[:60])
 
     st["counts"] = dict(counts)
-    if not counts:
+    if not counts and not st["broken"]:
         return st, None
 
     top = counts.most_common(3)
-    msg = "%s 上报日志命中 %d 次错误：%s" % (
-        node, sum(counts.values()),
-        "、".join("%s×%d" % (k, v) for k, v in top))
+    if st["broken"]:
+        msg = "%s 上报目录有 %d 个断链（软链被当空文件传），这些日志实际没上报" % (
+            node, st["broken"])
+        if counts:
+            msg += "；另命中 %d 次错误：%s" % (
+                sum(counts.values()),
+                "、".join("%s×%d" % (k, v) for k, v in top))
+        level, code = ("P1", "shipped_error") if counts else ("P2", "shipped_broken")
+    else:
+        msg = "%s 上报日志命中 %d 次错误：%s" % (
+            node, sum(counts.values()),
+            "、".join("%s×%d" % (k, v) for k, v in top))
+        level, code = "P1", "shipped_error"
     extra = {
         "node": node,
         "dir": daydir,
@@ -413,8 +429,9 @@ def scan_shipped(node, window):
         "top": [list(t) for t in top],
         "by_file": {k: dict(v) for k, v in sorted(by_file.items())},
         "samples": samples,
+        "broken": st["broken"],
     }
-    return st, ("P1", "shipped_error", msg, extra)
+    return st, (level, code, msg, extra)
 
 
 def main():
