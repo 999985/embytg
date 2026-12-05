@@ -265,6 +265,33 @@ def register_tgdb(folders, fid, name, parts, tmdb, lib, ch="emos"):
         return False
 
 
+def rs_scan_after_ingest():
+    """E378：emos 只写 state_key，resource_state 全靠**别人的**全量扫描补。
+
+    2026-12-06 实测：00:00 起的夜间 4K 补版窗口里 E141–E145 已上传+登记 state_key，
+    但 resource_state 里没有它们 —— 因为 `pc_register.write_tgdb()` 只写 state_key，
+    resource_state 由 `gha_finish` / `gha_orphan_finish` 跑 `resource_state.py --scan`
+    重建；夜里 gha 线不一定会在这几条之后收尾，于是台账缺口一直挂着
+    （05:57 时对账 5 条 unregistered，直到本轮手工 scan 才归零）。
+    这里在每集入库成功后自己扫一次（15.9s 实测），台账不再依赖别的链路的时序。
+    `EMOS_RS_SCAN=0` 可关（关掉就退回旧行为，缺口等下一条 gha_finish）。
+    """
+    if os.getenv("EMOS_RS_SCAN", "1") == "0":
+        return True
+    try:
+        r = subprocess.run([sys.executable, os.path.join(HERE, "resource_state.py"), "--scan"],
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            print("  resource_state --scan rc=%d（台账缺口留到下一轮，不影响本集入库）"
+                  % r.returncode, flush=True)
+            return False
+        return True
+    except Exception as ex:                                    # noqa: BLE001
+        print("  resource_state --scan 异常: %s（台账缺口留到下一轮）" % str(ex)[:80],
+              flush=True)
+        return False
+
+
 def write_nfo(dir_path, name, item, season=None):
     """写 NFO：标题用源站中文集名（别让 Emby 显示文件名里的英文画质标签）。"""
     import xml.sax.saxutils as su
@@ -803,6 +830,7 @@ def main():
             done += 1
             print("  E%d 入库完成（本轮 %d/%d，Emby=%s）" % (ep, done, attempted, item.get("Id")),
                   flush=True)
+            rs_scan_after_ingest()          # E378：台账自己收口，不等别的链路扫
         if attempted and not done:
             # 以前这里无条件 return 0 → 上层把「上传全失败、库里根本没有这一集」
             # 也计成成功（2026-11-24 E43：4 个号全超时，rc=0）。
