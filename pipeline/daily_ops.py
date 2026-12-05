@@ -1691,6 +1691,22 @@ select count(*) from tree
     except Exception as _e:
         line(False, "API 应答", "不通：%s（docker restart teldrive 可恢复）" % str(_e)[:50])
 
+    # 6.56) OAuth 续期（2026-12-06 E373）
+    # 事故：两个 refresh 并发 → 后到的把已轮转的旧 token 再刷新一次拿 401，
+    # 而当时 api.sh 把 401 错误体写进 .token.json，有效 refreshToken 永久丢失，
+    # 直到 02:00 巡检才发现（生产上传走 api_key，所以业务没断、监控断了两天）。
+    # 这条保证「refresh 能不能换出新 accessToken」在 24h 内一定被看见。
+    sec("6.56) OAuth 续期")
+    try:
+        _p = subprocess.run(["bash", "/opt/embytg/api.sh"], capture_output=True, text=True, timeout=90)
+        _tok2 = (_p.stdout or "").strip().splitlines()
+        _tok2 = _tok2[-1].strip() if _tok2 else ""
+        _ok2 = _p.returncode == 0 and len(_tok2) > 100
+        line(_ok2, "OAuth 续期", "accessToken len=%d rc=%d" % (len(_tok2), _p.returncode)
+             if _ok2 else (("失败 rc=%d %s" % (_p.returncode, (_p.stderr or "")[:80]))))
+    except Exception as _e:                                      # noqa: BLE001
+        line(False, "OAuth 续期", str(_e)[:60])
+
     # 6.57) 分片完整性（2026-11-27 E217）
     # 用户口径：频道转发进来的片子本身是好的，只有「转发坏了」和「有广告」两种风险。
     # 「转发坏了」在数据层就一个形状：files 行在、file_parts 为空或分片之和 != size。
