@@ -475,6 +475,16 @@ def slot_order(rows):
     # 支持 EMOS_SLOTS 白名单：只在这些号里挑，避开长期被限速的号。
     allow = [int(x) for x in (os.environ.get("EMOS_SLOTS") or "").replace(" ", "").split(",")
              if x.isdigit()] or [1, 2, 3, 4]
+    # 2026-12-06：全局池里的 slot3/4/5 是别的机器的凭据，本机没有 session →
+    # pc_upload 直接「在本机不存在」。候选号一律先过本机 runner.env。
+    try:
+        _local = TC.local_slots()
+    except Exception:                                          # noqa: BLE001
+        _local = set()
+    if _local:
+        _have = [n for n in allow if n in _local]
+        if _have:
+            allow = _have
     return sorted([n for n in allow],
                   key=lambda n: (1 if rows.get(n, (0.0, False))[1] else 0,
                                  -rows.get(n, (0.0, False))[0], n))

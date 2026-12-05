@@ -160,6 +160,28 @@ async def fetch_one(env, slot, channel, msg_id, dest):
         await client.disconnect()
 
 
+def local_slots(env=None):
+    """本机 runner.env 里**真实存在**的 session 槽号（pc_upload 只认这些）。
+
+    2026-12-06 事故：emos_night 选号读的是全局 cred_leases 池（slot1-5，含 AWS
+    lane 的凭据），而本机 runner.env 只有 TG_SESSION_STRING / _2 →
+    `pc_upload.py --session-slot 3` 直接 SystemExit「在本机不存在（有：1,2）」，
+    整夜 12 次 × 4 号全部白跑，完成 0/12（窗口 330 分钟）。
+
+    判据放在源头：候选号必须先过「本机有没有这个 session」，与 pc_upload 同一份 env。
+    """
+    e = env if env is not None else load_env()
+    out = set()
+    for k in e:
+        if k == "TG_SESSION_STRING":
+            out.add(1)
+        elif k.startswith("TG_SESSION_STRING_"):
+            _n = k[len("TG_SESSION_STRING_"):]
+            if _n.isdigit():
+                out.add(int(_n))
+    return out
+
+
 def upload(env, slot, path):
     cmd = [os.path.join(RUNNER, "venv/bin/python"), os.path.join(RUNNER, "pc_upload.py"),
            path, "--session-slot", str(slot), "--store-ch", env["TG_STORE_CH"].split(",")[0]]

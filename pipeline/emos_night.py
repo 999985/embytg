@@ -157,6 +157,15 @@ def main():
     reserved = None
     try:
         rows = EI.pool_rows()
+        # 2026-12-06：预约旗也必须只在本机有 session 的号里立（否则整窗口预约到
+        # AWS 的 slot5，pc_upload 每集拒绝 → 0/12）。
+        try:
+            _local = set(EI.TC.local_slots())
+        except Exception:                                   # noqa: BLE001
+            _local = set()
+        if _local:
+            _rows = {n: v for n, v in rows.items() if n in _local}
+            rows = _rows or rows
         best = max(rows, key=lambda n: (0 if rows[n][1] else 1, rows[n][0])) if rows else None
         best = int(os.environ.get("EMOS_RESERVE_SLOT") or (best or 1))
         if GS.slot_reserve(best, run_id, ttl=a.minutes * 60 + 900):
