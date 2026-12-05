@@ -30,6 +30,7 @@ PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive", "
 FILL_QUEUE = os.path.join(HERE, ".gha_queue_fill.json")
 AUTO_QUEUE = os.path.join(HERE, ".autoingest_queue.json")
 FILL_CURSOR = os.path.join(HERE, ".gha_cursor_fill")
+MNT = "/opt/embytg/mnt/embytg"
 
 
 def psql(sql):
@@ -82,6 +83,106 @@ def readable(rel, timeout=45):
         return False, "读超时 >%ds（探针已隔离）" % timeout, int((time.time() - t0) * 1000)
 
 
+def _db():
+    return os.path.join(HERE, "tg.db")
+
+
+def _first_part_mid(name):
+    out = psql("select fp.message_id from files f join file_parts fp on fp.file_id=f.id "
+               "where f.name='%s' and f.status='active' order by fp.part_no limit 1"
+               % name.replace("'", "''"))
+    lines = [x.strip() for x in (out or "").splitlines() if x.strip()]
+    return int(lines[0]) if lines and lines[0].isdigit() else 0
+
+
+def msg_gone(rel):
+    """字节是否已被平台删掉？返回证据串（可跳过 45s 读探针）或 None。
+
+    2026-12-06（E375）：dead_msg_watch 每 15 分钟按消息 id 核对，判死时已经
+    同时写了 msg_alive.dead_at / read_verify.err / 台账 bytes_lost。旧代码仍
+    对每条再跑一次 45s 的 FUSE 读 —— 死文件的读必然卡满超时，7 条就是 5 分钟
+    纯等待，然后被「退回率过高」闸门整体中止（12-03 起每晚如此，unit 天天红）。
+
+    两条同时成立才算数：
+      ① msg_alive.dead_at>0，且记录的 msg_id == teldrive 当前首分片 id
+         （换片重传后 id 会变，旧判定不能再用）；
+      ② read_verify.err 是「已删消息」而不是「读超时」（后者可能只是慢）。
+    """
+    name = rel.rsplit("/", 1)[-1]
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % _db(), uri=True, timeout=20)
+        row = con.execute("select dead_at, msg_id from msg_alive "
+                          "where name=? and dead_at>0", (name,)).fetchone()
+        rv = con.execute("select err from read_verify where path=?", (rel,)).fetchone()
+        con.close()
+    except Exception:                                            # noqa: BLE001
+        return None
+    if not row or not rv or "已删消息" not in (rv[0] or ""):
+        return None
+    if _first_part_mid(name) != int(row[1] or 0):
+        return None
+    return "消息已删（%s 核对）" % time.strftime("%m-%d %H:%M", time.localtime(row[0]))
+
+
+def mount_healthy(timeout=45):
+    """拿一条**已知能读**的片子做正向对照，判断挂载/整盘是否正常。
+
+    返回 True（对照可读）/ False（对照也读不出）/ None（没有可用对照）。
+    健康文件冷读实测 0–6s，45s 足够；读不出说明是盘/挂载的问题，
+    这时任何一条「读不出」都不能当成单片坏。
+    """
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % _db(), uri=True, timeout=20)
+        cands = [r[0] for r in con.execute(
+            "select path from read_verify where ok_at>fail_at "
+            "order by ok_at desc limit 5")]
+        con.close()
+    except Exception:                                            # noqa: BLE001
+        return None
+    for rel in cands:
+        if not os.path.exists(os.path.join(MNT, rel)):
+            continue
+        ok, err, ms = readable(rel, timeout=timeout)
+        name = rel.rsplit("/", 1)[-1][:36]
+        if ok:
+            print("    对照样本可读（%dms）：%s" % (ms, name))
+            return True
+        print("    对照样本读不出（%s）：%s" % (err[:26], name))
+        return False
+    return None
+
+
+def verify_deleted(con, rels):
+    """commit 之后再回读：返回仍然存在的 rel。
+
+    2026-12-06（E375）：旧代码的「删完回读」写在事务**里面**，读的是自己的
+    未提交视图 —— 永远看不到自己的删除被覆盖，也发现不了 rsscan 的整表重建
+    （影子表换名）在 commit 之后把行写回来。实测 03:24 退回 7 条、03:25 五账
+    仍报 ghost_ledger 7：台账行还在，fill 判重就会认为「已经有了」，这 7 集
+    永远等不到重下。回读必须放在 commit 之后，而且发现残留要能自己再删一次。
+    """
+    return [r for r in rels
+            if con.execute("select 1 from resource_state where rel=? limit 1",
+                           (r,)).fetchone()]
+
+
+def abort_reason(health, n_bad, n_all):
+    """整盘故障判定。返回中止原因，或 None = 可以继续退回。
+
+    2026-12-06（E375）：原来的「退回率 >60% 就中止」在候选只有几条、且这几条
+    **真的都死了**时永远成立 —— 12-06 01:40 那轮 4/4 中止，6 条已确认
+    bytes_lost 的片子从 12-03 起每晚卡在这里，unit 天天红。
+    判「整盘读不出」要靠正向对照：对照样本读得出来 = 挂载好的，坏的就是这几条；
+    只有对照也读不出才是盘的问题。没有对照样本时才退回比率闸门。
+    """
+    if health is False:
+        return "对照样本也读不出 → 整盘疑似读不出，中止（先查 mount / rclone）"
+    if health is None and n_bad > 3 and n_bad >= 0.6 * n_all:
+        return ("无对照样本且退回率 %d/%d 过高 → 保守中止（先查 mount / rclone）"
+                % (n_bad, n_all))
+    return None
+
+
 def purge_state_keys(con, rel):
     """删掉这一条在 state_key 里的去重键。
 
@@ -125,7 +226,7 @@ def purge_state_keys(con, rel):
     return len(hits)
 
 
-def purge_emby(rel):
+def purge_emby(rel, force=False):
     """删掉这一条对应的 Emby Episode/Movie 条目（幽灵条目清理）。
 
     2026-12-03：返回流水线时字节和台账都删了，Emby 条目却要等重扫才消失 ——
@@ -134,8 +235,15 @@ def purge_emby(rel):
     删登记的地方，必须同一时刻把 Emby 条目收掉**。
 
     只删条目不动字节；路径在挂载上还存在就跳过（交给正常重扫，别误删）。
+
+    2026-12-06（E375）：判据「挂载上还在不在」不可靠 —— rclone 是
+    `--dir-cache-time 10m`，删掉 teldrive 行之后 10 分钟内，只要这一季目录
+    被遍历过（Emby 扫描 / nfoheal / reconcile 都会遍历），`os.path.exists`
+    仍会命中缓存里的旧条目并返回 True，这条闸门就会把幽灵条目放过去。
+    实测死文件 stat 仍报原大小（7/7），存在性完全分不出「有字节」和「只是缓存」。
+    force=True = 调用方已删掉登记，此时 Emby 条目按定义就是幽灵，不看缓存。
     """
-    if os.path.exists(os.path.join("/opt/embytg/mnt/embytg", rel)):
+    if not force and os.path.exists(os.path.join("/opt/embytg/mnt/embytg", rel)):
         print("    ! Emby 未清理（文件仍在挂载上）：%s" % rel.rsplit("/", 1)[-1][:40])
         return 0
     try:
@@ -252,35 +360,45 @@ def main():
         return 0
 
     print("  待处理 %d 条" % len(rels))
-    todo = []
-    for rel in rels:
-        ok, err, ms = readable(rel)
-        if ok:
-            print("    ✓ 现在能读，跳过：%s" % rel.rsplit("/", 1)[-1][:40])
-            continue
-        print("    ✗ 确认读不出（%s）：%s" % (err[:26], rel.rsplit("/", 1)[-1][:40]))
-        todo.append((rel, collect(rel)))
 
-    if not todo:
-        print("  全部还能读，什么都没做")
-        return 0
-
-    # 2026-12-03：无人值守跑之前必须有两道盘级闸门，否则整盘 FUSE 挂死时
-    # 每一条 read_verify 都会「确认读不出」，一次把几十条台账删光（E013 的同类）。
-    MNT = "/opt/embytg/mnt/embytg"
+    # 2026-12-06（E375）：盘级闸门先做。对照样本一次读（~50ms）就能证明挂载
+    # 是好的，没必要先花 45s×N 去证明每条都读不出再中止（12-06 01:41 那轮
+    # 01:41:19 起跑、01:44:20 才中止，全程只是在等死文件超时）。
+    if not os.path.ismount(MNT):
+        print("  挂载点不是 mount（%s），中止，不删任何东西" % MNT)
+        return 3
     try:
-        if not os.path.ismount(MNT):
-            print("  挂载点不是 mount（%s），中止，不删任何东西" % MNT)
-            return 3
         probe = os.path.join(MNT, ".embytg_alive_probe")
         open(probe, "w").close()
         os.unlink(probe)
     except Exception as e:                                     # noqa: BLE001
         print("  挂载点写不动（%s），中止，不删任何东西" % str(e)[:40])
         return 3
-    if len(todo) > 3 and len(todo) >= 0.6 * len(rels):
-        print("  退回率 %d/%d 过高 → 疑似整盘读不出而不是单片坏，中止"
-              "（先查 mount / rclone）" % (len(todo), len(rels)))
+    health = mount_healthy()
+
+    todo = []
+    for rel in rels:
+        name = rel.rsplit("/", 1)[-1]
+        ev = msg_gone(rel)
+        if ev:
+            # 消息级已确认字节没了：不必再去 FUSE 上读一个注定读不出来的文件。
+            print("    ✗ 确认读不出（%s）：%s" % (ev, name[:40]))
+            todo.append((rel, collect(rel)))
+            continue
+        ok, err, ms = readable(rel)
+        if ok:
+            print("    ✓ 现在能读，跳过：%s" % name[:40])
+            continue
+        print("    ✗ 确认读不出（%s）：%s" % (err[:26], name[:40]))
+        todo.append((rel, collect(rel)))
+
+    if not todo:
+        print("  全部还能读，什么都没做")
+        return 0
+
+    why = abort_reason(health, len(todo), len(rels))
+    if why:
+        print("  " + why)
         return 3
     if not a.apply or a.dry:
         print("  [dry] 以上 %d 条会被退回（备份后删登记）" % len(todo))
@@ -313,11 +431,29 @@ def main():
                               ("%/" + name,)).rowcount
             n = max(n, _n2)
         con.execute("delete from read_verify where path=?", (rel,))
-        _purged += purge_emby(rel)
+        # 消息级判定随行一起作废：换片重传后文件名可能一模一样，留着旧的
+        # dead_at 会让下一轮 msg_gone() 误判（msg_id 比对只是兜底）。
+        con.execute("delete from msg_alive where name=?", (name,))
+        # 登记已删 → 挂载上残留的只是 teldrive 目录缓存，条目就是幽灵
+        _purged += purge_emby(rel, force=bool(n or info["file_id"]))
         _nf = requeue_into_fill(rel, name)
         print("  已退回：%s（台账行 %d，去重键 %d，fill 队列 %d 个文件）"
               % (name[:44], n, nk, _nf))
     con.commit()
+    left = verify_deleted(con, [rel for rel, _ in todo])
+    if left:
+        for rel in left:
+            con.execute("delete from resource_state where rel like ?",
+                        ("%/" + rel.rsplit("/", 1)[-1],))
+        con.commit()
+        still = verify_deleted(con, left)
+        print("  ! 回读发现 %d 条被并发写回，已再删；仍残留 %d 条"
+              % (len(left), len(still)))
+        if still:
+            for rel in still:
+                print("    ! 残留：%s" % rel.rsplit("/", 1)[-1][:60])
+            con.close()
+            return 4
     con.close()
     print("  Emby 幽灵条目删除：%d 条" % _purged)
     print("  完成。这 %d 条会在流水线下一次轮到该集时重新下载入库。" % len(todo))
