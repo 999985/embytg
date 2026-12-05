@@ -200,6 +200,63 @@ def no_work_dir(claim):
     return not os.path.isdir(os.path.join(WORK_ROOT, rid))
 
 
+def _claim_ts(claim):
+    try:
+        return float(claim.get("ts") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def worker_moved_on(claim, slack=120):
+    """同一个 worker 在这份 claim 之后又落过片 → 这份 claim 的运行早已结束。
+
+    2026-12-05 修（slot5 弱气MAX E6 实测：16:41 领走、早期判据全 False、
+    心跳 missing，而 slot5 在 17:32/17:54/17:59 又落了 3 条 → 那一集白锁到
+    150 分钟硬超时才回收）。
+
+    机制：外部执行方（AWS lane / PC）的进程和 work 目录控制面都看不见，
+    `no_runner_process` / `no_work_dir` 对它返回 False，于是只能等
+    RUNNER_SERVICE_TIMEOUT 的硬上限。但 `.landings` 是控制面自己收的，
+    `worker` 字段就是消费这份 claim 的槽位；`run_one.sh` 是串行的，
+    它既然在这份 claim 之后又落了别的片，这份 claim 必然已经结束
+    （成功或失败），不可能还在上传。
+
+    三条同时成立才判死，缺一不动：
+      ① 心跳不新鲜（run_one 每 30–60s 写一次，missing/stale 都算）；
+      ② claim 年龄 > _orphan_age（默认 30 分钟，覆盖慢号单集）；
+      ③ 同 worker 存在 ts 比本 claim 晚 slack 秒以上的落地记录。
+    """
+    rid = str(claim.get("run_id") or "")
+    slot = _claim_slot(claim)
+    if not rid or not slot:
+        return False
+    worker = str(claim.get("worker") or ("slot%s" % slot))
+    cts = _claim_ts(claim)
+    if not cts:
+        return False
+    for day in (time.strftime("%Y-%m-%d", time.localtime(cts + 86400)),
+                time.strftime("%Y-%m-%d", time.localtime(cts))):
+        p = os.path.join(HERE, ".landings", "%s.jsonl" % day)
+        if not os.path.exists(p):
+            continue
+        try:
+            with open(p, encoding="utf-8", errors="ignore") as fh:
+                for ln in fh:
+                    try:
+                        r = json.loads(ln)
+                    except Exception:                      # noqa: BLE001
+                        continue
+                    if str(r.get("worker") or "") not in (worker, slot):
+                        continue
+                    if str(r.get("run_id") or "") == rid:
+                        continue
+                    if float(r.get("ts") or 0) > cts + slack:
+                        return True
+        except Exception:                                  # noqa: BLE001
+            continue
+    return False
+
+
 def sweep_heartbeats(max_age=3600):
     """清掉过期心跳文件（2026-11-24）。
 
@@ -363,11 +420,17 @@ def main():
         # 2026-11-14（E082）：claim 活着但进程全没了 → 立刻回收，不等 150 分钟
         if hb != "fresh" and orphan and age > _orphan_age:
             should = True
-        print("  %s age=%.0fmin 阈值=%.0f %s%s%s hb=%s %s"
+        # 2026-12-05：外部执行方看不见进程/目录，但同 worker 已在这份 claim 之后
+        # 落了别的片 → 这份 claim 的运行必然结束，不必等 150 分钟硬上限
+        moved = hb != "fresh" and age > _orphan_age and worker_moved_on(d)
+        if moved:
+            should = True
+        print("  %s age=%.0fmin 阈值=%.0f %s%s%s%s hb=%s %s"
               % (tag, age, limit,
                  ("证据:" + ev) if ev else "无下载痕迹",
                  " [无 work 目录]" if empty else "",
                  " [无进程]" if orphan else "",
+                 " [worker 已落新片]" if moved else "",
                  hb,
                  "→ 回收" if should else "→ 保留"))
 

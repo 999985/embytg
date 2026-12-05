@@ -82,6 +82,14 @@ MAX_CONSEC_FAIL = 2
 # （30m→1h→2h→4h→6h 封顶），任何一次成功立刻归零 —— 源站恢复后一次探针就能回到轮转。
 RATE_COOL_MAX = int(os.getenv("EMBYTG_SRC_RATE_COOL_MAX", str(6 * 3600)))
 RATE_STRIKE_TTL = int(os.getenv("EMBYTG_SRC_RATE_STRIKE_TTL", str(6 * 3600)))
+# 2026-12-05（E368）：5xx 走的是和 429 一模一样的坑，却没人补。
+# 实测 emos 12-05 全天 74 次请求 **全部 530**（Cloudflare 源站 down），跨进程健康表里
+# fails 始终 = 1、cool_until 从没被设过：探针间隔 15 分钟 > FAIL_WINDOW(600s)，
+# `fails` 每次被重置成 1，永远到不了 MAX_CONSEC_FAIL=2 —— 与 E223 的 429 完全同构。
+# 5xx 是「源站明确不可用」（502/503/530 origin down），一次就该退避；6h 内连续 5xx
+# 逐次翻倍 10m→20m→40m…，任何一次 200 立刻归零（源站恢复后一次探针即回轮转）。
+DOWN_COOL_MAX = int(os.getenv("EMBYTG_SRC_DOWN_COOL_MAX", str(3 * 3600)))
+DOWN_STRIKE_TTL = int(os.getenv("EMBYTG_SRC_DOWN_STRIKE_TTL", str(6 * 3600)))
 # 2026-11-23（自省）：源排序必须基于**可观测的历史**，不是每个进程从零开始的内存。
 # 事故：yuntv 自 11-17 起 742 次请求只有 10 次成功（1.3%，其余是连接失败/429），
 # 但每个 runner 都是新建 Guard，`score` 的 ok/fails 从 0/0 起算 0.5 —— 死源和
@@ -363,6 +371,17 @@ def _health_fail(label, status):
             rec["cool_until"] = max(float(rec.get("cool_until") or 0),
                                     rec["token_stale_until"])
             return rec
+        if int(status or 0) >= 500:
+            # E368：单次 5xx 即成击（「10 分钟内连续 2 次」在 15 分钟探测节奏 + 跨进程
+            # 下等于不存在）；6h 内连击逐次翻倍，封顶 DOWN_COOL_MAX。
+            if now - float(rec.get("down_ts") or 0) > DOWN_STRIKE_TTL:
+                rec["down_strikes"] = 0
+            rec["down_strikes"] = int(rec.get("down_strikes") or 0) + 1
+            rec["down_ts"] = now
+            cool = min(COOLDOWN_FAIL * (2 ** (int(rec["down_strikes"]) - 1)), DOWN_COOL_MAX)
+            rec["cool_until"] = max(float(rec.get("cool_until") or 0), now + cool)
+            rec["fails"] = max(int(rec.get("fails") or 0), MAX_CONSEC_FAIL)
+            return rec
         if rec["fails"] >= MAX_CONSEC_FAIL:
             cool = COOLDOWN_RATE if int(status or 0) == 429 else COOLDOWN_FAIL
             rec["cool_until"] = now + cool
@@ -377,6 +396,7 @@ def _health_ok(label, status=200):
         rec["cool_until"] = 0
         rec["token_stale_until"] = 0
         rec["rate_strikes"] = 0        # E223：一次成功即清空 429 连击，恢复后在轮转里
+        rec["down_strikes"] = 0        # E368：一次成功即清空 5xx 连击（源站真的回来了）
         rec["last_status"] = int(status)
         rec["ok_streak"] = int(rec.get("ok_streak") or 0) + 1
         return rec
