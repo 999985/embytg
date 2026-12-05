@@ -1675,11 +1675,15 @@ select count(*) from tree
     # → "permission denied" 崩循环 1-2 分钟，期间所有读取/探针全失败，
     # 而体检完全没报（那一轮容器外的东西都正常）。这条只测 API 能不能应答。
     sec("6.55) teldrive API")
+    # 2026-12-06 E373：探针改用 api_key（与 rclone/上传链路同一凭据、同一 header X-Api-Key）。
+    # 旧写法走 api.sh 的 OAuth accessToken，token 文件被写成错误体后 refresh 也 401 →
+    # 生产上传好好的、体检却恒红；api_key 是 teldrive 长期凭据，不受 15min token 轮转影响。
     try:
-        _tok = subprocess.run(["bash", "/opt/embytg/api.sh"], capture_output=True, text=True, timeout=30).stdout.strip().splitlines()
-        _tok = _tok[-1].strip() if _tok else ""
+        _apikey = json.load(open("/opt/embytg/config.json")).get("teldrive_api_key", "")
+        if not _apikey:
+            raise RuntimeError("config.json 缺 teldrive_api_key")
         _req = urllib.request.Request("http://127.0.0.1:8080/api/v1/files?limit=1",
-                                      headers={"Authorization": "Bearer " + _tok})
+                                      headers={"X-Api-Key": _apikey})
         _t0 = time.time()
         with urllib.request.urlopen(_req, timeout=15) as _r:
             _code = _r.status
