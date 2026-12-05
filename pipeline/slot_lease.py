@@ -30,6 +30,12 @@ import time
 
 DB = os.environ.get("EMBYTG_DB") or "/opt/embytg/pipeline/tg.db"
 DEFAULT_TTL = 1800
+# E377：tg.db 的写锁可能被大事务（reconcile/resource_state）占住 >30s。
+# 租约 CLI 一次失败就会把 slot 白白锁到 TTL（30 分钟），acquire 失败还会
+# 让 runner「无租约继续」——同一 session 双登录 = AuthKeyDuplicated 废号。
+# 所以：连接仍设 busy_timeout，另加有限次重试（只对 locked/busy 生效）。
+LEASE_BUSY_MS = int(os.environ.get("EMBYTG_LEASE_BUSY_MS") or 30000)
+LEASE_RETRY = max(1, int(os.environ.get("EMBYTG_LEASE_RETRY") or 3))
 
 SCHEMA = """
 create table if not exists cred_leases (
@@ -53,73 +59,128 @@ def key_for(slot, cred=""):
     return cred or ("slot:%d" % slot)
 
 
+def _is_lock_err(e):
+    s = str(e).lower()
+    return "locked" in s or "busy" in s
+
+
+def _retry(fn, what="lease"):
+    """对 database is locked/busy 做有限次退避重试（E377）。
+
+    只重试锁冲突，别把「表不存在」「约束冲突」也重放。失败时把最后一条
+    错误写到 stderr（run_one 的 lease_release 只看 rc，不看输出）。
+    """
+    last = None
+    for i in range(LEASE_RETRY):
+        try:
+            return fn()
+        except sqlite3.OperationalError as e:
+            if not _is_lock_err(e):
+                raise
+            last = e
+            if i < LEASE_RETRY - 1:
+                time.sleep(2.0 * (i + 1))
+    sys.stderr.write("slot_lease: %s failed after %d attempts: %s\n"
+                     % (what, LEASE_RETRY, last))
+    raise last if last is not None else RuntimeError("slot_lease: %s failed" % what)
+
+
 def conn():
-    c = sqlite3.connect(DB, timeout=30)
-    c.execute(SCHEMA)
+    c = sqlite3.connect(DB, timeout=max(5.0, LEASE_BUSY_MS / 1000.0))
+    c.execute("PRAGMA busy_timeout=%d" % LEASE_BUSY_MS)
+    # E377：原来每次调用都执行 CREATE TABLE IF NOT EXISTS —— 那是写锁，
+    # 十几个 runner 每 20s 轮一次，纯属自己跟自己抢。改成只读探测，
+    # 只有真的缺表（全新库）才建。
+    try:
+        c.execute("select 1 from cred_leases limit 0")
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e).lower():
+            raise
+        c.execute(SCHEMA)
+        c.commit()
     return c
 
 
-def reap(c):
+def _reap(c):
     n = c.execute("delete from cred_leases where expires < ?", (time.time(),)).rowcount
     c.commit()
     return n
 
 
+def reap(c):
+    return _retry(lambda: _reap(c), "reap")
+
+
 def acquire(slot, owner, ttl=DEFAULT_TTL, note="", cred=""):
-    c = conn()
-    reap(c)
-    now = time.time()
     key = key_for(slot, cred)
     host = socket.gethostname()
-    row = c.execute("select owner, expires from cred_leases where key=?", (key,)).fetchone()
-    ok = False
-    if row is None:
-        c.execute("insert into cred_leases(key, slot, owner, host, since, expires, note) "
-                  "values(?,?,?,?,?,?,?)", (key, slot, owner, host, now, now + ttl, note))
-        ok = True
-    elif row[0] == owner:
-        c.execute("update cred_leases set expires=?, host=?, slot=? where key=?",
-                  (now + ttl, host, slot, key))
-        ok = True
-    c.commit()
-    row = c.execute("select key, owner, host, since, expires from cred_leases where key=?", (key,)).fetchone()
-    c.close()
-    return ok, row
+
+    def _do():
+        c = conn()
+        try:
+            _reap(c)
+            now = time.time()        # 重试时重新取，TTL 不能被退避时间吃掉
+            row = c.execute("select owner, expires from cred_leases where key=?", (key,)).fetchone()
+            ok = False
+            if row is None:
+                c.execute("insert into cred_leases(key, slot, owner, host, since, expires, note) "
+                          "values(?,?,?,?,?,?,?)", (key, slot, owner, host, now, now + ttl, note))
+                ok = True
+            elif row[0] == owner:
+                c.execute("update cred_leases set expires=?, host=?, slot=? where key=?",
+                          (now + ttl, host, slot, key))
+                ok = True
+            c.commit()
+            row = c.execute("select key, owner, host, since, expires from cred_leases where key=?",
+                            (key,)).fetchone()
+            return ok, row
+        finally:
+            c.close()
+    return _retry(_do, "acquire")
 
 
 def renew(slot, owner, ttl=DEFAULT_TTL, cred=""):
-    c = conn()
     key = key_for(slot, cred)
-    # 预留（note 以 reserved 开头）的 key 不能被普通续约把有效期缩回 30 分钟，
-    # 否则预留窗口一过就失效。续约只延不缩。
-    row = c.execute("select note, expires from cred_leases where key=? and owner=?",
-                    (key, owner)).fetchone()
-    if row and (row[0] or "").startswith("reserved"):
-        exp = max(float(row[1] or 0), time.time() + ttl)
-    else:
-        exp = time.time() + ttl
-    n = c.execute("update cred_leases set expires=? where key=? and owner=?",
-                  (exp, key, owner)).rowcount
-    c.commit()
-    c.close()
-    return n > 0
+
+    def _do():
+        c = conn()
+        try:
+            # 预留（note 以 reserved 开头）的 key 不能被普通续约把有效期缩回 30 分钟，
+            # 否则预留窗口一过就失效。续约只延不缩。
+            row = c.execute("select note, expires from cred_leases where key=? and owner=?",
+                            (key, owner)).fetchone()
+            if row and (row[0] or "").startswith("reserved"):
+                exp = max(float(row[1] or 0), time.time() + ttl)
+            else:
+                exp = time.time() + ttl
+            n = c.execute("update cred_leases set expires=? where key=? and owner=?",
+                          (exp, key, owner)).rowcount
+            c.commit()
+            return n > 0
+        finally:
+            c.close()
+    return _retry(_do, "renew")
 
 
 def release(slot, owner, cred=""):
-    c = conn()
     key = key_for(slot, cred)
-    # 预留的 key 不因「跑完一轮释放」而消失 —— slot1 与 teldrive 共用同一个号，
-    # 一旦放开，另一台机器的动态 lane 就会拿它登录，同 session 双登录 = 废号。
-    row = c.execute("select note from cred_leases where key=? and owner=?",
-                    (key, owner)).fetchone()
-    if row and (row[0] or "").startswith("reserved"):
-        c.close()
-        return False
-    n = c.execute("delete from cred_leases where key=? and owner=?",
-                  (key, owner)).rowcount
-    c.commit()
-    c.close()
-    return n > 0
+
+    def _do():
+        c = conn()
+        try:
+            # 预留的 key 不因「跑完一轮释放」而消失 —— slot1 与 teldrive 共用同一个号，
+            # 一旦放开，另一台机器的动态 lane 就会拿它登录，同 session 双登录 = 废号。
+            row = c.execute("select note from cred_leases where key=? and owner=?",
+                            (key, owner)).fetchone()
+            if row and (row[0] or "").startswith("reserved"):
+                return False
+            n = c.execute("delete from cred_leases where key=? and owner=?",
+                          (key, owner)).rowcount
+            c.commit()
+            return n > 0
+        finally:
+            c.close()
+    return _retry(_do, "release")
 
 
 def claim(owner, creds, ttl=DEFAULT_TTL, note=""):

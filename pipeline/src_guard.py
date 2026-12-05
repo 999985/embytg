@@ -90,6 +90,16 @@ RATE_STRIKE_TTL = int(os.getenv("EMBYTG_SRC_RATE_STRIKE_TTL", str(6 * 3600)))
 # 逐次翻倍 10m→20m→40m…，任何一次 200 立刻归零（源站恢复后一次探针即回轮转）。
 DOWN_COOL_MAX = int(os.getenv("EMBYTG_SRC_DOWN_COOL_MAX", str(3 * 3600)))
 DOWN_STRIKE_TTL = int(os.getenv("EMBYTG_SRC_DOWN_STRIKE_TTL", str(6 * 3600)))
+# 2026-12-06（自醒，E369）：status==0（源站**压根没应答**：连接被拒/超时/TLS/代理挂）
+# 是第三处同构缺陷。实测 yuntv 11-29~12-06 共 1885 次 `/System/Info/Public` 探测
+# **全部 status=0、零成功**，跨进程健康表里 fails 恒 =1、cool_until 从未被设置：
+# 探针间隔 15~20 分钟 > FAIL_WINDOW(600s) → 计数每次重置成 1 → 永远到不了
+# MAX_CONSEC_FAIL=2 → 死源每 20 分钟被重新撞一次，一天 68 次白撞。
+# 无应答比 5xx 更可能是**本机网络抖一下**（不是源站明确 down），所以基数取
+# 5 分钟（5xx 是 10 分钟），连击逐次翻倍封顶 1 小时；任何一次 200 立刻归零。
+CONN_COOL_BASE = int(os.getenv("EMBYTG_SRC_CONN_COOL_BASE", "300"))
+CONN_COOL_MAX = int(os.getenv("EMBYTG_SRC_CONN_COOL_MAX", str(3600)))
+CONN_STRIKE_TTL = int(os.getenv("EMBYTG_SRC_CONN_STRIKE_TTL", str(6 * 3600)))
 # 2026-11-23（自省）：源排序必须基于**可观测的历史**，不是每个进程从零开始的内存。
 # 事故：yuntv 自 11-17 起 742 次请求只有 10 次成功（1.3%，其余是连接失败/429），
 # 但每个 runner 都是新建 Guard，`score` 的 ok/fails 从 0/0 起算 0.5 —— 死源和
@@ -389,6 +399,37 @@ def _health_fail(label, status):
     return _health_rmw(label, _mut)
 
 
+def _health_conn(label):
+    """E369：「这个源的所有镜像都没应答」→ 单次即源级退避。
+
+    与 `_health_fail(label, 0)` 的区别（**别把两者合并**）：
+      · `_health_fail(..., 0)` = 一次请求没拿到应答（单镜像抖动）。11-24 定的口径是
+        「5 个镜像里 1 个死，不该连坐另外 4 个」→ 它只计数，不冷却；
+      · 本函数只在调用方确认「每个镜像都没应答或都在各自退避里」时调用
+        （见 `Guard.get()` 末尾与 `_mark_fail(st, 0)`），这时才代表**整个源不可用**。
+
+    为什么不能沿用「10 分钟内 2 次」：真实探针间隔 15~20 分钟 > FAIL_WINDOW(600s)，
+    计数每次被重置成 1、永远到不了 2 —— 与 E223(429) / E368(5xx) 完全同构。
+    实测 yuntv 11-29~12-06 共 1885 次探测全部 status=0、零成功，一天仍被撞 68 次。
+
+    基数 5 分钟（比 5xx 的 10 分钟短：无应答还可能是本机网络抖一下），
+    连击逐次翻倍、封顶 CONN_COOL_MAX，6h 内无新失败则连击归零；
+    任何一次 200 由 `_health_ok` 清空。
+    """
+    def _mut(rec, now):
+        rec["fails"] = int(rec.get("fails") or 0) + 1
+        rec["last_status"] = 0
+        if now - float(rec.get("conn_ts") or 0) > CONN_STRIKE_TTL:
+            rec["conn_strikes"] = 0
+        rec["conn_strikes"] = int(rec.get("conn_strikes") or 0) + 1
+        rec["conn_ts"] = now
+        cool = min(CONN_COOL_BASE * (2 ** (int(rec["conn_strikes"]) - 1)), CONN_COOL_MAX)
+        rec["cool_until"] = max(float(rec.get("cool_until") or 0), now + cool)
+        rec["fails"] = max(int(rec.get("fails") or 0), MAX_CONSEC_FAIL)
+        return rec
+    return _health_rmw(label, _mut)
+
+
 def _health_ok(label, status=200):
     """一次成功 → 清零失败计数、解除冷却（源站恢复后一次请求就能重新入选）。"""
     def _mut(rec, now):
@@ -397,6 +438,7 @@ def _health_ok(label, status=200):
         rec["token_stale_until"] = 0
         rec["rate_strikes"] = 0        # E223：一次成功即清空 429 连击，恢复后在轮转里
         rec["down_strikes"] = 0        # E368：一次成功即清空 5xx 连击（源站真的回来了）
+        rec["conn_strikes"] = 0        # E369：一次成功即清空"无应答"连击
         rec["last_status"] = int(status)
         rec["ok_streak"] = int(rec.get("ok_streak") or 0) + 1
         return rec
@@ -965,8 +1007,14 @@ class Guard:
 
         熔断判据不再是「本实例连续 2 次」，而是「10 分钟内全网累计 2 次」——
         因为浪费配额的是「多个进程各撞一次」，不是单个进程连撞两次。
+
+        例外（E369）：status==0 只会在「这个源的每个镜像都没应答/都在退避里」
+        时传进来（见 get() 末尾），此时代表**整个源不可用**，走 `_health_conn`
+        的单次即退避；单镜像无应答不经过这里，不会连坐源。
         """
         rec = _health_fail(st.label, status)
+        if int(status or 0) == 0:
+            rec = _health_conn(st.label)
         st.fails = max(st.fails, int(rec.get("fails") or 0))
         cu = float(rec.get("cool_until") or 0)
         if cu > time.time():
