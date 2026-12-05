@@ -9,10 +9,15 @@
                    下一次 repair/requeue 就会捡到
   - 消息存在     → 只更新 last_checked
 
-时间预算：100 个/15 分钟 = 9,600/天 → 全库 22.9k 约 2.4 天走完一轮。
+只查**视频**：.nfo/.jpg 这些侧车同样躺在 teldrive（.nfo 25,800、海报 5,854），
+但它们的消息被删不会让用户「点开转圈」，而且 NFO 缺失有 nfoheal、海报可重抓。
+旧版把侧车和正片混在一个队列里抽，等于把一半的检查预算花在可再生文件上。
+
+时间预算：100 个/15 分钟 = 9,600/天 → 2.4 万个视频约 2.5 天走完一轮（LRU 确定覆盖）。
 """
 import argparse
 import asyncio
+import json
 import os
 import sqlite3
 import subprocess
@@ -76,30 +81,166 @@ def mark_lost(pairs):
     return n
 
 
-def candidates(limit):
-    """最久没查过的文件（首分片）。"""
-    sql = ("select f.name, fp.channel_id, fp.message_id from files f "
-           "join file_parts fp on fp.file_id=f.id and fp.part_no=1 "
-           "where f.status='active' and f.kind='file' order by random() limit %d" % limit)
-    r = subprocess.run(PSQL + ["-c", sql], capture_output=True, text=True)
+MEDIA = ("mp4", "mkv", "mov", "ts", "m4v", "avi", "webm", "wmv", "flv", "iso", "rmvb", "mpg")
+MEDIA_SQL = "(" + " or ".join("name like '%%.%s'" % e for e in MEDIA) + ")"
+MIN_RECHECK = 1800          # 刚查过的 30 分钟内不重复查（防抖动）
+DEAD_RECHECK = 7 * 86400    # 判死的再复查间隔（换片/重传会把消息 id 换新，能救回）
+SEED_MIN = 200              # 台账落后真源多少条才补种（否则每轮白扫一遍 postgres）
+SEED_PAGE = 5000
+
+
+def pick_names(con, limit, now):
+    """按「最久没查过」取样本（LRU），不再 random()。
+
+    2026-12-05（E370）：原来是 `order by random() limit 600`，再在 Python 里
+    过滤「6 天内查过的」。两个后果：
+      ① 覆盖不确定 —— 9000/天 的检查力对 5.2 万文件是 5.8 天一轮，随机抽样
+         6 天窗口下每轮只真正覆盖约一半，剩下的一半可能连续十几天轮不到，
+         平台删消息就十几天发现不了（用户点开是转圈）；
+      ② `order by random()` 每次要对全表排序，5.5 万行 77ms，20 万集会随着
+         文件数线性涨，而这件事每 15 分钟做一次。
+    改成 checked_at 升序：没查过的（checked_at=0）先查，之后严格轮转，
+    每一轮覆盖是确定的；判死的 7 天复查一次（若期间换片重传，rows_for()
+    取到的是**当前**消息 id，会把 dead_at 清回来）。
+    """
+    floor = int(now) - MIN_RECHECK
+    dead_floor = int(now) - DEAD_RECHECK
+    return [(r[0], r[1], r[2]) for r in con.execute(
+        "select name, channel, msg_id from msg_alive "
+        "where " + MEDIA_SQL + " "
+        "and ((dead_at=0 and checked_at < ?) or (dead_at>0 and checked_at < ?)) "
+        "order by checked_at asc limit ?",
+        (floor, dead_floor, int(limit)))]
+
+
+def _sql_lit(s):
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def _psql(sql):
+    r = subprocess.run(PSQL + ["-c", sql], capture_output=True, text=True, timeout=60)
     return [l.split("\t") for l in (r.stdout or "").splitlines() if l.count("\t") == 2]
+
+
+def rows_for(names):
+    """用**当前**的 channel/message_id 回填样本；库中已不存在的名字顺手清掉。
+
+    回填是必须的：换片/升级会换 file_parts.message_id 而不换名字，拿
+    msg_alive 里存的旧 id 去查必然「不存在」，会把好片误判成平台删消息。
+    """
+    if not names:
+        return []
+    out, found = [], set()
+    for i in range(0, len(names), 200):
+        chunk = names[i:i + 200]
+        where = ",".join(_sql_lit(n) for n, _c, _m in chunk)
+        for row in _psql(
+                "select f.name, fp.channel_id, fp.message_id from files f "
+                "join file_parts fp on fp.file_id=f.id and fp.part_no=1 "
+                "where f.status='active' and f.kind='file' and f.name in (%s)" % where):
+            out.append(row)
+            found.add(row[0])
+    gone = [n for n, _c, _m in names if n not in found]
+    if gone:
+        con = sqlite3.connect(DB, timeout=30)
+        try:
+            con.executemany("delete from msg_alive where name=?", [(n,) for n in gone])
+            con.commit()
+        finally:
+            con.close()
+    return out
+
+
+def pg_total():
+    r = subprocess.run(PSQL + ["-c", "select count(*) from files f join file_parts fp "
+                               "on fp.file_id=f.id and fp.part_no=1 where f.status='active' "
+                               "and f.kind='file' and (%s)" % (
+                                   " or ".join("f.name like '%%.%s'" % e for e in MEDIA))],
+                       capture_output=True, text=True, timeout=30)
+    try:
+        return int((r.stdout or "0").strip() or 0)
+    except ValueError:
+        return 0
+
+
+SEED_MIN = 200              # 台账落后真源多少条才整体对齐（否则每轮白扫一遍 postgres）
+
+
+def _seed_sql(limit=None):
+    return "select f.name, fp.channel_id, fp.message_id from files f " \
+           "join file_parts fp on fp.file_id=f.id and fp.part_no=1 " \
+           "where f.status='active' and f.kind='file' and (%s) " \
+           "order by f.created_at%s" % (
+               " or ".join("f.name like '%%.%s'" % e for e in MEDIA),
+               (" limit %d" % limit) if limit else "")
+
+
+def _insert_fresh(con, rows):
+    """rows: [(name, channel, message_id)] → 只插入未登记的，返回条数。"""
+    inserted = 0
+    names = [r[0] for r in rows]
+    known = set()
+    for i in range(0, len(names), 500):
+        chunk = names[i:i + 500]
+        q = ",".join("?" * len(chunk))
+        known |= {r[0] for r in con.execute(
+            "select name from msg_alive where name in (%s)" % q, chunk)}
+    seen = set()
+    fresh = []
+    for r in rows:
+        if r[0] in known or r[0] in seen:
+            continue
+        seen.add(r[0])
+        fresh.append(r)
+    if fresh:
+        con.executemany(
+            "insert or ignore into msg_alive(name,channel,msg_id,checked_at) "
+            "values(?,?,?,0)", [(r[0], r[1], int(r[2])) for r in fresh])
+        con.commit()
+        inserted = len(fresh)
+    return inserted
+
+
+def seed_missing(con, force=False):
+    """把 msg_alive 与 teldrive 真源对齐（新文件必须尽快进巡检范围）。
+
+    2026-12-05 实测：真源 24,069 个视频，msg_alive 只有 18,846 行 —— 旧逻辑靠
+    `random()` 抽样顺带发现新名字，覆盖率是随机的。巡检改成 LRU 之后，补给
+    必须是确定的：这里按「真源里还没登记的名字」整体补齐（只补视频，见文件头）。
+
+    只在落后 > SEED_MIN 条时才扫一次真源（一次 ~2MB 行集，20 万集约 8MB），
+    对齐后每轮只做两次 COUNT，不再动数据。--seed-all 可强制立即对齐。
+    """
+    total = pg_total()
+    have = con.execute("select count(*) from msg_alive where " + MEDIA_SQL).fetchone()[0]
+    if not force and total - have <= SEED_MIN:
+        return 0
+    return _insert_fresh(con, _psql(_seed_sql()))
+
 
 
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=100)
     ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--seed-all", action="store_true",
+                    help="把 msg_alive 与 teldrive 真源全量对齐（部署后手工跑一次）")
     a = ap.parse_args()
 
     con = sqlite3.connect(DB, timeout=30)
     con.executescript(DDL)
     con.commit()
-    # 优先查最久没查过的
-    done = {r[0] for r in con.execute(
-        "select name from msg_alive where checked_at > ?", (int(time.time()) - 86400 * 6,))}
-    rows = [c for c in candidates(a.limit * 6) if c[0] not in done][:a.limit]
+    seeded = seed_missing(con, force=a.seed_all)
+    if seeded:
+        print("  台账补种 %d 条（msg_alive 落后真源）" % seeded)
+    picks = pick_names(con, a.limit * 2, int(time.time()))
+    rows = rows_for(picks)[:a.limit]
     if not rows:
         print("  全部近期查过，本轮跳过")
+        return 0
+    if a.dry:
+        for name, _ch, _mid in rows:
+            print("  [dry] %s" % name[-60:])
         return 0
 
     from telethon import TelegramClient, functions, types
