@@ -37,19 +37,45 @@ STATE = os.path.join(HERE, ".alert_state.json")
 DEDUPE = {"P0": 0, "P1": 6 * 3600, "P2": 24 * 3600}
 
 
-def _dedupe(level, code):
-    """同一 code 在窗口内只发一次（P0 不去重）"""
+# 去重键必须带「出事的对象」：node/slot/host/acct/channel 是稳定标识，
+# 不是每次变化的数值，可以进键；path/msg 之类会变的不进。
+SCOPE_KEYS = ("node", "slot", "host", "acct", "channel", "lane")
+
+
+def _dedupe_key(level, code, extra=None):
+    """E371（2026-12-05）：旧键只有 level|code。
+
+    aws slot3 的 upload_zero 在 19:43 占掉 24h 窗口后，oracle slot2 在
+    20:44 / 20:59 的同类告警全被 channels.skipped=dedupe 吞掉，agent 队列
+    里看不到任何一个其它 slot 在零进展 —— 去重是防同一个对象刷屏，不是
+    防「另一个目标出事」。`esc` 用于呼叫方标记升级（如零进展 2→3→4 次）。
+    """
+    parts = [level, code]
+    ex = extra or {}
+    for k in SCOPE_KEYS:
+        v = ex.get(k)
+        if v not in (None, ""):
+            parts.append("%s=%s" % (k, v))
+    esc = ex.get("esc")
+    if esc not in (None, ""):
+        parts.append("esc=%s" % esc)
+    return "|".join(str(p) for p in parts)
+
+
+def _dedupe(level, code, extra=None):
+    """同一 code + 同一对象在窗口内只发一次（P0 不去重）"""
     win = DEDUPE.get(level, 0)
     if not win:
         return True
+    key = _dedupe_key(level, code, extra)
     try:
         st = json.load(open(STATE, encoding="utf-8"))
     except Exception:                                              # noqa: BLE001
         st = {}
-    last = st.get("%s|%s" % (level, code), 0)
+    last = st.get(key, 0)
     if time.time() - last < win:
         return False
-    st["%s|%s" % (level, code)] = time.time()
+    st[key] = time.time()
     json.dump(st, open(STATE, "w", encoding="utf-8"), ensure_ascii=False)
     return True
 
@@ -199,7 +225,7 @@ def alert(level, code, msg, extra=None):
         except Exception:                                          # noqa: BLE001
             pass
     rec["channels"] = {}
-    if _dedupe(level, code):
+    if _dedupe(level, code, extra):
         # 2026-11-15：主出口改成 agent 队列（见 _agent_queue 说明）
         rec["channels"]["agent"] = _agent_queue(rec)
         if _mail_enabled():

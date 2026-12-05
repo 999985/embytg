@@ -244,9 +244,12 @@ def judge(node, d, window, findings):
                              (node, slot, nfail, json.dumps(failed, ensure_ascii=False)),
                              {"node": node, "slot": slot}))
         elif zero >= 2:
+            # esc（2026-12-05）：零进展次数进去重键 —— 旧键只有 code，一个
+            # slot 占住窗口后别处的零进展、以及同一 slot 的 2→3→4 次升级
+            # 全被吞。同一次数仍只报一次，升级才再报。
             findings.append(("P2", "upload_zero",
                              "%s slot%s 零进展 %d 次" % (node, slot, zero),
-                             {"node": node, "slot": slot}))
+                             {"node": node, "slot": slot, "esc": zero}))
 
         # E343：在飞的那一单不算「0 次成功」。长任务 ~20 分钟，窗口里必然
         # 同时存在「2 次已结束的失败 + 1 单在跑」，旧判据把它当第三次失败。
