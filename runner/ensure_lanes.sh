@@ -57,8 +57,18 @@ for k in $(sed -n 's/^\(TG_SESSION_STRING[_0-9]*\)=.*/\1/p' "$ENV" 2>/dev/null);
       done
       continue ;;
   esac
-  systemctl enable --now "embytg-runner@$n.service" >/dev/null 2>&1
-  echo "$(date '+%F %T') ensured slot$n $(systemctl is-active embytg-runner@$n.service)" >> "$LOG"
+  # 2026-12-06 E380：静态模板实例每 10 分钟被 `enable --now` 一次，哪怕已在跑，
+  # 每次都会请求 systemd daemon-reload（实测 6h 35 次、每次 5 个 SysV generator
+  # 警告+ssh generator 报错，约 12 行 journal、220ms）。稳态下改成只读判活，
+  # 已在跑就不再动 systemctl；真正需要拉起时才 enable --now 一次。
+  U="embytg-runner@$n.service"
+  act=$(systemctl is-active "$U" 2>/dev/null || true)
+  if [ "$act" = active ]; then
+    echo "$(date '+%F %T') ensured slot$n active（已在跑，跳过 enable --now，避免 daemon-reload）" >> "$LOG"
+  else
+    systemctl enable --now "$U" >/dev/null 2>&1
+    echo "$(date '+%F %T') ensured slot$n $(systemctl is-active "$U")（was=$act，已拉起）" >> "$LOG"
+  fi
   N=$((N+1))
 done
 echo "$(date '+%F %T') templated instances=$N" >> "$LOG"
