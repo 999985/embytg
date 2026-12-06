@@ -96,6 +96,10 @@ def main():
     ap.add_argument("--slot", required=True)
     ap.add_argument("--password", default="", help="二级密码（有就传，没有别传）")
     ap.add_argument("--wait", type=int, default=300, help="等验证码的最长秒数")
+    ap.add_argument("--send-only", action="store_true",
+                    help="只发验证码并保存未授权 session，等人工 --use-pending 补码")
+    ap.add_argument("--use-pending", default="",
+                    help="用 --send-only 存下的状态补验证码完成登录")
     ap.add_argument("--force-sms", action="store_true",
                     help="强制走短信验证码（默认可能发到已有登录设备，接码页就收不到）")
     a = ap.parse_args()
@@ -103,6 +107,50 @@ def main():
     env = load_env(RUNNER_ENV)
     api_id = int(env["TG_API_ID"])
     api_hash = env["TG_API_HASH"]
+
+    # ── 2026-12-05 新增：两段式登录（验证码由人给）──────────────────────
+    # 接码页面收不到码（slot5 两次共 25 分钟空白），但码其实会到人手里。
+    # --send-only：发码 + 把「未授权 session + phone_code_hash」存盘，立刻退出；
+    # --use-pending CODE：用存盘状态补 code 完成登录。这样人贴码的几秒内就能签完，
+    # 不会因为等脚本轮询而把码放过期。
+    pending = os.path.join(os.path.dirname(os.path.abspath(RUNNER_ENV)), ".pending_login.json")
+
+    if getattr(a, "use_pending", ""):
+        try:
+            st = json.load(open(pending, encoding="utf-8"))
+        except Exception:                                      # noqa: BLE001
+            print("[x] 没有待登录状态（先跑 --send-only）")
+            return 6
+        client = TelegramClient(StringSession(st["session"]), api_id, api_hash,
+                                device_model="Hills", system_version="1.5.1")
+        client.connect()
+        try:
+            client.sign_in(st["phone"], code=a.use_pending.strip(),
+                           phone_code_hash=st["hash"])
+        except SessionPasswordNeededError:
+            pwd = a.password or st.get("pwd") or ""
+            if not pwd:
+                print("[x] 这个号开了二级密码，需要 --password 提供")
+                return 3
+            client.sign_in(password=pwd)
+        except PhoneCodeInvalidError:
+            print("[x] 验证码不对")
+            return 4
+        except PhoneCodeExpiredError:
+            print("[x] 验证码过期了（重新 --send-only 再发一次）")
+            return 5
+        me = client.get_me()
+        print("[+] 登录成功：id=%s phone=%s" % (me.id, me.phone))
+        s = StringSession.save(client.session)
+        key = "TG_SESSION_STRING" if a.slot == "1" else "TG_SESSION_STRING_%s" % a.slot
+        upsert_env(RUNNER_ENV, key, s)
+        print("[+] 已写入 %s 的 %s（长度 %d）" % (RUNNER_ENV, key, len(s)))
+        client.disconnect()
+        try:
+            os.unlink(pending)
+        except OSError:
+            pass
+        return 0
 
     client = TelegramClient(StringSession(), api_id, api_hash,
                             device_model="Hills", system_version="1.5.1")
@@ -118,6 +166,19 @@ def main():
     else:
         sent = client.send_code_request(a.phone)
     print("[+] 已向 %s 发送验证码（phone_code_hash=%s...）" % (a.phone, sent.phone_code_hash[:8]))
+
+    if getattr(a, "send_only", False):
+        from telethon.sessions import StringSession as _SS
+        import json as _json
+        st = {"phone": a.phone, "hash": sent.phone_code_hash,
+              "session": _SS.save(client.session), "slot": a.slot,
+              "ts": time.time(), "pwd": a.password or ""}
+        p = os.path.join(os.path.dirname(os.path.abspath(RUNNER_ENV)), ".pending_login.json")
+        with open(p, "w", encoding="utf-8") as f:
+            _json.dump(st, f)
+        print("[+] 已存待登录状态 → %s（验证码到了就跑 --use-pending <码>）" % p)
+        client.disconnect()
+        return 0
 
     deadline = time.time() + a.wait
     code = None

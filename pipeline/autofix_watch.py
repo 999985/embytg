@@ -31,8 +31,16 @@ LOCK = os.path.join(HERE, "ops_lock.py")
 LOG = os.path.join(HERE, "logs", "autofix_watch.log")
 OWNER = "autofix-watch"
 
-# 白名单与 CRON_COMMON §13 / 任务 prompt 完全一致，改这里必须同步那两处
-ITEMS = ["stale_lock", "trashed_newer", "disk", "lanes", "cache_cap", "contract"]
+# 白名单**不再手抄**：直接取 autofix.CHECKS 的键。
+# 2026-12-06：加了 code_drift（runner 代码漂移）后，这份手抄列表不同步 →
+# autofix 里有的动作永远不会被定时任务调用。用户反复讲的「加一个就该自动生效」
+# 在这里同样成立：新增处置只要进了 CHECKS，这条链自动带上。
+try:
+    sys.path.insert(0, HERE)
+    import autofix as _AF
+    ITEMS = list(_AF.CHECKS.keys())
+except Exception:                                                  # noqa: BLE001
+    ITEMS = ["stale_lock", "trashed_newer", "disk", "lanes", "cache_cap", "contract"]
 
 # 每类处置在报告里怎么称呼（用项目里的说法，不写英文 key）
 LABEL = {
@@ -42,6 +50,7 @@ LABEL = {
     "lanes": "lane 服务重起",
     "cache_cap": "缓存上限压回",
     "contract": "契约红项补 NFO/补扫",
+    "code_drift": "runner 代码漂移自动部署",
 }
 
 

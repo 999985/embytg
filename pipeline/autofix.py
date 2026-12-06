@@ -94,6 +94,33 @@ def fix_stale_lock(apply):
                         out["fixed"].append(os.path.basename(hb))
                     except OSError:
                         pass
+    # 死节点留下的 .gha_claims：本机锁删不掉它，唯一出口是 claim_reap（走 gha_cancel）。
+    # 2026-12-06 18:14 实测：slot6 号冻结后，南方公园 E1 的 claim 状态 running、
+    # 心跳 stale 36 分钟，daily_ops 报「1 个已确认孤儿 claim」，而**没有任何定时任务
+    # 跑 claim_reap** —— 它只在 layers.json 里，没人调度。于是每次节点掉线都要等到
+    # 有人看见告警才释放，那条 lane 空转。这里接上：白名单项 stale_lock 一并收。
+    # 判据不在这里重写：SAFE_AGE_MIN / 心跳证据全用 claim_reap 自己的（单一真源）。
+    try:
+        cmd = [sys.executable, os.path.join(HERE, "claim_reap.py")]
+        if apply:
+            cmd.append("--apply")
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        txt = (r.stdout or "") + (r.stderr or "")
+        rel = txt.count("✓ 已释放") or 0
+        pend = 0
+        for ln in txt.splitlines():
+            if "待回收" in ln and "个" in ln:
+                try:
+                    pend = int(ln.split("待回收")[1].split("个")[0].strip())
+                except ValueError:
+                    pass
+        if rel and apply:
+            out["found"].append({"claims": rel})
+            out["fixed"].append("claim_reap 释放 %d 个死 claim" % rel)
+        elif pend and not apply:
+            out["found"].append({"claims_pending": pend})
+    except Exception as e:                                      # noqa: BLE001
+        out["blocked"].append("claim_reap：%s" % str(e)[:100])
     return out
 
 

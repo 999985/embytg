@@ -17,26 +17,70 @@ E348（2026-12-04 12:00 告警）：只有「让路」不够。slot3 的号实�
 ----
 cap_gb = 实测MB/s × 预算(6000s) × 余量(0.8) / 1000
   · 无实测（0）→ 不设上限（慢号恢复后唯一的重测入口）
-  · cap < MIN_VIABLE(0.25GB) → skip（物理上传不完，领了必失败）
-  · 本号 < FLOOR(0.08) 且别的号最好 >= GOOD(0.30) → skip（让路）
+  · cap < MIN_VIABLE(0.25GB) → skip；但样本年龄 > PROBE_SEC(3h) 且距上次重测
+    > PROBE_SEC 时，放一次 `go 0.25`（最小可干量）去拿新样本
   · 其余 → go <cap_gb>，调用方把它当 --max-size-gb 传下去
+
+E383（2026-12-06 18:20）：**删掉 floor/GOOD 让路，给真传不完的号留重测入口。**
+现场：aws slot3 池表 mbps=0.16、last=0.072（新鲜）→ cap=0.34GB（在 0.25 最小
+可干量之上，预算内真的传得完），却因为「0.07 < floor 0.08 且其它最好 1.89MB/s」
+判 skip。那个 1.89 是 slot2 两天前（12-03）的陈样本、本机根本没有这条 lane，
+永远不会来接这一集 —— 拿幽灵对手把自己饿死。slot3 从 15:38 起每 3'45" 醒一次、
+一次都不领，NRestarts=41、产出 0。
+  · 有 cap 之后「比别的号慢」≠「不该干」：各号独立限速，慢号按 cap 领小片与
+    快号并行，不抢快号的活；所以让路分支删除，只留能力判据（cap）。
+  · cap < MIN_VIABLE 才是真干不了；此时若样本已过期，必须允许一次最小片重测，
+    否则样本永远旧 → 永远 skip → 永远没有新样本（自我实现的预言）。
 
 用法（run_one.sh 调用）：`./venv/bin/python slow_slot.py <slot>`
 输出第一行：`skip` 或 `go [cap_gb]`；退出码恒 0。
 """
+import json
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _probe_due(slot, sample_age, probe_sec):
+    """真传不完的号：每 PROBE_SEC 允许领一次最小片重测。
+
+    没有这一步，池表样本只会越来越旧而永远拿不到新样本：skip → 不领活 →
+    不上传 → 没有新速率 → 继续 skip。返回 (due, 说明)。
+    """
+    if sample_age is None or probe_sec <= 0 or sample_age <= probe_sec:
+        return False, "样本未过期"
+    d = os.environ.get("SLOW_SLOT_PROBE_STATE") or os.path.join(HERE, "logs")
+    p = os.path.join(d, "slow_slot_probe.%d.json" % slot)
+    now = time.time()
+    last = 0.0
+    try:
+        with open(p, encoding="utf-8") as fh:
+            last = float((json.load(fh) or {}).get("ts") or 0)
+    except Exception:                                          # noqa: BLE001
+        last = 0.0
+    if last and now - last < probe_sec:
+        return False, "上次重测 %d 秒前" % (now - last)
+    try:
+        os.makedirs(d, exist_ok=True)
+        tmp = p + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"ts": now, "slot": slot, "sample_age": sample_age}, fh)
+        os.replace(tmp, p)
+    except Exception:                     # noqa: BLE001
+        pass                              # 记不下也放行一次，不能因写盘坏了继续饿着
+    return True, "样本已过期 %.1fh" % (sample_age / 3600.0)
 
 
 def main():
     slot = int(sys.argv[1]) if len(sys.argv) > 1 else 0
-    floor = float(os.environ.get("SLOW_SLOT_MBPS", "0.08"))
-    good = float(os.environ.get("SLOW_SLOT_GOOD_MBPS", "0.30"))
     budget = float(os.environ.get("EMBYTG_LANE_UPLOAD_BUDGET_SEC", "6000"))
     margin = float(os.environ.get("EMBYTG_UPLOAD_BUDGET_MARGIN", "0.8"))
     min_viable = float(os.environ.get("EMBYTG_MIN_VIABLE_JOB_GB", "0.25"))
+    probe_sec = float(os.environ.get("SLOW_SLOT_PROBE_SEC", str(3 * 3600)))
     try:
         import tg_pool as TP
         snap = {int(r.get("slot") or 0): r for r in TP.snapshot()}
@@ -46,24 +90,22 @@ def main():
     mine = snap.get(slot) or {}
     me = float(mine.get("mbps") or 0)            # 池表 EWMA（对突发限速滞后）
     last = float(mine.get("last_mbps") or 0)     # 最近一次真实上传速率
-    others = [float(r.get("mbps") or 0) for k, r in snap.items() if k != slot]
-    best = max(others) if others else 0.0
     if me <= 0:
         print("go")
         return 0
-    # 陈样本不许变成永久笼子：lane 一旦被收窄到没活可领，就不会再产生上传样本，
-    # 池里那格永远是「慢」→ 永远领不到活（自我实现的预言）。超过 STALE_SEC 时
-    # 用 last_mbps（最近一次真实观测）当上限放它重测一次 —— 不许直接放开成
-    # 「不设上限」，否则每 3 小时仍会白下一整集 2.8GB。
-    # 小片传成功后 mbps 被真实值覆盖，上限自然变宽，两轮内回到正常档。
+    # 样本年龄只存在池表原始文件里（snapshot() 不暴露 updated）
+    sample_age = None
     stale = float(os.environ.get("SLOW_SLOT_STALE_SEC", str(3 * 3600)))
     stale_hit = False
     try:
-        import json
-        import time
         _d = json.load(open(TP.POOL, encoding="utf-8"))
         _e = ((_d.get("nodes") or {}).get(str(slot)) or {})
         _upd = float(_e.get("updated") or 0)
+        if _upd:
+            sample_age = max(0.0, time.time() - _upd)
+        # 陈样本不许变成永久笼子：超过 STALE_SEC 时用 last_mbps（最近一次真实观测）
+        # 当上限放它重测一次 —— 不许直接放开成「不设上限」，否则每 3 小时仍会
+        # 白下一整集 2.8GB。小片传成功后 mbps 被真实值覆盖，两轮内回到正常档。
         if _upd and stale > 0 and (time.time() - _upd) > stale:
             stale_hit = True
             _last = float(_e.get("last_mbps") or 0)
@@ -86,14 +128,16 @@ def main():
         me = last
     cap = me * max(60.0, budget) * margin / 1000.0
     if cap < min_viable:
+        due, why = _probe_due(slot, sample_age, probe_sec)
+        if due:
+            print("go %.2f" % min_viable)
+            print("  slot%d 实测 %.2fMB/s → 预算内只能传 %.2fGB（< %.2fGB），但%s；"
+                  "放一次最小片重测，否则永远没有新样本"
+                  % (slot, me, cap, min_viable, why), file=sys.stderr)
+            return 0
         print("skip")
-        print("  慢号让路：slot%d 实测 %.2fMB/s → 预算内只能传 %.2fGB < %.2fGB 最小可干量"
-              % (slot, me, cap, min_viable), file=sys.stderr)
-        return 0
-    if me < floor and best >= good:
-        print("skip")
-        print("  慢号让路：slot%d 实测 %.2fMB/s < %.2f，其它最好 %.2fMB/s"
-              % (slot, me, floor, best), file=sys.stderr)
+        print("  慢号让路：slot%d 实测 %.2fMB/s → 预算内只能传 %.2fGB < %.2fGB 最小可干量（%s）"
+              % (slot, me, cap, min_viable, why), file=sys.stderr)
         return 0
     print("go %.2f" % cap)
     return 0
