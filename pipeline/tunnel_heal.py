@@ -29,7 +29,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.path.join(HERE, "logs", ".tunnel_heal.json")
+ADDRS = os.path.join(HERE, "node_addrs.json")
 PORT = 2201
+SSH_PORT = int(os.environ.get("TUNNEL_HEAL_SSH_PORT", "22323"))
 FAILS_TO_KILL = int(os.environ.get("TUNNEL_HEAL_FAILS", "3"))
 COOLDOWN_SEC = int(os.environ.get("TUNNEL_HEAL_COOLDOWN", "600"))
 PROBE_TIMEOUT = int(os.environ.get("TUNNEL_HEAL_TIMEOUT", "8"))
@@ -62,6 +64,57 @@ def listener_pid(port=PORT):
             except (IndexError, ValueError):
                 continue
     return None
+
+
+def node_ips():
+    """节点公网地址表（node_addrs.json）。没有表就不猜，避免误杀别人的会话。"""
+    try:
+        d = json.load(open(ADDRS, encoding="utf-8"))
+    except Exception:                                          # noqa: BLE001
+        return set()
+    out = set()
+    for v in d.values():
+        if isinstance(v, dict):
+            v = v.get("ip")
+        if v:
+            out.add(str(v).strip())
+    return out
+
+
+def stuck_sessions(ips, _run=None):
+    """没有 2201 监听、但节点还挂着一条 ESTAB sshd 会话 → 会话半死。
+
+    E392（2026-12-07 01:36）：autossh 重连成功（TCP 是好的，auth.log 有 Accepted），
+    但远端转发没建起来 —— 控制面 2201 无监听、sh 探针全是 Connection refused，
+    而那条 TCP 一直 ESTAB 挂着，AWS 侧 autossh 认为「连着」，永远不重连。
+    只看 listener_pid 的旧逻辑在这一态下什么都不做，于是节点静默死掉。
+
+    只认 node_addrs.json 里的节点 IP，PC 等其他来源的会话一律不碰。
+    """
+    if not ips:
+        return []
+    run = _run or subprocess.run
+    try:
+        r = run(["ss", "-tnpH", "state", "established", "sport = :%d" % SSH_PORT],
+                capture_output=True, text=True, timeout=10)
+    except Exception:                                          # noqa: BLE001
+        return []
+    pids = []
+    for line in (r.stdout or "").splitlines():
+        f = line.split()
+        if len(f) < 5 or "pid=" not in line:
+            continue
+        peer = f[4].rsplit(":", 1)[0]
+        if peer not in ips:
+            continue
+        for chunk in line.split("pid=")[1:]:
+            try:
+                pid = int(chunk.split(",")[0])
+            except ValueError:
+                continue
+            if pid not in pids:
+                pids.append(pid)
+    return pids
 
 
 def load():
@@ -104,25 +157,44 @@ def main():
     if fails < FAILS_TO_KILL:
         save({"fails": fails, "ts": now, "last_kill": last_kill})
         return 0
-    if last_kill and now - last_kill < COOLDOWN_SEC:
-        print("冷却中（上次重置 %d 秒前），不动手" % (now - last_kill))
+    pid = listener_pid()
+    pids = []
+    if pid:
+        pids = [pid]
+    else:
+        pids = stuck_sessions(node_ips())
+
+    if not pids:
+        print("没有 %d 监听者、也没有节点半死会话：隧道已断，等 %s 侧 autossh 重连"
+              % (PORT, "AWS"))
         save({"fails": fails, "ts": now, "last_kill": last_kill})
         return 0
 
-    pid = listener_pid()
-    if not pid:
-        print("没有 %d 监听者：隧道已断，等 AWS autossh 重连" % PORT)
-        save({"fails": fails, "ts": now, "last_kill": now})
+    # 冷却只挡「反复杀」。半死会话必须比监听者更早处理（AWS 那边 autossh 认为还连着，
+    # 不杀就永远不重连），冷却窗口给短一些。
+    cooldown = COOLDOWN_SEC if pid else STUCK_COOLDOWN_SEC
+    if last_kill and now - last_kill < cooldown:
+        print("冷却中（上次重置 %d 秒前，窗口 %ds），不动手" % (now - last_kill, cooldown))
+        save({"fails": fails, "ts": now, "last_kill": last_kill})
         return 0
-    try:
-        os.kill(pid, 9)
-        print("已杀掉隧道会话 pid=%d（连续 %d 次探针失败）→ 等 autossh 重连"
-              % (pid, fails))
-    except ProcessLookupError:
-        print("pid=%d 已不存在" % pid)
-    except Exception as e:                                     # noqa: BLE001
-        print("kill 失败：%s" % e)
-    save({"fails": 0, "ts": now, "last_kill": now})
+
+    killed = []
+    for p in pids:
+        try:
+            os.kill(p, 9)
+            killed.append(p)
+        except ProcessLookupError:
+            print("pid=%d 已不存在" % p)
+        except Exception as e:                                 # noqa: BLE001
+            print("kill pid=%d 失败：%s" % (p, e))
+    if killed:
+        if pid:
+            print("已杀掉隧道会话 pid=%d（连续 %d 次探针失败）→ 等 autossh 重连"
+                  % (pid, fails))
+        else:
+            print("杀掉半死会话 pid=%s：无 %d 监听但 TCP 还 ESTAB（连续 %d 次探针失败）"
+                  " → 逼 autossh 重连" % (",".join(map(str, killed)), PORT, fails))
+    save({"fails": fails, "ts": now, "last_kill": now})
     return 0
 
 
