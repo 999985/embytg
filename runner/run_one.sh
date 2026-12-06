@@ -14,9 +14,21 @@ case "$SLOT" in
   # 2026-11-14：原来写死 1|2|3。加了第 4 个 TG 账号（Carlis）后，
   # 本机想再起一个 runner 实例会被这里挡回去 —— 账号空着用不上。
   # 槽位上限必须跟 TG_SESSION_STRING_N 的数量对齐，不能再写死。
-  1|2|3|4|5|6) ;;
-  *) echo "bad RUNNER_SLOT=$SLOT"; exit 2 ;;
+  # 2026-12-06 E382：上面这句注释之后仍然是写死的 1|2|3|4|5|6 ——
+  # 12:22 手工起 @7（槽位 7 是合法扩展点，用户要求「加账号自动生效」）
+  # 被这里判 bad 直接 rc=2，systemd Restart=always 又拉起，3 次刷出
+  # 13:37「整单失败×4」告警。改成：槽号必须是正整数，且该槽确实配了
+  # session（1 号用 TG_SESSION_STRING，其余 TG_SESSION_STRING_<n>）。
+  # 配了 session 的第 7 个账号从此自动可用；配错的槽一次 rc=2 停住
+  # （unit 里 RestartPreventExitStatus=2），不进入重启风暴。
+  ''|*[!0-9]*) echo "bad RUNNER_SLOT=$SLOT"; exit 2 ;;
 esac
+if [ "$SLOT" -lt 1 ]; then echo "bad RUNNER_SLOT=$SLOT"; exit 2; fi
+if [ "$SLOT" = 1 ]; then _SESS_KEY=TG_SESSION_STRING; else _SESS_KEY=TG_SESSION_STRING_$SLOT; fi
+if ! grep -q "^$_SESS_KEY=..*" "$ENV" 2>/dev/null; then
+  echo "no session for slot $SLOT（runner.env 无 $_SESS_KEY，拒绝空转）"
+  exit 2
+fi
 
 mkdir -p "$BASE/logs" "$BASE/work"
 # 2026-12-03：多条 lane 起来后，claim 的全局锁会被同时抢，落后的那条

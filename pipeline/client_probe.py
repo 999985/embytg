@@ -134,7 +134,7 @@ def parse_log(path, since):
 def summarize(rows, remote=()):
     """把 (ts, slot, msg) 事件汇总成 per-slot 计数。
 
-    2026-12-06（E375）：除窗口计数外，还要给出**事件顺序**——
+    2026-12-06（E381）：除窗口计数外，还要给出**事件顺序**——
     `last_done_ts` / `last_fail_ts` / `failed_since_done`。
     窗口计数只能说明「最近 30 分钟出过错」，说不出「现在还在错」：
     oracle slot2 12:49 rc=6、12:57 rc=7 之后，13:08:20 已经成功落片，
