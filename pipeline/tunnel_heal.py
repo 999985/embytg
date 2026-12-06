@@ -34,6 +34,7 @@ PORT = 2201
 SSH_PORT = int(os.environ.get("TUNNEL_HEAL_SSH_PORT", "22323"))
 FAILS_TO_KILL = int(os.environ.get("TUNNEL_HEAL_FAILS", "3"))
 COOLDOWN_SEC = int(os.environ.get("TUNNEL_HEAL_COOLDOWN", "600"))
+STUCK_COOLDOWN_SEC = int(os.environ.get("TUNNEL_HEAL_STUCK_COOLDOWN", "180"))
 PROBE_TIMEOUT = int(os.environ.get("TUNNEL_HEAL_TIMEOUT", "8"))
 
 
@@ -69,7 +70,8 @@ def listener_pid(port=PORT):
 def node_ips():
     """节点公网地址表（node_addrs.json）。没有表就不猜，避免误杀别人的会话。"""
     try:
-        d = json.load(open(ADDRS, encoding="utf-8"))
+        with open(ADDRS, encoding="utf-8") as f:
+            d = json.load(f)
     except Exception:                                          # noqa: BLE001
         return set()
     out = set()
