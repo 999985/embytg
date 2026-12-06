@@ -35,9 +35,72 @@ def glob_dirs(root):
             if os.path.isdir(os.path.join(root, d))]
 
 
+def snapshot_dir_mtimes(root):
+    out = {}
+    for dirpath, _dirs, _names in os.walk(root):
+        try:
+            out[dirpath] = os.stat(dirpath).st_mtime
+        except OSError:
+            pass
+    return out
+
+
+def restore_dir_mtimes(snap):
+    """删除文件会把目录 mtime 顶到「现在」，而 ops_facts 用目录 mtime 判节点是否还在上报。
+
+    E396（2026-12-07）：log_prune 在 04:41 删了 AWS 的老日志，`aws/2026-12-05`
+    目录 mtime 被顶到 04:41 → FACTS 报「aws 最后上报 04:41」，掩盖了 AWS 从 01:36
+    起就没再连上来。删完把目录 mtime 还原，目录 mtime 才继续只代表「有新文件落到这里」。
+    期间若真有新文件到达（内容比快照更新），不还原，免得把真实到达也抹掉。
+    """
+    restored = 0
+    for d, mt in sorted(snap.items(), key=lambda kv: -len(kv[0])):
+        try:
+            st = os.stat(d)
+        except OSError:
+            continue                      # 空目录已被清掉
+        if abs(st.st_mtime - mt) < 0.001:
+            continue
+        try:
+            newest = max((os.stat(os.path.join(d, n)).st_mtime
+                          for n in os.listdir(d)), default=0)
+        except OSError:
+            newest = 0
+        if newest > mt + 2:               # 有真到达，保留新 mtime
+            continue
+        try:
+            os.utime(d, (st.st_atime, mt))
+            restored += 1
+        except OSError:
+            pass
+    return restored
+
+
+def repair_dir_mtimes(root):
+    """一次性修：把「目录 mtime 明显晚于内部最新文件」的目录按最新文件 mtime 归位。"""
+    fixed = 0
+    for dirpath, _dirs, names in os.walk(root, topdown=False):
+        if dirpath == root:
+            continue
+        try:
+            st = os.stat(dirpath)
+            newest = max((os.stat(os.path.join(dirpath, n)).st_mtime
+                          for n in names), default=0)
+        except OSError:
+            continue
+        if newest and st.st_mtime > newest + 300:
+            try:
+                os.utime(dirpath, (st.st_atime, newest))
+                fixed += 1
+            except OSError:
+                pass
+    return fixed
+
+
 def prune(root, keep_days, max_gb, label):
     if not os.path.isdir(root):
         return 0, 0
+    snap = snapshot_dir_mtimes(root)
     now = time.time()
     cutoff = now - keep_days * 86400
     killed = 0
@@ -91,6 +154,7 @@ def prune(root, keep_days, max_gb, label):
         except OSError:
             pass
 
+    restore_dir_mtimes(snap)
     print("  %-6s 删 %d 个 / %.1f MB，剩 %.1f MB"
           % (label, killed, freed / 1e6, total / 1e6))
     return killed, freed
@@ -102,11 +166,22 @@ def main():
     ap.add_argument("--max-total-gb", type=float, default=1.5)
     ap.add_argument("--max-node-gb", type=float, default=0.8)
     ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--repair", action="store_true",
+                    help="一次性修被删除顶高的目录 mtime（不影响已死节点的判活语义）")
     a = ap.parse_args()
 
     if not os.path.isdir(BASE):
         print("  %s 不存在，跳过" % BASE)
         return 0
+    if a.repair:
+        fixed = 0
+        for node in sorted(os.listdir(BASE)):
+            p = os.path.join(BASE, node)
+            if os.path.isdir(p):
+                fixed += repair_dir_mtimes(p)
+        print("  归位 %d 个目录 mtime" % fixed)
+        if a.dry:
+            return 0
     if a.dry:
         total = sum(s for _p, s, _m in files_under(BASE))
         print("  [dry] 目前 %.1f MB（上限 %.1f GB）" % (total / 1e6, a.max_total_gb))
@@ -120,6 +195,7 @@ def main():
     total = sum(s for _p, s, _m in files_under(BASE))
     if total > a.max_total_gb * 1e9:
         print("  总量 %.1f MB 超限，从最旧开始删" % (total / 1e6))
+        snap = snapshot_dir_mtimes(BASE)
         for p, size, _m in sorted(files_under(BASE), key=lambda x: x[2]):
             if total <= a.max_total_gb * 1e9:
                 break
@@ -128,6 +204,7 @@ def main():
                 total -= size
             except OSError:
                 pass
+        restore_dir_mtimes(snap)
     print("  完成，剩 %.1f MB" % (total / 1e6))
     return 0
 
