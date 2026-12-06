@@ -17,15 +17,37 @@ LOG="$BASE/logs/loop.log"
 IDLE_MIN="${LOOP_IDLE_MIN:-20}"
 IDLE_MAX="${LOOP_IDLE_MAX:-300}"
 sleep_s="$IDLE_MIN"
+first=0   # E393：0-20s 抖动只在进程启动第一轮做
 
 mkdir -p "$BASE/logs"
 echo "$(date '+%F %T') [loop] start pid=$$ slot=${RUNNER_SLOT:-?} lane=${RUNNER_LANE:-auto}" >>"$LOG"
 
 while true; do
     t0=$(date +%s)
-    bash "$BASE/run_one.sh" >>"$LOG" 2>&1
+    RUNNER_SKIP_JITTER="$first" bash "$BASE/run_one.sh" >>"$LOG" 2>&1
     rc=$?
     dur=$(( $(date +%s) - t0 ))
+    first=1
+
+    # E393：rc=2 = 槽位/配置错误（无 session、非法槽号、坏 lane 名）。进程内重试
+    # 永远不会好，只会在日志里每 300s 刷一条「看起来在干活」。交还 systemd：
+    # unit 的 RestartPreventExitStatus=2 会让它直接 failed 留证据，不重启。
+    if [ "$rc" -eq 2 ]; then
+        echo "$(date '+%F %T') [loop] config error rc=2 slot=${RUNNER_SLOT:-?} → exit（交 systemd 判 failed）" >>"$LOG"
+        exit 2
+    fi
+    # E393：0=干完/没活，1=本单失败（下一轮再来）是仅有的「可继续」返回码。
+    # 其它（127 脚本缺失、126 无执行权、137 被 OOM/杀、未来新增的错误码）
+    # 说明这一轮**根本没跑起来**，在循环里重试只会每 300s 刷一条 idle 日志，
+    # 永不上报。交回 systemd（Restart=on-failure + StartLimitBurst=6）→ 6 次内
+    # 要么自愈，要么 failed，被 client_logscan 的 lane_failed 抓到。
+    case "$rc" in
+        0|1) : ;;
+        *)
+            echo "$(date '+%F %T') [loop] fatal rc=$rc slot=${RUNNER_SLOT:-?} → exit（非 0/1 不吞，交 systemd）" >>"$LOG"
+            exit "$rc"
+            ;;
+    esac
 
     # 判断这一轮是「干到活了」还是「没活」
     if [ "$dur" -ge 20 ] && [ "$rc" -eq 0 ]; then

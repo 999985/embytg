@@ -21,7 +21,22 @@ out=$(timeout 400 ssh -o BatchMode=yes -o ConnectTimeout=10 awsnode \
       "$PY /opt/embytg-runner/acc_perm_check.py --no-guard --slots $REMOTE_SLOTS" 2>&1)
 rc=$?
 echo "$out"
-[ $rc -ne 0 ] && fail=1
+# 2026-12-07 E394：ssh 层失败（rc=255 / Connection refused / 超时）时远程脚本根本
+# 没跑，过去也会 fail=1 发 P1「账号异常」——本机 slot1/2 明明全 OK，node_unreachable
+# 也已报过同一故障。分档：有体检结论才算账号问题，传输层失败只记 P2「未体检」。
+remote_state=$($PY "$(dirname "$0")/acc_perm_remote.py" --rc "$rc" --out "$out" 2>/dev/null)
+[ -z "$remote_state" ] && remote_state="bad"
+echo "=== 远程分档：$remote_state ==="
+case "$remote_state" in
+  ok) ;;
+  unverified)
+    tail_msg=$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-150)
+    $PY "$ALERT" --level P2 --code acc_perm_unverified \
+        --msg "AWS 节点不可达，slot3-6 本次未体检（非账号异常，连通性见 node_unreachable）：$tail_msg" \
+        >/dev/null 2>&1 || true
+    ;;
+  *) fail=1 ;;
+esac
 
 if [ $fail -ne 0 ]; then
   detail=$(printf '%s\n%s\n' "$(cat /tmp/accperm_local.log 2>/dev/null)" "$out" | grep -a "✗\|异常" | head -5)

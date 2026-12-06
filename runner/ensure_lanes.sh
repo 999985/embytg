@@ -36,8 +36,23 @@ for k in $(sed -n 's/^\(TG_SESSION_STRING[_0-9]*\)=.*/\1/p' "$ENV" 2>/dev/null);
       done
       continue ;;
   esac
-  # slot1 / slot4 有专属 unit（带固定 lane），不再起模板实例
-  case "$n" in 1|4) continue ;; esac
+  # E393：原来这里写死 `case "$n" in 1|4) continue`「有专属 unit」，可 slot1 的
+  # embytg-runner1.service 早就删了 —— 于是 ensure_lanes 两天没管过 slot1，
+  # 它靠一个手工起的 runner_loop.sh（PPID=1）活着：重启即丢、日志不进 journald、
+  # E386 的 lane_failed 也看不到它。判据改成「专属 unit 真的存在才跳过」。
+  # E395（2026-12-07 03:27）：slot1 的专属 unit 叫 `embytg-runner.service`（不带号，
+  # Environment=RUNNER_SLOT=1），上面只查 `embytg-runner$n.service` 查不到它，
+  # 于是模板 `embytg-runner@1` 又被拉起 —— 同一 session 两条 lane 并行登录，
+  # 差一步就是 AuthKeyDuplicated（slot1 永久预留，废了很难救）。
+  has_dedicated=0
+  if systemctl list-unit-files "embytg-runner$n.service" --no-legend 2>/dev/null | grep -q .; then
+    has_dedicated=1
+  fi
+  if [ "$n" = "1" ] && systemctl list-unit-files "embytg-runner.service" \
+       --no-legend 2>/dev/null | grep -q .; then
+    has_dedicated=1
+  fi
+  [ "$has_dedicated" = "1" ] && continue
   # 2026-12-03：号如果已经划给远程节点（AWS），本机不许再起 lane，
   # 否则两边同时用一份 session → AuthKeyDuplicated，两个都废。
   # 归属写在 runner.env 的 TG_NODE_SLOTS，例如 TG_NODE_SLOTS="3 5 6"

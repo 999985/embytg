@@ -44,7 +44,8 @@ mkdir -p "$BASE/logs" "$BASE/work"
 # 2026-12-03：多条 lane 起来后，claim 的全局锁会被同时抢，落后的那条
 # 一直拿不到锁 → 日志全是 CLAIM_TRANSPORT_FAILED，看着像账号坏了。
 # 启动时随机错开 0-20 秒，把抢锁的峰值摊平。
-sleep $((RANDOM % 20))
+# E393：抖动只为摊平「多槽同时启动」的抢锁峰值；loop 里第二单起再抖就是每单白等 10s。
+[ "${RUNNER_SKIP_JITTER:-0}" = "1" ] || sleep $((RANDOM % 20))
 set -a
 . "$ENV"
 set +a
