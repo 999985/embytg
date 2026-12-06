@@ -25,9 +25,19 @@ case "$SLOT" in
 esac
 if [ "$SLOT" -lt 1 ]; then echo "bad RUNNER_SLOT=$SLOT"; exit 2; fi
 if [ "$SLOT" = 1 ]; then _SESS_KEY=TG_SESSION_STRING; else _SESS_KEY=TG_SESSION_STRING_$SLOT; fi
+# 2026-12-06 E383：独占 BASE（/opt/embytg-runner-N）的 runner.env 是建槽时
+# 单独生成的，号在**不带号**的 TG_SESSION_STRING 里（acc_perm_check.py 一直是
+# `env.get(key) or env.get("TG_SESSION_STRING")` 这样取的）。E382 的严格检查只认
+# 带号 key，把 slot4 判成「无 session」→ rc=2，AWS 的 lane 模板又没有
+# RestartPreventExitStatus（见 E384），于是每 45s 拉一次、15 分钟 20 次。
+# 共享 BASE 下不许放宽：那里的 TG_SESSION_STRING 是 1 号号的，别的槽用它会撞号。
+SHARED_BASE="${EMBYTG_SHARED_BASE:-/opt/embytg-runner}"
 if ! grep -q "^$_SESS_KEY=..*" "$ENV" 2>/dev/null; then
-  echo "no session for slot $SLOT（runner.env 无 $_SESS_KEY，拒绝空转）"
-  exit 2
+  if [ "$SLOT" = 1 ] || [ "$BASE" = "$SHARED_BASE" ] || \
+     ! grep -q "^TG_SESSION_STRING=..*" "$ENV" 2>/dev/null; then
+    echo "no session for slot $SLOT（runner.env 无 $_SESS_KEY，拒绝空转）"
+    exit 2
+  fi
 fi
 
 mkdir -p "$BASE/logs" "$BASE/work"
