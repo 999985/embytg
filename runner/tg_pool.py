@@ -226,6 +226,9 @@ def _report_locked(slot, ok, mbps=None, err=None, cap=False):
             old = float(e.get("mbps") or 0)
             e["mbps"] = round(mbps if old <= 0 else (ALPHA * mbps + (1 - ALPHA) * old), 3)
             e["last_mbps"] = round(float(mbps), 3)
+            # E390：真实吞吐样本时刻。slow_slot 的重测闸门只认它（updated
+            # 每次失败都刷新，拿 updated 判「样本过期」等于永不过期）。
+            e["sample_ts"] = int(now)
         e["cooldown_until"] = 0.0
     else:
         e["fails"] = int(e.get("fails") or 0) + 1
@@ -243,6 +246,7 @@ def _report_locked(slot, ok, mbps=None, err=None, cap=False):
             else:
                 e["mbps"] = round(_mb if _old <= 0 else (ALPHA * _mb + (1 - ALPHA) * _old), 3)
             e["last_mbps"] = round(_mb, 3)
+            e["sample_ts"] = int(now)                  # E390：真搬过字节才算样本
         # 2026-11-27（E224）：**失败也必须让「这个号有多快」的估计往下走。**
         # 零进展/超时/超额度的失败不产生吞吐样本，旧版 mbps 就永远停在乐观值：
         # 实测 slot2 真实 0.02MB/s，池里记着 2.232 → gha_next3.rate_limited_max_gb

@@ -262,6 +262,13 @@ def session_slot_no(sessions, active_sessions, session_slot=0):
     try:
         if session_slot:
             return int(session_slot)
+        # E390（2026-12-06）：远程 lane 只带一个号，`index+1` 恒等于 1 ——
+        # slot4 的 8 并发于是按 slot1 的速率放行（jobs 不收窄），在 0.09MB/s
+        # 的号上开 8 条连接把额度切碎，30 分钟零分片落地，事后还被记成
+        # 「慢号」停摆 4 小时。RUNNER_SLOT 是 lane 的真实槽位，优先于下标。
+        _rs = os.environ.get("RUNNER_SLOT", "").strip()
+        if _rs.isdigit() and int(_rs) > 0:
+            return int(_rs)
         if active_sessions:
             return int(sessions.index(active_sessions[0])) + 1
     except (TypeError, ValueError, IndexError):
@@ -1078,18 +1085,22 @@ def main():
             pass
     chunk = a.chunk_mib * 1024 * 1024
     # E229：并发按该号实测吞吐收窄（见 jobs_for_rate 的现场 A/B）。
+    # E390：槽位必须走 session_slot_no（认 --session-slot / RUNNER_SLOT）；
+    # 以前只在 a.session_slot 非空时收窄，lane 没传 --session-slot 就永远是
+    # jobs=8 —— 慢号 8 连接把额度切碎，零分片落地。
     try:
+        _jr_slot = session_slot_no(SESSIONS, active_sessions, a.session_slot)
         _jr_rate = 0.0
-        if a.session_slot:
+        if _jr_slot:
             for _r in TP.snapshot():
-                if int(_r.get("slot") or 0) == int(a.session_slot):
+                if int(_r.get("slot") or 0) == int(_jr_slot):
                     _jr_rate = float(_r.get("mbps") or 0)
                     break
         _jr = jobs_for_rate(_jr_rate, a.jobs)
         if _jr != a.jobs:
             print("  并发按实测收窄：slot%s %.2fMB/s → jobs %d→%d"
                   "（限速号单连接最快，见 E229）"
-                  % (a.session_slot or "-", _jr_rate, a.jobs, _jr), flush=True)
+                  % (_jr_slot or "-", _jr_rate, a.jobs, _jr), flush=True)
             a.jobs = _jr
     except Exception:                                        # noqa: BLE001
         pass
