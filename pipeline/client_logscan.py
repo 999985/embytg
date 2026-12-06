@@ -259,6 +259,24 @@ def judge(node, d, window, findings):
             # 若照旧按「日志静默 40 分钟」报 lane_dead，只是每 6 小时喊一次已知事实。
             continue
         slot = lane["slot"]
+        # E386：ActiveState=failed 是 systemd 自己放弃了这个 unit（Restart=always
+        # 也拉不动了）。旧逻辑只靠 lane_dead 的「日志静默 40 分钟」兜底，实测
+        # 2026-12-06 06:15-07:01 slot4 每 45s 一轮 "no session for slot 4" 刷了
+        # 160 次重启才被 crashloop 判据（按 NRestarts 增量）看见；E384 加了
+        # RestartPreventExitStatus=2 之后连重启都不再发生，unit 直接停在 failed，
+        # NRestarts 不涨、日志不再长 —— 两条老判据同时失效，只能干等 40 分钟。
+        # failed 状态本身就是探针已经采集到的硬证据，当场报，不等静默窗口。
+        if str(lane.get("active") or "") == "failed":
+            _ev = (lane.get("last_event") or "").strip()[:70]
+            findings.append(("P1", "lane_failed",
+                             "%s slot%s unit 已 failed（%s rc=%s）%s" % (
+                                 node, slot, lane.get("last_result") or "?",
+                                 lane.get("exec_status") or "?",
+                                 ("：" + _ev) if _ev else ""),
+                             {"node": node, "slot": slot,
+                              "unit": lane.get("unit"),
+                              "result": lane.get("last_result"),
+                              "rc": str(lane.get("exec_status") or "")}))
         failed = lane.get("failed") or {}
         nfail = sum(failed.values())
         zero = sum(v for k, v in failed.items() if k in ZERO_REASONS)
