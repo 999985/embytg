@@ -316,6 +316,15 @@ def sweep_slot_leases(apply=False, grace=180, now=None):
             continue
         if GS._hb_fresh(run_id, max_age=grace):                # 持有者活着
             continue
+        # 心跳文件可能被子进程遗落/被清掉，而上传还在跑（run_one 只绑父进程存活，
+        # 心跳子进程自己先没了就没有新心跳）。再加一条硬证据：run_id 出现在某个
+        # 活进程 argv 里（gha_upload.py --job work/<run_id>/job.json）。
+        try:
+            import autofix as _AF
+            if _AF._run_in_cmdline(run_id):
+                continue
+        except Exception:                                      # noqa: BLE001
+            pass
         freed = False
         if apply:
             try:

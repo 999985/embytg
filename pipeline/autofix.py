@@ -48,6 +48,37 @@ def _pid_alive(pid):
     return os.path.exists("/proc/%s" % pid)
 
 
+# 只认 runner 家族进程：任何 `bash -c "...grep <run_id>..."`、`tail -f` 也会把
+# run_id 带进 argv，那种「命中」会让僵尸租约永远收不掉（11-25 那类 no_session 事故）。
+_RUNNER_MARKS = ("gha_upload.py", "run_one.sh", "pc_upload.py", "gha_next3")
+
+
+def _run_in_cmdline(run_id):
+    """run_id 出现在某个 runner 进程的 argv 里 = 这条 run 还在跑。
+
+    2026-12-07（06:00 巡检）：run_id 的尾段是 `openssl rand -hex 3`
+    （run_one.sh:627），**不是 PID** —— 旧判据 `pid.isdigit()` 撞上一个
+    整串恰好是数字的随机串（106474），就去 /proc 查一个从没存在过的进程，
+    判成「进程已死」，把一条**正在上传**的 slot 租约连同心跳一起删掉。
+    那不是空转：session 被释放后另一条 lane 会领到同一个 TG 账号，
+    双 IP 并发 → AuthKeyDuplicated，授权直接作废，不可逆。
+    """
+    try:
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % d, "rb") as fh:
+                    cmd = fh.read().replace(b"\0", b" ").decode("utf-8", "ignore")
+            except OSError:
+                continue
+            if run_id in cmd and any(t in cmd for t in _RUNNER_MARKS):
+                return True
+    except OSError:
+        pass
+    return False
+
+
 # ── 1. 僵尸心跳 + 死运行占着的 slot 锁 ────────────────────────────
 def fix_stale_lock(apply):
     """slotN.lock / run/<rid>.hb 对应的进程已经没了，却还在续命。
@@ -57,43 +88,54 @@ def fix_stale_lock(apply):
     日志刷了 12,423 次 no_session。
     """
     out = {"name": "stale_lock", "found": [], "fixed": [], "blocked": []}
-    for p in glob.glob(os.path.join(SLOT_DIR, "*.lock")):
+    # 判据单一真源：僵尸租约的生死交给 claim_reap.sweep_slot_leases（心跳为准）。
+    # 这里原来自己又实现了一遍（TTL + run_id 尾段当 PID），两套判据各错一半：
+    # 12-04 是这套太松（僵尸心跳续命），12-07 是这套太紧（活租约被当死人删）。
+    try:
+        import claim_reap as CR
+        plan = CR.sweep_slot_leases(apply=False)
+    except Exception as e:                                     # noqa: BLE001
+        CR, plan = None, []
+        out["blocked"].append("claim_reap.sweep_slot_leases：%s" % str(e)[:100])
+    for name, run_id, _freed in plan:
+        age = None
         try:
-            info = json.load(open(p, encoding="utf-8"))
+            with open(os.path.join(SLOT_DIR, name), encoding="utf-8") as fh:
+                ts = float(json.load(fh).get("ts") or 0)
+            age = round((time.time() - ts) / 60)
         except Exception:                                      # noqa: BLE001
-            continue
-        run_id = str(info.get("run_id") or "")
-        ts = float(info.get("ts") or 0)
-        ttl = float(info.get("ttl") or 0)
-        age = time.time() - ts
-        pid = run_id.rpartition("-")[2]
-        alive = _pid_alive(pid) if pid.isdigit() else None
-        hb = os.path.join(HB_DIR, "%s.hb" % run_id)
-        hb_fresh = os.path.exists(hb) and (time.time() - os.path.getmtime(hb) < 180)
-        if age <= ttl and (alive is not False) and hb_fresh:
-            continue
-        out["found"].append({"lock": os.path.basename(p), "run": run_id,
-                             "age_min": round(age / 60), "pid_alive": alive, "hb_fresh": hb_fresh})
-        if apply:
-            try:
-                os.unlink(p)
-                if os.path.exists(hb):
-                    os.unlink(hb)
-                out["fixed"].append(os.path.basename(p))
-            except OSError as e:                               # noqa: BLE001
-                out["blocked"].append("%s: %s" % (p, e))
+            pass
+        out["found"].append({"lock": name, "run": run_id, "age_min": age,
+                             "hb_fresh": False, "alive": False})
+    if apply and plan and CR is not None:
+        try:
+            done = CR.sweep_slot_leases(apply=True)
+            out["fixed"].extend([n for n, _r, freed in done if freed])
+        except Exception as e:                                 # noqa: BLE001
+            out["blocked"].append("claim_reap --apply：%s" % str(e)[:100])
     # 孤立心跳（没有 lock、没有进程）
     if os.path.isdir(HB_DIR):
+        held = set()
+        for p in glob.glob(os.path.join(SLOT_DIR, "*.lock")):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    held.add(str(json.load(fh).get("run_id") or ""))
+            except Exception:                                  # noqa: BLE001
+                pass
         for hb in glob.glob(os.path.join(HB_DIR, "*.hb")):
             rid = os.path.basename(hb)[:-3]
-            pid = rid.rpartition("-")[2]
-            if pid.isdigit() and not _pid_alive(pid) and time.time() - os.path.getmtime(hb) < 600:
-                if apply:
-                    try:
-                        os.unlink(hb)
-                        out["fixed"].append(os.path.basename(hb))
-                    except OSError:
-                        pass
+            if rid in held:                     # 还挂在租约上 → 不是孤儿
+                continue
+            if time.time() - os.path.getmtime(hb) >= 600:      # 老的留给 sweep_heartbeats
+                continue
+            if _run_in_cmdline(rid):                            # 进程还在跑
+                continue
+            if apply:
+                try:
+                    os.unlink(hb)
+                    out["fixed"].append(os.path.basename(hb))
+                except OSError:
+                    pass
     # 死节点留下的 .gha_claims：本机锁删不掉它，唯一出口是 claim_reap（走 gha_cancel）。
     # 2026-12-06 18:14 实测：slot6 号冻结后，南方公园 E1 的 claim 状态 running、
     # 心跳 stale 36 分钟，daily_ops 报「1 个已确认孤儿 claim」，而**没有任何定时任务
