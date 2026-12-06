@@ -336,6 +336,13 @@ def judge(node, d, window, findings):
             seen = _rst_seen()
             prev = seen.get(key) or {}
             pn, pts = prev.get("n"), prev.get("ts")
+            # 2026-12-06：**NRestarts 只在同一个 unit 内可比。** 同一槽的候选
+            # unit 不止一个（AWS 有 embytg-lane@N，还残留 embytg-runner@N），
+            # 探针在 RestartSec 间隙退到空壳上会拿回 0，下一次回到真 unit 时
+            # 计数器从 0 跳到 7，被算成「0 分钟 35 次/分」的假空转。unit 变了
+            # 就重新取基线，不跨 unit 比较（旧记录没有 u 字段，照常续用一次）。
+            if prev.get("u") and prev.get("u") != lane.get("unit"):
+                pn = pts = None
             if isinstance(pn, int) and isinstance(pts, int) and rst >= pn:
                 mins = max(1.0 / 60.0, (now - pts) / 60.0)
                 delta, rate = rst - pn, (rst - pn) / mins
@@ -356,7 +363,7 @@ def judge(node, d, window, findings):
                                          (node, slot, int((now - pts) / 60), delta, pn, rst),
                                          {"node": node, "slot": slot, "rate_per_min": round(rate, 1)}))
             if rst != pn:
-                seen[key] = {"n": rst, "ts": now}
+                seen[key] = {"n": rst, "ts": now, "u": lane.get("unit")}
                 _rst_save(seen)
 
         alive = lane.get("active") in ("active", "activating", "reloading")

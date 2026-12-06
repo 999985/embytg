@@ -70,9 +70,20 @@ def unit_state(slot):
         # 退出后被 Restart=always 再拉起」。只给 NRestarts 的话，一条空闲 lane
         # 每 65 秒一轮 rc=0 的正常再启会被服务端误判成崩溃风暴。
         out = sh("systemctl show %s -p LoadState -p ActiveState -p NRestarts "
-                 "-p UnitFileState -p Result -p ExecMainStatus 2>/dev/null" % u)
+                 "-p UnitFileState -p Result -p ExecMainStatus "
+                 "-p ExecMainStartTimestamp 2>/dev/null" % u)
         d = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
         if d.get("LoadState") != "loaded":
+            continue
+        # 2026-12-06：**「从未启动」的模板空壳不能当候选。** AWS 上同时存在
+        # embytg-lane@N（真 lane）和残留的 embytg-runner@N（disabled、从未启动）。
+        # lane 处在 RestartSec 的 45s 间隙时，真 unit 报 inactive，探针就退到这个
+        # 空壳上，拿回 NRestarts=0；12 秒后真 unit 又 active，服务端看到 0→7 的
+        # 计数器跳变，判成「0 分钟 35 次/分的空转」（2026-12-06 22:01 假告警）。
+        # 判据：inactive + 没有 ExecMainStartTimestamp + NRestarts=0 = 从没跑过。
+        if (d.get("ActiveState") in ("inactive", "failed")
+                and not (d.get("ExecMainStartTimestamp") or "").strip()
+                and int(d.get("NRestarts") or 0) == 0):
             continue
         info = {"unit": u, "active": d.get("ActiveState") or "unknown",
                 "restarts": int(d.get("NRestarts") or 0),
@@ -83,8 +94,10 @@ def unit_state(slot):
             return info
         if fallback is None:
             fallback = info
+    # 一个能用的候选都没有（systemctl 瞬时失败 / 只剩空壳）：如实报 unknown，
+    # **不许编一个 restarts=0** —— 那会让下一次扫描把真实计数算成 0→16。
     return fallback or {"unit": unit_candidates(slot)[0], "active": "unknown",
-                        "restarts": 0, "last_result": "unknown", "exec_status": "",
+                        "restarts": None, "last_result": "unknown", "exec_status": "",
                         "file_state": "unknown"}
 
 
