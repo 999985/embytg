@@ -8,6 +8,7 @@
 set -u
 ENV=/opt/embytg-runner/runner.env
 LOG=/opt/embytg-runner/logs/ensure_lanes.log
+BASE=$(dirname "$ENV")          # ENV 被测试替换时 BASE 跟着走，标记路径才不会指到生产目录
 mkdir -p "$(dirname "$LOG")"
 
 TG_NODE_SLOTS=$(grep -m1 '^TG_NODE_SLOTS=' "$ENV" | cut -d= -f2- | sed 's/"//g')
@@ -57,6 +58,15 @@ for k in $(sed -n 's/^\(TG_SESSION_STRING[_0-9]*\)=.*/\1/p' "$ENV" 2>/dev/null);
       done
       continue ;;
   esac
+  # 2026-12-06 E382：lane_ctl stop 写的 `.lane_offline` 是「等人工处理」的唯一凭据，
+  # 但本脚本每 10 分钟只看 is-active —— 会把计划内停掉的槽重新 `enable --now` 拉起来
+  # （连 disable 一起撤销），冻结/吊销的号因此能无声复活、45s 一轮刷重启告警。
+  # 有标记 = 人明确要求它停着，自动巡检不许推翻人的决定。
+  if [ -d "$BASE-$n" ]; then _mark="$BASE-$n/.lane_offline"; else _mark="$BASE/.lane_offline.$n"; fi
+  if [ -f "$_mark" ]; then
+    echo "$(date '+%F %T') slot$n 计划内离线（$_mark 存在），跳过" >> "$LOG"
+    continue
+  fi
   # 2026-12-06 E380：静态模板实例每 10 分钟被 `enable --now` 一次，哪怕已在跑，
   # 每次都会请求 systemd daemon-reload（实测 6h 35 次、每次 5 个 SysV generator
   # 警告+ssh generator 报错，约 12 行 journal、220ms）。稳态下改成只读判活，
