@@ -492,12 +492,14 @@ def _probe_blocking(sessions, channels):
                         # 频道创建者/群主没有 admin_rights.post_messages 也要放行
                         if type(pt).__name__ == "ChannelParticipantCreator":
                             ok = True
-                except Exception:                          # noqa: BLE001
-                    # 2026-12-05：探测抛错 ≠ 没有发言权。slot6 在 emby/emby-3/emby-2
-                    # 全是 ChannelParticipantAdmin(post=True)，但 InputChannel(hash=0)
-                    # 让 GetParticipant 抛错 → 整条 lane6 报 NO_ADMIN_CHANNEL 空转、
-                    # 每轮白下 2.4GB。改成 None，由 pick_postable_channel 当「可试」。
-                    ok = None
+                except Exception as _e:                     # noqa: BLE001
+                    # 探测抛错 ≠ 没有发言权：slot6 在 emby/emby-3/emby-2 本来都是
+                    # ChannelParticipantAdmin(post=True)，InputChannel(hash=0) 会抛错，
+                    # 于是整条 lane 报 NO_ADMIN_CHANNEL 空转。
+                    # 但**冻结账号**是例外：FROZEN_METHOD_INVALID 说明这个号被 Telegram
+                    # 限制，任何带权限的调用都会被拒 —— 这种必须判死，否则每轮白下几 GB。
+                    _msg = str(_e).lower()
+                    ok = False if "frozen" in _msg else None
                 res[ch_id] = ok
         finally:
             try:

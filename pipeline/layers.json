@@ -203,6 +203,7 @@
     "probe_restricted_channels.py",
     "probe_sidesvc.sh",
     "probe_source_servers.py",
+    "promote_admins.py",
     "provision_pending_bots.py",
     "prune_noise.sh",
     "purge_dups.py",

@@ -21,13 +21,22 @@ SRC="${1:?用法: runner_deploy.sh FILE [NODE...]}"
 shift || true
 DEST="${DEST:-/opt/embytg-runner/$(basename "$SRC")}"
 
-bash -n "$SRC"
+# 校验器按扩展名选：.sh 用 bash -n，.py 用 ast.parse（不落 __pycache__）。
+# 只写死 bash -n 的后果（2026-12-06 18:02 实测）：部署 add_session.py 时
+# 本机就报 `syntax error near unexpected token '('`，运维会以为 Python 文件坏了。
+case "$SRC" in
+    *.py) CHECK='python3 -c "import ast,sys;ast.parse(open(sys.argv[1],encoding=\"utf-8\").read());print(\"py syntax OK\")"';;
+    *.sh) CHECK='bash -n';;
+    *)    CHECK='true';;
+esac
+eval "$CHECK '$SRC'"
 SUM=$(sha256sum "$SRC" | awk '{print $1}')
 echo "本地语法 OK  sha256=$SUM"
 
 for node in "$@"; do
     tmp="/tmp/$(basename "$SRC").new.$$"
     scp -q "$SRC" "$node:$tmp"
-    ssh "$node" "bash -n '$tmp' && mv '$tmp' '$DEST' && sha256sum '$DEST'" \
+    # 远端同样按扩展名校验；-- 之后是文件名，避免以 - 开头的名字被当参数
+    ssh "$node" "cd /tmp && $CHECK '$tmp' && mv '$tmp' '$DEST' && sha256sum '$DEST'" \
         | sed "s|^|$node  |"
 done

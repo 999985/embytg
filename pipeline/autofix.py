@@ -234,6 +234,85 @@ def fix_contract(apply):
     return out
 
 
+# ── 7. runner 代码漂移 → 原子部署控制面这份（只报不推 = 下次还漂）───
+def fix_code_drift(apply):
+    """节点上的 runner 代码与控制面不同 → 用 runner_deploy.sh 推过去。
+
+    为什么归 autofix（2026-12-06 18:00 的 runner_code_drift）：
+      · 12-05 slot3 产出 0 的真因就是 AWS 的 tg_pool.py 是 12-04 旧版，
+        控制面判据修好了，节点上等于没修；扫描器只发 P2 告警，没人推代码；
+      · 18:00 这条又是同一形态：add_session.py 控制面已加 --force-sms，
+        AWS 还是 12-03 版；
+      · 只报不修，同一个 P2 会随每次改 runner 复发。所以把它做成处置动作。
+
+    安全边界：
+      · 只推「控制面存在且比告警早 120s」的文件（避免推到半保存的文件）；
+      · 推之前 runner_deploy.sh 会按扩展名做语法校验，落 /tmp 再 mv（E385）；
+      · 推之后重跑 runner_parity.compare() 复核，还是漂移就写 blocker，不算修好；
+      · 只补 missing/stale，不删节点上的额外文件（那些是节点本地工具）。
+    """
+    out = {"name": "code_drift", "found": [], "fixed": [], "blocked": []}
+    try:
+        import runner_parity as RP
+    except Exception as e:                                      # noqa: BLE001
+        out["blocked"].append("import runner_parity 失败：%s" % str(e)[:120])
+        return out
+    try:
+        rep = RP.compare()
+    except Exception as e:                                      # noqa: BLE001
+        out["blocked"].append("compare 失败：%s" % str(e)[:120])
+        return out
+    bad = RP.drift(rep)
+    if not bad:
+        return out
+
+    base = RP.local_codes()
+    deploy = "/opt/embytg-runner/runner_deploy.sh"
+    targets = {n: (c.split()[-1] if c else None) for n, c in RP.NODES}
+    for node, r in sorted(bad.items()):
+        files = sorted(set(r["missing"]) | set(r["stale"]))
+        out["found"].append({"node": node, "missing": r["missing"], "stale": r["stale"]})
+        if not apply:
+            continue
+        tgt = targets.get(node)
+        if not tgt:
+            out["blocked"].append("%s: 没有 ssh 目标，不能自动推" % node)
+            continue
+        for f in files:
+            p = os.path.join("/opt/embytg-runner", f)
+            if f not in base or not os.path.isfile(p):
+                out["blocked"].append("%s: 控制面没有 %s" % (node, f))
+                continue
+            age = time.time() - os.path.getmtime(p)
+            if age < 120:
+                out["blocked"].append("%s: %s 刚改 %ds，等改动稳定" % (node, f, age))
+                continue
+            try:
+                d = subprocess.run([deploy, p, tgt], capture_output=True,
+                                   text=True, timeout=180)
+            except Exception as e:                              # noqa: BLE001
+                out["blocked"].append("%s: %s 部署异常 %s" % (node, f, str(e)[:80]))
+                continue
+            if d.returncode == 0:
+                out["fixed"].append("%s:%s" % (node, f))
+            else:
+                out["blocked"].append("%s: %s 部署 rc=%d %s"
+                                      % (node, f, d.returncode,
+                                         (d.stderr or d.stdout or "").strip()[-100:]))
+
+    if apply and out["fixed"]:
+        try:
+            left = RP.drift(RP.compare())
+        except Exception as e:                                  # noqa: BLE001
+            out["blocked"].append("复核失败：%s" % str(e)[:100])
+            return out
+        if left:
+            out["blocked"].append("复核仍漂移：%s" % ", ".join(left))
+        else:
+            out["fixed"].append("复核 parity PASS")
+    return out
+
+
 CHECKS = {
     "stale_lock": fix_stale_lock,
     "trashed_newer": fix_trashed_newer,
@@ -241,6 +320,7 @@ CHECKS = {
     "lanes": fix_lanes,
     "cache_cap": fix_cache_cap,
     "contract": fix_contract,
+    "code_drift": fix_code_drift,
 }
 
 

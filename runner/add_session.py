@@ -96,6 +96,8 @@ def main():
     ap.add_argument("--slot", required=True)
     ap.add_argument("--password", default="", help="二级密码（有就传，没有别传）")
     ap.add_argument("--wait", type=int, default=300, help="等验证码的最长秒数")
+    ap.add_argument("--force-sms", action="store_true",
+                    help="强制走短信验证码（默认可能发到已有登录设备，接码页就收不到）")
     a = ap.parse_args()
 
     env = load_env(RUNNER_ENV)
@@ -106,7 +108,15 @@ def main():
                             device_model="Hills", system_version="1.5.1")
     client.connect()
 
-    sent = client.send_code_request(a.phone)
+    # 2026-12-05：默认可能走「发到已有登录设备」而不是短信，接码页面就永远空白
+    # （slot5 实测等 13 分钟页面一个字都没有）。--force-sms 强制短信。
+    if getattr(a, "force_sms", False):
+        try:
+            sent = client.send_code_request(a.phone, force_sms=True)
+        except TypeError:
+            sent = client.send_code_request(a.phone)
+    else:
+        sent = client.send_code_request(a.phone)
     print("[+] 已向 %s 发送验证码（phone_code_hash=%s...）" % (a.phone, sent.phone_code_hash[:8]))
 
     deadline = time.time() + a.wait
