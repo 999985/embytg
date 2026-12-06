@@ -16,6 +16,7 @@
 安全：session 字符串等同于账号密码，只在写文件时出现，不打印到 stdout。
 """
 import argparse
+import json
 import os
 import re
 import shutil
@@ -91,8 +92,8 @@ def upsert_env(path, key, value):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phone", required=True)
-    ap.add_argument("--code-url", required=True)
+    ap.add_argument("--phone", default="")
+    ap.add_argument("--code-url", default="")
     ap.add_argument("--slot", required=True)
     ap.add_argument("--password", default="", help="二级密码（有就传，没有别传）")
     ap.add_argument("--wait", type=int, default=300, help="等验证码的最长秒数")
