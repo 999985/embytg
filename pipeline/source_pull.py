@@ -1637,12 +1637,15 @@ def main():
     else:
         limit_mbps = 0
 
-    d_gb, _, m_gb, _ = Q.usage()
-    c = Q.cfg()
-    left = min(c["daily_gb"] - d_gb, c["safety_gb"] - m_gb)
+    # E397：判定口径 = 本机出口（budget_gate），台账只做展示。
+    left = Q.left_gb()
+    g = Q.gate_snapshot()
     need = size / 1e9
-    print("\n== 预算 ==\n  今日 %.1f/%.0f GB  本月 %.1f/%.0f GB  剩 %.1f GB  本次需要 %.2f GB"
-          % (d_gb, c["daily_gb"], m_gb, c["safety_gb"], left, need))
+    if g is not None:
+        print("\n== 预算（本机出口）==\n  今日 %.1f/%.0f GB  本月 %.1f/%.0f GB  剩 %.1f GB  本次需要 %.2f GB"
+              % (g["used_today_gb"], g["daily_gb"], g["used_month_gb"], g["safety_gb"], left, need))
+    else:
+        print("\n== 预算（台账兜底）==\n  剩 %.1f GB  本次需要 %.2f GB" % (left, need))
     if size <= 0:
         print("  ⚠ 源未返回 Size，无法预检单文件上限；落地后按实际大小记账")
     if need > left:
@@ -1664,8 +1667,7 @@ def main():
             if not st:
                 break
             print("  ↻ 换源重试：%s（%s）" % (st.label, human(size)))
-            d_gb, _, m_gb, _ = Q.usage()
-            left2 = min(c["daily_gb"] - d_gb, c["safety_gb"] - m_gb)
+            left2 = Q.left_gb()
             if size / 1e9 > left2:
                 print("  ⛔ 换源后大小 %.2fGB 超过剩余 %.1fGB，停止" % (size / 1e9, left2))
                 break

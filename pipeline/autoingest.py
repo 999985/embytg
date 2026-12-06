@@ -141,10 +141,9 @@ def plan(limit_series=60):
 
 
 def budget_left():
+    """本机出口余量（E397：判定口径唯一入口，别再拿全机器台账减 300/9000）。"""
     import ingest_quota as Q
-    c = Q.cfg()
-    d_gb, _, m_gb, _ = Q.usage()
-    return min(c["daily_gb"] - d_gb, c["safety_gb"] - m_gb)
+    return Q.left_gb()
 
 
 def dedupe_items(items):
