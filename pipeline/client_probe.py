@@ -131,6 +131,47 @@ def parse_log(path, since):
     return [r for r in rows if r[0] >= since]
 
 
+def summarize(rows, remote=()):
+    """把 (ts, slot, msg) 事件汇总成 per-slot 计数。
+
+    2026-12-06（E375）：除窗口计数外，还要给出**事件顺序**——
+    `last_done_ts` / `last_fail_ts` / `failed_since_done`。
+    窗口计数只能说明「最近 30 分钟出过错」，说不出「现在还在错」：
+    oracle slot2 12:49 rc=6、12:57 rc=7 之后，13:08:20 已经成功落片，
+    13:08:40 的扫描仍按窗口里那 2 次报了 P2 —— lane 明明已经自己恢复。
+    `failed_since_done` 在每次 DONE 时清零，服务端据此只报仍在持续的连败。
+    """
+    lanes = {}
+    for t, slot, msg in rows:
+        if slot in remote:       # 本机不该有这条 lane（归远程节点）
+            continue
+        d = lanes.setdefault(slot, {"slot": slot, "events": 0, "failed": {},
+                                    "failed_since_done": {},
+                                    "claimed": 0, "done": 0,
+                                    "last_ts": 0, "last_event": "",
+                                    "last_claim_ts": 0, "last_exit_ts": 0,
+                                    "last_done_ts": 0, "last_fail_ts": 0})
+        d["events"] += 1
+        if t >= d["last_ts"]:
+            d["last_ts"], d["last_event"] = t, msg[:120]
+        if msg.startswith("CLAIMED"):
+            d["claimed"] += 1
+            d["last_claim_ts"] = t
+        elif msg.startswith("DONE"):
+            d["done"] += 1
+            d["last_done_ts"] = t
+            d["failed_since_done"] = {}
+        elif msg.startswith("EXIT"):
+            d["last_exit_ts"] = t
+        elif msg.startswith("UPLOAD_FAILED"):
+            m = re.search(r"reason=(\w+)", msg)
+            k = m.group(1) if m else "UNKNOWN"
+            d["failed"][k] = d["failed"].get(k, 0) + 1
+            d["failed_since_done"][k] = d["failed_since_done"].get(k, 0) + 1
+            d["last_fail_ts"] = t
+    return lanes
+
+
 def in_flight(last_claim_ts, last_exit_ts, now=None, max_age=2700):
     """最近一次 CLAIMED 还没有对应 EXIT 收尾 → 这一单正在跑，不算「0 次成功」。
 
@@ -202,29 +243,10 @@ def main():
 
     _remote = remote_slots()
     _offline = offline_reasons()
-    lanes = {}
+    _rows = []
     for path in lane_logs():
-        for t, slot, msg in parse_log(path, since):
-            if slot in _remote:      # 本机不该有这条 lane（归远程节点）
-                continue
-            d = lanes.setdefault(slot, {"slot": slot, "events": 0, "failed": {},
-                                        "claimed": 0, "done": 0,
-                                        "last_ts": 0, "last_event": "",
-                                        "last_claim_ts": 0, "last_exit_ts": 0})
-            d["events"] += 1
-            if t >= d["last_ts"]:
-                d["last_ts"], d["last_event"] = t, msg[:120]
-            if msg.startswith("CLAIMED"):
-                d["claimed"] += 1
-                d["last_claim_ts"] = t
-            elif msg.startswith("DONE"):
-                d["done"] += 1
-            elif msg.startswith("EXIT"):
-                d["last_exit_ts"] = t
-            elif msg.startswith("UPLOAD_FAILED"):
-                m = re.search(r"reason=(\w+)", msg)
-                k = m.group(1) if m else "UNKNOWN"
-                d["failed"][k] = d["failed"].get(k, 0) + 1
+        _rows.extend(parse_log(path, since))
+    lanes = summarize(_rows, _remote)
 
     # 全时段最后一次活动（窗口内没有也说清楚），用于判断「这条 lane 是不是死了」
     all_last = {}
@@ -251,6 +273,9 @@ def main():
             "ended": max(0, d["claimed"] - (1 if _inflight else 0)),
             "in_flight": _inflight, "done": d["done"],
             "failed": d["failed"],
+            "failed_since_done": d["failed_since_done"],
+            "last_done_ts": int(d.get("last_done_ts") or 0),
+            "last_fail_ts": int(d.get("last_fail_ts") or 0),
             "last_event_ts": int(d["last_ts"]),
             "last_event": d["last_event"],
             "last_any_ts": int(all_last.get(slot, 0)),
@@ -268,7 +293,8 @@ def main():
                 "last_result": us.get("last_result"),
                 "exec_status": us.get("exec_status"),
                 "events": 0, "claimed": 0, "ended": 0, "in_flight": False,
-                "done": 0, "failed": {},
+                "done": 0, "failed": {}, "failed_since_done": {},
+                "last_done_ts": 0, "last_fail_ts": 0,
                 "last_event_ts": 0, "last_event": "",
                 "last_any_ts": int(t),
                 "offline": planned_offline(slot, us, _offline),

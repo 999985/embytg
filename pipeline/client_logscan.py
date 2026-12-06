@@ -82,6 +82,16 @@ NODES = {
 }
 
 ZERO_REASONS = ("ZERO", "ZERO_PROGRESS", "ETA", "ETA_TOO_SLOW")
+# 2026-12-06（E375）：零进展告警的两处判据修正。
+# ① 口径分开：ZERO_PROGRESS 是「一个分片都没落地」（真停摆）；ETA_TOO_SLOW
+#    是 slow_slot 按历史吞吐估的领片上限偏大、上传中实测掉速后闸门主动放弃
+#    （本轮已落地 2/34 段）。后者是闸门在干活，不是 lane 坏了 —— 混报成
+#    「零进展」会把运维引去查限速，而真正要改的是领片上限。
+# ② 只看当前连败：failed_since_done 在每次 DONE 时清零（client_probe 提供）。
+#    窗口计数只能说「最近出过错」。oracle slot2 12:49 rc=6、12:57 rc=7 之后
+#    13:08:20 已成功落片，13:08:40 的扫描仍按窗口 2 次报 P2 —— 那是假告警。
+HARD_ZERO_REASONS = ("ZERO", "ZERO_PROGRESS")
+ETA_ZERO_MIN = 3           # 纯 ETA 放弃：2 次是正常抖动，连撞 3 次才说明上限估错
 # PC 是「想上传就上传」的间歇节点，连不上是常态，不算故障；
 # 它要是领了活却没交，用 claims/landings 判定，不用探针。
 OPTIONAL = {"pc"}
@@ -210,6 +220,22 @@ def budget_paused(max_age=2700):
         ("daily_", "month_", "pacing", "throttle", "reserve"))
 
 
+def zero_streak(lane):
+    """当前仍在持续的零进展失败：自最后一次 DONE 之后的分布。
+
+    返回 (总次数, 硬零进展次数, 分布 dict)。
+
+    旧版探针没有 failed_since_done 字段 → 退回窗口总数（宁可多报，也不
+    把真故障藏起来；与 last_result 缺失时的兼容策略一致）。
+    """
+    fsd = lane.get("failed_since_done")
+    if not isinstance(fsd, dict):
+        fsd = lane.get("failed") or {}
+    total = sum(v for k, v in fsd.items() if k in ZERO_REASONS)
+    hard = sum(v for k, v in fsd.items() if k in HARD_ZERO_REASONS)
+    return total, hard, fsd
+
+
 def judge(node, d, window, findings):
     if d.get("error"):
         if node in OPTIONAL:
@@ -247,9 +273,20 @@ def judge(node, d, window, findings):
             # esc（2026-12-05）：零进展次数进去重键 —— 旧键只有 code，一个
             # slot 占住窗口后别处的零进展、以及同一 slot 的 2→3→4 次升级
             # 全被吞。同一次数仍只报一次，升级才再报。
-            findings.append(("P2", "upload_zero",
-                             "%s slot%s 零进展 %d 次" % (node, slot, zero),
-                             {"node": node, "slot": slot, "esc": zero}))
+            _streak, _hard, _fsd = zero_streak(lane)
+            # E375：只报**当前还在连败**的（DONE 后清零），且把 ETA 主动放弃
+            # 与真·零进展分开：
+            #   · 2 次硬零进展（一个分片都没落地）→ 号/频道大概率出事，报；
+            #   · 1 硬 + 1 ETA 或 2 次纯 ETA → 是限速抖动 + 闸门自保，不报；
+            #   · 当前连败累计 3 次（无论组合）→ 领片上限确实估错，报。
+            if _streak >= 2 and (_hard >= 2 or _streak >= ETA_ZERO_MIN):
+                _why = " / ".join("%s %d" % (k, v) for k, v in sorted(_fsd.items())
+                                  if k in ZERO_REASONS)
+                findings.append(("P2", "upload_zero",
+                                 "%s slot%s 零进展 %d 次（%s）" %
+                                 (node, slot, _streak, _why),
+                                 {"node": node, "slot": slot, "esc": _streak,
+                                  "hard": _hard}))
 
         # E343：在飞的那一单不算「0 次成功」。长任务 ~20 分钟，窗口里必然
         # 同时存在「2 次已结束的失败 + 1 单在跑」，旧判据把它当第三次失败。
