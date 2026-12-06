@@ -475,10 +475,15 @@ def _probe_blocking(sessions, channels):
         await c.connect()
         try:
             for ch_id in channels:
-                ok = False
+                ok = None      # None = 探测不确定，不等于「没有权限」
                 try:
-                    r = await c(GetChannelsRequest([InputChannel(ch_id, 0)]))
-                    ch = r.chats[0] if getattr(r, "chats", None) else None
+                    ch = None
+                    try:
+                        # 先用会话自己的 dialog 字典拿实体（带正确 access_hash）
+                        ch = await c.get_entity(ch_id)
+                    except Exception:                      # noqa: BLE001
+                        r = await c(GetChannelsRequest([InputChannel(ch_id, 0)]))
+                        ch = r.chats[0] if getattr(r, "chats", None) else None
                     if ch is not None:
                         p = await c(GetParticipantRequest(ch, "me"))
                         pt = p.participant
@@ -488,7 +493,11 @@ def _probe_blocking(sessions, channels):
                         if type(pt).__name__ == "ChannelParticipantCreator":
                             ok = True
                 except Exception:                          # noqa: BLE001
-                    ok = False
+                    # 2026-12-05：探测抛错 ≠ 没有发言权。slot6 在 emby/emby-3/emby-2
+                    # 全是 ChannelParticipantAdmin(post=True)，但 InputChannel(hash=0)
+                    # 让 GetParticipant 抛错 → 整条 lane6 报 NO_ADMIN_CHANNEL 空转、
+                    # 每轮白下 2.4GB。改成 None，由 pick_postable_channel 当「可试」。
+                    ok = None
                 res[ch_id] = ok
         finally:
             try:
@@ -554,6 +563,9 @@ def pick_postable_channel(candidates, sessions, ttl=None):
                   % (type(_pe).__name__, str(_pe)[:80]), flush=True)
             return chan[0], caps
         for ch, ok in fresh.items():
+            if ok is None:
+                caps[ch] = None          # 不确定：既不写缓存，也不当成没权限
+                continue
             caps[ch] = ok
             per = cache.setdefault(str(ch), {})
             for s in sessions:
@@ -567,7 +579,7 @@ def pick_postable_channel(candidates, sessions, ttl=None):
         except Exception:                                  # noqa: BLE001
             pass
     for ch in chan:
-        if caps.get(ch):
+        if caps.get(ch) or caps.get(ch) is None:   # None = 探测不确定，允许试
             return ch, caps
     return None, caps
 
