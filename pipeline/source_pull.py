@@ -401,6 +401,112 @@ def _items_match_series(data, sid):
     return all(str(s) == str(sid) for s in seen)
 
 
+# ---- 源级布尔标志（2026-12-07）----
+# 与 src_caps 分开存：src_caps 用的是 INSERT OR REPLACE VALUES(?,?,?,?,?,?) 位置式写入，
+# 加列就会打死那条语句；布尔开关单独一张表，加新开关不改老表结构。
+_FLAG_TTL = int(float(os.getenv("EMBYTG_SRC_FLAG_TTL", str(7 * 86400))))
+_FLAG_MEM = {}
+
+
+def _flag_get(label, flag):
+    """返回 True/False；没有记录返回 None（= 未验证过）。"""
+    memo = _FLAG_MEM.get((label, flag))
+    if memo and time.time() - memo[0] < 60:
+        return memo[1]
+    try:
+        c = _l2_conn()
+        c.execute("CREATE TABLE IF NOT EXISTS src_flags("
+                  "label TEXT, flag TEXT, val INT, ts REAL, PRIMARY KEY(label, flag))")
+        row = c.execute("SELECT val, ts FROM src_flags WHERE label=? AND flag=?",
+                        (label, flag)).fetchone()
+        c.close()
+        if not row:
+            return None
+        val, ts = row
+        if time.time() - float(ts or 0) >= _FLAG_TTL:
+            return None
+        _FLAG_MEM[(label, flag)] = (time.time(), bool(val))
+        return bool(val)
+    except Exception:                                            # noqa: BLE001
+        return None
+
+
+def _flag_put(label, flag, val):
+    _FLAG_MEM.pop((label, flag), None)
+    try:
+        c = _l2_conn()
+        c.execute("CREATE TABLE IF NOT EXISTS src_flags("
+                  "label TEXT, flag TEXT, val INT, ts REAL, PRIMARY KEY(label, flag))")
+        c.execute("INSERT OR REPLACE INTO src_flags VALUES(?,?,?,?)",
+                  (label, flag, int(bool(val)), time.time()))
+        c.commit()
+        c.close()
+    except Exception:                                            # noqa: BLE001
+        pass
+
+
+# 整库级「过滤被忽略」的护栏：lite 的 /Items?SeriesId= 实测回 345357 条整库集。
+_PARENT_RECUR_MAX = int(float(os.getenv("EMBYTG_PARENT_RECUR_MAX", "8000")))
+
+
+def _ep_by_parent_recursive(g, st, sid, fields, lim, want_season):
+    """① 单请求列集：`/Items?ParentId=<series>&Recursive=true&IncludeItemTypes=Episode`。
+
+    2026-12-07 实测 lite.cn2gias.uk（Hills UA、串行）：
+        ParentId=3754639&Recursive=true → 52 集，TotalRecordCount=52，SeriesId 全为该剧
+        ParentId=334720&Recursive=true  → 52 集，ParentIndexNumber=(1,1)..(1,6) 完整
+    而两级「季→集」探测同一部剧要 1(季列表) + N(逐季列集) 次请求：今日 lite 977 次
+    ParentId 请求里 793 次是逐季列集（平均每部 4.3 季）——纯季数开销。
+
+    返回 (ok, data)：
+      (True, dict)  这个源可用，data 与 /Shows/{id}/Episodes 同构
+      (True, None)  可用但这部剧确实没集
+      (False, None) 这个源忽略 ParentId/Recursive（回整库或他剧）→ 调用方退回季枚举并记负标志
+    """
+    out = []
+    start = 0
+    while True:
+        p = ("/Items?ParentId=%s&Recursive=true&IncludeItemTypes=Episode"
+             "&Fields=%s&Limit=%d&StartIndex=%d"
+             % (sid, urllib.parse.quote(fields), lim, start))
+        d = g.get(st, p)
+        if not isinstance(d, dict):
+            return False, None
+        items = [e for e in (d.get("Items") or []) if isinstance(e, dict)]
+        total = int(d.get("TotalRecordCount") or 0)
+        # 过滤器被忽略的两种表现：条目不属于该剧，或总数远超单剧规模。
+        if not _items_match_series(d, sid):
+            return False, None
+        if start == 0 and total > _PARENT_RECUR_MAX:
+            return False, None
+        for e in items:
+            if e.get("IndexNumber") is None:
+                continue
+            # 与季枚举保持同一口径：Season 0（导视/特典）不参与，PN<=0 一律丢弃。
+            # 实测 245472：Recursive 会多回 7 条 Season 0，季枚举从不返回 —— 不丢就会
+            # 凭空多出 S00 集，与「本剧集表」对不上。
+            try:
+                pn = int(e.get("ParentIndexNumber"))
+            except (TypeError, ValueError):
+                continue
+            if pn <= 0 and want_season != pn:
+                continue
+            if not e.get("SeriesId"):
+                e["SeriesId"] = sid
+            out.append(e)
+        start += len(items)
+        if not items or len(items) < lim or (total and start >= total):
+            break
+        if start > _PARENT_RECUR_MAX:
+            break
+    if want_season is not None:
+        out = [e for e in out
+               if int(e.get("ParentIndexNumber") or -1) == want_season]
+    if not out:
+        return True, None
+    return True, {"Items": out, "TotalRecordCount": len(out)}
+
+
 def _cap_learn(label, original, used):
     """一次成功调用后固化「端点 + 上限」。只在成功路径上调用，失败不写（失败另有负缓存）。"""
     kw = {}
@@ -458,6 +564,25 @@ def _ep_by_parent(g, st, label, path, cap=None):
             want_season = int(q0["Season"][0])
         except (TypeError, ValueError):
             want_season = None
+    # 2026-12-07 [self-improve]：先试「单请求列全集」，失败再走季枚举。
+    # 判据不是「省几次请求」而是**每次探测的请求数**：单请求=1，季枚举=1+N。
+    if _flag_get(st.label, "parent_recur") is not False:
+        try:
+            ok, dr = _ep_by_parent_recursive(g, st, sid, fields, lim, want_season)
+        except Exception as e:                                   # noqa: BLE001
+            # 端点级 400/404 = 这个源根本不支持这种形状，记下来，别每部剧重撞；
+            # 网络/429 不记账，上抛给调用方重试（与季枚举的异常语义一致）。
+            if any(t in str(e) for t in ("400", "404")):
+                _flag_put(st.label, "parent_recur", False)
+                ok, dr = False, None
+            else:
+                raise
+        if ok:
+            return dr
+        # ok=False = 这个源忽略 ParentId/Recursive（回整库/他剧）：记负数再退回季枚举，
+        # 否则每部新剧都要先白烧一次请求才退回（今日 lite 每部剧 1 次 × 上千部 = 配额黑洞）。
+        _flag_put(st.label, "parent_recur", False)
+        # 退回下面的季枚举（本剧照常取数）
     try:
         seas = g.get(st, "/Items?ParentId=%s&IncludeItemTypes=Season&Recursive=false"
                          "&Fields=IndexNumber,Name&Limit=%d" % (sid, lim))
