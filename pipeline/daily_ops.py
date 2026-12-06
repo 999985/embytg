@@ -1736,13 +1736,24 @@ select count(*) from tree
     # 直到 02:00 巡检才发现（生产上传走 api_key，所以业务没断、监控断了两天）。
     # 这条保证「refresh 能不能换出新 accessToken」在 24h 内一定被看见。
     sec("6.56) OAuth 续期")
+    # E391：先跑 session 守卫（30 天 TTL 到期前 7 天自动顺延，否则 refresh 到点必 401），
+    # 再做一次 refresh 实测。余量 >7 天时守卫只读一行 SQL，不做任何写。
+    _grc, _gtxt = 0, ""
+    try:
+        _g = subprocess.run([sys.executable, os.path.join(HERE, "teldrive_session_guard.py")],
+                            capture_output=True, text=True, timeout=150)
+        _grc = _g.returncode
+        _gtxt = ((_g.stdout or "").strip().splitlines() or [""])[-1].strip()
+    except Exception as _e:                                      # noqa: BLE001
+        _grc, _gtxt = 2, "guard 异常:%s" % str(_e)[:60]
     try:
         _p = subprocess.run(["bash", "/opt/embytg/api.sh"], capture_output=True, text=True, timeout=90)
         _tok2 = (_p.stdout or "").strip().splitlines()
         _tok2 = _tok2[-1].strip() if _tok2 else ""
-        _ok2 = _p.returncode == 0 and len(_tok2) > 100
-        line(_ok2, "OAuth 续期", "accessToken len=%d rc=%d" % (len(_tok2), _p.returncode)
-             if _ok2 else (("失败 rc=%d %s" % (_p.returncode, (_p.stderr or "")[:80]))))
+        _ok2 = _grc == 0 and _p.returncode == 0 and len(_tok2) > 100
+        line(_ok2, "OAuth 续期", "accessToken len=%d rc=%d；%s" % (len(_tok2), _p.returncode, _gtxt)
+             if _ok2 else ("失败 guard_rc=%d %s；refresh rc=%d %s"
+                           % (_grc, _gtxt, _p.returncode, (_p.stderr or "")[:60])))
     except Exception as _e:                                      # noqa: BLE001
         line(False, "OAuth 续期", str(_e)[:60])
 

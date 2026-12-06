@@ -18,6 +18,7 @@ RPC_CALL_FAIL 是 Telegram 侧的 500，属于瞬时故障（同一晚转发也�
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -26,6 +27,24 @@ import uuid
 
 API = "http://127.0.0.1:8080"
 TOKENS = "/opt/embytg/.bot_tokens.json"
+
+
+GUARD = "/opt/embytg/pipeline/teldrive_session_guard.py"
+
+
+def session_guard():
+    """E391：refreshToken 30 天到期前续期。返回 (rc, 最后一行)。
+
+    放在这里而不是新加 timer：botprovision 每 15 分钟必跑，guard 只在
+    余量 <7 天时动手，其余时候一行 SQL 就退出，等于给 refreshToken 加了
+    一个自愈心跳。
+    """
+    try:
+        r = subprocess.run([sys.executable, GUARD], capture_output=True, text=True, timeout=150)
+    except Exception as e:                                  # noqa: BLE001
+        return 2, "guard 异常:%s" % str(e)[:60]
+    out = (r.stdout or "").strip().splitlines() or [""]
+    return r.returncode, out[-1].strip()
 
 
 def api_token():
@@ -46,6 +65,12 @@ def call(tok, method, path, body=None):
 
 
 def main(a):
+    grc, gmsg = session_guard()
+    if gmsg.startswith("RENEWED"):
+        print("teldrive session 已续期：%s" % gmsg)
+    if grc != 0:
+        print("teldrive session 需人工：%s" % gmsg)
+        return 1
     tok = api_token()
     if not tok:
         print("拿不到 API token")
