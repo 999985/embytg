@@ -41,13 +41,34 @@ INDEX_PATH = os.environ.get("EMBYTG_SOURCE_INDEX_PATH") or os.path.join(HERE, "c
 # 目录是慢变量（新剧按天出现），15 分钟重建一次足够；签名（文件 mtime/size）变了立刻重建。
 TTL = float(os.environ.get("EMBYTG_SOURCE_INDEX_TTL") or 900)
 
+# 索引里多了「每源名字集合 / 名字→tmdb 反查」两样东西，旧落盘文件没有 → 用版本号
+# 强制作废一次，避免「签名一样就去读旧文件」把新结构读成空（那会让负向判定静默失效）。
+VERSION = 2
+# 目录多久内算「可信」：目录按天刷新，超过 3 天说明 catalog_sync 没在跑，此时的
+# 「目录里没有」不能当否定证据（源可能这几天刚上架）。
+MAX_AGE = float(os.environ.get("EMBYTG_SOURCE_INDEX_MAX_AGE") or 3 * 86400)
+# 一个源目录里带 tmdb 的条目占比低于这个数，就不能用「tmdb 不在目录」推否定
+# （lite.cn2gias.uk 实测 63.6% 条目没 tmdb，对它是没意义的判据）。
+MIN_TMDB_SHARE = float(os.environ.get("EMBYTG_SOURCE_INDEX_MIN_TMDB_SHARE") or 0.90)
+
 
 def enabled():
     return str(os.environ.get("EMBYTG_SOURCE_INDEX", "1")).strip() not in ("0", "false", "no", "off")
 
 
+def neg_enabled():
+    """负向判定（「目录证明这个源没有这部剧」→ 零请求跳过搜索）开关。"""
+    return str(os.environ.get("EMBYTG_SOURCE_INDEX_NEG", "1")).strip() not in ("0", "false", "no", "off")
+
+
+def _norm_name(s):
+    """与 source_pull._norm_title 同口径：去掉空白/标点/全角符号，小写。"""
+    return re.sub(r"[\s\-—–－_·:：!！?？.,，'\"“”‘’（）()\[\]【】]+",
+                  "", (s or "").strip()).lower()
+
+
 _lock = threading.Lock()
-_cache = {"sig": None, "ts": 0.0, "tmdb": {}, "cov": {}}
+_cache = {"sig": None, "ts": 0.0, "tmdb": {}, "cov": {}, "names": {}, "by_name": {}}
 _bad = set()                     # (tmdb, label) —— 索引 sid 实测列不出集
 
 
@@ -77,6 +98,8 @@ def _tmdb_of(item):
 def _build():
     tmdb_map = {}
     cov = {}
+    names = {}                 # label -> set(归一化名字)
+    by_name = {}               # 归一化名字 -> {tmdb: year}
     for path in sorted(glob.glob(os.path.join(CATALOG_DIR, "*.json.z"))):
         label = os.path.basename(path)[:-len(".json.z")]
         try:
@@ -88,37 +111,53 @@ def _build():
         if not isinstance(items, dict):
             continue
         total = int(d.get("total") or 0)
-        cov[label] = {"have": len(items), "total": total, "ts": float(d.get("ts") or 0),
-                      "covers": bool(total) and len(items) >= total}
+        withtmdb = 0
+        names[label] = set()
         for sid, it in items.items():
             if not isinstance(it, dict):
                 continue
+            nm = _norm_name(it.get("Name") or it.get("OriginalTitle"))
+            if nm:
+                names[label].add(nm)
             tm = _tmdb_of(it)
             if not tm:
                 continue
+            withtmdb += 1
+            year = int(it.get("ProductionYear") or 0)
             # 存 [sid, year]：year 用来做身份兜底（源站元数据可能挂错 tmdb，
             # 与 E299「大长今 2003/2005」同类），差 >1 年就不信这条。
-            tmdb_map.setdefault(tm, {})[label] = [str(it.get("Id") or sid),
-                                                  int(it.get("ProductionYear") or 0)]
-    return tmdb_map, cov
+            tmdb_map.setdefault(tm, {})[label] = [str(it.get("Id") or sid), year]
+            if nm:
+                _t = by_name.setdefault(nm, {})
+                if tm not in _t or not _t[tm]:
+                    _t[tm] = year
+        cov[label] = {"have": len(items), "total": total, "ts": float(d.get("ts") or 0),
+                      "covers": bool(total) and len(items) >= total,
+                      "tmdb_share": (withtmdb / float(len(items))) if items else 0.0}
+    return tmdb_map, cov, names, by_name
 
 
 def _load_disk(sig):
     try:
         with open(INDEX_PATH, "rb") as fh:
             d = json.loads(zlib.decompress(fh.read()).decode("utf-8"))
-        if d.get("sig") == sig:
-            return d.get("tmdb") or {}, d.get("cov") or {}
+        if d.get("sig") == sig and int(d.get("v") or 0) == VERSION:
+            return (d.get("tmdb") or {}, d.get("cov") or {},
+                    {k: set(v) for k, v in (d.get("names") or {}).items()},
+                    d.get("by_name") or {})
     except Exception:                                          # noqa: BLE001
         pass
     return None
 
 
-def _save_disk(sig, tmdb_map, cov):
+def _save_disk(sig, got):
     try:
         os.makedirs(os.path.dirname(INDEX_PATH), exist_ok=True)
         tmp = INDEX_PATH + ".%d.tmp" % os.getpid()
-        payload = {"sig": sig, "ts": time.time(), "tmdb": tmdb_map, "cov": cov}
+        tmdb_map, cov, names, by_name = got
+        payload = {"sig": sig, "ts": time.time(), "v": VERSION, "tmdb": tmdb_map, "cov": cov,
+                   "names": {k: sorted(v) for k, v in (names or {}).items()},
+                   "by_name": by_name or {}}
         with open(tmp, "wb") as fh:
             fh.write(zlib.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8"), 6))
         os.replace(tmp, INDEX_PATH)
@@ -126,26 +165,34 @@ def _save_disk(sig, tmdb_map, cov):
         pass
 
 
-def index():
-    """返回 (tmdb_map, cov)。缓存不能成为故障源：任何异常都退回空索引。"""
+def _index_full():
+    """(tmdb_map, cov, names, by_name)。缓存不能成为故障源：任何异常都退回空索引。"""
+    empty = ({}, {}, {}, {})
     if not enabled():
-        return {}, {}
+        return empty
     now = time.time()
     # 签名每次都重算：11 个文件的 stat ≈ 30µs，换来「目录一变立刻重建」的确定性
     # （15 分钟 TTL 只用于「签名没变时不要重新解压落盘文件」）。
     sig = _sig()
     with _lock:
         if _cache["sig"] == sig and (now - _cache["ts"]) < TTL:
-            return _cache["tmdb"], _cache["cov"]
+            return (_cache["tmdb"], _cache["cov"], _cache["names"], _cache["by_name"])
         got = _load_disk(sig)
         if got is None:
             try:
                 got = _build()
             except Exception:                                  # noqa: BLE001
-                got = ({}, {})
-            _save_disk(sig, got[0], got[1])
-        _cache.update({"sig": sig, "ts": now, "tmdb": got[0], "cov": got[1]})
-        return got[0], got[1]
+                got = empty
+            _save_disk(sig, got)
+        _cache.update({"sig": sig, "ts": now, "tmdb": got[0], "cov": got[1],
+                       "names": got[2], "by_name": got[3]})
+        return got
+
+
+def index():
+    """返回 (tmdb_map, cov)（兼容旧调用）。"""
+    m, cov, _n, _b = _index_full()
+    return m, cov
 
 
 def sid_for(tmdb, label, year=0):
@@ -174,6 +221,82 @@ def sid_for(tmdb, label, year=0):
     if y and ent_year and abs(ent_year - y) > 1:
         return ""
     return sid
+
+
+def _catalog_trust(cov_entry):
+    """这个源的目录能不能当「没有」的否定证据：整库列全 + 目录新鲜 + tmdb 覆盖够高。"""
+    if not isinstance(cov_entry, dict):
+        return False
+    if not cov_entry.get("covers"):
+        return False                        # 没列全 → 「目录里没有」不代表源站没有
+    ts = float(cov_entry.get("ts") or 0)
+    if not ts or (time.time() - ts) > MAX_AGE:
+        return False                        # 目录太旧（catalog_sync 没在跑）→ 不能当证据
+    if float(cov_entry.get("tmdb_share") or 0) < MIN_TMDB_SHARE:
+        return False                        # 条目大多没 tmdb → 「tmdb 不在」说明不了什么
+    return True
+
+
+def lacks(tmdb, label, names=()):
+    """目录证明这个源没有这部剧 → True（调用方可零请求跳过搜索）。
+
+    只在**最保守**的组合成立时才返回 True（任何一条不满足都回落搜索）：
+
+      1. 该源目录可信：整库列全 + `ts` 在 MAX_AGE 内 + 带 tmdb 条目 ≥ MIN_TMDB_SHARE
+      2. 目录里没有这个 tmdb
+      3. 目录里也没有任何一个候选名（``names``，调用方传 title_variants）
+
+    为什么要有第 3 条：源站条目可能挂错/漏挂 tmdb，那就只剩名字可比；
+    只要同名条目在，就一律去搜（宁可多一次请求，也不误判「源没有」）。
+
+    不做「名字 → 否定」的推断：名字是调用方给的，可能是别名，
+    所以 tmdb 由 ``tmdb_for_name`` 从目录反查（只在唯一时才给）。
+    """
+    if not neg_enabled():
+        return False
+    tm = str(tmdb or "").strip()
+    if not tm.isdigit() or not label:
+        return False
+    m, cov, nm, _b = _index_full()
+    if not _catalog_trust(cov.get(label)):
+        return False
+    if label in (m.get(tm) or {}):
+        return False
+    have = nm.get(label) or set()
+    if have:
+        for n in names or ():
+            if _norm_name(n) in have:
+                return False
+    return True
+
+
+def tmdb_for_name(name, year=0):
+    """按剧名反查 tmdb（**只在目录里唯一时**才返回，重名/重拍一律返回 ""）。
+
+    用途：调用方只有剧名、没有 tmdb 时，先反查出 tmdb，才能用 ``lacks()``
+    做「这个源没有这部剧」的判定。重名（如「大长今」2003/2005）无法区分时
+    必须放弃判定 —— 宁可多搜一轮，也不能拿错剧的 tmdb 去否定源。
+    """
+    if not neg_enabled():
+        return ""
+    k = _norm_name(name)
+    if not k:
+        return ""
+    _m, _cov, _nm, by_name = _index_full()
+    cands = by_name.get(k) or {}
+    if not isinstance(cands, dict) or not cands:
+        return ""
+    if len(cands) == 1:
+        return str(next(iter(cands)))
+    try:
+        y = int(year or 0)
+    except (TypeError, ValueError):
+        y = 0
+    if y:
+        keep = [t for t, cy in cands.items() if not cy or abs(int(cy) - y) <= 1]
+        if len(keep) == 1:
+            return str(keep[0])
+    return ""
 
 
 def mark_bad(tmdb, label):
@@ -207,9 +330,13 @@ def prefer(order, tmdb):
 
 
 def stats():
-    m, cov = index()
+    m, cov, _nm, by_name = _index_full()
     return {"tmdb_keys": len(m), "labels": len(cov),
             "covers": sum(1 for v in cov.values() if v.get("covers")),
+            "neg": neg_enabled(),
+            # 真正能用来做否定判定的源：covers + 新鲜 + tmdb 覆盖够
+            "neg_labels": sorted([k for k, v in cov.items() if _catalog_trust(v)]),
+            "names": len(by_name),
             "bad": len(_bad)}
 
 

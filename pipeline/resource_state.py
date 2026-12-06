@@ -370,6 +370,27 @@ def episode_scraped_ts(nfos, rel):
     return max([t for b, t in nfos if os.path.splitext(b)[0] == stem], default=0)
 
 
+_UPSERT_SQL = """INSERT INTO resource_state_new(
+            path, rel, lib, kind, title, tmdb, size, landed_at, probed_at,
+            scraped_at, poster_at, emby_at, emby_item, width, height, dur_sec,
+            vcodec, acodec, subs, stage, note)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(path) DO UPDATE SET
+              rel=excluded.rel, lib=excluded.lib, kind=excluded.kind,
+              title=excluded.title, tmdb=excluded.tmdb, size=excluded.size,
+              landed_at=excluded.landed_at, probed_at=excluded.probed_at,
+              scraped_at=excluded.scraped_at, poster_at=excluded.poster_at,
+              emby_at=excluded.emby_at, emby_item=excluded.emby_item,
+              width=excluded.width, height=excluded.height,
+              dur_sec=excluded.dur_sec,
+              vcodec=excluded.vcodec, acodec=excluded.acodec,
+              subs=excluded.subs, stage=excluded.stage,
+              -- 2026-12-01（E264）：重建不许抹掉人工/流程写入的备注。
+              -- 新建行 note 恒为 ""，直接 note=excluded.note 会把手写的
+              -- "incomplete:partial" 之类的标记清空（实测标记 22 条后立即失效）。
+              note=coalesce(nullif(excluded.note,''), note)"""
+
+
 def scan(c):
     print("=== 1/3 teldrive 文件树 ===")
     t0 = time.time()
@@ -407,6 +428,7 @@ def scan(c):
     t0 = time.time()
     now = int(time.time())
     cnt = 0
+    rows = []
     for nid, node in nodes.items():
         if node["kind"] != "file":
             continue
@@ -461,35 +483,25 @@ def scan(c):
             stage = "emby_only"
         else:
             stage = "landed"
-        c.execute("""INSERT INTO resource_state_new(
-            path, rel, lib, kind, title, tmdb, size, landed_at, probed_at,
-            scraped_at, poster_at, emby_at, emby_item, width, height, dur_sec,
-            vcodec, acodec, subs, stage, note)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(path) DO UPDATE SET
-              rel=excluded.rel, lib=excluded.lib, kind=excluded.kind,
-              title=excluded.title, tmdb=excluded.tmdb, size=excluded.size,
-              landed_at=excluded.landed_at, probed_at=excluded.probed_at,
-              scraped_at=excluded.scraped_at, poster_at=excluded.poster_at,
-              emby_at=excluded.emby_at, emby_item=excluded.emby_item,
-              width=excluded.width, height=excluded.height,
-              dur_sec=excluded.dur_sec,
-              vcodec=excluded.vcodec, acodec=excluded.acodec,
-              subs=excluded.subs, stage=excluded.stage,
-              -- 2026-12-01（E264）：重建不许抹掉人工/流程写入的备注。
-              -- 新建行 note 恒为 ""，直接 note=excluded.note 会把手写的
-              -- "incomplete:partial" 之类的标记清空（实测标记 22 条后立即失效）。
-              note=coalesce(nullif(excluded.note,''), note)""",
-                  (full, rel, lib, kind, title, tmdb, node["size"], node["ts"],
-                   probed, scraped, poster, emby_at, item, w, h, dur,
-                   vcodec, acodec, subs, stage, ""))
-        cnt += 1
-        # 2026-11-30（E237）：5000 行一个事务在 4 条 lane 并发收尾时把 tg.db 写锁
-        # 按住数秒，其他写者（claim_item / 台账登记）就整单失败。影子表没人读，
-        # 分小批提交不破坏「换表前读者看到完整旧快照」的语义，锁持有时间降到亚秒级。
-        if cnt % 500 == 0:
+        rows.append((full, rel, lib, kind, title, tmdb, node["size"], node["ts"],
+                     probed, scraped, poster, emby_at, item, w, h, dur,
+                     vcodec, acodec, subs, stage, ""))
+        # 2026-12-06（E379）：逐行 execute 在 24k 行上要 60s（2.5ms/行，全是
+        # Python↔SQLite 往返），而 N=20 万时会变成 8 分钟以上——这个函数被每次
+        # 入库收尾都调一次，是全流水线最热的写路径。改成攒 500 行 executemany：
+        # 同一事务、同一 SQL、同一提交节奏（E237 的亚秒锁语义不变），
+        # 只是把每行的解析开销降到 C 层循环。
+        if len(rows) >= 500:
+            c.executemany(_UPSERT_SQL, rows)
+            cnt += len(rows)
+            rows.clear()
             c.commit()
             print("  %d 条 %.0fs" % (cnt, time.time() - t0), flush=True)
+    if rows:
+        c.executemany(_UPSERT_SQL, rows)
+        cnt += len(rows)
+        rows.clear()
+    c.commit()
     _stage_swap(c)
     print("DONE 落库 %d 条并原子换表 %.1fs" % (cnt, time.time() - t0))
 

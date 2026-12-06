@@ -1076,18 +1076,56 @@ def _idx_bad(tmdb, label):
         pass
 
 
+def _tmdb_by_title(series, year=0):
+    """只有剧名时，从目录反查 tmdb（重名/重拍返回 0，调用方据此放弃否定判定）。"""
+    if not SI:
+        return 0
+    try:
+        v = SI.tmdb_for_name(series, year)
+    except Exception:                                          # noqa: BLE001
+        return 0
+    return int(v) if str(v or "").isdigit() else 0
+
+
+def _catalog_absent(tmdb, label, series):
+    """目录**证明**这个源没有这部剧 → True（调用方可零请求跳过搜索）。
+
+    判据全在 source_index.lacks()：目录整库列全 + 新鲜 + tmdb 覆盖够，
+    且既没有这个 tmdb、也没有任何同名候选。任何一条不满足都返回 False
+    （等于照旧去搜，宁可多一次请求也不误判）。
+    """
+    if not SI or not tmdb:
+        return False
+    try:
+        return bool(SI.lacks(tmdb, label, title_variants(series)))
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
 def _source_season(g, st, series, season, tmdb=0, year=0, strict=False):
     """取一个源某一季的集：**优先 tmdb→sid 索直取，索引 sid 失效时同轮回落搜索**。
 
     返回 (eps, err, meta)：
       eps  列集结果（空列表 = 源答了「这一季没集」）；失败是 None
-      err  "" / search_fail / series_search_empty / series_filtered / ep_list_fail
+      err  "catalog_absent" / search_fail / series_search_empty / series_filtered
+           / ep_list_fail
       meta {via, sid, name, year, provider_ids}
 
     为什么回落要在**同一轮**做：sid 过期（源站重建条目）时若直接 `continue`，
     这一轮就白丢一个源；下一轮又是 29 分钟后。同轮回落只多花一次搜索。
+
+    2026-12-06：源目录（cache/source_catalog）已经整库列全时，**「这个源没有
+    这部剧」就不需要再发一次搜索去确认**。今日实测 810 次搜索里 638 次
+    （79%）是「搜一个目录里根本没有的源」——纯烧配额。判定见
+    ``_catalog_absent``，任何不确定的情况都回落搜索。
     """
     label = getattr(st, "label", "")
+    if not tmdb:
+        tmdb = _tmdb_by_title(series, year)     # 只有剧名时也能判定，重名则放弃
+    if tmdb and _catalog_absent(tmdb, label, series):
+        if os.environ.get("EMBYTG_SOURCE_INDEX_VERBOSE"):
+            print("  · %-24s 目录无此剧（tmdb=%s），跳过搜索" % (label, tmdb))
+        return None, "catalog_absent", {"via": "catalog"}
     sid = _idx_sid(tmdb, label, year)
     q = urllib.parse.urlencode({"Season": season,
                                 "Fields": "MediaSources,RunTimeTicks,ProviderIds"})
@@ -1183,6 +1221,7 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
     _empty = 0                   # 列集成功但这一集没命中的源数
     _parked = 0                  # E239：因 (剧, 源) 负缓存直接跳过的源数
     _idx_hits = 0                # 2026-12-05：索引直取（免搜索）的源数
+    _cat_skip = 0                # 2026-12-06：目录已证没有此剧而零请求跳过的源数
     for st in order:
         # 2026-11-30（E239）：这个源对这一部剧已明确"没有集"（E233 停泊过），
         # 到期前不必再搜一次 —— 零请求跳过。
@@ -1197,6 +1236,11 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
                 _errs += 1
             elif _why in ("series_filtered", "series_search_empty"):
                 _empty += 1
+            elif _why == "catalog_absent":
+                # 目录已证这个源没有这部剧：算「源答了没有」（不是源故障），
+                # 且不占请求。这样 listed/empty 的判据不会被它带偏。
+                _empty += 1
+                _cat_skip += 1
             continue
         if _meta.get("via") == "index":
             _idx_hits += 1
@@ -1244,6 +1288,7 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
             stats["empty"] = _empty
             stats["parked_skip"] = _parked
             stats["index_hit"] = _idx_hits
+            stats["catalog_skip"] = _cat_skip
         except Exception:                                      # noqa: BLE001
             pass
     return out
