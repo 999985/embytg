@@ -1617,7 +1617,32 @@ select count(*) from tree
     line(not _leak, "本机 session 隔离",
          ("未持有远程号 session（远程 %s）" % (sorted(_remote) or "无")) if not _leak else
          "本机 env 仍有远程号 %s 的 session：任何本地脚本都可能双 IP 登录 → 号永久吊销，立刻删除"
-         % ",".join(_leak))
+         % ", ".join(_leak))
+
+    # 6. 配置自洽：TG_NODE_SLOTS 说这些槽归远程，本机就不该有对应的 lane 在跑。
+    # 2026-12-06（E387）：反过来写（把本机槽写进 TG_NODE_SLOTS）会让 session_guard
+    # 把本机号当远程号摘掉 —— 20:52 一次摘走 1/2/5 三条，21:01 slot5 重启即 rc=2。
+    # 单看 5.92 是绿的（摘完当然没有远程号 session），所以必须再问一句「本机在跑吗」。
+    _unit = {1: "embytg-runner.service", 2: "embytg-runner@2.service",
+             3: "embytg-runner@3.service", 4: "embytg-runner4.service",
+             5: "embytg-runner@5.service", 6: "embytg-runner@6.service"}
+    _conflict = []
+    for _n in sorted(_remote):
+        _u = _unit.get(_n)
+        if not _u:
+            continue
+        try:
+            _st = subprocess.run(["systemctl", "is-active", _u], capture_output=True,
+                                 text=True, timeout=10).stdout.strip()
+        except Exception:                                    # noqa: BLE001
+            _st = "unknown"
+        if _st == "active":
+            _conflict.append("slot%d(%s)" % (_n, _u))
+    line(not _conflict, "槽位归属自洽",
+         ("TG_NODE_SLOTS=%s 与本机在跑的 lane 不冲突" % (sorted(_remote) or "无"))
+         if not _conflict else
+         "TG_NODE_SLOTS 把 %s 划给远程，但本机这些 lane 正在跑：变量语义是「远程节点持有」"
+         "（docs/NODES.md），写反会让 session_guard 摘掉本机号" % ", ".join(_conflict))
 
     sec("5.9) teldrive 分片完整性")
     try:
@@ -1658,6 +1683,20 @@ select count(*) from tree
              "%d/%d 已启用" % (_on, _all))
     except Exception as e:                                          # noqa: BLE001
         line(False, "teldrive 容量", str(e)[:60])
+
+    # 5.96) 低码率清单新鲜度（E389）
+    # .lowq_library.json 是 gap_report / stage_report / repair_lowq / upgrade 注入共用的
+    # 「低码率真源」投影。停更了就没人再问：12-04 生成一次后再没写过，12-06 实测台账
+    # 1031 集低于线、清单只有 740 条 → 291 集对所有消费方不存在。queue 每轮前置重写，
+    # 这里用「台账实算 − 清单」判漂移，写不动就红（而不是让报告继续用旧数）。
+    sec("5.96) 低码率清单（.lowq_library.json）")
+    try:
+        _r = subprocess.run([sys.executable, os.path.join(HERE, "library_census.py"), "--check-lowq"],
+                            capture_output=True, text=True, timeout=120)
+        _msg = ((_r.stdout or _r.stderr or "").strip().splitlines() or ["无输出"])[-1]
+        line(_r.returncode == 0, "清单新鲜", _msg)
+    except Exception as e:                                          # noqa: BLE001
+        line(False, "清单新鲜", str(e)[:60])
 
     # 6) 源服
     sec("6) 源服可用性")

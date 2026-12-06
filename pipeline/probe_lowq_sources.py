@@ -132,7 +132,8 @@ def main():
         low = json.load(open(LOW, encoding="utf-8"))
         low.sort(key=lambda x: float(x.get("mbps") or 0))
         for x in low[:a.top]:
-            jobs.append({"series": x["series"], "season": 1, "ep": int(x["ep"]),
+            # E389：清单现在带 season（多季剧原先一律按 S01 探，S04 的集永远探错季）
+            jobs.append({"series": x["series"], "season": int(x.get("season") or 1), "ep": int(x["ep"]),
                          "tmdb": 0, "mbps": float(x.get("mbps") or 0),
                          "rel": x.get("rel")})
     else:

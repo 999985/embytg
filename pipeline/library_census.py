@@ -9,15 +9,28 @@
 用法：
   python3 library_census.py            # 汇总
   python3 library_census.py --list 20  # 列出待改进项
+  python3 library_census.py --write-lowq            # 重写 .lowq_library.json（每小时，queue 前置）
+  python3 library_census.py --check-lowq            # 只校验清单新鲜度/漂移（daily_ops 用，rc=1 即红）
+
+.lowq_library.json（E389）
+  2026-12-04 生成过一次之后再没人写：12-06 实测库内 1031 集低于兜底线，清单里只有
+  740 条 → 291 集（28%）对 gap_report / stage_report / repair_lowq / probe_lowq_sources
+  根本不存在。清单是「低码率真源」的投影，必须由台账定量重算，不能是快照。
 """
 import argparse
 import json
 import os
+import re
 import sqlite3
+import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TGDB = os.path.join(HERE, "tg.db")
+LOWQ = os.path.join(HERE, ".lowq_library.json")
 FLOOR = {"2160p": 2.0, "1080p": 0.8, "720p": 0.4, "SD": 0.0}
+LOWQ_FRESH_H = float(os.environ.get("LOWQ_FRESH_H", "26"))
+LOWQ_MAX_DRIFT = float(os.environ.get("LOWQ_MAX_DRIFT", "0.01"))
 
 
 def tier_of(w, h):
@@ -30,18 +43,96 @@ def tier_of(w, h):
     return "SD"
 
 
+def _rows(con=None):
+    own = con is None
+    if own:
+        con = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=30)
+    try:
+        return con.execute(
+            "select rel, kind, size, width, height, dur_sec, vcodec from resource_state "
+            "where size>0 and (rel like '%.mkv' or rel like '%.mp4' or rel like '%.ts' "
+            "or rel like '%.mov' or rel like '%.m4v')").fetchall()
+    finally:
+        if own:
+            con.close()
+
+
+def below_floor_items(rows):
+    """当前低于兜底线的**剧集**，与 .lowq_library.json 同构（series/season/ep/rel/mbps）。
+
+    电影不进这份清单：消费方（build_three_queues._feed_lowq）按 (剧,季,集) 匹配，
+    电影没有这三个键，混进来只会变成每轮白搜。电影侧走 fake4k_queue。
+    """
+    out = []
+    for r in rows:
+        rel, kind, size, w, h, dur = r[0], r[1], r[2], r[3], r[4], r[5]
+        if (kind or "") != "episode":
+            continue
+        t = tier_of(w, h)
+        floor = FLOOR.get(t, 0.0)
+        if not dur or not floor:
+            continue
+        mbps = (size or 0) * 8 / float(dur) / 1e6
+        if mbps >= floor:
+            continue
+        m = re.search(r"/([^/]+)/Season\s*(\d+)/", rel or "")
+        e = re.search(r"S(\d+)E(\d+)", (rel or "").split("/")[-1])
+        if not (m and e):
+            continue
+        out.append({"series": m.group(1).split(" (")[0], "season": int(m.group(2)),
+                    "ep": int(e.group(2)), "rel": rel, "mbps": round(mbps, 2)})
+    out.sort(key=lambda x: (x["mbps"], x["rel"]))
+    return out
+
+
+def write_lowq(path=LOWQ, items=None):
+    if items is None:
+        items = below_floor_items(_rows())
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(items, fh, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp, path)          # 原子替换：消费方永远读不到半份清单
+    return len(items)
+
+
+def check_lowq(path=LOWQ):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            items = json.load(fh)
+        age_h = (time.time() - os.path.getmtime(path)) / 3600.0
+    except Exception as e:                                     # noqa: BLE001
+        print("清单缺失/不可读：%s" % str(e)[:80])
+        return 1
+    fresh = below_floor_items(_rows())
+    have = {x.get("rel") for x in items if isinstance(x, dict)}
+    miss = {x["rel"] for x in fresh} - have
+    dead = have - {x["rel"] for x in fresh}
+    allowed = max(5, int(len(fresh) * LOWQ_MAX_DRIFT))
+    ok = age_h <= LOWQ_FRESH_H and len(miss) <= allowed
+    print("清单 %d 条 / 台账实算 %d 条 / 漏 %d 条 / 已换掉未清 %d 条 / 清单 %.1fh 前"
+          % (len(items), len(fresh), len(miss), len(dead), age_h))
+    return 0 if ok else 1
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--list", type=int, default=0)
+    ap.add_argument("--write-lowq", nargs="?", const=LOWQ, default=None,
+                    metavar="PATH", help="按台账重写低码率剧集清单（默认 %s）" % LOWQ)
+    ap.add_argument("--check-lowq", action="store_true",
+                    help="校验清单新鲜度与漂移（rc=1 表示过期/漏项）")
     a = ap.parse_args()
 
-    con = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=30)
-    rows = con.execute(
-        "select rel, kind, size, width, height, dur_sec, vcodec from resource_state "
-        "where size>0 and (rel like '%.mkv' or rel like '%.mp4' or rel like '%.ts' "
-        "or rel like '%.mov' or rel like '%.m4v')").fetchall()
-    con.close()
+    if a.check_lowq:
+        return check_lowq()
+    if a.write_lowq:
+        n = write_lowq(a.write_lowq)
+        print("  低码率清单已重写：%d 条 → %s" % (n, a.write_lowq))
+        return 0
 
+    rows = _rows()
     n = len(rows)
     tiers = {}
     below = []
@@ -90,4 +181,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

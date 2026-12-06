@@ -104,6 +104,20 @@ def main():
     # 结构闸：本机 env 里出现远程号的 session 时直接摘掉，而不是只告警。
     # 20:23 add_session.py 就把 3-6 号写了回来，靠人记得复查不可靠。
     leaked = [k for k in live if slot_of(k) in remote]
+    # 2026-12-06（E387）：**TG_NODE_SLOTS 写反会把本机摘成空号机。**
+    # 现场：20:48 重登 slot5 时把 TG_NODE_SLOTS 写成 "1 2 5"（本意「本机跑
+    # 1/2/5」，而该变量的语义是「远程节点持有的槽」）。守卫照单全收，20:52
+    # 一次摘掉 1/2/5 三条 session —— 正在跑的进程不受影响，但 21:01 slot5
+    # 跑完一重启就 rc=2「no session」。下次重启第一个 1/2 号就再也起不来。
+    # 不变量：**任何时候都不许把本机摘到零 session**。全部命中的唯一合理解释
+    # 是配置语义写反（真迁移应当换机器/换 env，不会让本机空着留一台死机），
+    # 所以拒绝摘除并留一条可查的日志，等人确认。
+    if leaked and len(leaked) == len(live):
+        print("  !! 拒绝摘除：TG_NODE_SLOTS=%s 覆盖了本机全部 %d 条 session，疑似语义写反"
+              "（该变量=远程节点持有的槽）；本机将无可用的号，未改动 runner.env"
+              % (sorted(remote), len(live)))
+        log("refuse_strip_all remote=%s" % ",".join(str(x) for x in sorted(remote)))
+        return 3
     if leaked:
         lines = [l for l in open(ENV, encoding="utf-8").read().splitlines()
                  if not re.match(r"^(%s)=" % "|".join(re.escape(k) for k in leaked), l)]
