@@ -103,9 +103,38 @@ def has_transfer():
         return 0
 
 
-def active(unit):
+def local_session_slots():
+    """runner.env 里本机真配了 session 的槽位；读不到返回 None（=未知，不做拦截）。
+
+    2026-12-07（E404）：slot4 的 session 早已不在本机 runner.env（它在 AWS 的
+    独占 BASE /opt/embytg-runner-4 里），本机 embytg-runner4.service 因此每轮
+    run_one.sh 都以 rc=2「no session」退出，而 Restart=on-failure 每 45s 拉一次——
+    15 分钟 18 次重启，日志里只有「看着在干活」的空转。判据必须是**本机有没有
+    这个号的 session**，而不是 unit 存不存在：没有 session 的槽重启一万次也不会
+    成功，只会刷满 journal 并让 lane_failed 告警失真。
+    """
+    try:
+        out = set()
+        with open(ENV_FILE, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"^(TG_SESSION_STRING(?:_(\d+))?)=(.*)$", line.strip())
+                if not m:
+                    continue
+                n = int(m.group(2) or 1)
+                if len(m.group(3).strip().strip("\"'")) > 20:
+                    out.add(n)
+        return out or None
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def unit_state(unit):
     r = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True)
-    return (r.stdout or "").strip() == "active"
+    return (r.stdout or "").strip()
+
+
+def active(unit):
+    return unit_state(unit) == "active"
 
 
 def load_state():
@@ -134,6 +163,7 @@ def main():
     xfer = has_transfer()
     st = load_state()
     remote = remote_slots()
+    local = local_session_slots()
     restarted, alert, notes = [], [], []
 
     for slot, unit in UNITS.items():
@@ -141,6 +171,16 @@ def main():
             # 号在别的机器上：本机这条 lane 不该存在（ensure_lanes 会收掉）。
             # 这里既不看也不重启 —— 重启只会和远程抢同一份 session 的租约。
             st[str(slot)] = {"remote": True}
+            continue
+        if local is not None and slot not in local:
+            # 本机没有这个槽的 session：启动必然 rc=2，重启是纯噪声（见 E404）。
+            # 已处于 active/activating 的（历史 unit 残留或被手工拉起）直接收掉。
+            was = unit_state(unit)
+            if was in ("active", "activating", "reloading"):
+                if not a.dry:
+                    subprocess.run(["systemctl", "stop", unit], capture_output=True, timeout=90)
+                notes.append("slot%d 本机无 session，已停掉 %s（was=%s）" % (slot, unit, was))
+            st[str(slot)] = {"no_session": True}
             continue
         ts, text = events.get(slot, (0.0, ""))
         age_min = (now - ts) / 60 if ts else 999

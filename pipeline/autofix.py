@@ -237,10 +237,53 @@ def fix_disk(apply, floor_gb=12):
 
 
 # ── 4. lane 服务掉了 → 起回来 ────────────────────────────────────
+LANE_UNITS = {1: "embytg-runner.service"}   # 默认映射；其余槽位优先用专属 unit，其次模板
+
+
+def _lane_targets():
+    """本机「应该有 lane 在跑」的 (slot, unit) 列表。
+
+    2026-12-07（E404）：原来写死 ("embytg-runner.service", "embytg-runner@2.service")——
+    两个方向都会错：
+      · slot2 的号在远程节点手里（TG_NODE_SLOTS 里有 2），本机把它 start 起来
+        就是两边共用一份 session → AuthKeyDuplicated，两个一起废；
+      · runner.env 里配了新号（比如 7）时，这里永远发现不了它掉线。
+    判据必须是「有 session ∩ 没划给远程 ∩ 没被人标记离线」，跟 ensure_lanes 一致。
+    """
+    try:
+        with open(RUNNER_ENV, encoding="utf-8", errors="replace") as fh:
+            txt = fh.read()
+    except OSError:
+        return []
+    import re
+    m = re.search(r"^TG_NODE_SLOTS=(.*)$", txt, re.M)
+    remote = {int(x) for x in re.findall(r"\d+", m.group(1))} if m else set()
+    slots = set()
+    for mm in re.finditer(r"^(TG_SESSION_STRING(?:_(\d+))?)=(.*)$", txt, re.M):
+        n = int(mm.group(2) or 1)
+        if len(mm.group(3).strip().strip("\"'")) > 20:
+            slots.add(n)
+    out = []
+    for n in sorted(slots - remote):
+        base = "/opt/embytg-runner-%d" % n
+        mark = os.path.join(base if os.path.isdir(base) else "/opt/embytg-runner",
+                            ".lane_offline" if os.path.isdir(base) else ".lane_offline.%d" % n)
+        if os.path.exists(mark):
+            continue
+        dedicated = "embytg-runner%d.service" % n
+        r = subprocess.run(["systemctl", "list-unit-files", dedicated, "--no-legend"],
+                           capture_output=True, text=True)
+        if (r.stdout or "").strip():
+            out.append((n, dedicated))
+        else:
+            out.append((n, LANE_UNITS.get(n) or "embytg-runner@%d.service" % n))
+    return out
+
+
 def fix_lanes(apply):
     out = {"name": "lanes", "found": [], "fixed": [], "blocked": []}
     units = []
-    for u in ("embytg-runner.service", "embytg-runner@2.service"):
+    for n, u in _lane_targets():
         r = subprocess.run(["systemctl", "is-active", u], capture_output=True, text=True)
         if (r.stdout or "").strip() != "active":
             units.append(u)
