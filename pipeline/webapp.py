@@ -252,7 +252,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_header("Location", "/catalog?t=%s" % qs.get("t", [""])[0])
             self.end_headers()
             return
-        fname = {"catalog": "app.html", "coverage": "coverage.html"}.get(path.strip("/"))
+        fname = {"catalog": "app2.html", "coverage": "coverage.html"}.get(path.strip("/"))
         if fname:
             fp = os.path.join(ROOT, fname)
             if not os.path.exists(fp):

@@ -19,7 +19,7 @@
   "status_now.py",
   "teldrive_session_guard.py"
  ],
- "generated": "2026-11-21",
+ "generated": "2026-12-08",
  "legacy": [
   "_db_state.py",
   "_inspect_td.py",
@@ -107,6 +107,9 @@
   "build_ingest_worklist.py",
   "build_three_queues.py",
   "bytes_alive_full.py",
+  "catalog.py",
+  "catalog_enrich.py",
+  "catalog_ep_backfill.py",
   "catalog_sync.py",
   "check_caps.py",
   "check_endings.py",
@@ -121,6 +124,8 @@
   "compare_poster.py",
   "concat_from_tg.py",
   "container_probe.py",
+  "coverage_page.py",
+  "coverage_server.py",
   "daily_brief.py",
   "dead_msg_watch.py",
   "dedup_sidecars.py",
@@ -283,10 +288,6 @@
   "watch_lanes.py",
   "watchdog_quick.py",
   "web_lookup.py",
-  "coverage_page.py",
-  "coverage_server.py",
-  "catalog.py",
-  "webapp.py",
-  "catalog_enrich.py"
+  "webapp.py"
  ]
 }
