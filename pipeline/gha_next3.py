@@ -2797,6 +2797,14 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
         hinted = bool(item.get("source_label") and item.get("source_series_id"))
         if hinted:
             _lab = str(item.get("source_label"))
+            # 2026-12-07（E401）：点名源的目录不可信时，source_pull 已经把「只问它」
+            # 降级成按剧名走多源。这里仍一无所获 = 别的源也不认识这部剧，按天级
+            # 重试即可；绝不能退回 29 分钟（每条会把 5 个源各搜一遍，几千条就是
+            # 新一轮配额灾难 —— E228 的 lite 1050 条空转就是这个形状）。
+            if _sstat.get("hint_untrusted"):
+                mark_new_done(item["video_id"], days=random.uniform(1.0, 2.0),
+                              reason="hint_source_unreliable")
+                return None, "hint_source_unreliable"
             # 2026-11-28（E228）：**「取不到」有三种，只有一种该 29 分钟后重试。**
             # ① 这个源已被判定列不出集（cap-dead）→ 29 分钟重试一万次也一样；
             # ② 源级熔断（429 冷却）→ 不是这条链路的错，别写成失败记忆；

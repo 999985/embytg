@@ -855,6 +855,22 @@ def _cached_hit(label, series):
 _LIST_MEM_TTL_OK = float(os.getenv("EMBYTG_LIST_MEM_TTL_OK_H", "72")) * 3600
 _LIST_MEM_TTL_EMPTY = float(os.getenv("EMBYTG_LIST_MEM_TTL_EMPTY_H", "48")) * 3600
 
+# 2026-12-07（E401）：**「200 + 0 集」是源的目录质量，不是这部剧的结论。**
+#
+# emos.enic65.eu.org 的目录是 6 万条 vl-* 虚拟条目，97% 的列集应答是 0 集
+# （见上）；而 new 队列又是按它的目录建的 → 每条都点名问它 → 200+0 →
+# E233 判「这部剧没有」→ 6h 后 7 天停泊。实测 11-29~12-02 四天写了 7,500 条
+# 这样的停泊记录，占停泊表 73%，其中 2,622 条是同一源在几分钟内的连续空应答
+# （12-02 06:32–06:34 三分钟 711 条）—— 这不是 711 部剧没集，是这个源坏了。
+# 这些剧在别的源上大都能列出来，却因为「点名只问那一个源」被停了一周。
+#
+# 判据落在**源**上：24h 窗口内列集样本 ≥20 且 0 集占比 ≥90% → 判「目录不可信」。
+# 后果两条：① 不再拿它的空应答当「这部剧没有」；② 点名它的队列条目降级成普通
+# 候选，按剧名走多源（宁可多一次搜索，也别丢一部剧）。
+_LIST_STAT_MIN = int(os.getenv("EMBYTG_LIST_EMPTY_MIN_SAMPLES", "20"))
+_LIST_STAT_RATIO = float(os.getenv("EMBYTG_LIST_EMPTY_RATIO", "0.9"))
+_LIST_STAT_TTL = float(os.getenv("EMBYTG_LIST_EMPTY_TTL_H", "24")) * 3600
+
 
 def _list_mem_norm(series):
     return re.sub(r"[\s\-—–－_]+", "", (series or "").strip().lower())
@@ -915,6 +931,7 @@ def _list_mem_for(series):
 def _list_mem_put(label, series, rows):
     if not series:
         return
+    c = None
     try:
         now = time.time()
         c = _l2_conn()
@@ -924,10 +941,58 @@ def _list_mem_put(label, series, rows):
                   (_list_mem_key(label, series), now, int(rows or 0)))
         c.execute("DELETE FROM list_mem WHERE ts < ?",
                   (now - max(_LIST_MEM_TTL_OK, _LIST_MEM_TTL_EMPTY) * 2,))
+        _list_stat_bump(c, label, rows, now)
         c.commit()
-        c.close()
     except Exception:                                       # noqa: BLE001
         pass
+    finally:
+        # 2026-12-07（E401）：异常路径也必须关连接 —— 未关闭的连接会攥着写事务，
+        # 下一个 `_l2_conn()` 的 CREATE TABLE 要等满 timeout=8s（实测 8.009s）。
+        if c is not None:
+            try:
+                c.close()
+            except Exception:                               # noqa: BLE001
+                pass
+
+
+def _list_stat_bump(c, label, rows, now):
+    """按源累加「列集应答」样本（24h 滚动窗口）。与 list_mem 同一事务，O(1)。"""
+    c.execute("CREATE TABLE IF NOT EXISTS list_stat("
+              "label TEXT PRIMARY KEY, ts REAL, listed INT, empty INT)")
+    row = c.execute("SELECT ts, listed, empty FROM list_stat WHERE label=?",
+                    (label,)).fetchone()
+    is_empty = 1 if int(rows or 0) <= 0 else 0
+    if not row or now - float(row[0] or 0) > _LIST_STAT_TTL:
+        listed, empty = 1, is_empty
+    else:
+        listed, empty = int(row[1] or 0) + 1, int(row[2] or 0) + is_empty
+    c.execute("INSERT OR REPLACE INTO list_stat VALUES(?,?,?,?)",
+              (label, now, listed, empty))
+
+
+def _empty_unreliable_labels(now=None):
+    """目录不可信的源集合：24h 内列集样本 ≥N 且 0 集占比 ≥R。
+
+    一次读出全部源（≤15 行），供 `_ordered_sources` 与 `resolve_series_all`
+    共用 —— 不要在每个源上各开一次连接（E377：每次 CREATE TABLE 都是写锁）。
+    """
+    out = set()
+    try:
+        now = now or time.time()
+        c = _l2_conn()
+        # 只读：表由 `_list_stat_bump`（写路径）创建。读路径不写生产库，
+        # 否则每次决策都多一次 CREATE TABLE（E377 的写锁教训）。
+        for label, ts, listed, empty in c.execute(
+                "SELECT label, ts, listed, empty FROM list_stat"):
+            listed, empty = int(listed or 0), int(empty or 0)
+            if (now - float(ts or 0) <= _LIST_STAT_TTL
+                    and listed >= _LIST_STAT_MIN
+                    and empty / float(max(listed, 1)) >= _LIST_STAT_RATIO):
+                out.add(label)
+        c.close()
+    except Exception:                                       # noqa: BLE001
+        return set()
+    return out
 
 
 def _prefer_cached(order, series):
@@ -980,8 +1045,12 @@ def _ordered_sources(g, exclude=None, max_hosts=0, order_labels=None, host_pref=
     """
     exclude = set(exclude or ())
     _now = time.time()
+    # E401：近期 90% 列集都是 0 集的源（emos 那类虚拟目录），排在队里只会
+    # 白付请求 + 把「源没目录」写成「剧没集」。整轮摘掉，样本回正后自动回来。
+    _unreliable = _empty_unreliable_labels(_now)
     order = [s for s in g.order()
              if s.label not in exclude
+             and s.label not in _unreliable
              and not _cap_dead(s.label, _now)
              and (not host_pref or s.label.startswith(host_pref))]
     if order_labels is not None:
@@ -1501,6 +1570,15 @@ def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
     # 而那些剧正是从那个源的目录里拿到的。
     # 现在：有 hint 就直接 GET /Shows/{id}/Episodes，省掉一次搜索。
     hint_label, hint_sid = (hint or (None, None))
+    # 2026-12-07（E401）：**目录不可信的源，它的「0 集」不能当结论。**
+    # 点名 = 只问那一个源（见下）；emos 那类虚拟目录 97% 回 0 集，于是整批
+    # 队列条目被 E233 按「这部剧没有」停泊 6h→7d。这里把点名降级成普通候选，
+    # 按剧名走多源：宁可多一次搜索，也别把一部别的源明明有的剧停一周。
+    _unrel = _empty_unreliable_labels()
+    if hint_label and hint_label in _unrel:
+        if stats is not None:
+            stats["hint_untrusted"] = 1
+        hint_label, hint_sid = (None, None)
     # 2026-11-14：**先把可选源限制成点名源，再去排序**。
     # `_ordered_sources` 会先截断到 max_hosts 个源；如果点名源不在这 3 个里，
     # 后面再怎么"提到最前"也没用 —— 它根本不在列表里。
@@ -1590,7 +1668,12 @@ def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
                 break
         elif stats is not None and _shaped:
             # 成功列集（200 + 解析得到 0 集）——这是源的明确答复，不是「这次没取到」。
-            stats["empty"] += 1
+            # E401：但「明确答复」只对**目录可信**的源成立；目录不可信的源回 0 集
+            # 是常态（emos 97%），按集结论停泊就是拿源的病当剧的判决。
+            if st.label in _unrel:
+                stats["empty_unreliable"] = int(stats.get("empty_unreliable") or 0) + 1
+            else:
+                stats["empty"] += 1
     return out
 
 

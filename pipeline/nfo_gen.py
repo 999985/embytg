@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from embytg_conf import cfg  # 统一配置真源: /opt/embytg/config.json
 
 MOUNT = cfg("mount")
+HERE_LOGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 TMDB_API = cfg("tmdb_api")
 TMDB_TK = cfg("tmdb_token")
 UA = cfg("ua")
@@ -299,6 +300,47 @@ def _nfo_ok(p):
         return False
 
 
+NO_POSTER_STATE = os.path.join(HERE_LOGS, "nfo_no_poster.json")
+NO_POSTER_RECHECK_SEC = int(os.environ.get("NFO_NO_POSTER_RECHECK_SEC", str(7 * 86400)))
+
+
+def _no_poster_load():
+    try:
+        d = json.load(open(NO_POSTER_STATE, encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:                                          # noqa: BLE001
+        return {}
+
+
+def _no_poster_save(d):
+    try:
+        os.makedirs(HERE_LOGS, exist_ok=True)
+        tmp = NO_POSTER_STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, NO_POSTER_STATE)
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
+def note_no_poster(vid, now=None):
+    """TMDB 明确回 `poster_path = null` → 记下来，别每轮都当「还没做」。"""
+    d = _no_poster_load()
+    d[str(vid)] = int(now or time.time())
+    if len(d) > 50000:                                         # 20 万集也别无限长
+        for k, _v in sorted(d.items(), key=lambda kv: kv[1])[:len(d) - 50000]:
+            d.pop(k, None)
+    _no_poster_save(d)
+
+
+def poster_absent(vid, now=None):
+    """该 id 在 TTL 内被确认「TMDB 没有海报」。过期后重新问一次（图可能会补上）。"""
+    ts = _no_poster_load().get(str(vid))
+    if not ts:
+        return False
+    return (now or time.time()) - float(ts) < NO_POSTER_RECHECK_SEC
+
+
 def already_done(it):
     """E012 增量判据：NFO 与 poster 都已存在且非空 → 跳过，避免每次全量重写
     4577 个文件把 vfs cache 写爆（teldrive 每个小文件上传要发一条 TG 消息，
@@ -307,9 +349,14 @@ def already_done(it):
     try:
         if not _nfo_ok(nfo):
             return False
-        if not (os.path.exists(poster) and os.path.getsize(poster) > 1000):
-            return False
-        return True
+        if os.path.exists(poster) and os.path.getsize(poster) > 1000:
+            return True
+        # E402：TMDB 对一部分条目就是没有 poster_path（实测 6 条：头号粉丝/破暗/
+        # 饥明/爱上透明的你/法医缉凶/しゃばけ，接口原样回 null）。旧判据只看
+        # 「海报文件在不在」，于是这些条目**永远**是「未完成」：每跑一次 nfo_gen
+        # 就重拉一次 detail、重写一次 NFO（挂载是 TG 后端，一次写=一条 TG 消息），
+        # 最后还打印 `ok=6` 假装干活了。判据必须区分「还没下」与「没有可下的」。
+        return poster_absent(it["id"])
     except OSError:
         return False
 
@@ -319,6 +366,8 @@ def fetch_movie(it):
     if not md or not md.get("id"):
         return it, None
     try:
+        if not md.get("poster_path"):
+            note_no_poster(it["id"])
         nfo, poster = write_movie_nfo(it["media"], md)
         return it, {"nfo": nfo, "poster": poster, "name": md.get("title") or md.get("original_title")}
     except Exception as e:
@@ -330,6 +379,8 @@ def fetch_tv(it):
     if not md or not md.get("id"):
         return it, None
     try:
+        if not md.get("poster_path"):
+            note_no_poster(it["id"])
         nfo, poster = write_tv_nfo(it["dir"], md)
         return it, {"nfo": nfo, "poster": poster, "name": tv_display_title(md, it["dir"])}
     except Exception as e:
@@ -379,20 +430,75 @@ def backfill_missing_genres(apply=False, limit=0):
     return done
 
 
+USAGE = """用法（在 /opt/embytg/pipeline 下）:
+  python3 nfo_gen.py --scan                 只列待生成清单，不写文件
+  python3 nfo_gen.py                        增量生成（NFO+poster 已齐的跳过）
+  python3 nfo_gen.py --force                全量重写
+  python3 nfo_gen.py --workers 48           并发数（默认 32）
+  python3 nfo_gen.py --kind tv|movie        只处理剧集/电影
+  python3 nfo_gen.py --genres-only [--apply]  只补「有 TMDB id 但无 genres」的电影 NFO
+"""
+
+
+def _parse_args(argv):
+    """E402：**未知参数一律拒绝，`-h/--help` 只打印用法。**
+
+    事故现场：2026-12-07 09:26 我为看用法跑了 `nfo_gen.py --help`，脚本不认这个
+    参数、也没在任何地方校验，直接按「无参数 = 增量生成」跑了起来（扫全库、
+    32 线程写了 6 个 NFO，输出 `完成 ok=6 ...`）。`--help` 是只读语义，却做了写操作；
+    同理任意拼错的参数（--scna、--frce）都会静默退化成默认行为 —— 而默认行为是
+    全库写盘，代价与参数名无关。判据必须落在「参数白名单」上：不认识的直接 rc=2，
+    不进 scan()、不碰挂载。
+    """
+    flags = {"--scan", "--force", "--genres-only", "--apply"}
+    opts = {"--workers", "--kind"}
+    out = {"scan": False, "force": False, "genres_only": False, "apply": False,
+           "workers": 32, "kind": "all"}
+    i = 0
+    while i < len(argv):
+        x = argv[i]
+        if x in ("-h", "--help"):
+            print(USAGE)
+            return None
+        if x in flags:
+            out[x[2:].replace("-", "_")] = True
+            i += 1
+            continue
+        if x in opts:
+            if i + 1 >= len(argv):
+                print("nfo_gen: %s 缺少取值\n%s" % (x, USAGE), file=sys.stderr)
+                sys.exit(2)
+            v = argv[i + 1]
+            if x == "--workers":
+                try:
+                    out["workers"] = max(1, int(v))
+                except ValueError:
+                    print("nfo_gen: --workers 需要整数，收到 %r" % v, file=sys.stderr)
+                    sys.exit(2)
+            else:
+                if v not in ("all", "movie", "tv"):
+                    print("nfo_gen: --kind 只能是 all/movie/tv，收到 %r" % v, file=sys.stderr)
+                    sys.exit(2)
+                out["kind"] = v
+            i += 2
+            continue
+        print("nfo_gen: 未知参数 %r（不认识就当默认行为跑全库写盘太危险）\n%s" % (x, USAGE),
+              file=sys.stderr)
+        sys.exit(2)
+    return out
+
+
 def main():
-    a = sys.argv[1:]
-    scan_only = "--scan" in a
-    force = "--force" in a
-    workers = 32
-    kind = "all"
-    for i, x in enumerate(a):
-        if x == "--workers" and i + 1 < len(a):
-            workers = int(a[i + 1])
-        if x == "--kind" and i + 1 < len(a):
-            kind = a[i + 1]
+    args = _parse_args(sys.argv[1:])
+    if args is None:                      # --help：只打印用法，不扫库、不写盘
+        return 0
+    scan_only = args["scan"]
+    force = args["force"]
+    workers = args["workers"]
+    kind = args["kind"]
     movies, series = scan()
-    if "--genres-only" in a:
-        backfill_missing_genres(apply="--apply" in a)
+    if args["genres_only"]:
+        backfill_missing_genres(apply=args["apply"])
         return
     if kind == "movie":
         series = []
