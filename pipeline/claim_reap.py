@@ -98,6 +98,13 @@ def is_local_claim(claim):
     （例如个人 PC 间歇上片时的 claim），一律按「本机看不见 ≠ 它死了」处理。
     """
     rid = str(claim.get("run_id") or "")
+    # 2026-12-07（19:40）：**来源优先于名字。** 个人 PC 借 slot5 上片，名字和本机
+    # runner@5 撞车，只按 slot 判会把 PC 的活 claim 判成本机 → 30 分钟空壳回收
+    # （实测 19:27 pc 领走尘封十三载 E15 3.0GB，19:57 就会被砍）。gha_next3 现在
+    # 把 sshd 给的对端 IP 写进 claim；有 ext_ip = 消费方不在本机，本机看不见
+    # 进程/目录不构成死亡证据。
+    if claim.get("ext_ip"):
+        return False
     slot = _claim_slot(claim)
     if slot:
         return slot in _LOCAL_SLOTS
@@ -283,6 +290,27 @@ def sweep_heartbeats(max_age=3600):
     return n
 
 
+def _external_claim_run(run_id):
+    """这份 run 是不是外部执行方正在跑（claim 里有 sshd 给的对端 IP）。
+
+    2026-12-07：个人 PC 走 ssh 调 gha_next3 领活，claim 的 run_id 带 -slot5-，
+    而本机也有 runner@5 —— 名字撞车。只有 ext_ip 能证明「消费方不在这台机器」。
+    """
+    if not run_id:
+        return False
+    try:
+        for f in glob.glob(os.path.join(CLAIMS, "*.json")):
+            try:
+                d = json.load(open(f, encoding="utf-8"))
+            except Exception:                                  # noqa: BLE001
+                continue
+            if str(d.get("run_id") or "") == str(run_id) and d.get("ext_ip"):
+                return True
+    except Exception:                                          # noqa: BLE001
+        pass
+    return False
+
+
 def sweep_slot_leases(apply=False, grace=180, now=None):
     """回收「持有者已死」的 session 租约（2026-11-25 E206c）。
 
@@ -322,6 +350,15 @@ def sweep_slot_leases(apply=False, grace=180, now=None):
         try:
             import autofix as _AF
             if _AF._run_in_cmdline(run_id):
+                continue
+        except Exception:                                      # noqa: BLE001
+            pass
+        # 2026-12-07（19:45）：外部执行方（个人 PC）不写控制面心跳，本机也看不到
+        # 它的进程，但它明明在传（claim 里有 ext_ip 来历）。这种租约不是僵尸：
+        # 放掉就等于把同一个 TG 账号再发给别的 lane → 双 IP → AuthKeyDuplicated。
+        # claim 由 claim_reap 按 150 分钟上限收，收掉之后租约自然可以被回收。
+        try:
+            if _external_claim_run(run_id):
                 continue
         except Exception:                                      # noqa: BLE001
             pass

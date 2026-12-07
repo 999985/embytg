@@ -2548,6 +2548,17 @@ def make_job(lane, item, season, ep, target, candidate, key, store_ch, store_cha
         "status": "running",
         "ts": int(time.time()),
     }
+    # 2026-12-07（19:40）：**外部执行方的 claim 必须自带来源，否则控制面把它当本机
+    # 槽位判死。** 个人 PC 间歇上片时借用 slot5 这个名字（`-slot5-fill-xxx`），而
+    # 本机 runner@5 也叫 slot5 → `is_local_claim()` 认成本机 → 控制面看不到它的
+    # work 目录/进程（都在 PC 上）→ 30 分钟就被 claim_reap 当空壳回收。实测
+    # 19:27:45 PC 领走《尘封十三载》E15（3.0GB），19:57 就会被砍，白烧 3GB。
+    # 外部机器的 gha_next3 是由 run_one.sh 用 ssh 在控制面上执行的，sshd 会把
+    # 对端 IP 放进 SSH_CLIENT；本机自跑没有这个变量。判据只认这个事实，不猜。
+    _ssh_client = (os.environ.get("SSH_CLIENT") or "").split()
+    if _ssh_client:
+        job["ext_ip"] = _ssh_client[0]
+        job["worker"] = os.environ.get("EMBYTG_WORKER") or ""
     reported_size = int(job.get("size") or 0)
     actual_size, valid_video = probe_source(job)
     if not valid_video:
