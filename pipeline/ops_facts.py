@@ -67,6 +67,19 @@ def miss(msg):
     print("  " + msg)
 
 
+def split_client_dirs(names, retired_dirs):
+    """客户端日志目录 → (活跃, 已退役)。退役判定只认 nodes.json 的 retired。
+
+    2026-12-08：AWS 12-07 退役，`logs/clients/aws` 目录还在，旧代码把它当活节点
+    每天打印「最后上报 12-07 01:34」。退役节点不该再出现在「谁在上报」的清单里，
+    但也不能静默丢弃 —— 已退役的单独一行说明，免得读的人以为目录被误删。
+    """
+    rd = {str(x) for x in (retired_dirs or ())}
+    live = [n for n in names if n not in rd]
+    dead = [n for n in names if n in rd]
+    return live, dead
+
+
 def sec(t):
     print("\n[%s]" % t)
 
@@ -99,11 +112,12 @@ def main():
     except Exception as e:                                     # noqa: BLE001
         print("  没有结果文件或解析失败: %s" % str(e)[:60])
 
-    sec("今日落盘（.landings，按 worker）")
+    sec("今日落盘（.landings，只含 gha_finish 的落盘）")
     lp = os.path.join(PIPE, ".landings", "%s.jsonl" % TODAY)
     if os.path.exists(lp):
         import collections
         cnt, gb, last = collections.Counter(), collections.defaultdict(float), 0
+        n3h, t3 = 0, time.time() - 10800
         for line in open(lp, encoding="utf-8"):
             try:
                 r = json.loads(line)
@@ -112,19 +126,34 @@ def main():
             w = r.get("worker") or "?"
             cnt[w] += 1
             gb[w] += (r.get("size") or 0) / 1e9
-            last = max(last, r.get("ts") or 0)
+            ts = r.get("ts") or 0
+            last = max(last, ts)
+            if ts > t3:
+                n3h += 1
         tot = sum(cnt.values())
         print("  合计 %d 条 / %.1f GB；最后一条 %s" % (
             tot, sum(gb.values()),
             time.strftime("%H:%M", time.localtime(last)) if last else "无"))
         for w in sorted(cnt):
             print("    %-8s %3d 条 %6.1f GB" % (w, cnt[w], gb[w]))
-        n3h = sum(1 for line in open(lp, encoding="utf-8")
-                  if (json.loads(line).get("ts") or 0) > time.time() - 10800) \
-            if tot else 0
         print("  近 3 小时: %d 条" % n3h)
     else:
         print("  今日没有落盘记录")
+    # 2026-12-08：上面那个数**只是本机 runner 经 gha_finish 落的那部分**。
+    # tgpipe 频道转发（零出口）、PC 与 node2-qwen 的上传都不写 .landings，
+    # 实测今天 117 条 vs 全库 236 集 —— 只报一个数会把产能看少一半。
+    try:
+        _d0 = time.mktime(time.strptime(TODAY, "%Y-%m-%d"))
+        _c = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=10)
+        _n, _n3 = _c.execute(
+            "select count(*), coalesce(sum(case when landed_at>=? then 1 else 0 end),0) "
+            "from resource_state where landed_at>=? and landed_at<?",
+            (int(time.time() - 10800), int(_d0), int(_d0 + 86400))).fetchone()
+        _c.close()
+        print("  全来源 %d 集 / 近 3 小时 %d 集（resource_state.landed_at，含转发与远程节点）"
+              % (int(_n), int(_n3)))
+    except Exception as e:                                     # noqa: BLE001
+        miss("全来源落盘未取到（resource_state 读失败：%s）" % str(e)[:60])
 
     sec("队列深度")
     for lane, f in (("new", ".gha_queue_new.json"), ("fill", ".gha_queue_fill.json"),
@@ -203,10 +232,14 @@ def main():
 
     sec("客户端上报")
     base = "/opt/embytg/logs/clients"   # 注意：仓库根 logs/，不是 pipeline/logs/
-    _nodes = sorted(os.listdir(base)) if os.path.isdir(base) else []
-    if not _nodes:
+    _dirs = sorted(os.listdir(base)) if os.path.isdir(base) else []
+    if not _dirs:
         miss("未取到（目录不存在或无节点：%s）" % base)
-    for node in _nodes:
+    # 2026-12-08：退役节点的目录还在（AWS 12-07 退役，logs/clients/aws 没删），
+    # 旧代码照旧打印「aws 最后上报 12-07 01:34」—— 一个已退役节点被当成活节点读，
+    # 与 E408 同一类事故（退役了还在被监控）。判定只认 config/nodes.json 的 retired。
+    _live, _dead = split_client_dirs(_dirs, NR.retired_client_dirs())
+    for node in _live:
         newest = node_last_seen(os.path.join(base, node))
         if newest:
             print("  %-6s 最后上报 %s" % (node, time.strftime("%m-%d %H:%M",
@@ -214,6 +247,9 @@ def main():
         else:
             # 空目录也要说出来：留白会让模型自己猜「大概没上报吧」。
             miss("%-6s 未取到（该节点没有任何上报文件）" % node)
+    if _dead:
+        print("  已退役 %d 个目录（%s）→ 按 nodes.json 忽略，不再探活"
+              % (len(_dead), ",".join(_dead)))
 
     # 自检：有缺失就明说几项，模型只能照抄「未取到」，没得编。
     print("\n[自检] 未取到 %d 项%s" % (len(MISS), ("：" + "；".join(MISS)) if MISS else ""))

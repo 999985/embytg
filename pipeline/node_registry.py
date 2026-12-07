@@ -131,6 +131,29 @@ def local(p=None):
     return None
 
 
+def retired(p=None):
+    """退役节点清单（原样返回，含 client_dir / retired_at / reason）。"""
+    return [x for x in (load(p).get("retired") or []) if isinstance(x, dict)]
+
+
+def retired_client_dirs(p=None):
+    """退役节点 → 客户端日志目录名集合。
+
+    2026-12-08：AWS 退役后 `logs/clients/aws` 目录还在，ops_facts 每天照旧打印
+    「aws 最后上报 12-07 01:34」—— 已退役节点被当成活节点读（§7.8.6 的同类事故）。
+    目录名优先取注册表里的 `client_dir`（显式，不猜）；没写才回落到 name 第一段
+    （`aws-us-east-1` → `aws`），回落只是兜底，新退役节点请显式写 client_dir。
+    """
+    out = set()
+    for n in retired(p):
+        d = str(n.get("client_dir") or "").strip()
+        if not d:
+            d = str(n.get("name") or "").strip().split("-")[0]
+        if d:
+            out.add(d)
+    return out
+
+
 def by_name(name, p=None):
     for n in nodes(p):
         if n["name"] == name:
