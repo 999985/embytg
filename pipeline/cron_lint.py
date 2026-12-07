@@ -91,8 +91,13 @@ def unit_syntax_problems(dirs=None):
     out = []
     seen = set()
     for d in dirs:
+        # 2026-12-07（E405）：drop-in（<unit>.service.d/*.conf）与主 unit 同样会被
+        # systemd 读，写错段位一样静默忽略。E404 的 nostorm.conf 就因此让 600s
+        # 窗口退回 10s 默认值，而这里只扫主 unit → 检查看不见。一并扫。
         for f in sorted(glob.glob(os.path.join(d, "embytg-*.service")) +
-                        glob.glob(os.path.join(d, "txquota*.service"))):
+                        glob.glob(os.path.join(d, "txquota*.service")) +
+                        glob.glob(os.path.join(d, "embytg-*.service.d", "*.conf")) +
+                        glob.glob(os.path.join(d, "txquota*.service.d", "*.conf"))):
             real = os.path.realpath(f)
             if real in seen:
                 continue
