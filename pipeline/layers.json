@@ -39,7 +39,6 @@
   "autoingest.py",
   "autoops.py",
   "build_new_queue_from_sources.py",
-  "chunked_fetch.py",
   "claim_quarantine.py",
   "claim_reap.py",
   "emby_reconcile.py",
@@ -279,6 +278,8 @@
   "upgrade_from_channels.py",
   "watch_lanes.py",
   "watchdog_quick.py",
-  "web_lookup.py"
+  "web_lookup.py",
+  "lane_guard.py",
+  "chunked_fetch.py"
  ]
 }
