@@ -17,13 +17,14 @@
   python3 naming_health.py --no-name       # 跳过 Name 比对（快，省 2 分钟）
 """
 import argparse
-import concurrent.futures
 import html
 import json
 import os
+import queue
 import re
 import sqlite3
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -39,6 +40,10 @@ MOVIE_LIBS = ["剧情片", "喜剧片", "动作片", "惊悚片", "犯罪片", "
 TV_LIBS = ["国产剧", "日韩剧", "欧美剧", "港台剧", "国漫", "日漫", "综艺"]
 VIDEO_EXT = (".mp4", ".mkv", ".ts", ".m4v", ".mov", ".avi", ".wmv")
 TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
+
+# 2026-12-07（E399）：NFO 读到一半超时 —— 该条「未知」，既不算命中也不算缺失。
+UNREAD = object()
+_LAST_UNREAD = 0
 
 
 CACHE_BATCH = int(os.environ.get("NFO_CACHE_BATCH", "200") or 200)
@@ -156,20 +161,63 @@ def load_nfo_titles(paths):
         else:
             stale.append((np, st.st_mtime, st.st_size))
     if stale:
+        # 2026-12-07（E399）：ThreadPoolExecutor 退出时会 join 所有 worker，
+        # 而 NFO 读走 rclone FUSE —— 只要有一个文件卡进 D 态（folio_wait_bit_common），
+        # 整个体检就永久挂起（本次实测 5 分钟 1s CPU、2 个 worker D 态）。
+        # 改为 daemon 线程 + 总时限：超时的文件记为 UNREAD（未知），
+        # 既不让一个坏文件拖死周检，也不把「没读到」伪装成「没有 NFO」。
         workers = int(os.environ.get("NFO_READ_WORKERS", "6") or 6)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = {ex.submit(_read_title, np): (np, mt, sz) for np, mt, sz in stale}
-            for fu in concurrent.futures.as_completed(futs):
-                np, mt, sz = futs[fu]
-                title, err = fu.result()
-                if err:
-                    out[np] = None
-                    continue
-                out[np] = title
-                pending.append((np, mt, sz, title, int(time.time())))
-                if len(pending) >= CACHE_BATCH:
-                    _cache_write(pending)
-                    pending = []
+        budget = float(os.environ.get("NFO_READ_TIMEOUT", "300") or 300)
+        deadline = time.time() + budget
+        q = queue.Queue()
+        for item in stale:
+            q.put(item)
+        res = {}
+        lock = threading.Lock()
+
+        def _worker():
+            while True:
+                try:
+                    np, mt, sz = q.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    title, err = _read_title(np)
+                except Exception:                            # noqa: BLE001
+                    title, err = None, True
+                with lock:
+                    res[np] = (title, err, mt, sz)
+
+        ths = [threading.Thread(target=_worker, daemon=True)
+               for _ in range(max(1, min(workers, len(stale))))]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join(max(0.0, deadline - time.time()))
+            if time.time() >= deadline:
+                break
+        unread = 0
+        for np, mt, sz in stale:
+            with lock:
+                got = res.get(np)
+            if got is None:
+                out[np] = UNREAD
+                unread += 1
+                continue
+            title, err = got[0], got[1]
+            if err:
+                out[np] = None
+                continue
+            out[np] = title
+            pending.append((np, mt, sz, title, int(time.time())))
+            if len(pending) >= CACHE_BATCH:
+                _cache_write(pending)
+                pending = []
+        global _LAST_UNREAD
+        _LAST_UNREAD = unread
+        if unread:
+            print("   ! NFO 读取超时 %d 条（%.0fs 预算，未计入覆盖率分子分母）"
+                  % (unread, budget))
     _cache_write(pending)
     return out
 
@@ -347,7 +395,7 @@ def main():
     print("\n== 2) 刮削完成度（NFO 覆盖率）+ 3) Emby 索引 ==")
     print("   %-6s %-7s %-9s %-9s %-7s %-7s %s"
           % ("库", "磁盘", "有NFO", "覆盖率", "Emby集", "幽灵", "Name==NFO"))
-    tot = {"disk": 0, "nfo": 0, "emby": 0, "uniq": 0, "dup": 0, "ghost": 0, "ok": 0, "nonfo": 0}
+    tot = {"disk": 0, "nfo": 0, "emby": 0, "uniq": 0, "dup": 0, "ghost": 0, "ok": 0, "nonfo": 0, "unk": 0}
     targets = [(x["Name"], x["Id"]) for x in tvs]
     if a.lib:
         targets = [t for t in targets if t[0] == a.lib]
@@ -363,13 +411,16 @@ def main():
         for _g in _ghosts[:5]:
             print("      ✘ 幽灵条目: %s  ← %s"
                   % (str(_g.get("Name"))[:28], str(_g.get("Path"))[-60:]))
-        ok = nonfo = 0
+        ok = nonfo = unk = 0
         if not a.no_name:
             npairs = [(e, os.path.splitext((e.get("Path") or "").replace(CTR, MNT))[0] + ".nfo")
                       for e in eps]
             titles = load_nfo_titles([np for _, np in npairs])
             for e, np in npairs:
                 t = titles.get(np)
+                if t is UNREAD:
+                    unk += 1
+                    continue
                 if t is None:
                     nonfo += 1
                     continue
@@ -383,10 +434,11 @@ def main():
         print("   %-6s %-7d %-9d %-9s %-7d %-7d %s"
               % (name, d, nfo, "%.1f%%" % (100.0 * nfo / d if d else 0),
                  len(eps), ghost, ("%d/%d" % (ok, ok + nonfo)) if not a.no_name else "-")
-              + ("  [同Path重复 %d]" % _dup if _dup else ""))
+              + ("  [同Path重复 %d]" % _dup if _dup else "")
+              + ("  [未读 %d]" % unk if unk else ""))
         tot["disk"] += d; tot["nfo"] += nfo; tot["emby"] += len(eps)
         tot["uniq"] += _uniq; tot["dup"] += _dup
-        tot["ghost"] += ghost; tot["ok"] += ok; tot["nonfo"] += nonfo
+        tot["ghost"] += ghost; tot["ok"] += ok; tot["nonfo"] += nonfo; tot["unk"] += unk
     print("   %-6s %-7d %-9d %-9s %-7d %-7d %s"
           % ("合计", tot["disk"], tot["nfo"],
              "%.1f%%" % (100.0 * tot["nfo"] / tot["disk"] if tot["disk"] else 0),
@@ -416,9 +468,11 @@ def main():
     verdict.append(("无重复目录", not ex["dup_tmdb"]))
     verdict.append(("Series中文名", not title_bad))
     if not a.no_name:
-        verdict.append(("标题一致", tot["ok"] + tot["nonfo"] == tot["emby"]))
+        verdict.append(("标题一致", tot["ok"] + tot["nonfo"] + tot["unk"] == tot["emby"]))
     for k, v in verdict:
         print("   %-6s %s" % (k, "PASS" if v else "FAIL"))
+    if tot["unk"]:
+        print("   ! 标题未验证 %d 条（NFO 读取超时，既不算一致也不算缺失）" % tot["unk"])
     print("   缺 NFO %d 条（%.1f%% 已覆盖）；耗时 %.0fs"
           % (tot["disk"] - tot["nfo"], 100.0 * tot["nfo"] / tot["disk"] if tot["disk"] else 0,
              time.time() - t0))

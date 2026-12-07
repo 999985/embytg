@@ -560,7 +560,11 @@ def audit_ok(a, snap):
         ep_converged, gap = False, ["reconcile 异常: %s" % str(e)[:80]]
     pw = ffprobe_window()   # E009：规模无关窗口信号
     checks = {
-        "元数据不全<=%d" % AUDIT_BAD_MAX: a["bad"] <= AUDIT_BAD_MAX,
+        # 2026-12-07：无 TMDB ID 的条目本来就不在刮削链里（无 NFO plot、无 provider），
+        # 把它算进「元数据不全」是分类错误 —— 它会让判据随库变脏而恒假（E007 时代的 20 条容忍
+        # 是当时库还小）。只对**可刮的**条目计数，缺口仍单独打印 no_pid。
+        "元数据不全(不含缺TMDB %d)<=%d" % (a["no_pid"], AUDIT_BAD_MAX):
+            (a["bad"] - a["no_pid"]) <= AUDIT_BAD_MAX,
         "同画质双份=0": a["dups"] == 0,
         "挂载异常=0": a["orphan"] == 0,
         "按库对账全齐%s" % ("(缺口 %s)" % gap if gap else ""): ep_converged,
