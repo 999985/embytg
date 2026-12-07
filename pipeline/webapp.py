@@ -67,6 +67,7 @@ def api_list(qs):
     tab = (qs.get("tab") or ["all"])[0]
     q = (qs.get("q") or [""])[0].strip()
     page = int((qs.get("page") or ["0"])[0])
+    sort = (qs.get("sort") or ["hot"])[0]
     size = 60
     idx = resource_index()
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
@@ -79,31 +80,119 @@ def api_list(qs):
         where.append("source='todb'")
     elif tab in ("tmdb",):
         where.append("source='tmdb'")
+    genre = (qs.get("genre") or [""])[0]
+    year = (qs.get("year") or [""])[0]
+    if genre:
+        where.append("genres like ?")
+        args.append("%%%s%%" % genre)
+    if year:
+        where.append("substr(date,1,4)=?")
+        args.append(year)
     if q:
         where.append("(title like ? or orig_title like ? or cast(tmdb_id as text)=?)")
         args += ["%%%s%%" % q, "%%%s%%" % q, q]
     w = (" where " + " and ".join(where)) if where else ""
-    rows = con.execute("select tmdb_id,kind,title,date,poster,overview,source from catalog"
-                       + w + " order by popularity desc, tmdb_id desc", args).fetchall()
+    rows = con.execute("select tmdb_id,kind,title,date,poster,overview,source,"
+                       "coalesce(vote,0),coalesce(seasons,0),coalesce(eps_total,0),coalesce(genres,''),"
+                       "coalesce(runtime,0) from catalog" + w, args).fetchall()
     favs = {(r[0], r[1]) for r in con.execute("select tmdb_id,kind from cat_fav")}
     reqs = {(r[0], r[1]) for r in con.execute("select tmdb_id,kind from cat_req")}
     con.close()
-    items, total, have = [], 0, 0
-    for tid, kind, title, date, poster, overview, src in rows:
+    pool = []
+    for tid, kind, title, date, poster, overview, src, vote, seasons, eps_total, genres, runtime in rows:
         n = idx.get((tid, kind), 0)
         if tab == "media" and n == 0:
             continue
         if tab == "deleted" and n > 0:
             continue
-        total += 1
-        if n:
-            have += 1
-        if total <= page * size or total > (page + 1) * size:
-            continue
+        pool.append((tid, kind, title, date, poster, overview, src, n, vote, seasons, eps_total, genres, runtime))
+    if sort == "res":
+        pool.sort(key=lambda x: (-x[7], x[2] or ""))
+    elif sort == "new":
+        pool.sort(key=lambda x: (x[3] or "", x[0]), reverse=True)
+    elif sort == "old":
+        pool.sort(key=lambda x: (x[3] or "", x[0]))
+    elif sort == "vote":
+        pool.sort(key=lambda x: (-x[8], x[2] or ""))
+    else:
+        pool.sort(key=lambda x: (-(x[7] > 0), x[2] or ""))
+    total, have = len(pool), sum(1 for x in pool if x[7])
+    items = []
+    for tid, kind, title, date, poster, overview, src, n, vote, seasons, eps_total, genres, runtime in pool[page * size:(page + 1) * size]:
+        local = bool(poster and poster.startswith("local:"))
         items.append({"tmdb": tid, "kind": kind, "title": title, "date": date,
-                      "poster": poster, "have": n, "src": src,
+                      "poster": ("" if local else poster), "local": local, "have": n, "src": src,
+                      "vote": round(vote, 1), "seasons": seasons, "eps_total": eps_total,
+                      "genres": genres, "runtime": runtime,
                       "fav": (tid, kind) in favs, "req": (tid, kind) in reqs})
     return {"total": total, "have": have, "items": items, "page": page}
+
+
+def api_meta():
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+    rows = con.execute("select genres from catalog where genres is not null and genres!=''").fetchall()
+    from collections import Counter
+    cnt = Counter()
+    for (g,) in rows:
+        for x in (g or "").split(","):
+            x = x.strip()
+            if x:
+                cnt[x] += 1
+    years = [r[0] for r in con.execute(
+        "select distinct substr(date,1,4) from catalog where date!='' order by 1 desc") if r[0]]
+    tot = con.execute("select count(*) from catalog").fetchone()[0]
+    con.close()
+    return {"genres": cnt.most_common(24), "years": years, "total": tot}
+
+
+def api_title(qs):
+    tid = int((qs.get("tmdb") or ["0"])[0])
+    kind = (qs.get("kind") or ["movie"])[0]
+    idx = resource_index()
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+    r = con.execute("select title,date,poster,overview,genres,vote,runtime,seasons,eps_total,status,lang,tagline,"
+                    "coalesce(backdrop,'') from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone()
+    if not r:
+        con.close()
+        return {"ok": False}
+    (title, date, poster, overview, genres, vote, runtime, seasons, eps_total,
+     status, lang, tagline, backdrop) = r
+    eps = []
+    hits = []
+    like = "%%{tmdb=%d}%%" % tid
+    for (rel, size, dur, w, h) in con.execute(
+            "select rel,size,dur_sec,width,height from resource_state where rel like ?", (like,)):
+        hits.append({"rel": rel, "gb": round(size / 1e9, 2),
+                     "tier": ("2160p" if (w or 0) >= 3000 or (h or 0) >= 1800 else
+                              "1080p" if (w or 0) >= 1700 or (h or 0) >= 1000 else
+                              "720p" if (w or 0) >= 1200 or (h or 0) >= 700 else "SD"),
+                     "mbps": round((size * 8 / 1e6) / dur, 2) if dur else 0})
+        m = re.search(r"S(\d+)E(\d+)", rel)
+        if m:
+            eps.append((int(m.group(1)), int(m.group(2))))
+    fav = con.execute("select 1 from cat_fav where tmdb_id=? and kind=?", (tid, kind)).fetchone()
+    req = con.execute("select 1 from cat_req where tmdb_id=? and kind=?", (tid, kind)).fetchone()
+    episodes = []
+    try:                       # 单集元数据（catalog_ep_backfill.py 落的）；老库没表也不报错
+        episodes = [{"season": s, "ep": e, "name": n or "", "air_date": a or ""}
+                    for s, e, n, a in con.execute(
+                        "select season,ep,name,air_date from catalog_ep where tmdb_id=? "
+                        "order by season,ep limit 300", (tid,))]
+    except sqlite3.OperationalError:
+        pass
+    con.close()
+    seasons_map = {}
+    for s_, e_ in eps:
+        seasons_map.setdefault(s_, []).append(e_)
+    return {"ok": True, "tmdb": tid, "kind": kind, "title": title, "date": date,
+            "poster": ("" if (poster or "").startswith("local:") else poster),
+            "local": bool((poster or "").startswith("local:")),
+            "overview": overview or "", "genres": genres or "", "vote": round(vote or 0, 1),
+            "runtime": runtime or 0, "seasons": seasons or 0, "eps_total": eps_total or 0,
+            "status": status or "", "have": idx.get((tid, kind), 0),
+            "files": hits[:60], "season_map": {str(k): sorted(v) for k, v in seasons_map.items()},
+            "episodes": episodes,
+            "backdrop": backdrop or "", "fav": bool(fav), "req": bool(req)}
 
 
 def api_toggle(kind, body):
@@ -143,9 +232,16 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_error(403, "token required: /catalog?t=...")
             return
         path = u.path
+        if path == "/poster":
+            self._poster(qs)
+            return
         if path.startswith("/api/"):
             if path == "/api/list":
                 self._json(api_list(qs))
+            elif path == "/api/meta":
+                self._json(api_meta())
+            elif path == "/api/title":
+                self._json(api_title(qs))
             elif path == "/api/sync":
                 self._json(self._do_sync())
             else:
@@ -156,7 +252,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_header("Location", "/catalog?t=%s" % qs.get("t", [""])[0])
             self.end_headers()
             return
-        fname = {"catalog": "catalog.html", "coverage": "coverage.html"}.get(path.strip("/"))
+        fname = {"catalog": "app.html", "coverage": "coverage.html"}.get(path.strip("/"))
         if fname:
             fp = os.path.join(ROOT, fname)
             if not os.path.exists(fp):
@@ -190,6 +286,34 @@ class H(http.server.SimpleHTTPRequestHandler):
             self._json(api_toggle("req", body))
         else:
             self.send_error(404)
+
+    def _poster(self, qs):
+        """从挂载里直接吐本地海报（比 TMDB CDN 快，也不依赖外网）。"""
+        try:
+            tid = int((qs.get("tmdb") or ["0"])[0])
+            kind = (qs.get("kind") or ["movie"])[0]
+        except ValueError:
+            self.send_error(400)
+            return
+        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=10)
+        row = con.execute("select poster from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone()
+        con.close()
+        rel = (row[0] or "") if row else ""
+        if not rel.startswith("local:"):
+            self.send_error(404, "no local poster")
+            return
+        fp = os.path.join("/opt/embytg/mnt/embytg", rel[6:])
+        try:
+            body = open(fp, "rb").read()
+        except OSError:
+            self.send_error(404, "poster missing on disk")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "max-age=86400")
+        self.end_headers()
+        self.wfile.write(body)
 
     def _do_sync(self):
         with _sync_lock:

@@ -284,6 +284,9 @@
   "watchdog_quick.py",
   "web_lookup.py",
   "coverage_page.py",
-  "coverage_server.py"
+  "coverage_server.py",
+  "catalog.py",
+  "webapp.py",
+  "catalog_enrich.py"
  ]
 }

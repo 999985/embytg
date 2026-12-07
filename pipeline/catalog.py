@@ -119,6 +119,7 @@ def sync(pages=3):
             time.sleep(0.25)
         c.commit()
         print("  %-22s 累计 %d 条" % (path, n))
+    import_library(c)
     # 库里已有的 tmdb id：补标题/海报/日期（没有就现拉详情）
     have = set()
     for rel, in c.execute("select rel from resource_state"):
@@ -141,6 +142,57 @@ def sync(pages=3):
     tot = c.execute("select count(*) from catalog").fetchone()[0]
     print("  目录合计 %d 条" % tot)
     c.close()
+
+
+def import_library(c):
+    """把台账里的 tmdb 标识并进目录（不发任何 API 请求）。
+
+    2026-12-07：只靠 TMDB 榜单，目录只有 367 条，而库里实际有 5963 个 tmdb 标识。
+    「有资源」那一栏必须覆盖整个库，所以从 resource_state 直接推：
+      Movies/<库>/片名 (年) {tmdb=N} - 画质.mp4   → movie
+      TV/<库>/剧名 (年) {tmdb=N}/Season xx/...    → tv（按剧聚合）
+    海报按库里的侧车约定写本地路径（movie: …-poster.jpg；tv: <剧目录>/poster.jpg），
+    由 webapp 的 /poster 直接吐文件。
+    """
+    best = {}
+    for (rel,) in c.execute("select rel from resource_state"):
+        m = re.search(r"\{tmdb=(\d+)\}", rel)
+        if not m:
+            continue
+        tid = int(m.group(1))
+        kind = "tv" if rel.startswith("TV/") else "movie"
+        if kind == "movie":
+            d = os.path.dirname(rel)
+            stem = os.path.splitext(os.path.basename(rel))[0]
+            poster = d + "/" + stem + "-poster.jpg"
+            title = re.sub(r"\s*\{tmdb=\d+\}.*$", "", stem).strip()
+        else:
+            parts = rel.split("/")
+            if len(parts) < 3:
+                continue
+            poster = "/".join(parts[:3]) + "/poster.jpg"
+            title = re.sub(r"\s*\{tmdb=\d+\}.*$", "", parts[2]).strip()
+        key = (tid, kind)
+        score = 2 if "2160p" in poster else (1 if "1080p" in poster else 0)
+        if key not in best or score > best[key][0]:
+            best[key] = (score, title, poster)
+
+    added = 0
+    for (tid, kind), (_sc, title, poster) in best.items():
+        d = re.search(r"\((\d{4})\)", title)
+        cur = c.execute("select source, poster from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone()
+        if cur is None:
+            c.execute("insert into catalog(tmdb_id,kind,title,orig_title,date,poster,overview,source,popularity,vote,updated)"
+                      " values(?,?,?,?,?,?,?,?,?,?,?)",
+                      (tid, kind, title, "", (d.group(1) + "-01-01") if d else "",
+                       "local:" + poster, "", "library", 0, 0, time.time()))
+            added += 1
+        elif not (cur[1] or "").startswith("local:"):
+            c.execute("update catalog set poster=? where tmdb_id=? and kind=?",
+                      ("local:" + poster, tid, kind))
+    c.commit()
+    print("  台账导入：新增 %d 条（本地海报优先）" % added)
+    return added
 
 
 def stats():
