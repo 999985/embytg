@@ -200,13 +200,33 @@ def runner_stats(since_ts=None):
     cutoff = time.time() - 24 * 3600
     job_rc0 = job_rc1 = 0
     job_fail_new = job_done_new = 0
+    job_reject_new = 0
     idle_rc1 = 0
     idle_exit_rc1 = 0
     lock_blocked = 0
     last_exit_ts = 0
     log_start_ts = 0
     claimed = {}                                 # slot -> 自上次 EXIT 以来是否领到活
+    pending = {}         # slot -> 已 EXIT、等 RUN_SUMMARY 判原因的单（E400）
     reasons = {}
+
+    def _settle(slot, reason=None):
+        """EXIT + 紧随的 RUN_SUMMARY(reason=…) 一起判定：策略放弃不算失败。
+
+        RUN_SUMMARY 缺席（进程被 kill / 日志截断）时退回旧语义：rc≠0 且领到活 = 失败。
+        """
+        nonlocal job_fail_new, job_done_new, job_reject_new
+        p = pending.pop(slot, None)
+        if not p:
+            return
+        if since_ts and p["ts"] >= since_ts:
+            job_done_new += 1
+            if p["rc"] != 0 and p["work"]:
+                if reason and reason in POLICY_REASONS:
+                    job_reject_new += 1
+                else:
+                    job_fail_new += 1
+
     try:
         with open(RUNNER_LOG, encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -232,9 +252,15 @@ def runner_stats(since_ts=None):
                 slot = sm.group(1) if sm else ""
                 if slot and "CLAIMED" in line:
                     claimed[slot] = True
-                em = re.search(r"\bEXIT\s+\S+\s+rc=(\d+)", line)
+                if slot and "RUN_SUMMARY" in line:
+                    rm = re.search(r"\brun=(\S+)\s+result=", line)
+                    p = pending.get(slot)
+                    if p and rm and p["run"] == rm.group(1):
+                        _settle(slot, m.group(1) if m else None)
+                    continue
+                em = re.search(r"\bEXIT\s+(\S+)\s+rc=(\d+)", line)
                 if em:
-                    rc = int(em.group(1))
+                    rc = int(em.group(2))
                     got_work = claimed.get(slot, False)
                     claimed[slot] = False
                     last_exit_ts = max(last_exit_ts, int(ts))
@@ -244,18 +270,20 @@ def runner_stats(since_ts=None):
                         job_rc1 += 1
                         if not got_work:
                             idle_exit_rc1 += 1
-                    if since_ts and ts >= since_ts:
-                        job_done_new += 1
-                        if rc != 0 and got_work:
-                            job_fail_new += 1
+                    _settle(slot)                            # 上一单没等到 RUN_SUMMARY → 按失败记
+                    pending[slot] = {"run": em.group(1), "ts": int(ts),
+                                     "rc": rc, "work": got_work}
                     continue
                 if "[loop] idle rc=" in line and " rc=1 " in line:
                     idle_rc1 += 1
+        for _s in list(pending):                         # 日志末尾未等到 RUN_SUMMARY
+            _settle(_s)
     except Exception:                                       # noqa: BLE001
         return {"exists": True, "error": "read_failed"}
     silent_from = last_exit_ts or log_start_ts
     return {"exists": True, "rc0": job_rc0, "rc1": job_rc1,
             "job_fail_new": job_fail_new, "job_done_new": job_done_new,
+            "job_reject_new": job_reject_new,
             "idle_rc1": idle_rc1, "idle_exit_rc1": idle_exit_rc1,
             "lock_blocked": lock_blocked, "last_exit_ts": last_exit_ts,
             "log_start_ts": log_start_ts,
@@ -282,6 +310,16 @@ def _paused():
 SILENCE_SEC = int(os.environ.get("TIMER_AUDIT_SILENCE_SEC", 2 * 3600))
 LOCK_STUCK_NEW = int(os.environ.get("TIMER_AUDIT_LOCK_SPAM", 40))
 LANE_HOLD_WARN_SEC = int(os.environ.get("TIMER_AUDIT_LANE_HOLD_SEC", 1200))
+
+# 2026-12-07（E400）：**按剧本主动放弃 ≠ 整单失败。**
+# 08:58 slot2 领到「全职猎人 S01E13 2160p」，实测 480x320（34MB 的假 4K），
+# 质量闸门按红线拒绝、cancel_claim(quality_rejected)、rc=1 —— 这是**policy 正确执行**，
+# 旧判据却把它记成「整单失败×1」塞进告警队列。同类还有 resume_scan_needs_user_session
+# （bot session 没有 GetHistory，按 E074 主动让路）。
+# 这两类退出码只记 job_reject（不进失败数）；只有单次巡检里策略放弃堆到 POLICY_SPIKE，
+# 才说明源池/会话能力出问题（假 4K 泛滥、bot 会话全被派到需要 resume scan 的活），报一条 warn。
+POLICY_REASONS = {"quality_rejected", "resume_scan_needs_user_session"}
+POLICY_SPIKE = int(os.environ.get("TIMER_AUDIT_POLICY_SPIKE", 8))
 
 
 def lane_lock_health():
@@ -334,6 +372,10 @@ def main():
     # 24h 的历史失败只作背景：修好的事故不该每天重报一次。
     new_fail = sum(x["fails"] for x in svc)
     job_fail_new = int(run.get("job_fail_new") or 0)
+    # E400：策略放弃（质量闸门拒绝假 4K、bot 会话让路给 resume scan）是正确执行，
+    # 不计失败；单次巡检堆到 POLICY_SPIKE 才说明源池/会话能力出问题。
+    job_reject_new = int(run.get("job_reject_new") or 0)
+    policy_spike = job_reject_new >= POLICY_SPIKE
     rc1 = int(run.get("rc1") or 0)
     rc0 = int(run.get("rc0") or 0)
     bad_ratio = (rc1 / max(1, rc0 + rc1)) if (rc0 + rc1) >= 5 else 0.0
@@ -359,11 +401,12 @@ def main():
     lane_hold = [] if paused else lane_lock_health()
 
     problems = (bool(new_fail) or bool(job_fail_new) or silent or lock_stuck
-                or bool(lane_hold))
+                or bool(lane_hold) or policy_spike)
 
     report = {"ts": int(time.time()), "services": svc, "runner": run,
               "new_fail": new_fail, "problems": problems,
               "silent": silent, "lock_stuck": lock_stuck,
+              "job_reject_new": job_reject_new, "policy_spike": policy_spike,
               "lane_hold": lane_hold,
               "lock_new": lock_new, "lock_total": cur_lock,
               "cursors": new_cursors}
@@ -390,6 +433,10 @@ def main():
         print("   上次巡检后整单 %d 个，其中失败 %d 个；空转探测 rc=1 %d 次（不计）"
               % (int(run.get("job_done_new") or 0), job_fail_new,
                  int(run.get("idle_rc1") or 0)))
+        if job_reject_new:
+            print("   其中策略放弃 %d 次（质量闸门/resume scan 让路，不计失败）%s"
+                  % (job_reject_new,
+                     " ← 源池质量或会话能力异常" if policy_spike else ""))
         if silent_sec is not None:
             print("   距最后一次整单收尾 %d 分钟（阈值 %d 分钟）%s"
                   % (silent_sec // 60, SILENCE_SEC // 60,
@@ -421,6 +468,9 @@ def main():
                             for x in svc[:4] if x["fails"])
             if job_fail_new:
                 top = (top + "，" if top else "") + "整单失败×%d" % job_fail_new
+            if policy_spike:
+                top = (top + "，" if top else "") + \
+                    "策略放弃×%d（质量闸门/会话让路，源池质量或会话能力异常）" % job_reject_new
             if silent:
                 top = (top + "，" if top else "") + "runner 静默 %d 分钟零收尾" % (int(silent_sec or 0) // 60)
             if lock_stuck:
