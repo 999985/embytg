@@ -586,10 +586,11 @@ def session_slot(active, run_id=None):
     # 2026-11-14（E075）：slot 数量必须跟实际配置的 TG 账号数一致。
     # 代码里写死 (1, 2) 是错的 —— 实测 runner.env 里 TG_SESSION_STRING_2 是空值，
     # 只有 1 个账号，于是"slot2"会把同一个账号第二次发出去，照样撞车。
-    n_sess = _session_count()
-    _res = reserved_slots()
-    # 预留槽不参与上传（E081：tgpipe 独占某个账号做转存）
-    _cand = [x for x in range(1, n_sess + 1) if x not in _res]
+    # 2026-12-08（E414）：候选槽必须来自「真实存在的 session 键名」，不能是
+    # range(1, 账号数+1)。本机持 1/2/3/5（4 号归 node2-qwen），旧算法 n=4 →
+    # 候选 1/2/3/4：slot5 永远轮不到，slot4 又被远程租约占死。三条本机 lane
+    # 占满 1/2/3 后 slot5 连续 53 轮 no_session（02:25–03:2x，产量 0）。
+    _cand = _session_slots()
     # 2026-11-24：**先试自己编号的槽。** 每条 lane 自带 EMBYTG_RUN_SLOT，
     # 优先租同号槽可避免「slot3 的进程租到 slot4 的号」这种交叉占用 ——
     # 交叉会让收尾时按 run_id 释放别人的号，增加 no_session 抖动
@@ -691,6 +692,39 @@ def _session_count(default=1):
         return n or default
     except Exception:                                  # noqa: BLE001
         return default
+
+
+def _session_slots():
+    """本机真正可用的 TG 槽号（有非空 session、未被预留、不归远程节点）。
+
+    2026-12-08（E414）：候选槽曾用 range(1, _session_count()+1)，把「账号数」
+    当成「槽号」。本机持 1/2/3/5（4 归 node2-qwen），n=4 → 候选 1/2/3/4：
+    slot5 永远不是候选，slot4 又被远程租约占着。02:25 起本机三条 lane 占满
+    1/2/3，slot5 连续 53 轮 no_session 空转（约 1 小时零产量）；反过来若远程
+    租约过期，本机还会去租 slot4，再因 TG_SESSION_STRING_4 为空白跑一轮。
+    槽号必须从键名解析（TG_SESSION_STRING→1、_N→N），并剔除 reserved/remote。
+    """
+    envf = os.environ.get("EMBYTG_RUNNER_ENV", "/opt/embytg-runner/runner.env")
+    slots, seen = set(), set()
+    try:
+        with open(envf, encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line.startswith("TG_SESSION_STRING"):
+                    continue
+                k, _, v = line.partition("=")
+                v = v.strip().strip('"').strip("'")
+                if not v or v in seen:  # 同一个 session 写两遍只算一个槽
+                    continue
+                seen.add(v)
+                suf = k[len("TG_SESSION_STRING"):]
+                if not suf:
+                    slots.add(1)
+                elif suf.startswith("_") and suf[1:].isdigit():
+                    slots.add(int(suf[1:]))
+    except OSError:
+        return []
+    return sorted(slots - reserved_slots() - remote_slots())
 
 
 def strip_lib(lib):
