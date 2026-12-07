@@ -166,8 +166,8 @@ def load_nfo_titles(paths):
         # 整个体检就永久挂起（本次实测 5 分钟 1s CPU、2 个 worker D 态）。
         # 改为 daemon 线程 + 总时限：超时的文件记为 UNREAD（未知），
         # 既不让一个坏文件拖死周检，也不把「没读到」伪装成「没有 NFO」。
-        workers = int(os.environ.get("NFO_READ_WORKERS", "6") or 6)
-        budget = float(os.environ.get("NFO_READ_TIMEOUT", "300") or 300)
+        workers = int(os.environ.get("NFO_READ_WORKERS", "10") or 10)
+        budget = float(os.environ.get("NFO_READ_TIMEOUT", "420") or 420)
         deadline = time.time() + budget
         q = queue.Queue()
         for item in stale:
@@ -412,6 +412,7 @@ def main():
             print("      ✘ 幽灵条目: %s  ← %s"
                   % (str(_g.get("Name"))[:28], str(_g.get("Path"))[-60:]))
         ok = nonfo = unk = 0
+        mis = []
         if not a.no_name:
             npairs = [(e, os.path.splitext((e.get("Path") or "").replace(CTR, MNT))[0] + ".nfo")
                       for e in eps]
@@ -428,6 +429,10 @@ def main():
                 # 会被判成与 Emby 的「桃华 & 塔玛玛」不一致（2026-11-30 实测 2 条假不一致）。
                 if t and html.unescape(t).strip() == (e.get("Name") or "").strip():
                     ok += 1
+                else:
+                    # 2026-12-07：以前这里什么都不记 —— NFO 标题非空但不一致时
+                    # 既不进 ok 也不进 nonfo，合计对不上就会变成「莫名少 1 条」。
+                    mis.append((str(e.get("Name"))[:30], str(t)[:30]))
         _paths = [(e.get("Path") or "") for e in eps]
         _uniq = len(set(_paths))
         _dup = len(_paths) - _uniq
@@ -435,7 +440,10 @@ def main():
               % (name, d, nfo, "%.1f%%" % (100.0 * nfo / d if d else 0),
                  len(eps), ghost, ("%d/%d" % (ok, ok + nonfo)) if not a.no_name else "-")
               + ("  [同Path重复 %d]" % _dup if _dup else "")
-              + ("  [未读 %d]" % unk if unk else ""))
+              + ("  [未读 %d]" % unk if unk else "")
+              + ("  [标题不一致 %d]" % len(mis) if mis else ""))
+        for _a, _b in mis[:3]:
+            print("      ✘ Name!=NFO: %r vs NFO %r" % (_a, _b))
         tot["disk"] += d; tot["nfo"] += nfo; tot["emby"] += len(eps)
         tot["uniq"] += _uniq; tot["dup"] += _dup
         tot["ghost"] += ghost; tot["ok"] += ok; tot["nonfo"] += nonfo; tot["unk"] += unk
