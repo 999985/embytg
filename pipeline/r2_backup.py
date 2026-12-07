@@ -271,6 +271,24 @@ def _growth_base(led, today):
     return best if best else (None, 0.0, 0)
 
 
+def _gb_month_estimate(led, today):
+    """当月 GB-month 估计 = 当月每日存储峰值的平均值。
+
+    R2 计费口径是「GB-month」= 当月每日存储量（峰值）的平均，不是把账本里
+    每天的峰值相加。旧口径直接 sum 全部账本日（保留 60 天），26 天 ×0.24GB
+    就凑出 6.2「GB-month」的假 P1；实际当月均值 0.24GB，仅占免费额 2.4%。
+    当月没有账（新月份第一天还没跑）就退回用全账本均值，仍比求和合理。
+    """
+    month = (today or "")[:7]
+    vals = [float((rec or {}).get("peak_gb") or 0)
+            for d, rec in led.items() if d and d.startswith(month)]
+    if not vals:
+        vals = [float((rec or {}).get("peak_gb") or 0) for rec in led.values()]
+    if not vals:
+        return 0.0
+    return sum(vals) / len(vals)
+
+
 def _check_quota_health(now_gb):
     """容量趋势 + Class A 次数告警。超阈值发邮件（走 alert.py），本地留痕。
 
@@ -300,10 +318,10 @@ def _check_quota_health(now_gb):
                             % (span, pct, base, base_date, now_gb, abs_gb,
                                GROWTH_WARN_PCT, GROWTH_WARN_MIN_GB))
 
-        est = sum(float((v or {}).get("peak_gb") or 0) for v in led.values())
+        est = _gb_month_estimate(led, today)
         if est > FREE_GB * 0.6:
-            msgs.append("账本累计已用 %.1f GB-month（免费额 %.0f），按天峰值口径接近上限"
-                        % (est, FREE_GB))
+            msgs.append("当月均值 %.2f GB（免费额 %.0f GB-month，已用 %.0f%%）"
+                        % (est, FREE_GB, 100.0 * est / FREE_GB))
 
         for m in msgs:
             log("!! 配额告警: %s" % m, action="quota_warn", result="ALERT")

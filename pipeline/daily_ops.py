@@ -389,6 +389,36 @@ def budget_verdict(left_gb, gate):
     return False, "（超额但闸门仍放行：reason=%s）" % (gate.get("reason") or "ok")
 
 
+def prewarm_rv_liveness():
+    """契约 C5 之前先给「未解释读回失败」做实测定性。
+
+    契约只复用 rv_liveness 缓存（自己探针会 D 状态卡死，见 integrity_contract
+    注释）。缓存超过 TTL 时，一个瞬时超时条目就会被记成「未解释」→ 整轮日检
+    FAIL，之后 §4.795 才探出它可读（2026-12-08 05:31 迷途之子 S01E13 就是）。
+    这里按 §4.795 同一预算（2 条 / 45s / 跳过 backfill）提前探，探测次数不变，
+    §4.795 直接复用缓存。
+    """
+    try:
+        if subprocess.run(["pgrep", "-f", "read_verify.py --backfill"],
+                          capture_output=True, text=True).stdout.strip():
+            return
+        con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=20)
+        vid = ("(path like '%.mp4' or path like '%.mkv' or path like '%.ts' "
+               "or path like '%.mov' or path like '%.m4v')")
+        un = [r[0] for r in con.execute(
+            "select path from read_verify where fail_at>ok_at and " + vid +
+            " and path not in (select rel from resource_state"
+            " where note like '%bytes_lost%') order by fail_at desc")]
+        con.close()
+        if not un:
+            return
+        os.environ.setdefault("RV_LIVENESS_RETRY_TIMEOUT", "60")
+        from rv_liveness import split as _rv_split
+        _rv_split(un, limit=2, timeout=45)
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
@@ -1353,6 +1383,7 @@ select count(*) from tree
     # 这里只跑零字节的结构不变量（三方集合/分片自洽/尺寸/NFO/重复），
     # 字节层面由 embytg-readverify.timer 轮转补满（read_verify 覆盖度）。
     try:
+        prewarm_rv_liveness()          # 先把瞬时读回失败实测定性，再让契约看缓存
         _r = subprocess.run([sys.executable, os.path.join(HERE, "integrity_contract.py"), "--json"],
                             capture_output=True, text=True, timeout=600)
         _o = {}
