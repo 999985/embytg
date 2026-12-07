@@ -33,10 +33,18 @@ eval "$CHECK '$SRC'"
 SUM=$(sha256sum "$SRC" | awk '{print $1}')
 echo "本地语法 OK  sha256=$SUM"
 
+# E408：节点可能不在 22 端口（node2-qwen 走 2201 反向隧道 + 2202 ssh）。
+# 由调用方（autofix/运维）从 config/nodes.json 生成：
+#   DEPLOY_SCP_OPTS="-P 2202 -i /root/.ssh/nodes_ed25519"
+#   DEPLOY_SSH_OPTS="-p 2202 -i /root/.ssh/nodes_ed25519"
+# 只含本脚本生成的参数（无用户输入），按空格拆分是预期的。
+SSH_OPTS="${DEPLOY_SSH_OPTS:-}"
+SCP_OPTS="${DEPLOY_SCP_OPTS:-}"
+
 for node in "$@"; do
     tmp="/tmp/$(basename "$SRC").new.$$"
-    scp -q "$SRC" "$node:$tmp"
+    scp -q $SCP_OPTS "$SRC" "$node:$tmp"
     # 远端同样按扩展名校验；-- 之后是文件名，避免以 - 开头的名字被当参数
-    ssh "$node" "cd /tmp && $CHECK '$tmp' && mv '$tmp' '$DEST' && sha256sum '$DEST'" \
+    ssh $SSH_OPTS "$node" "cd /tmp && $CHECK '$tmp' && mv '$tmp' '$DEST' && sha256sum '$DEST'" \
         | sed "s|^|$node  |"
 done

@@ -62,6 +62,7 @@
   "lib_reconcile.py",
   "nfo_gen.py",
   "nfo_sidecar.py",
+  "node_registry.py",
   "post_ingest.py",
   "quarantine_audit.py",
   "read_verify.py",

@@ -251,7 +251,11 @@ def planned_offline(slot, unit, reasons):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--window", type=int, default=1800)
+    ap.add_argument("--slots", default="",
+                    help="只报这些槽（逗号分隔）。服务端按 nodes.json 的归属传，"
+                         "避免把节点上遗留的历史槽目录报成 lane_dead（E408）")
     a = ap.parse_args()
+    want = {int(x) for x in re.findall(r"\d+", a.slots or "")}
     since = time.time() - a.window
 
     _remote = remote_slots()
@@ -272,6 +276,8 @@ def main():
 
     out_lanes = []
     for slot in sorted(lanes):
+        if want and slot not in want:
+            continue
         d = lanes[slot]
         us = unit_state(slot)
         _lc = int(d.get("last_claim_ts") or 0)
@@ -298,6 +304,8 @@ def main():
 
     # 窗口内一条事件都没有的 lane 也要报（它可能正在长时间上传）
     for slot, t in all_last.items():
+        if want and slot not in want:
+            continue
         if slot not in lanes and slot not in _remote:
             us = unit_state(slot)
             out_lanes.append({
@@ -325,7 +333,12 @@ def main():
     # 在传的文件 mtime 才是「真的在干活」的证据：长上传期间 lane 一行日志都不打，
     # 只看日志会把正在跑 2 小时的大文件误判成「lane 死了」（12-03 实测误报一次）。
     work_mtime = 0
-    for root in (os.path.join(BASE, "work"), "/opt/embytg-runner"):
+    # E408：node2 的 work 目录在 /opt/embytg-runner-4/work，旧代码只扫
+    # BASE/work 与 runner 根目录 → node2 的长上传「一行日志都没有」时被
+    # 误判成 lane_dead（没有 systemd，active=unknown，只剩这一个证据）。
+    _work_roots = [os.path.join(BASE, "work"), "/opt/embytg-runner"]
+    _work_roots += [os.path.join(d, "work") for d in LANE_DIRS]
+    for root in _work_roots:
         if not os.path.isdir(root):
             continue
         for name in os.listdir(root):

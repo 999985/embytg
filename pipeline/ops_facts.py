@@ -19,6 +19,11 @@ import sys
 import time
 
 PIPE = "/opt/embytg/pipeline"
+# E409：本脚本由 ~/.hermes/scripts/ops_facts.py 用 runpy.run_path 执行，
+# run_path 不会把脚本目录放进 sys.path，`import node_registry` 直接
+# ModuleNotFoundError，FACTS 从「本机 lane」段起全部缺失（2026-12-07 15:30）。
+if PIPE not in sys.path:
+    sys.path.insert(0, PIPE)
 RUNNER = "/opt/embytg-runner"
 TGDB = os.path.join(PIPE, "tg.db")
 TODAY = time.strftime("%F")
@@ -143,18 +148,37 @@ def main():
     except Exception as e:                                     # noqa: BLE001
         print("  读取失败: %s" % str(e)[:60])
 
+    # E408：lane 名单来自 config/nodes.json（唯一真源）。旧代码写死 1/2/3/5/6
+    # 与固定 `ssh` 到 AWS 别名：AWS 退役后 FACTS 每天都是「AWS 未取到」，而真正在跑的
+    # node2-qwen(slot4) 从不出现在清单里。
+    import node_registry as NR
+    _nodes = NR.nodes()
     sec("本机 lane")
-    for unit in ("embytg-runner.service", "embytg-runner@2.service", "embytg-runner@3.service",
-                 "embytg-runner4.service", "embytg-runner@5.service", "embytg-runner@6.service"):
+    _local = next((n for n in _nodes if n["local"]), None)
+    for slot in (_local or {}).get("lanes") or []:
+        unit = "embytg-runner.service" if slot == 1 else "embytg-runner@%d.service" % slot
         print("  %-26s %s" % (unit, sh("systemctl is-active %s" % unit) or "unknown"))
 
-    sec("AWS lane")
-    out = sh("ssh -o BatchMode=yes -o ConnectTimeout=6 awsnode "
-             "'for d in 3 4 5 6; do printf \"lane%s %s\\n\" $d $(systemctl is-active embytg-lane@$d); done'", 20)
-    if out:
-        print("  " + out.replace("\n", "\n  "))
-    else:
-        miss("AWS 未取到（ssh 连不上或超时）")
+    sec("远程 lane")
+    if not any(not n["local"] for n in _nodes):
+        print("  无（注册表里没有远程节点）")
+    for n in _nodes:
+        if n["local"]:
+            continue
+        lanes = n["lanes"]
+        if str(n.get("lanes_service") or "") == "systemd":
+            cmd = "; ".join("printf \"slot%d %%s\\n\" $(systemctl is-active embytg-lane@%d)"
+                            % (x, x) for x in lanes)
+            out = sh("%s '%s'" % (n["ssh"], cmd), 20)
+        else:
+            lane_dir = "%s-%d" % (n["runner_root"], lanes[0]) if lanes else n["runner_root"]
+            out = sh("%s 'pgrep -c -f start_lane.sh | sed \"s/^/start_lane procs=/\"; "
+                     "tail -1 %s/logs/runner.log 2>/dev/null | cut -c1-110'"
+                     % (n["ssh"], lane_dir), 20)
+        if out:
+            print("  [%s] %s" % (n["name"], out.replace("\n", "\n  ")))
+        else:
+            miss("%s 未取到（ssh 连不上或超时）" % n["name"])
 
     sec("告警（近 24h）")
     ap = os.path.join(PIPE, "logs", "alerts.jsonl")

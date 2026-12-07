@@ -30,12 +30,25 @@ import subprocess
 import sys
 
 LOCAL_DIR = os.environ.get("EMBYTG_RUNNER_DIR", "/opt/embytg-runner")
-# 节点名 → ssh 命令（None = 本机）。PC 是间歇节点且代码由它自己拉，
-# 不参与一致性判定：连不上是常态，不能把它算成漂移。
-NODES = [
-    ("oracle", None),
-    ("aws", "ssh -o BatchMode=yes -o ConnectTimeout=8 awsnode"),
-]
+
+
+def _nodes_from_registry():
+    """节点名单来自 config/nodes.json（E408）。
+
+    旧列表写死 oracle/aws：AWS 退役后每次比对都在 ssh 一台死机器；
+    真正跑 slot4 的 node2-qwen 从未参与比对，它的 pc_upload.py 停在
+    12-06 旧版（缺 E406 跨机租约闸门）也没人知道。
+    PC 是间歇节点且代码由它自己拉，不参与一致性判定。
+    """
+    try:
+        import node_registry as NR
+        got = [(n["name"], n["ssh"]) for n in NR.nodes() if n.get("ssh") or n.get("local")]
+        return got or [("oracle", None)]
+    except Exception:                                          # noqa: BLE001
+        return [("oracle", None)]
+
+
+NODES = _nodes_from_registry()
 # 只比真代码：备份/临时/日志文件不参与（*.bak.* / *pre_* / *.pyc）。
 SKIP_RE = ("bak", ".pyc", "__pycache__", ".tmp", ".orig", "pre_", "_old")
 

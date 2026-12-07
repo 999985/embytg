@@ -72,14 +72,42 @@ SIGS = (
 # runner 日志是 "2026-12-03 09:18:55 [slot3] ..."；没有时间戳的行（traceback 续行）沿用上一行
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
 
-# 节点表：name → ssh 命令前缀（None = 本机）
-NODES = {
-    "oracle": None,
-    "aws": "ssh -o BatchMode=yes -o ConnectTimeout=10 awsnode",
-    # PC 不可达时投递：PC 上跑
-    #   scp logs 或直接 ssh 回来执行本脚本 —— 见 docs/CLIENT_SERVER.md
+# 节点表：name → ssh 命令前缀（None = 本机）。
+#
+# E408（2026-12-07）：不再写死。AWS 退役后这里还在每 15 分钟 ssh 它一次，
+# 一条 P1 node_unreachable 全是假的；真正在跑的 node2-qwen（slot4）反而不在
+# 任何探针里。真源是 pipeline/config/nodes.json（node_registry 读取），
+# 加节点只改那一个文件，本轮扫描就生效。
+# PC 仍是「推送式」间歇节点（不在数据面，自己把探针结果 scp 回来）。
+NODES = {}
+NODE_META = {}
+_EXTRA_NODES = {
     "pc": "ssh -o BatchMode=yes -o ConnectTimeout=6 pcnode",
 }
+
+
+def load_nodes():
+    """每次扫描重读注册表：加/退役节点不需要改代码、不需要重启。"""
+    import node_registry as NR
+    NODES.clear()
+    NODE_META.clear()
+    for n in NR.nodes():
+        NODES[n["name"]] = n["ssh"]
+        NODE_META[n["name"]] = n
+    for name, cmd in _EXTRA_NODES.items():
+        NODES.setdefault(name, cmd)
+        NODE_META.setdefault(name, {"name": name, "local": False, "lanes": [],
+                                    "ssh": cmd, "scp": [], "tunnel_port": None})
+    # 极端情况下注册表读不出来：至少保留本机，别把「配置文件坏了」伪装成
+    # 「所有节点都失联」。
+    if "oracle" not in NODES:
+        NODES["oracle"] = None
+        NODE_META.setdefault("oracle", {"name": "oracle", "local": True,
+                                        "lanes": [], "ssh": None, "scp": [],
+                                        "tunnel_port": None})
+
+
+load_nodes()
 
 ZERO_REASONS = ("ZERO", "ZERO_PROGRESS", "ETA", "ETA_TOO_SLOW")
 # 2026-12-06（E381）：零进展告警的两处判据修正。
@@ -108,25 +136,61 @@ def alert(level, code, msg, extra=None):
         return "alert 失败: %s" % e
 
 
-def ensure_remote_files(cmd_prefix):
-    """把 REMOTE_FILES 里每个脚本按 md5 对齐到远程 runner 目录。"""
+def ensure_remote_files(cmd_prefix, scp_prefix=None):
+    """把 REMOTE_FILES 里每个脚本按 md5 对齐到远程 runner 目录。
+
+    E408：scp 必须沿用节点自己的端口/密钥。旧代码只拿 ssh 命令的最后一段
+    （root@127.0.0.1）拼 scp，对 2202 的 node2 会走 22 端口 —— md5 比对用
+    ssh（对），推送用 scp（错），结果是「每次都以为推了，其实没推」。
+    """
     host = cmd_prefix.split()[-1]
+    scp_base = list(scp_prefix or ["scp", "-q", "-o", "BatchMode=yes",
+                                   "-o", "ConnectTimeout=10"])
+    if scp_base and scp_base[-1].endswith(":"):
+        hostpart = scp_base.pop()          # "user@host:"（带端口/密钥的那份）
+    else:
+        hostpart = "%s:" % host
+    # E409：推送失败必须**说出来**。旧代码 `except: pass` + 不看 scp rc，
+    # 推送失败后照常跑远端探针，报出来的却是「can't open file … No such file」
+    # ——把「控制面推文件失败」伪装成「节点失联」（2026-12-07 15:27 node2-qwen）。
+    fails = []
     for path in REMOTE_FILES:
-        try:
-            local = hashlib.md5(open(path, "rb").read()).hexdigest()
-            remote_path = "/opt/embytg-runner/%s" % os.path.basename(path)
+        name = os.path.basename(path)
+        remote_path = "/opt/embytg-runner/%s" % name
+
+        def _up_to_date():
             r = subprocess.run(cmd_prefix.split() + ["md5sum %s" % remote_path],
                                capture_output=True, text=True, timeout=60)
-            if r.returncode == 0 and local in (r.stdout or ""):
-                continue
-            subprocess.run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                            path, "%s:%s" % (host, remote_path)],
-                           capture_output=True, text=True, timeout=90)
-        except Exception:                                   # noqa: BLE001
-            pass
+            return r.returncode == 0 and local in (r.stdout or "")
+
+        try:
+            with open(path, "rb") as fh:
+                local = hashlib.md5(fh.read()).hexdigest()
+        except Exception as e:                              # noqa: BLE001
+            fails.append("%s 本机读取失败: %s" % (name, str(e)[:80]))
+            continue
+        if _up_to_date():
+            continue
+        err = ""
+        for _ in (0, 1):                                    # 一次重试：1702 隧道偶发抖动
+            try:
+                s = subprocess.run(scp_base + [path, hostpart + remote_path],
+                                   capture_output=True, text=True, timeout=90)
+                if s.returncode == 0 and _up_to_date():
+                    err = ""
+                    break
+                err = ((s.stderr or "").strip().splitlines() or
+                       ["scp rc=%s" % s.returncode])[-1][:120]
+            except Exception as e:                          # noqa: BLE001
+                err = str(e)[:120]
+                if not str(e).strip():
+                    err = "scp 异常（无 stderr）"
+        if err:
+            fails.append("%s: %s" % (name, err))
+    return fails
 
 
-def ensure_remote_probe(cmd_prefix):
+def ensure_remote_probe(cmd_prefix, scp_prefix=None):
     """远程节点上的 client_probe.py 必须与本机同一版本，不一致就推过去。
 
     2026-12-04：AWS 那份是 12-03 22:07 手工 scp 的，之后判据改过两次
@@ -134,24 +198,39 @@ def ensure_remote_probe(cmd_prefix):
     做新判定。以 `pipeline/client_probe.py` 为唯一源，md5 不一致就覆盖，
     不再依赖「记得手动 push」。
     """
-    ensure_remote_files(cmd_prefix)
+    return ensure_remote_files(cmd_prefix, scp_prefix)
 
 
-def run_probe(node, cmd_prefix, window):
+def run_probe(node, cmd_prefix, window, slots=None, scp_prefix=None):
     py = sys.executable
     if cmd_prefix is None:
         cmd = [py, PROBE, "--window", str(window)]
+        if slots:
+            cmd += ["--slots", ",".join(str(x) for x in slots)]
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
             return json.loads(r.stdout)
         except Exception as e:                              # noqa: BLE001
             return {"error": "local probe 失败: %s" % e}
     # 远程节点上没有 pipeline 目录，探针放 runner 目录；先对齐版本再跑
-    ensure_remote_probe(cmd_prefix)
+    fails = ensure_remote_probe(cmd_prefix, scp_prefix)
+    if fails:
+        # 脚本没送到就别跑：跑出来的 "can't open file" 会被上层当成节点失联。
+        return {"error": "远端脚本推送失败：%s" % "；".join(fails)[:150]}
     remote = "%s /opt/embytg-runner/client_probe.py --window %d" % (py, window)
+    if slots:
+        # E408：节点上可能有历史槽目录（node2 的 -3/-6 是迁走后留下的）。
+        # 不按注册表过滤会把「本机不该跑的槽」报成 lane_dead。
+        remote += " --slots " + ",".join(str(x) for x in slots)
     cmd = cmd_prefix.split() + [remote]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        # E409：远端文件被镜像重建/清理抹掉时，补推一次再跑，别把一次瞬态
+        # 报成节点失联（15:27 node2-qwen 就是这么响的）。
+        if r.returncode != 0 and ("can't open file" in (r.stderr or "") or
+                                  "No such file" in (r.stderr or "")):
+            if not ensure_remote_probe(cmd_prefix, scp_prefix):
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if not (r.stdout or "").strip():
             return {"error": "无输出 rc=%s %s" % (r.returncode, (r.stderr or "")[-120:])}
         return json.loads(r.stdout.strip().splitlines()[-1])
@@ -536,6 +615,8 @@ def main():
     a = ap.parse_args()
 
     only = [x.strip() for x in a.only.split(",") if x.strip()]
+    # E408：每次扫描重读注册表（加/退役节点即时生效，不需要重启进程）
+    load_nodes()
     report = {"ts": int(time.time()), "window": a.window, "nodes": {}}
     findings = []
 
@@ -558,7 +639,9 @@ def main():
                     pass
             report["nodes"][node] = {"error": "无最新推送（间歇节点，跳过）"}
             continue
-        d = run_probe(node, prefix, a.window)
+        meta = NODE_META.get(node) or {}
+        d = run_probe(node, prefix, a.window, slots=meta.get("lanes") or None,
+                      scp_prefix=meta.get("scp") or None)
         report["nodes"][node] = d
         judge(node, d, a.window, findings)
 

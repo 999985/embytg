@@ -381,6 +381,14 @@ def fix_code_drift(apply):
     base = RP.local_codes()
     deploy = "/opt/embytg-runner/runner_deploy.sh"
     targets = {n: (c.split()[-1] if c else None) for n, c in RP.NODES}
+    # E408：节点地址/端口/密钥的唯一真源是 config/nodes.json。
+    # 旧代码只截 ssh 命令最后一段当拷贝目标，2202 的 node2 会走 22 端口
+    # 推不过去（且失败被当成「部署 rc≠0」而不是配置错）。
+    try:
+        import node_registry as NR
+        _meta = {n["name"]: n for n in NR.nodes()}
+    except Exception:                                          # noqa: BLE001
+        _meta = {}
     for node, r in sorted(bad.items()):
         files = sorted(set(r["missing"]) | set(r["stale"]))
         out["found"].append({"node": node, "missing": r["missing"], "stale": r["stale"]})
@@ -399,9 +407,15 @@ def fix_code_drift(apply):
             if age < 120:
                 out["blocked"].append("%s: %s 刚改 %ds，等改动稳定" % (node, f, age))
                 continue
+            env = dict(os.environ)
+            _m = _meta.get(node) or {}
+            if _m.get("ssh"):
+                env["DEPLOY_SSH_OPTS"] = " ".join(_m["ssh"].split()[1:-1])
+            if _m.get("scp"):
+                env["DEPLOY_SCP_OPTS"] = " ".join(_m["scp"][1:-1])
             try:
                 d = subprocess.run([deploy, p, tgt], capture_output=True,
-                                   text=True, timeout=180)
+                                   text=True, timeout=180, env=env)
             except Exception as e:                              # noqa: BLE001
                 out["blocked"].append("%s: %s 部署异常 %s" % (node, f, str(e)[:80]))
                 continue
