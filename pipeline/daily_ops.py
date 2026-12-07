@@ -1711,6 +1711,33 @@ select count(*) from tree
     except Exception as e:                                          # noqa: BLE001
         line(False, "集群停泊", str(e)[:60])
 
+    # 5.98) Emby 库结构：孤儿父项 / 同 Path 重复（E413，2026-12-08）
+    # 事故：库级 Recursive Refresh 在 FUSE 抖动时把 Season 行删掉，子集 ParentId 悬空；
+    # 之后每次扫描都给它重建一条同 Path 新条目，clean 一次回来一次（每次清理都要停 Emby）。
+    # 机制修复：clean_dup_items 删父项前先迁子项（_reparent）+ --repair-orphans。
+    # 这条盯「新长出来的」：孤儿 >0 或重复 >0 都红，并给出修复命令。
+    sec("5.98) Emby 库结构（孤儿父项）")
+    try:
+        _ldb = "/var/lib/docker/volumes/embytg_embydata/_data/data/library.db"
+        _c = sqlite3.connect("file:%s?mode=ro" % _ldb, uri=True, timeout=15)
+        try:
+            _orph = _c.execute(
+                "select c.Id,c.type,c.ParentId from MediaItems c left join MediaItems p "
+                "on p.Id=c.ParentId where c.ParentId is not null and p.Id is null "
+                "and c.type in (7,8)").fetchall()
+            _dupp = _c.execute(
+                "select count(*) from (select Path from MediaItems where Path is not null "
+                "and Path!='' group by Path having count(*)>1)").fetchone()[0]
+        finally:
+            _c.close()
+        _bad = bool(_orph) or _dupp > 0
+        line(not _bad, "孤儿/重复条目",
+             ("孤儿 %d（%s）；同 Path 重复 %d 组 → clean_dup_items.py --repair-orphans --apply"
+              % (len(_orph), ",".join(str(x[0]) for x in _orph[:5]), _dupp)) if _bad
+             else "孤儿 0；同 Path 重复 0 组")
+    except Exception as e:                                          # noqa: BLE001
+        line(False, "孤儿/重复条目", str(e)[:60])
+
     # 6) 源服
     sec("6) 源服可用性")
     try:

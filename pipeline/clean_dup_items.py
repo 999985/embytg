@@ -82,8 +82,11 @@ def _reparent(con, old_id, keep_id):
       · AncestorIds2.AncestorId  —— 更深后代的祖先链（删剧时，集仍指着被删的剧）
     两项同 Path、同层级，Distance 不变，直接替换即可。
     """
-    n_child = con.execute("update MediaItems set ParentId=? where ParentId=?",
-                          (keep_id, old_id)).rowcount
+    _cols = {r[1] for r in con.execute("pragma table_info(MediaItems)")}
+    n_child = 0
+    if "ParentId" in _cols:          # 老/极简 schema（单测夹具）没有这列
+        n_child = con.execute("update MediaItems set ParentId=? where ParentId=?",
+                              (keep_id, old_id)).rowcount
     n_anc = 0
     if _has(con, "AncestorIds2"):
         n_anc = con.execute("update AncestorIds2 set AncestorId=? where AncestorId=?",
@@ -114,10 +117,8 @@ def repair_orphans(con):
         ptype = 7 if ctype == 8 else 6
         row = con.execute("select Id from MediaItems where type=? and Path=? order by Id limit 1",
                           (ptype, want)).fetchone()
-        if not row and ctype == 8:
-            # 季也丢了：退到剧（集的祖父目录）
-            row = con.execute("select Id from MediaItems where type=6 and Path=? order by Id limit 1",
-                              (os.path.dirname(want),)).fetchone()
+        # 集只挂 Season：挂到 Series 不解决问题（下一次扫描仍按季找不到它，照样重建
+        # 同 Path 新条目），还会让层级错位 —— 所以宁可报 unresolved 也不猜。
         if not row:
             unresolved.append((cid, "no_parent_for:" + want))
             continue
@@ -174,33 +175,36 @@ def apply_for_paths(paths=None, max_groups=50, settle=15):
         con = connect()
         n_items = n_ref = 0
         try:
-            for path, keep, kill in todo:
-                for i in kill:
-                    # E413：先迁子项再删，否则删季/删剧会留下孤儿，
-                    # 下一次扫描又把它建成同 Path 新条目（clean 完还会回来）。
-                    _reparent(con, int(i), int(keep))
-                    con.execute("delete from MediaItems where Id=?", (i,))
-                    n_items += 1
-                    for t in REFS:
-                        if not _has(con, t):
-                            continue
-                        for col in ("ItemId", "Id"):
-                            cols = [r[1] for r in
-                                    con.execute("pragma table_info(%s)" % t).fetchall()]
-                            if col in cols and not (t == "MediaItems"):
-                                try:
-                                    n_ref += con.execute(
-                                        "delete from %s where %s=?" % (t, col), (i,)).rowcount
-                                except sqlite3.Error:
-                                    pass
-                                break
-            con.commit()
-            con.execute("pragma wal_checkpoint(TRUNCATE)")
+            try:
+                for path, keep, kill in todo:
+                    for i in kill:
+                        # E413：先迁子项再删，否则删季/删剧会留下孤儿，
+                        # 下一次扫描又把它建成同 Path 新条目（clean 完还会回来）。
+                        _reparent(con, int(i), int(keep))
+                        con.execute("delete from MediaItems where Id=?", (i,))
+                        n_items += 1
+                        for t in REFS:
+                            if not _has(con, t):
+                                continue
+                            for col in ("ItemId", "Id"):
+                                cols = [r[1] for r in
+                                        con.execute("pragma table_info(%s)" % t).fetchall()]
+                                if col in cols and not (t == "MediaItems"):
+                                    try:
+                                        n_ref += con.execute(
+                                            "delete from %s where %s=?" % (t, col), (i,)).rowcount
+                                    except sqlite3.Error:
+                                        pass
+                                    break
+                con.commit()
+                con.execute("pragma wal_checkpoint(TRUNCATE)")
+            finally:
+                con.close()
         finally:
-            con.close()
-
-        subprocess.run(["docker", "start", "emby"], capture_output=True, timeout=180)
-        time.sleep(settle)
+            # 无论删行成功与否都必须把 Emby 起回来：这个函数会在 15 分钟巡检里
+            # 被自动调用，异常路径把容器留在停止状态 = 全站停播（E413 同轮加固）。
+            subprocess.run(["docker", "start", "emby"], capture_output=True, timeout=180)
+            time.sleep(settle)
         con = connect(ro=True)
         left = len(dups(con))
         con.close()
@@ -246,8 +250,8 @@ def apply_repair_orphans(settle=15):
             con.execute("pragma wal_checkpoint(TRUNCATE)")
         finally:
             con.close()
-        subprocess.run(["docker", "start", "emby"], capture_output=True, timeout=180)
-        time.sleep(settle)
+            subprocess.run(["docker", "start", "emby"], capture_output=True, timeout=180)
+            time.sleep(settle)
         con = connect(ro=True)
         left = len(orphan_items(con))
         con.close()
