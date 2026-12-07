@@ -26,6 +26,7 @@
     python3 src_guard.py --stats                      # 今日各源请求数/成功率
 """
 import argparse
+import contextlib
 import json
 import os
 import socket
@@ -302,6 +303,29 @@ def _skip_labels():
         return set()
 
 
+@contextlib.contextmanager
+def _flock(path):
+    """对 path 加排他锁；没有 fcntl 的平台退化为不加锁。
+
+    2026-12-08 E415：原来的「锁」只包住 os.replace，读-改-写仍在锁外 ——
+    并发进程各自读到同一份旧表，后写的把先写的计数覆盖掉。实测 20 个进程
+    并发记一次失败，conn_strikes 只到 17（丢 3 次）。死源的指数退避因此
+    永远涨不上去。读和写必须在同一把锁里。
+    """
+    try:
+        import fcntl
+    except Exception:                                          # noqa: BLE001
+        yield
+        return
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "a+") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
 def _health_load():
     """读跨进程源健康表（label -> {fails,ts,cool_until,last_status}）。
 
@@ -320,33 +344,27 @@ def _health_rmw(label, mut):
 
     为什么必须加锁：source_pull / gha_next3 / daily_ops 会并发起 Guard，
     无锁 read-modify-write 会让两边的 fails 互相覆盖，熔断永远到不了阈值。
-    写盘用 tmp + os.replace（同目录原子替换），读方永远看不到半截 JSON。
+    2026-12-08 E415：锁原来只包 os.replace，读仍在锁外 —— 并发时后写覆盖
+    先写（20 进程实测丢 3 次计数），死源的 conn_strikes 永远停在 1。
+    现在整段 RMW 都在锁内，写盘仍用 tmp + os.replace（读方看不到半截 JSON）。
     """
     rec = {}
     try:
-        d = _health_load()
-        now = time.time()
-        rec = dict(d.get(label) or {})
-        rec = mut(rec, now) or rec
-        rec["ts"] = now
-        d[label] = rec
-        for k in list(d):
-            r = d[k] or {}
-            # 12h 没再出过事且不在冷却中 → 遗忘，避免一次抖动变成终身惩罚
-            if now - float(r.get("ts") or 0) > HEALTH_TTL and float(r.get("cool_until") or 0) <= now:
-                d.pop(k, None)
-        os.makedirs(os.path.dirname(HEALTH_FILE) or ".", exist_ok=True)
-        tmp = "%s.tmp.%d" % (HEALTH_FILE, os.getpid())
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(d, fh, ensure_ascii=False)
-        try:
-            import fcntl
-            lock_path = HEALTH_FILE + ".lock"
-            with open(lock_path, "a+") as lk:
-                fcntl.flock(lk, fcntl.LOCK_EX)
-                os.replace(tmp, HEALTH_FILE)
-                fcntl.flock(lk, fcntl.LOCK_UN)
-        except Exception:                                      # noqa: BLE001
+        with _flock(HEALTH_FILE + ".lock"):
+            d = _health_load()
+            now = time.time()
+            rec = dict(d.get(label) or {})
+            rec = mut(rec, now) or rec
+            rec["ts"] = now
+            d[label] = rec
+            for k in list(d):
+                r = d[k] or {}
+                # 12h 没再出过事且不在冷却中 → 遗忘，避免一次抖动变成终身惩罚
+                if now - float(r.get("ts") or 0) > HEALTH_TTL and float(r.get("cool_until") or 0) <= now:
+                    d.pop(k, None)
+            tmp = "%s.tmp.%d" % (HEALTH_FILE, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(d, fh, ensure_ascii=False)
             os.replace(tmp, HEALTH_FILE)
     except Exception:                                          # noqa: BLE001
         return rec
@@ -485,20 +503,18 @@ def _host_bad_load():
         return {}
 
 
+def _host_bad_write_locked(d):
+    """调用方已持有 HOST_BAD_FILE 的锁时用这个（flock 不可重入，别再套一层）。"""
+    tmp = "%s.tmp.%d" % (HOST_BAD_FILE, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(d, fh, ensure_ascii=False)
+    os.replace(tmp, HOST_BAD_FILE)
+
+
 def _host_bad_write(d):
     try:
-        os.makedirs(os.path.dirname(HOST_BAD_FILE) or ".", exist_ok=True)
-        tmp = "%s.tmp.%d" % (HOST_BAD_FILE, os.getpid())
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(d, fh, ensure_ascii=False)
-        try:
-            import fcntl
-            with open(HOST_BAD_FILE + ".lock", "a+") as lk:
-                fcntl.flock(lk, fcntl.LOCK_EX)
-                os.replace(tmp, HOST_BAD_FILE)
-                fcntl.flock(lk, fcntl.LOCK_UN)
-        except Exception:                                      # noqa: BLE001
-            os.replace(tmp, HOST_BAD_FILE)
+        with _flock(HOST_BAD_FILE + ".lock"):
+            _host_bad_write_locked(d)
     except Exception:                                          # noqa: BLE001
         pass
 
@@ -518,16 +534,24 @@ def _host_bad_mark(label, host, why="non_json", bump=False):
 
     ``n`` 必须从**未过滤**的表里取：``_host_bad_load()`` 会把过期记录滤掉，
     若从它取 n，退避永远停在第一档（10min），指数增长形同虚设。
+    2026-12-08 E415：读-改-写必须整段在锁内，否则并发 mark 会丢 n（同 _health_rmw）。
     """
     key = _host_bad_key(label, host)
-    now = time.time()
-    d = _host_bad_load()
-    if bump:
-        n = int((_host_bad_read_raw().get(key) or {}).get("n") or 0) + 1
-    else:
-        n = 1
-    d[key] = {"ts": now, "why": str(why)[:40], "n": n}
-    _host_bad_write(d)
+    d = {}
+    try:
+        with _flock(HOST_BAD_FILE + ".lock"):
+            now = time.time()
+            raw = _host_bad_read_raw()
+            d = {k: v for k, v in raw.items()
+                 if isinstance(v, dict) and now - float(v.get("ts") or 0) <= _host_bad_ttl(v)}
+            if bump:
+                n = int((raw.get(key) or {}).get("n") or 0) + 1
+            else:
+                n = 1
+            d[key] = {"ts": now, "why": str(why)[:40], "n": n}
+            _host_bad_write_locked(d)
+    except Exception:                                          # noqa: BLE001
+        pass
     return d
 
 
@@ -535,18 +559,22 @@ def _host_bad_clear(label, host):
     """这个镜像刚刚应答成功 → 立刻摘掉坏记录（不许等到 TTL 才恢复）。
 
     读**原始文件**而不是 ``_host_bad_load()``：后者会过滤掉过期记录，
-    过期条目就会永远留在文件里越积越多。
+    过期条目就会永远留在文件里越积越多。整段在锁内（E415）。
     """
     key = _host_bad_key(label, host)
     try:
-        with open(HOST_BAD_FILE, encoding="utf-8") as fh:
-            d = json.load(fh)
+        with _flock(HOST_BAD_FILE + ".lock"):
+            try:
+                with open(HOST_BAD_FILE, encoding="utf-8") as fh:
+                    d = json.load(fh)
+            except Exception:                                  # noqa: BLE001
+                return
+            if not isinstance(d, dict) or key not in d:
+                return
+            d.pop(key, None)
+            _host_bad_write_locked(d)
     except Exception:                                          # noqa: BLE001
-        return
-    if not isinstance(d, dict) or key not in d:
-        return
-    d.pop(key, None)
-    _host_bad_write(d)
+        pass
 
 
 def load_url_map():
