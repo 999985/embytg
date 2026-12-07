@@ -36,6 +36,7 @@ import time
 
 LOOP_LOG = "/opt/embytg-runner/logs/loop.log"
 ENV_FILE = "/opt/embytg-runner/runner.env"
+DOCS_NODES = "/opt/embytg/docs/NODES.md"   # TG_NODE_SLOTS 的唯一真源（人读/人改的那一行）
 UNITS = {
     1: "embytg-runner.service",
     2: "embytg-runner@2.service",
@@ -103,6 +104,60 @@ def has_transfer():
         return 0
 
 
+def declared_remote():
+    """docs/NODES.md 里声明的远程槽（人改那一行，代码不用动）；找不到返回 None。"""
+    try:
+        with open(DOCS_NODES, encoding="utf-8", errors="replace") as fh:
+            txt = fh.read()
+    except OSError:
+        return None
+    m = re.search(r'TG_NODE_SLOTS="([\d ]+)"', txt)
+    if not m:
+        return None
+    return {int(x) for x in m.group(1).split()}
+
+
+def repair_node_slots(dry=False):
+    """TG_NODE_SLOTS 被写成「本机在跑的槽」时改回 docs 声明的远程名单。
+
+    2026-12-07（E404）：11:15 重登 slot3 时 `TG_NODE_SLOTS` 又被写成
+    "1 2 3 5"（本意「本机跑 1/2/5/3」），与 12-06 E387 是同一种语义写反。
+    后果不是报错，而是**静默变瞎**：watch_lanes 把 1/2/3/5 全当远程跳过，
+    唯一没被跳过的 4 在本机没有 session → 每 45s 起一次、rc=2、15 分钟 18 次；
+    ensure_lanes 反过来把本机 lane 当远程号收掉。症状看起来毫不相干，
+    所以口径必须由唯一真源（docs/NODES.md）兜底，而不是靠人记得。
+
+    只在证据明确时才动手：控制面自己的 1 号槽出现在远程名单里 = 写反了
+    （1 号永远归本机控制面），此时按 docs 改回；其它差异只提示，不猜。
+    """
+    live = remote_slots()
+    decl = declared_remote()
+    if not live or decl is None or live == decl:
+        return []
+    if 1 not in live:
+        return ["TG_NODE_SLOTS=%s 与 docs/NODES.md 声明 %s 不一致（1 号不在其中，"
+                "不自动改，请确认归属）" % (sorted(live), sorted(decl))]
+    if dry:
+        return ["TG_NODE_SLOTS=%s 疑似语义写反（docs 声明 %s），dry 未改"
+                % (sorted(live), sorted(decl))]
+    try:
+        with open(ENV_FILE, encoding="utf-8", errors="replace") as fh:
+            txt = fh.read()
+        new = re.sub(r'^TG_NODE_SLOTS=.*$',
+                     'TG_NODE_SLOTS="%s"' % " ".join(str(x) for x in sorted(decl)),
+                     txt, count=1, flags=re.M)
+        if new != txt:
+            tmp = ENV_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(new)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, ENV_FILE)
+    except OSError as e:
+        return ["TG_NODE_SLOTS 写反（%s）但改不动 runner.env：%s" % (sorted(live), e)]
+    return ["TG_NODE_SLOTS %s → %s（语义写反，已按 docs/NODES.md 改回）"
+            % (sorted(live), sorted(decl))]
+
+
 def local_session_slots():
     """runner.env 里本机真配了 session 的槽位；读不到返回 None（=未知，不做拦截）。
 
@@ -162,6 +217,16 @@ def main():
     events = last_events()
     xfer = has_transfer()
     st = load_state()
+    fixed = repair_node_slots(dry=a.dry)
+    for msg in fixed:
+        print("  " + msg)
+    if fixed and not a.dry and any("已按 docs" in m for m in fixed):
+        try:
+            sys.path.insert(0, "/opt/embytg/pipeline")
+            import alert as A
+            A.alert("P2", "watch_lanes", "TG_NODE_SLOTS 语义写反（" + fixed[-1] + "）")
+        except Exception:                                    # noqa: BLE001
+            pass
     remote = remote_slots()
     local = local_session_slots()
     restarted, alert, notes = [], [], []
