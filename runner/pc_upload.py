@@ -605,11 +605,21 @@ def md5_file(path):
 
 
 def _lease_gate(session_slot, sess_str):
-    """跨机凭据闸门（E349）：同一 session 只允许一台机器在用。
+    """跨机凭据闸门（E349 / E406）：同一 session 只允许一台机器在用。
 
     租约账本在控制面（Oracle）的 pipeline 目录；客户端节点（AWS/PC）没有这个
     目录，也没有跨机共用的号（AWS 的 lane 全绑自己那份 session），所以
     ImportError 就跳过 —— 不能让它把客户端所有上传打断（E354 部署时实测）。
+
+    E406（2026-12-07）：原判据是 cred_leases.host != 本机 hostname。但所有租约
+    都是控制面进程写的（远端经 ssh 调 slot_lease.py），host 恒为 "localhost"；
+    在甲骨文上这个比较永远相等 → 闸门形同虚设。实害：Oracle 手工用
+    --session-slot 4 换片时，node2 的 lane4 正持有同一把 session，两边同时登录
+    → AuthKeyDuplicated 废号（E349 同型）。改为：
+      1. 同时查 slot:<N>（run_one 的锁）和 acct:<指纹>（pc_upload 的锁），
+         过去两边各查各的，谁都不看对方的锁；
+      2. 按 owner 判机器（与 lane_guard 同口径）：localhost / 本机 hostname /
+         本机前缀 = 自己的；别的 owner 未过期就拒绝。
     """
     _pipe = "/opt/embytg/pipeline"
     if os.path.isdir(_pipe) and _pipe not in sys.path:
@@ -618,27 +628,49 @@ def _lease_gate(session_slot, sess_str):
         import slot_lease as _SL
     except ImportError:
         return True
+    import re as _re
     import socket as _socket
     _cred = _SL.cred_of(sess_str)
     _key = _SL.key_for(int(session_slot), _cred)
-    _c = _SL.conn()
-    _row = _c.execute("select owner, host, expires from cred_leases where key=?",
-                      (_key,)).fetchone()
-    _c.close()
-    _host = _socket.gethostname()
+    _me = _socket.gethostname()
     _now = time.time()
-    if _row and float(_row[2] or 0) > _now and _row[1] != _host:
-        print("SESSION_LEASED_ELSEWHERE slot=%s 凭据 %s 正被 %s 持有，拒绝上传"
-              "（同一 session 双 IP 登录会让账号永久失效）"
-              % (session_slot, _cred, _row[1]), flush=True)
-        raise SystemExit(9)
+
+    def _mine(owner):
+        o = str(owner or "")
+        if not o:
+            return False
+        # 旧格式 pc_upload-<pid> / drop-old-<pid> 只可能是本机：客户端节点没有
+        # pipeline 目录，写不了 cred_leases。新格式带 hostname，跨机可分辨。
+        if o == "localhost" or _re.fullmatch(r"(pc_upload|drop-old)-\d+", o):
+            return True
+        return bool(_me) and _me in o
+
+    _c = _SL.conn()
+    try:
+        _rows = {}
+        for _k in (_key, "slot:%d" % int(session_slot)):
+            _r = _c.execute("select owner, host, expires from cred_leases where key=?",
+                            (_k,)).fetchone()
+            if _r:
+                _rows[_k] = _r
+    finally:
+        _c.close()
+
+    for _k, _r in _rows.items():
+        if float(_r[2] or 0) > _now and not _mine(_r[0]):
+            print("SESSION_LEASED_ELSEWHERE slot=%s 凭据 %s 的锁 %s 正被 %s 持有，"
+                  "拒绝上传（同一 session 双 IP 登录会让账号永久失效）"
+                  % (session_slot, _cred, _k, _r[0]), flush=True)
+            raise SystemExit(9)
+
+    _row = _rows.get(_key)
     if not _row or float(_row[2] or 0) <= _now:
         _ok, _r = _SL.acquire(int(session_slot),
-                              owner="pc_upload-%d" % os.getpid(),
+                              owner="pc_upload-%s-%d" % (_me, os.getpid()),
                               ttl=1800, cred=_cred, note="pc_upload")
         if not _ok:
             print("SESSION_LEASE_DENIED slot=%s 凭据 %s 被 %s 持有，拒绝上传"
-                  % (session_slot, _cred, (_r[2] if _r else "?")), flush=True)
+                  % (session_slot, _cred, (_r[1] if _r else "?")), flush=True)
             raise SystemExit(9)
     return True
 

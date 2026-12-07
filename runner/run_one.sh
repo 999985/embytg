@@ -978,7 +978,11 @@ if [ "$UPLOAD_OK" != "1" ]; then
   _last_err="$(grep -iE "ZERO_PROGRESS|STALL_NO_PART|NO_ADMIN_CHANNEL|SystemExit|超出可用会话数|在本机不存在|error|failed|timeout|FloodWait|limit|ETA_TOO_SLOW" "$WORK/upload.log" 2>/dev/null | tail -1 | cut -c1-140)"
   log "UPLOAD_FAILED run=$RUN_KEY rc=${UPLOAD_RC:-?} reason=${_last_err:-unknown}"
 fi
-if [ "$UPLOAD_OK" = "1" ]; then
+if [ "$UPLOAD_OK" = "1" ] && [ -f "$PIPELINE_DIR/upload_health.py" ]; then
+  # E407：客户端节点（node2-qwen）没有 control-plane 的 pipeline 目录，
+  # 过去无条件调用会每单往 upload_health.err 里堆一条
+  # "can't open file '/opt/embytg/pipeline/upload_health.py'"；台账也没记上。
+  # 有文件才记，没文件就跳过（client_probe 那边同理）。
   "$SYSPY" "$PIPELINE_DIR/upload_health.py" --record ok --rc 0 --bytes "$UP_BYTES" \
     --claim "$RUN_KEY" --lane "${ACTIVE_LANE:-$MODE}" --slot "$SLOT" --err="" \
     >>"$BASE/logs/upload_health.err" 2>&1 || true
@@ -987,9 +991,11 @@ if [ "$UPLOAD_OK" != "1" ]; then
   log "UPLOAD failed after retry; see $WORK/upload.log"
   UP_ERR=$(grep -a -E "ZERO_PROGRESS|ETA_TOO_SLOW|STALL_NO_PART|worker 超时|FloodWait|RPC 超时|QuotaRest|no manifest" "$WORK/upload.log" \
             | tail -1 | tr -d '\r' | cut -c1-180)
-  "$SYSPY" "$PIPELINE_DIR/upload_health.py" --record fail --rc "$UPLOAD_RC" --bytes "$UP_BYTES" \
-    --claim "$RUN_KEY" --lane "${ACTIVE_LANE:-$MODE}" --slot "$SLOT" --err="$UP_ERR" \
-    >>"$BASE/logs/upload_health.err" 2>&1 || true
+  if [ -f "$PIPELINE_DIR/upload_health.py" ]; then
+    "$SYSPY" "$PIPELINE_DIR/upload_health.py" --record fail --rc "$UPLOAD_RC" --bytes "$UP_BYTES" \
+      --claim "$RUN_KEY" --lane "${ACTIVE_LANE:-$MODE}" --slot "$SLOT" --err="$UP_ERR" \
+      >>"$BASE/logs/upload_health.err" 2>&1 || true
+  fi
   # E157：源文件不要跟着 media.slotN 一起被 rm 掉。留到 _keep，下一单硬链接复用；
   # 同一份字节第二次仍失败 → 判为坏件，删掉不再复用（否则会无限重传同一坏文件）。
   if [ -n "$MEDIA_NAME" ] && [ -f "$MEDIA_DIR/$MEDIA_NAME" ]; then

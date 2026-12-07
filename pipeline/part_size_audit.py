@@ -25,9 +25,9 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 
 PIPE = "/opt/embytg/pipeline"
-TG_CH = -1004413117262
 OUT = os.path.join(PIPE, "logs", "part_size_audit.json")
 
 
@@ -105,7 +105,7 @@ def main():
         sys.path.insert(0, PIPE)
         import dead_msg_watch as W
         print("  已挂账 %d 条 → requeue_dead 会捡到" % W.mark_lost(dead), flush=True)
-    json.dump({"ts": asyncio.get_event_loop().time() if False else 0,
+    json.dump({"ts": int(time.time()),
                "sampled": len(rows), "bad": bad}, open(OUT, "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
     print("→ %s" % OUT)

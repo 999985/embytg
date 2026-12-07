@@ -98,11 +98,18 @@ from telethon.sessions import StringSession                          # noqa: E40
 
 def load_env(path):
     d = {}
-    for line in open(path, encoding="utf-8-sig"):
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            d[k] = v
+    try:
+        fh = open(path, encoding="utf-8-sig")
+    except OSError:
+        # E407：远程节点没有共享 BASE 的 runner.env（每个 lane 一份），体检脚本
+        # 在那边跑时不能因为读不到这个文件就崩；--no-guard 本来也不需要它。
+        return d
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                d[k] = v
     return d
 
 
@@ -116,12 +123,27 @@ def slot_env_path(slot, default):
     return p if os.path.exists(p) else default
 
 
-async def check_slot(env, slot, key):
-    # lane 自己的 env 里可能叫 TG_SESSION_STRING（不带号），也可能只有一条。
-    sess = env.get(key) or env.get("TG_SESSION_STRING")
-    if not sess:
-        cand = [v for k, v in env.items() if k.startswith("TG_SESSION_STRING") and v.strip()]
+def _pick_session(env, key, dedicated=False):
+    """E407：共享 env 的 TG_SESSION_STRING 是 slot1 的号，别的槽不许回退。
+
+    旧写法 `env.get(key) or env.get("TG_SESSION_STRING")` 会让没有任何 session
+    的槽（如 slot6）拿 1 号号去体检，输出「slot6 Shadrach OK」——一个根本没配
+    的槽被报成健康，真出问题时没人看得见。独占 BASE（/opt/embytg-runner-N）
+    仍允许无号 key 回退：那里的 TG_SESSION_STRING 就是本槽的号（E382 同口径）。
+    """
+    sess = env.get(key)
+    if not sess and (dedicated or key == "TG_SESSION_STRING"):
+        sess = env.get("TG_SESSION_STRING")
+    if not sess and dedicated:
+        cand = [v for k, v in env.items()
+                if k.startswith("TG_SESSION_STRING") and v.strip()]
         sess = cand[0] if len(cand) == 1 else ""
+    return sess or ""
+
+
+async def check_slot(env, slot, key, dedicated=False):
+    # lane 自己的 env 里可能叫 TG_SESSION_STRING（不带号），也可能只有一条。
+    sess = _pick_session(env, key, dedicated)
     if not sess:
         return {"slot": slot, "error": "无 session"}
     rec = {"slot": slot, "ok": True, "channels": {}}
@@ -168,7 +190,8 @@ async def main_async(no_guard=False):
             continue
         env_path = slot_env_path(slot, ENV)
         env = load_env(env_path)
-        rec = await check_slot(env, slot, key)
+        dedicated = os.path.realpath(env_path) != os.path.realpath(ENV)
+        rec = await check_slot(env, slot, key, dedicated=dedicated)
         rec["offline"] = offline_reason(slot, env_path)
         out.append(rec)
     return out

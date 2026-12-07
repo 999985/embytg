@@ -121,6 +121,9 @@ BACKUP_FILES = [
     (ROOT + "/.bot_tokens.json", "config/.bot_tokens.json"),
     (ROOT + "/config/rclone.conf", "config/rclone.conf"),
     (ROOT + "/config/config.toml", "config/config.toml"),
+    # E407：node2-qwen 的地址/槽位唯一真源；git 忽略 pipeline/config/*.json，
+    # 不进备份包的话恢复后节点注册表直接消失。
+    (ROOT + "/pipeline/config/nodes.json", "config/nodes.json"),
     (ROOT + "/.tg_string", "sessions/.tg_string"),
     (ROOT + "/.tg_string2", "sessions/.tg_string2"),
     (ROOT + "/.tg_user.session", "sessions/.tg_user.session"),

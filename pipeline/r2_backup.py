@@ -99,6 +99,7 @@ A_FILES = [
     (".bot_tokens.json", "config/.bot_tokens.json"),
     ("config/rclone.conf", "config/rclone.conf"),
     ("config/config.toml", "config/config.toml"),
+    ("pipeline/config/nodes.json", "config/nodes.json"),   # E407 节点注册表
     ("compose.yaml", "config/compose.yaml"),
     ("rebind-emby.sh", "config/rebind-emby.sh"),
     ("api.sh", "config/api.sh"),
