@@ -68,6 +68,68 @@ def _has(con, table):
                             (table,)).fetchone())
 
 
+def _reparent(con, old_id, keep_id):
+    """删除重复项之前，把它的子项挂到保留项上（E413，2026-12-08）。
+
+    事故：12-07 22:05 一次库级 Recursive Refresh 把「同志亦凡人」的 Season 02
+    （168644）从库里删掉（FUSE 抖动被当成目录消失），而它的子集 168645 没有跟着
+    走 —— 全库唯一一条孤儿集。之后每次库级刷新枚举 Season 02 都找不到它，
+    就再建一条同 Path 新条目（177376→177467→…→184975），clean 完下一轮又回来，
+    每次清理都要停一次 Emby。根因是**删父项不迁子项**。
+
+    两处都要改：
+      · MediaItems.ParentId      —— 直接子项（季下的集、剧下的季）
+      · AncestorIds2.AncestorId  —— 更深后代的祖先链（删剧时，集仍指着被删的剧）
+    两项同 Path、同层级，Distance 不变，直接替换即可。
+    """
+    n_child = con.execute("update MediaItems set ParentId=? where ParentId=?",
+                          (keep_id, old_id)).rowcount
+    n_anc = 0
+    if _has(con, "AncestorIds2"):
+        n_anc = con.execute("update AncestorIds2 set AncestorId=? where AncestorId=?",
+                            (keep_id, old_id)).rowcount
+    return n_child, n_anc
+
+
+def orphan_items(con):
+    """父项已不存在的 Episode(8)/Season(7) 行。"""
+    return con.execute(
+        "select c.Id,c.type,c.Path,c.ParentId from MediaItems c "
+        "left join MediaItems p on p.Id=c.ParentId "
+        "where c.ParentId is not null and p.Id is null and c.type in (7,8)").fetchall()
+
+
+def repair_orphans(con):
+    """把孤儿集/季挂回同目录的现存父项，返回 (fixed, unresolved)。
+
+    判据只看**目录 Path**：集的父是 Path==dirname(集) 的 Season；季的父是
+    Path==dirname(季) 的 Series。找不到就留给人看（unresolved），绝不猜。
+    """
+    fixed, unresolved = [], []
+    for cid, ctype, path, old in orphan_items(con):
+        if not path:
+            unresolved.append((cid, "no_path"))
+            continue
+        want = os.path.dirname(path)
+        ptype = 7 if ctype == 8 else 6
+        row = con.execute("select Id from MediaItems where type=? and Path=? order by Id limit 1",
+                          (ptype, want)).fetchone()
+        if not row and ctype == 8:
+            # 季也丢了：退到剧（集的祖父目录）
+            row = con.execute("select Id from MediaItems where type=6 and Path=? order by Id limit 1",
+                              (os.path.dirname(want),)).fetchone()
+        if not row:
+            unresolved.append((cid, "no_parent_for:" + want))
+            continue
+        new = row[0]
+        con.execute("update MediaItems set ParentId=? where Id=?", (new, cid))
+        if _has(con, "AncestorIds2"):
+            con.execute("update AncestorIds2 set AncestorId=? where ItemId=? and AncestorId=?",
+                        (new, cid, old))
+        fixed.append((cid, old, new))
+    return fixed, unresolved
+
+
 LOCK = "/opt/embytg/pipeline/logs/.clean_dup.lock"
 
 
@@ -114,6 +176,9 @@ def apply_for_paths(paths=None, max_groups=50, settle=15):
         try:
             for path, keep, kill in todo:
                 for i in kill:
+                    # E413：先迁子项再删，否则删季/删剧会留下孤儿，
+                    # 下一次扫描又把它建成同 Path 新条目（clean 完还会回来）。
+                    _reparent(con, int(i), int(keep))
                     con.execute("delete from MediaItems where Id=?", (i,))
                     n_items += 1
                     for t in REFS:
@@ -149,10 +214,137 @@ def apply_for_paths(paths=None, max_groups=50, settle=15):
             lk.close()
 
 
+def apply_repair_orphans(settle=15):
+    """修孤儿父项（E413）。安全语义与 apply_for_paths 一致：
+    flock → 停容器 → 含 WAL 备份 → 只改 library.db 行 → 起容器 → 复核。"""
+    import fcntl
+    lk = None
+    try:
+        os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+        lk = open(LOCK, "a+")
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:                                       # noqa: BLE001
+        return {"skipped": "locked", "fixed": 0}
+    try:
+        con = connect(ro=True)
+        todo = orphan_items(con)
+        con.close()
+        if not todo:
+            return {"fixed": 0, "unresolved": [], "left": 0}
+        os.makedirs(BK, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        subprocess.run(["docker", "stop", "emby"], capture_output=True, timeout=120)
+        time.sleep(3)
+        for ext in ("", "-wal", "-shm"):
+            src = DB + ext
+            if os.path.exists(src):
+                shutil.copy2(src, "%s/library.db.%s%s" % (BK, stamp, ext))
+        con = connect()
+        try:
+            fixed, unresolved = repair_orphans(con)
+            con.commit()
+            con.execute("pragma wal_checkpoint(TRUNCATE)")
+        finally:
+            con.close()
+        subprocess.run(["docker", "start", "emby"], capture_output=True, timeout=180)
+        time.sleep(settle)
+        con = connect(ro=True)
+        left = len(orphan_items(con))
+        con.close()
+        return {"fixed": len(fixed), "moved": fixed, "unresolved": unresolved,
+                "left": left, "backup": "library.db." + stamp}
+    finally:
+        try:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+        finally:
+            lk.close()
+
+
+def delete_items_by_id(ids, settle=15):
+    """按 ItemId 删 library.db 行（幽灵电影用）。**绝不走 API DELETE**。
+
+    2026-12-07 事故（E412）：clean_ghost_movies 原来用 `DELETE /Items/{id}`，
+    而 Emby 4.10 带 admin token 的删除会**级联删磁盘**（经 rclone 挂载 → teldrive
+    软删目录），一次把 21 个电影目录连同 29 个旧侧车带走。这个项目里
+    「绝不用 API DELETE」是铁律，幽灵清理也必须只删库行。
+
+    安全语义与 apply_for_paths 完全一致：flock → 停容器 → 含 WAL 备份 →
+    删 MediaItems + 引用表 → 起容器 → 复核（调用方复核）。
+    """
+    import fcntl
+    ids = [str(i) for i in ids if i]
+    if not ids:
+        return {"items_deleted": 0, "ref_rows": 0}
+    lk = None
+    try:
+        os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+        lk = open(LOCK, "a+")
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:                                       # noqa: BLE001
+        return {"skipped": "locked", "items_deleted": 0}
+    try:
+        os.makedirs(BK, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        subprocess.run(["docker", "stop", "emby"], capture_output=True, timeout=120)
+        time.sleep(3)
+        for ext in ("", "-wal", "-shm"):
+            src = DB + ext
+            if os.path.exists(src):
+                shutil.copy2(src, "%s/library.db.%s%s" % (BK, stamp, ext))
+        con = connect()
+        n_items = n_ref = 0
+        try:
+            for i in ids:
+                n_items += con.execute("delete from MediaItems where Id=?", (i,)).rowcount
+                for t in REFS:
+                    if not _has(con, t):
+                        continue
+                    cols = [r[1] for r in
+                            con.execute("pragma table_info(%s)" % t).fetchall()]
+                    for col in ("ItemId", "Id"):
+                        if col in cols:
+                            try:
+                                n_ref += con.execute(
+                                    "delete from %s where %s=?" % (t, col), (i,)).rowcount
+                            except sqlite3.Error:
+                                pass
+                            break
+            con.commit()
+            con.execute("pragma wal_checkpoint(TRUNCATE)")
+        finally:
+            con.close()
+        subprocess.run(["docker", "start", "emby"], capture_output=True, timeout=180)
+        time.sleep(settle)
+        return {"items_deleted": n_items, "ref_rows": n_ref, "backup": "library.db." + stamp}
+    finally:
+        try:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+        finally:
+            lk.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--repair-orphans", action="store_true",
+                    help="修父项已不存在的集/季（E413）")
     a = ap.parse_args()
+
+    if a.repair_orphans:
+        con = connect(ro=True)
+        todo = orphan_items(con)
+        con.close()
+        print("  孤儿集/季 %d 条" % len(todo))
+        for r in todo[:10]:
+            print("   id=%s type=%s parent=%s %s" % (r[0], r[1], r[3], (r[2] or "")[-60:]))
+        if not a.apply:
+            print("  （dry-run，加 --apply 执行）")
+            return 0
+        r = apply_repair_orphans(settle=30)
+        print("  已修 %s 条（剩余 %s，备份 %s）" % (r.get("fixed"), r.get("left"), r.get("backup")))
+        if r.get("unresolved"):
+            print("  无法自动修 %d 条：%s" % (len(r["unresolved"]), r["unresolved"][:3]))
+        return 0 if not r.get("left") else 1
 
     con = connect(ro=True)
     todo = plan(con)

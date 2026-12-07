@@ -82,6 +82,7 @@ def api_list(qs):
         where.append("source='tmdb'")
     genre = (qs.get("genre") or [""])[0]
     year = (qs.get("year") or [""])[0]
+    todb = (qs.get("todb") or [""])[0] in ("1","true","yes")
     if genre:
         where.append("genres like ?")
         args.append("%%%s%%" % genre)
@@ -91,21 +92,23 @@ def api_list(qs):
     if q:
         where.append("(title like ? or orig_title like ? or cast(tmdb_id as text)=?)")
         args += ["%%%s%%" % q, "%%%s%%" % q, q]
+    if todb:
+        where.append("todb_id is not null")
     w = (" where " + " and ".join(where)) if where else ""
     rows = con.execute("select tmdb_id,kind,title,date,poster,overview,source,"
                        "coalesce(vote,0),coalesce(seasons,0),coalesce(eps_total,0),coalesce(genres,''),"
-                       "coalesce(runtime,0) from catalog" + w, args).fetchall()
+                       "coalesce(runtime,0),coalesce(todb_id,0) from catalog" + w, args).fetchall()
     favs = {(r[0], r[1]) for r in con.execute("select tmdb_id,kind from cat_fav")}
     reqs = {(r[0], r[1]) for r in con.execute("select tmdb_id,kind from cat_req")}
     con.close()
     pool = []
-    for tid, kind, title, date, poster, overview, src, vote, seasons, eps_total, genres, runtime in rows:
+    for tid, kind, title, date, poster, overview, src, vote, seasons, eps_total, genres, runtime, todb_id in rows:
         n = idx.get((tid, kind), 0)
         if tab == "media" and n == 0:
             continue
         if tab == "deleted" and n > 0:
             continue
-        pool.append((tid, kind, title, date, poster, overview, src, n, vote, seasons, eps_total, genres, runtime))
+        pool.append((tid, kind, title, date, poster, overview, src, n, vote, seasons, eps_total, genres, runtime, todb_id))
     if sort == "res":
         pool.sort(key=lambda x: (-x[7], x[2] or ""))
     elif sort == "new":
@@ -118,13 +121,13 @@ def api_list(qs):
         pool.sort(key=lambda x: (-(x[7] > 0), x[2] or ""))
     total, have = len(pool), sum(1 for x in pool if x[7])
     items = []
-    for tid, kind, title, date, poster, overview, src, n, vote, seasons, eps_total, genres, runtime in pool[page * size:(page + 1) * size]:
+    for tid, kind, title, date, poster, overview, src, n, vote, seasons, eps_total, genres, runtime, todb_id in pool[page * size:(page + 1) * size]:
         local = bool(poster and poster.startswith("local:"))
         items.append({"tmdb": tid, "kind": kind, "title": title, "date": date,
                       "poster": ("" if local else poster), "local": local, "have": n, "src": src,
                       "vote": round(vote, 1), "seasons": seasons, "eps_total": eps_total,
                       "genres": genres, "runtime": runtime,
-                      "fav": (tid, kind) in favs, "req": (tid, kind) in reqs})
+                      "todb": bool(todb_id), "fav": (tid, kind) in favs, "req": (tid, kind) in reqs})
     return {"total": total, "have": have, "items": items, "page": page}
 
 
@@ -151,12 +154,12 @@ def api_title(qs):
     idx = resource_index()
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
     r = con.execute("select title,date,poster,overview,genres,vote,runtime,seasons,eps_total,status,lang,tagline,"
-                    "coalesce(backdrop,'') from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone()
+                    "coalesce(backdrop,''),coalesce(todb_id,0) from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone()
     if not r:
         con.close()
         return {"ok": False}
     (title, date, poster, overview, genres, vote, runtime, seasons, eps_total,
-     status, lang, tagline, backdrop) = r
+     status, lang, tagline, backdrop, todb_id) = r
     eps = []
     hits = []
     like = "%%{tmdb=%d}%%" % tid
@@ -192,7 +195,7 @@ def api_title(qs):
             "status": status or "", "have": idx.get((tid, kind), 0),
             "files": hits[:60], "season_map": {str(k): sorted(v) for k, v in seasons_map.items()},
             "episodes": episodes,
-            "backdrop": backdrop or "", "fav": bool(fav), "req": bool(req)}
+            "backdrop": backdrop or "", "todb": bool(todb_id), "fav": bool(fav), "req": bool(req)}
 
 
 def api_toggle(kind, body):

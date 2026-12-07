@@ -209,6 +209,88 @@ def fix_trashed_newer(apply):
     return out
 
 
+# ── 2b. 父目录被软删、子文件仍 active（整部片从挂载消失）──────────
+TRASHED_PARENT_SQL = (
+    "select f.id, f.name, to_char(f.deleted_at, 'YYYY-MM-DD HH24:MI') "
+    "from files f where f.kind='folder' and f.status='trashed' "
+    "and f.deleted_at is not null "
+    "and exists (select 1 from files c where c.parent_id=f.id and c.status='active' "
+    "            and lower(c.name) ~ '\\.(mp4|mkv|mov|ts|m4v)$') "
+    "and not exists (select 1 from files p where p.id=f.parent_id and p.status<>'active') "
+    "order by f.deleted_at desc limit 200")
+
+
+def _psql(q, timeout=120):
+    r = subprocess.run(["docker", "exec", "-i", "teldrive-postgres", "psql",
+                        "-U", "teldrive", "-d", "teldrive", "-Atq", "-F", "|", "-c", q],
+                       capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or "").strip()[:200])
+    return (r.stdout or "").strip()
+
+
+def parse_psql_rows(out):
+    """psql -Atq -F'|' 输出 → [(id, name, deleted_at)]，坏行跳过。"""
+    rows = []
+    for line in (out or "").splitlines():
+        parts = line.split("|")
+        if len(parts) != 3 or not parts[0].strip():
+            continue
+        rows.append(tuple(x.strip() for x in parts))
+    return rows
+
+
+def fix_trashed_parent(apply):
+    """文件夹被软删（status=trashed）但里面还有 active 正片 → 整部片从挂载消失。
+
+    2026-12-07 22:07 事故：21 个电影目录被经 rclone 挂载的批量删除一并 trashed
+    （同时删掉 29 个旧侧车），子文件仍是 active。结果：Emby 条目还在、挂载上文件没了、
+    下一轮台账重建直接掉 21 行 → 契约 C1 变红（仅Emby 21 / 仅台账 21），
+    观众点开就是播不了。修回只改 status/deleted_at，不碰字节、不碰 TG 消息，可逆。
+
+    判据刻意收窄，避免把「主动退役的目录」也复活：
+      · 只看 kind='folder' 且 status='trashed'
+      · 必须有 active 的视频子文件（真·整目录误删；正常退役时子文件一起 trashed）
+      · 父目录必须还活着（父目录也没了就恢复不到树上，交给人）
+    """
+    out = {"name": "trashed_parent", "found": [], "fixed": [], "blocked": []}
+    try:
+        rows = parse_psql_rows(_psql(TRASHED_PARENT_SQL))
+    except Exception as e:                                     # noqa: BLE001
+        out["blocked"].append("查 teldrive 失败：%s" % str(e)[:120])
+        return out
+    if not rows:
+        return out
+    out["found"] = [{"id": i, "name": n, "deleted_at": d} for i, n, d in rows]
+    if not apply:
+        return out
+    ids = ",".join("'%s'" % i.replace("'", "''") for i, _, _ in rows)
+    try:
+        _psql("update files set status='active', deleted_at=null where kind='folder' "
+              "and status='trashed' and id in (%s);" % ids)
+    except Exception as e:                                     # noqa: BLE001
+        out["blocked"].append("恢复失败：%s" % str(e)[:120])
+        return out
+    left = parse_psql_rows(_psql(TRASHED_PARENT_SQL))
+    left_ids = {i for i, _, _ in left}
+    out["fixed"] = [n for i, n, _ in rows if i not in left_ids]
+    if left_ids:
+        out["blocked"].append("恢复后仍有 %d 个目录不可见（rclone 缓存/父目录缺失）"
+                              % len(left_ids))
+    # 挂载侧目录缓存（dir-cache-time 10m）不会自己知道恢复 → 主动忘掉
+    for d in ("Movies", "TV"):
+        if os.environ.get("AUTOFIX_NO_RC") == "1":          # 测试里不碰生产挂载
+            break
+        try:
+            subprocess.run(["rclone", "rc", "--url", "127.0.0.1:5572",
+                            "vfs/forget", "dir=" + d],
+                           capture_output=True, timeout=30,
+                           env=dict(os.environ, RCLONE_CONFIG="/opt/embytg/config/rclone.conf"))
+        except Exception:                                      # noqa: BLE001
+            pass
+    return out
+
+
 # ── 3. 磁盘偏低 → 回收 teldrive 冷缓存 ───────────────────────────
 def fix_disk(apply, floor_gb=12):
     out = {"name": "disk", "found": [], "fixed": [], "blocked": []}
@@ -327,30 +409,75 @@ def fix_cache_cap(apply):
 
 
 # ── 6. 契约红项 → 自动补 NFO / 补扫 ─────────────────────────────
+def contract_fails(d):
+    """从 integrity_contract.json 里取失败项（纯函数，回归测试直接喂真实 JSON）。
+
+    2026-12-08 事故：这里原来写的是 `d.get("checks")`，而契约文件**根本没有 checks 键**
+    —— 它是 C1..C7 + verdict + pass。于是 fails 恒为空 → `autofix.py --only contract`
+    永远回「没有需要处置的项」，契约红了 21 条 NFO + 21 个目录，自动处置一次都没触发。
+    判据的键名以 `integrity_contract.py` 写出来的 verdict 为准，别再猜。
+    """
+    if not isinstance(d, dict) or d.get("pass"):
+        return []
+    verdict = d.get("verdict") or {}
+    return [k for k, v in verdict.items() if v is False]
+
+
+# ── 6. 契约红项 → 自动补 NFO / 补扫 / 恢复被软删的父目录 ─────────
 def fix_contract(apply):
     out = {"name": "contract", "found": [], "fixed": [], "blocked": []}
     f = os.path.join(HERE, "logs", "integrity_contract.json")
     if not os.path.exists(f):
+        out["blocked"].append("没有 logs/integrity_contract.json，先跑 integrity_contract.py")
         return out
     try:
         d = json.load(open(f, encoding="utf-8"))
-    except Exception:                                          # noqa: BLE001
+    except Exception as e:                                     # noqa: BLE001
+        out["blocked"].append("契约文件读不了：%s" % str(e)[:100])
         return out
-    if d.get("pass"):
+    fails = contract_fails(d)
+    if not fails:
         return out
-    fails = [k for k, v in (d.get("checks") or d).items()
-             if isinstance(v, dict) and v.get("ok") is False]
-    out["found"] = fails[:6]
+    out["found"] = fails
     if not apply:
         return out
-    if any("NFO" in str(x) or "C4" in str(x) for x in fails):
+
+    # 顺序有讲究：先恢复「整目录被软删」的片（C1 的根因），再补侧车，最后补扫。
+    if any("C1" in x for x in fails):
+        try:
+            tp = fix_trashed_parent(True)
+            if tp.get("fixed"):
+                out["fixed"].append("trashed_parent 恢复 %d 个目录" % len(tp["fixed"]))
+            if tp.get("blocked"):
+                out["blocked"].extend(tp["blocked"])
+        except Exception as e:                                 # noqa: BLE001
+            out["blocked"].append("trashed_parent：%s" % str(e)[:120])
+    if any("C4" in x for x in fails):
         r = subprocess.run([sys.executable, os.path.join(HERE, "nfo_gen.py")],
                            capture_output=True, text=True, timeout=900)
         out["fixed"].append("nfo_gen rc=%d" % r.returncode)
-    if any("C1" in str(x) or "Emby" in str(x) for x in fails):
+        if r.returncode != 0:
+            out["blocked"].append("nfo_gen 失败：%s" % (r.stderr or "")[-160:])
+    if any(("C1" in x or "C3" in x or "C7" in x) for x in fails):
         r = subprocess.run([sys.executable, os.path.join(HERE, "emby_gap_fix.py"), "--apply"],
                            capture_output=True, text=True, timeout=900)
         out["fixed"].append("emby_gap_fix rc=%d" % r.returncode)
+        if r.returncode != 0:
+            out["blocked"].append("emby_gap_fix 失败：%s" % (r.stderr or "")[-160:])
+
+    # 复核：必须拿真实输出说话，不能只看 rc
+    try:
+        r = subprocess.run([sys.executable, os.path.join(HERE, "integrity_contract.py"),
+                            "--json"], capture_output=True, text=True, timeout=900)
+        line = [x for x in (r.stdout or "").splitlines() if x.strip().startswith("{")]
+        after = json.loads(line[-1]) if line else {}
+        left = [k for k, v in (after.get("verdict") or {}).items() if v is False]
+        if left:
+            out["blocked"].append("复核仍红：%s" % ",".join(left))
+        else:
+            out["fixed"].append("复核契约 PASS")
+    except Exception as e:                                     # noqa: BLE001
+        out["blocked"].append("复核失败：%s" % str(e)[:120])
     return out
 
 
@@ -450,6 +577,7 @@ def fix_code_drift(apply):
 CHECKS = {
     "stale_lock": fix_stale_lock,
     "trashed_newer": fix_trashed_newer,
+    "trashed_parent": fix_trashed_parent,
     "disk": fix_disk,
     "lanes": fix_lanes,
     "cache_cap": fix_cache_cap,

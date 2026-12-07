@@ -11,11 +11,18 @@ Emby 的 Movie 条目不会被删**，累积成 227 条幽灵（点开播放失�
 `drop_old.py` 的 ④ 已在同日修好（Episode,Movie + 精确 Path），这个脚本负责
 **清理存量**，并把「幽灵数」变成一个可每日复核的数字。
 
-## 判据（三重确认才删，删的是条目不是文件）
+## 判据（四重确认才删；删的是**库行**，绝不碰文件）
 
 1. 该 Path 在 teldrive `files` 里没有 active 行
-2. 该 Path 在挂载上 `os.path.exists()` 为 False
-3. 只有 1+2 同时成立才 `DELETE /Items/{id}`；任何一条不满足 → 只列出不动
+2. 该 Path **也不在回收站**（`status='trashed'` / `deleted_at` 非空）—— E412：
+   目录被软删时子文件仍 active，只查 active 会把「可恢复」当成「已丢」
+3. 该 Path 在挂载上 `os.path.exists()` 为 False
+4. 只有 1+2+3 同时成立才算幽灵；删除走 `clean_dup_items.delete_items_by_id`
+   （停容器 → 含 WAL 备份 → 只删 library.db 行 → 起容器 → 复核）
+
+**绝不用 `DELETE /Items/{id}`**：Emby 4.10 带 admin token 会级联删磁盘文件
+（经 rclone 挂载 → teldrive 软删整个目录）。2026-12-07 22:07 就是这么一次
+带走 21 个电影目录 + 29 个旧侧车的。
 
 ## 用法
 
@@ -61,6 +68,30 @@ select path from tree where lower(name) ~ '<RE>';
 """.replace("<RE>", MEDIA_RE)
 
 
+Q_TD_ALL = r"""
+with recursive down as (
+  select id, name::text as name, '/mnt/embytg/Movies/'||name::text as path
+    from teldrive.files where parent_id is null and name='Movies' and kind='folder'
+  union all
+  select f.id, f.name::text, d.path||'/'||f.name::text
+    from teldrive.files f join down d on f.parent_id=d.id
+)
+select path from down where lower(name) ~ '<RE>';
+""".replace("<RE>", MEDIA_RE)
+
+
+def teldrive_trashed():
+    """回收站里的路径（status=trashed / deleted_at 非空，含被软删的父目录）。
+
+    E412：这些**不是幽灵**。文件还在 TG 里，只是目录被软删；把它们当幽灵删掉
+    等于把「可恢复」变成「真丢」。判据必须把回收站算进「文件还在」。
+    """
+    p = subprocess.run(["docker", "exec", "-i", "teldrive-postgres", "psql",
+                        "-U", "teldrive", "-d", "teldrive", "-At"],
+                       input=Q_TD_ALL, capture_output=True, text=True, timeout=300)
+    return set(x.strip() for x in p.stdout.splitlines() if x.strip())
+
+
 def emby_movies():
     out, start = [], 0
     while True:
@@ -85,6 +116,25 @@ def host_of(path):
     return HOST + path[len(CONT):] if path.startswith(CONT) else path
 
 
+def classify(em, td, trash, exists=os.path.exists, host_of=host_of):
+    """把 Emby 条目分成 幽灵 / 回收站 / 存疑（纯函数，回归测试直接喂集合）。
+
+    E412 的教训：只查 active 会把「目录被软删」的片子判成幽灵并删掉条目，
+    而 Emby 的删除会级联删磁盘 —— 可恢复变成真丢。回收站必须先于 exists() 判断。
+    """
+    ghosts, unsafe, recycled = [], [], []
+    for i, p in em:
+        if not p or p in td:
+            continue
+        if p in trash:
+            recycled.append((i, p))
+        elif exists(host_of(p)):
+            unsafe.append((i, p))
+        else:
+            ghosts.append((i, p))
+    return ghosts, unsafe, recycled
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true")
@@ -97,43 +147,38 @@ def main():
 
     em = emby_movies()
     td = teldrive_movies()
-    cands = [(i, p) for i, p in em if p and p not in td]
-    ghosts, unsafe = [], []
-    for i, p in cands:
-        if os.path.exists(host_of(p)):
-            unsafe.append((i, p))        # teldrive 没行但盘上还在 → 不碰（可能是在途/改名中间态）
-        else:
-            ghosts.append((i, p))
+    trash = teldrive_trashed()
+    ghosts, unsafe, recycled = classify(em, td, trash)
 
     if a.as_json:
         print(json.dumps({"emby": len(em), "teldrive": len(td),
                           "ghosts": [p for _, p in ghosts],
+                          "recycled": [p for _, p in recycled],
                           "unsafe": [p for _, p in unsafe]}, ensure_ascii=False))
     else:
-        print("[%s] Emby=%d teldrive=%d 待清幽灵=%d 存疑(盘上还在)=%d"
-              % (time.strftime("%F %T"), len(em), len(td), len(ghosts), len(unsafe)))
+        print("[%s] Emby=%d teldrive=%d 待清幽灵=%d 回收站(不删)=%d 存疑(盘上还在)=%d"
+              % (time.strftime("%F %T"), len(em), len(td), len(ghosts),
+                 len(recycled), len(unsafe)))
         for _, p in ghosts[:10]:
             print("  GHOST", p)
+        for _, p in recycled[:5]:
+            print("  TRASH", p)
         for _, p in unsafe[:5]:
             print("  SKIP ", p)
 
     if not a.apply or not ghosts:
         return 1 if ghosts else 0
 
-    ok = bad = 0
-    for i, p in ghosts:
-        req = urllib.request.Request("%s/Items/%s?api_key=%s" % (E, i, T), method="DELETE")
-        try:
-            urllib.request.urlopen(req, timeout=60).read()
-            ok += 1
-        except Exception as e:                                   # noqa: BLE001
-            bad += 1
-            print("  ! 删除失败 %s: %s" % (p[:60], type(e).__name__), file=sys.stderr)
-    print("删除提交：OK=%d 失败=%d" % (ok, bad))
+    # 铁律：绝不用 DELETE /Items/{id} —— Emby 4.10 会级联把磁盘文件删掉
+    # （经 rclone 挂载 → teldrive 软删整个目录）。E412：2026-12-07 22:07 一次
+    # 带走 21 个电影目录 + 29 个旧侧车。只删 library.db 行，文件一个字节不碰。
+    import clean_dup_items as CD
+    res = CD.delete_items_by_id([i for i, _ in ghosts])
+    print("库行删除：%s" % json.dumps(res, ensure_ascii=False))
 
     # 复核：重新枚举，仍未消失的算残留
     left = [(i, p) for i, p in emby_movies() if p and p not in teldrive_movies()]
-    left = [(i, p) for i, p in left if not os.path.exists(host_of(p))]
+    left = [(i, p) for i, p in left if p not in trash and not os.path.exists(host_of(p))]
     print("复核：残留幽灵 %d 条" % len(left))
     return 0 if not left else 1
 

@@ -46,6 +46,7 @@ except Exception:                                                  # noqa: BLE00
 LABEL = {
     "stale_lock": "僵尸 slot 锁/心跳",
     "trashed_newer": "被级联软删的新片",
+    "trashed_parent": "整目录被软删的片（子文件还 active）",
     "disk": "磁盘冷缓存回收",
     "lanes": "lane 服务重起",
     "cache_cap": "缓存上限压回",
