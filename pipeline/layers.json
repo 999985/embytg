@@ -282,6 +282,8 @@
   "upgrade_from_channels.py",
   "watch_lanes.py",
   "watchdog_quick.py",
-  "web_lookup.py"
+  "web_lookup.py",
+  "coverage_page.py",
+  "coverage_server.py"
  ]
 }

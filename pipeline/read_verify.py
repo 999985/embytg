@@ -39,6 +39,12 @@ MOUNT_ERR_MARKS = ("Errno 107", "Transport endpoint is not connected",
 MOUNT_RETRY_WAIT = int(os.environ.get("RV_MOUNT_RETRY_WAIT", "5"))
 MOUNT_RETRY_N = int(os.environ.get("RV_MOUNT_RETRY_N", "3"))
 
+# E411：Errno 5（EIO）不是「这一条坏了」的证据。rclone 在挂载被重活占满、
+# 后端分片暂时取不到时会对**整片目录**回 EIO（12-07 20:53–21:12 国漫 9 条
+# 一轮全是 EIO，事后 dd 每条都读得出）。这类错误要和单文件损坏分开：
+# 同目录兄弟文件也读不出 = 挂载/目录层故障，不记 fail_at。
+EIO_MARKS = ("Errno 5", "Input/output error")
+
 DDL = """
 CREATE TABLE IF NOT EXISTS read_verify(
   path    TEXT PRIMARY KEY,
@@ -91,6 +97,42 @@ def conn(write=False):
 
 def _is_mount_err(err):
     return any(m in (err or "") for m in MOUNT_ERR_MARKS)
+
+
+def _is_eio(err):
+    return any(m in (err or "") for m in EIO_MARKS)
+
+
+def _dir_canary(p, timeout=15):
+    """同目录兄弟文件读 4KB，用来区分「这一条坏」和「整片目录 EIO」。
+
+    返回 True  = 目录可读（别的文件读得出 → EIO 属于本文件）
+         False = 目录整片读不出（挂载/后端层，不能记成文件失败）
+         None  = 目录里没有别的文件可参照（按单文件失败处理）
+    """
+    d = os.path.dirname(p)
+    try:
+        cands = [os.path.join(d, n) for n in sorted(os.listdir(d))]
+    except OSError:
+        return False
+    tried = 0
+    for q in cands:
+        if q == p or not os.path.isfile(q):
+            continue
+        tried += 1
+        try:
+            r = subprocess.run(
+                [sys.executable, os.path.join(HERE, "_read_probe.py"), q, "4096"],
+                capture_output=True, text=True, timeout=timeout)
+            if r.returncode == 0:
+                return True
+        except subprocess.TimeoutExpired:
+            pass
+        except Exception:                                    # noqa: BLE001
+            pass
+        if tried >= 3:
+            return False
+    return False if tried else None
 
 
 def _probe_once(p):
@@ -147,7 +189,7 @@ def verify(rel, c=None):
         return True, "已删除（清掉读回行）", 0
     t0 = time.time()
     ok, err = _probe_once(p)
-    if not ok and _is_mount_err(err):
+    if not ok and (_is_mount_err(err) or _is_eio(err)):
         # E376：挂载重挂是秒级事件（05:00:05 stop → 05:00:11 起来）。等一小会儿
         # 再探，最多 3 次；仍挂死才记账（那种情况 mount 单元/daily_ops 会报）。
         for _ in range(MOUNT_RETRY_N):
@@ -155,8 +197,15 @@ def verify(rel, c=None):
             if not os.path.exists(p):
                 break
             ok, err = _probe_once(p)
-            if ok or not _is_mount_err(err):
+            if ok or not (_is_mount_err(err) or _is_eio(err)):
                 break
+        if not ok and _is_eio(err) and _dir_canary(p) is False:
+            # E411：兄弟文件也 EIO = 目录/挂载层的瞬时故障，不是这条文件坏了。
+            # 不写 fail_at（否则契约 C5 红 6h，auto_repair_dead 还会拿健康文件
+            # 去重下几 GB）；本行保持原状，下一轮 backfill 自然重新验。
+            if own:
+                c.close()
+            return True, "目录整片 EIO（挂载类，不记失败）", int((time.time() - t0) * 1000)
     ms = int((time.time() - t0) * 1000)
     now = int(time.time())
     if ok:
