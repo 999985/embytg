@@ -316,14 +316,6 @@ def sweep_slot_leases(apply=False, grace=180, now=None):
             continue
         if GS._hb_fresh(run_id, max_age=grace):                # 持有者活着
             continue
-        # 2026-12-07 19:05：**心跳文件缺失 ≠ 心跳过期**。过期是「有人在写但停了」，
-        # 那是死掉的硬证据；缺失可能只是控制面被重建/被别的清理逻辑误删，而我们
-        # 在下载阶段连 argv 证据都没有（gha_upload 还没起）。缺 hb 时把宽限拉到
-        # 900s：刚领号正在下片的活租约绝不能被放掉——放掉就是同号双 IP
-        # → AuthKeyDuplicated。真死的租约 15 分钟后照样收，只是慢一点。
-        if not os.path.exists(os.path.join(GS.HB_DIR, "%s.hb" % run_id)) \
-                and base - float(d.get("ts") or 0) < 900:
-            continue
         # 心跳文件可能被子进程遗落/被清掉，而上传还在跑（run_one 只绑父进程存活，
         # 心跳子进程自己先没了就没有新心跳）。再加一条硬证据：run_id 出现在某个
         # 活进程 argv 里（gha_upload.py --job work/<run_id>/job.json）。
