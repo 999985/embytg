@@ -47,6 +47,13 @@ COOLDOWN = {"autoingest_run": 3600, "mount_restart": 1800, "refresh_lib": 600, "
             "nfo_fill": 1800, "refresh_series": 1800, "restart_container": 1800, "alert": 3600,
             "gha_watch": 1800}
 DISK_WARN_GB, DISK_CRIT_GB = 20.0, 12.0
+# 2026-12-07：systemd 单元「重启风暴」的判据窗口。旧判据直接拿 NRestarts
+# （**开机以来累计值**）>=3 报 P1，既不区分退出原因也没有时间窗——embytg-finalize
+# 的 --loop 检测到源码更新时会主动 exit 0 交给 systemd 重启加载新代码
+# （auto_finalize.main 的设计行为），改几次代码就攒到 3 次，必然假告警。
+UNIT_RESTART_WINDOW_MIN = 360
+RESTART_FAIL_P1 = 3        # 窗口内非正常退出 >=3 次 = 真崩溃循环
+RESTART_SPIN_P2 = 10       # 窗口内干净退出重启 >=10 次 = sleep 被绕过/部署过于频繁
 
 # 2026-11-15（E125）：已知的「同 Path 重复 Episode」基线条数。
 # 2026-11-15 已清零：那条（偶像选拔 S01E03）是直接改 library.db 精确删掉的
@@ -611,6 +618,28 @@ def sense_cron():
             "period_min": schedule_period_min(st.get("schedule"))}
 
 
+def unit_restart_window(unit, minutes=UNIT_RESTART_WINDOW_MIN):
+    """近 N 分钟内该 unit 的「重启次数 / 失败退出次数」（journal 口径）。
+
+    为什么不用 NRestarts：那是开机以来的累计值，不区分退出原因，也不随时间
+    衰减——累计到 3 就报等于「历史上崩过三次」永远成立。这里只数窗口内的
+    systemd 事实：`Scheduled restart job` = 发生了一次再启；
+    `Failed with result` = 该次退出不是成功退出（exit-code/signal/timeout…）。
+    干净退出的再启（代码热更新、空闲重启）不计入 failed。
+    """
+    rc, out = run("journalctl -u %s --since '-%dmin' -o cat --no-pager" % (unit, minutes),
+                  timeout=30)
+    if rc != 0:
+        return None
+    restarts = failed = 0
+    for ln in (out or "").splitlines():
+        if "Scheduled restart job" in ln:
+            restarts += 1
+        elif "Failed with result" in ln:
+            failed += 1
+    return {"restarts": restarts, "failed": failed, "minutes": minutes}
+
+
 def sense():
     f = {}
     du = shutil.disk_usage("/")
@@ -626,13 +655,22 @@ def sense():
 
     rc, out = run("docker ps --filter health=unhealthy --format '{{.Names}}'")
     f["unhealthy"] = [x for x in out.split() if x]
-    f["restarts"] = {}
+    f["restarts"], f["restart_results"], f["unit_active"] = {}, {}, {}
+    f["restart_windows"] = {}
     for unit in ("embytg-autoops", "embytg-finalize", "embytg-mount"):
-        rc, out = run("systemctl show %s -p NRestarts --value" % unit, timeout=20)
+        rc, out = run("systemctl show %s -p NRestarts -p Result -p ActiveState" % unit, timeout=20)
+        kv = {}
+        for ln in (out or "").splitlines():
+            if "=" in ln:
+                k, v = ln.split("=", 1)
+                kv[k.strip()] = v.strip()
         try:
-            f["restarts"][unit] = int((out or "0").strip())
+            f["restarts"][unit] = int(kv.get("NRestarts") or 0)
         except ValueError:
             f["restarts"][unit] = 0
+        f["restart_results"][unit] = kv.get("Result") or ""
+        f["unit_active"][unit] = kv.get("ActiveState") or ""
+        f["restart_windows"][unit] = unit_restart_window(unit)
     rc, out = run("docker ps -q | wc -l")
     f["containers"] = int(out.strip() or 0)
 
@@ -881,10 +919,34 @@ def analyze(f, st=None):
             out.append(("P1", "scan_stuck", "全库扫描已跑 %s 分钟（>%d）" % (r.get("minutes"), SCAN_LIMIT_MIN), "alert"))
     except Exception:                                              # noqa: BLE001
         pass
-    rs = f.get("restarts") or {}
-    for unit, n in rs.items():
-        if n and n >= 3:
-            out.append(("P1", "restart_storm", "%s 已重启 %d 次" % (unit, n), "alert"))
+    # 2026-12-07（restart_storm 假告警）：旧判据 `NRestarts >= 3` 拿**开机以来
+    # 累计值**当风暴，且不区分退出原因。embytg-finalize --loop 在源码更新后
+    # 主动 exit 0 让 systemd 重启加载新代码（设计行为），改几次代码就攒到 3 次
+    # → P1。改为 journal 窗口口径：近 6h 内**非正常退出** >=3 次才是崩溃循环；
+    # 干净退出的再启不报（只有快到 10 次/6h，说明 sleep 被绕过，才降级 P2）。
+    rwin = f.get("restart_windows") or {}
+    rres = f.get("restart_results") or {}
+    for unit, w in rwin.items():
+        if not isinstance(w, dict):
+            continue
+        failed, restarts = int(w.get("failed") or 0), int(w.get("restarts") or 0)
+        mins = int(w.get("minutes") or UNIT_RESTART_WINDOW_MIN)
+        if failed >= RESTART_FAIL_P1:
+            out.append(("P1", "restart_storm",
+                        "%s 近 %d 分钟内失败退出 %d 次（再启 %d 次，Result=%s）"
+                        % (unit, mins, failed, restarts, rres.get(unit) or "?"), "alert"))
+        elif restarts >= RESTART_SPIN_P2:
+            out.append(("P2", "restart_spin",
+                        "%s 近 %d 分钟内重启 %d 次（均干净退出：代码热更新/部署过频）"
+                        % (unit, mins, restarts), "alert"))
+    # NRestarts 停涨 + unit 已 failed = systemd 放弃重启（Restart=always 也有
+    # StartLimit）。旧判据用累计值碰巧能看见这种，但它同时误报干净重启；
+    # ActiveState 是直接事实，单独判，不依赖计数器。
+    for unit, astate in (f.get("unit_active") or {}).items():
+        if astate == "failed":
+            out.append(("P1", "unit_failed",
+                        "%s 已 failed（systemd 放弃重启，Result=%s）"
+                        % (unit, rres.get(unit) or "?"), "alert"))
     if f.get("trash_gb", 0) > 2:
         out.append(("P2", "trash_big", "回收目录 %.1f GB" % f["trash_gb"], "purge_trash"))
     c = f.get("cron") or {}
