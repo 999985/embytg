@@ -1698,6 +1698,19 @@ select count(*) from tree
     except Exception as e:                                          # noqa: BLE001
         line(False, "清单新鲜", str(e)[:60])
 
+    # 5.97) 爆发停泊回收（E410）
+    # 一次坏目录应答会连坐几百条「这部剧 0 集」→ 身份级 7 天停泊，把整部剧在
+    # 所有源上冷藏一周。写侧已加爆发闸门，这里盯「历史/新长出来的」是否被回收：
+    # 还有「同源 ±300s ≥50 条」的周级停泊 = 回收没做，直接红（附条数）。
+    sec("5.97) 爆发停泊（同源分钟集群）")
+    try:
+        _r = subprocess.run([sys.executable, os.path.join(HERE, "unpark_burst_parks.py"), "--check"],
+                            capture_output=True, text=True, timeout=180)
+        _out = ((_r.stdout or "").strip().splitlines() or ["无输出"])
+        line(_r.returncode == 0, "集群停泊", _out[0])
+    except Exception as e:                                          # noqa: BLE001
+        line(False, "集群停泊", str(e)[:60])
+
     # 6) 源服
     sec("6) 源服可用性")
     try:

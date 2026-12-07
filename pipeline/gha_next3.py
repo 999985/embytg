@@ -168,6 +168,20 @@ CHANNELS_FILE = os.path.join(HERE, ".gha_channels.json")
 CHANNEL_RR = os.path.join(HERE, ".gha_channel_rr")
 NEW_DONE = os.path.join(HERE, ".gha_new_done.json")
 
+# E410（2026-12-07 18:40）：**一次目录故障不许升级成两千条 7 天停泊。**
+# 12-02 06:32–06:34 三分钟，emos 一口气写了 711 条 `hint_no_episodes`；
+# 每条都是一次「200 + 0 集」的列集应答 —— 那是**源的目录坏了**，不是这 711
+# 部剧都没有集。E401 已经把「不可信源的 0 集」从判据里摘掉，但**已经写下的
+# 停泊**没人回收：实测 2,375 条仍在 7 天停泊里（2,351 条来自 emos），而停泊键
+# 是 video_id（身份级），一个坏源可以因此把整部剧在**所有源**上冷藏一周。
+# 这里加两道闸：① 写侧 —— 同源同 reason 在 300s 内已经写了 ≥50 条时，
+# 本次**不升级**到 escalate_days（只写短冷却，让 6h 后那条正常的判定再来一次）；
+# ② 读侧 —— `unpark_burst_parks()` 把历史上按爆发写下的 7 天停泊改回短冷却并
+# 打散（24–72h），由 unpark_burst_parks.py / daily_ops 调用。
+NEW_DONE_BURST_N = max(1, int(os.environ.get("NEW_DONE_BURST_N") or 50))
+NEW_DONE_BURST_WIN = max(1, int(os.environ.get("NEW_DONE_BURST_WIN") or 300))
+BURST_STAT = os.path.join(HERE, "logs", ".new_done_burst.json")
+
 # 2026-11-17（E160）：「源站没有这一集」的按集冷却时长（小时）。
 # 之前这种负证据一条都不落，同一集每轮重搜（今日 335 次源请求里 238 次
 # 落在重复 target 上）。默认 6h：新上架的集最多晚 6h 被补到，
@@ -1684,6 +1698,48 @@ def parked_pairs_cached(ttl=60.0):
     return _PARK_CACHE["pairs"]
 
 
+
+def _same_source_burst(d, source, reason, now, win=None):
+    """同一 (源, reason) 在 ±win 秒内已写的负记录条数（含刚写的）。E410。"""
+    win = NEW_DONE_BURST_WIN if win is None else win
+    src = str(source)
+    why = str(reason or "")[:80]
+    n = 0
+    for rec in d.values():
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("source") or "") != src:
+            continue
+        if not str(rec.get("reason") or "").startswith(why):
+            continue
+        try:
+            if abs(float(rec.get("ts") or 0) - now) <= win:
+                n += 1
+        except (TypeError, ValueError):
+            continue
+    return n
+
+
+def _bump_burst_stat(source, reason):
+    """把「这次升级被爆发闸门按住」留痕（供 daily_ops 观测，失败不影响主路径）。"""
+    try:
+        rec = {}
+        try:
+            with open(BURST_STAT, encoding="utf-8") as f:
+                rec = json.load(f) or {}
+        except Exception:                                  # noqa: BLE001
+            rec = {}
+        key = "%s|%s" % (str(source)[:64], str(reason or "")[:40])
+        rec[key] = {"ts": int(time.time()), "n": int(rec.get(key, {}).get("n") or 0) + 1}
+        os.makedirs(os.path.dirname(BURST_STAT), exist_ok=True)
+        tmp = BURST_STAT + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, BURST_STAT)
+    except Exception:                                      # noqa: BLE001
+        pass
+
+
 def mark_new_done(video_id, days: float = 7, reason="", escalate_days: float = 0,
                   tmdb=None, source=None):
     # 2026-11-15（E128）：**读-改-写必须加 flock。**
@@ -1705,7 +1761,13 @@ def mark_new_done(video_id, days: float = 7, reason="", escalate_days: float = 0
                 d = {}
             prev = d.get(str(video_id)) or {}
             if escalate_days and prev.get("reason") == str(reason):
-                days = max(days, float(escalate_days))
+                # E410：爆发闸门 —— 同一源在窗口内已经有一大批同 reason 的负记录，
+                # 说明是目录故障（一次坏应答可以连坐几千条），不是「逐条确认」。
+                _now = int(time.time())
+                if source and _same_source_burst(d, source, reason, _now) >= NEW_DONE_BURST_N:
+                    _bump_burst_stat(source, reason)
+                else:
+                    days = max(days, float(escalate_days))
             _rec = {"ts": int(time.time()),
                     "next_check": int(time.time() + float(days) * 86400),
                     "reason": str(reason or "")[:80]}
@@ -1726,6 +1788,97 @@ def mark_new_done(video_id, days: float = 7, reason="", escalate_days: float = 0
             os.replace(tmp, NEW_DONE)
         finally:
             fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+
+
+def unpark_burst_parks(apply=False, now=None, min_n=None, win=None):
+    """回收「一次目录故障连坐出来」的周级停泊（E410）。
+
+    判据只有一条、且全用本地已存数据：同源同 reason 的负记录在 ±win 秒内
+    ≥min_n 条 → 那批停泊来自一次坏应答（目录故障），不是逐条确认。
+    处理：只动「写的时候就是周级」的条目（next_check-ts ≥3 天），把 next_check
+    改成 now + U(0, 原剩余时间)：**绝不推迟任何一条**，只把同一批的到期点
+    按原窗口重新铺开（不额外多烧请求，总量与原计划相同，只是把「同一分钟
+    写下的 261 条」铺成一天内均匀分布）。reason 前缀保持 hint_no_episodes
+    （parked_pairs / 展示口径不变），另记 unpark=burst_recheck 留痕。
+
+    返回 dict：{"parked_week": n, "burst": m, "unparked": k, "sources": {...}}
+    """
+    now = time.time() if now is None else float(now)
+    min_n = NEW_DONE_BURST_N if min_n is None else int(min_n)
+    win = NEW_DONE_BURST_WIN if win is None else int(win)
+    out = {"parked_week": 0, "burst": 0, "unparked": 0, "sources": {}}
+    try:
+        d = json.load(open(NEW_DONE, encoding="utf-8"))
+    except Exception:                                      # noqa: BLE001
+        return out
+    rows = []
+    for k, rec in d.items():
+        if not isinstance(rec, dict):
+            continue
+        why = str(rec.get("reason") or "")
+        if not why.startswith("hint_no_episodes"):
+            continue
+        try:
+            nxt = float(rec.get("next_check") or 0)
+            ts = float(rec.get("ts") or 0)
+        except (TypeError, ValueError):
+            continue
+        if nxt <= now:
+            continue
+        out["parked_week"] += 1
+        # 只处理「还压着 ≥3 天」的周级停泊：6h 的短冷却让它自己到期；
+        # 已经回收过的（unpark=burst_recheck）不再重复处理，保证幂等。
+        if (nxt - ts) / 86400.0 < 3.0 or rec.get("unpark") == "burst_recheck":
+            continue
+        rows.append((k, rec, ts, nxt, str(rec.get("source") or "")))
+
+    # 同源按 ts 排序后滑窗：O(N log N)，20 万条也是秒级
+    by_src = {}
+    for i, (k, rec, ts, nxt, src) in enumerate(rows):
+        by_src.setdefault(src, []).append((ts, i))
+    burst_idx = set()
+    for src, lst in by_src.items():
+        if not src:
+            continue
+        lst.sort()
+        j = 0
+        for i, (ts, idx) in enumerate(lst):
+            while j < len(lst) and lst[j][0] < ts - win + 1:
+                j += 1
+            if (i - j + 1) >= min_n:
+                for _ts, _idx in lst[j:i + 1]:
+                    burst_idx.add(_idx)
+    out["burst"] = len(burst_idx)
+
+    if apply and burst_idx:
+        import fcntl
+        lock_path = NEW_DONE + ".lock"
+        with open(lock_path, "a+") as lk:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    d = json.load(open(NEW_DONE, encoding="utf-8"))
+                except Exception:                      # noqa: BLE001
+                    d = {}
+                for idx in burst_idx:
+                    k, rec, ts, nxt, src = rows[idx]
+                    cur = d.get(k)
+                    if not isinstance(cur, dict):
+                        continue
+                    # 非推迟：在「原剩余窗口」内随机重铺（0 ~ 原剩余），均值提前一半
+                    cur["next_check"] = int(now + random.uniform(0.0, max(0.0, nxt - now)))
+                    cur["unpark"] = "burst_recheck"
+                    d[k] = cur
+                    out["unparked"] += 1
+                    out["sources"][src] = out["sources"].get(src, 0) + 1
+                tmp = NEW_DONE + ".tmp.%d" % os.getpid()
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(d, f, ensure_ascii=False, indent=1)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, NEW_DONE)
+            finally:
+                fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+    return out
 
 
 TMDB_VALID = os.path.join(HERE, ".tmdb_id_valid.json")

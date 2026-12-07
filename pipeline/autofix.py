@@ -126,7 +126,15 @@ def fix_stale_lock(apply):
             rid = os.path.basename(hb)[:-3]
             if rid in held:                     # 还挂在租约上 → 不是孤儿
                 continue
-            if time.time() - os.path.getmtime(hb) >= 600:      # 老的留给 sweep_heartbeats
+            # 2026-12-07 19:05：判据方向反了。心跳是 run_one.sh 的伴生子进程每 30s
+            # 刷一次、父进程死则自删（run_one.sh:650）。所以**新鲜 = 有人在写**，
+            # 陈旧 (>10min) 才说明写它的人没了。旧写法删新鲜的、跳过老的，等于专挑
+            # 活 lane 下手：心跳一删，claim_reap.sweep_slot_leases 就失去唯一判活
+            # 证据（下载阶段 argv 里还没有 run_id），下一轮会把**正在下/正在传**的
+            # session 租约当僵尸放掉 → 另一条 lane 领到同一个 TG 账号 → 双 IP 并发
+            # → AuthKeyDuplicated，不可逆。实测 18:55-19:02 已连续两轮删了
+            # slot1/slot2 活 lane 的心跳，同时 slot1 的号被当僵尸释放。
+            if time.time() - os.path.getmtime(hb) < 600:       # 还在刷新 → 有人在写，绝不删
                 continue
             if _run_in_cmdline(rid):                            # 进程还在跑
                 continue

@@ -112,6 +112,7 @@
   "check_endings.py",
   "check_layout.py",
   "check_parts_alive.py",
+  "chunked_fetch.py",
   "clean_dup_items.py",
   "clean_ghost_movies.py",
   "client_logscan.py",
@@ -162,6 +163,7 @@
   "integrity_alert.sh",
   "intro_sheet.py",
   "lane_ctl.py",
+  "lane_guard.py",
   "library_census.py",
   "log_prune.py",
   "make_bots.py",
@@ -275,12 +277,11 @@
   "todb_watch.py",
   "ttfb_bigpart.py",
   "ttfb_sample.py",
+  "unpark_burst_parks.py",
   "upgrade_episodes.py",
   "upgrade_from_channels.py",
   "watch_lanes.py",
   "watchdog_quick.py",
-  "web_lookup.py",
-  "lane_guard.py",
-  "chunked_fetch.py"
+  "web_lookup.py"
  ]
 }
