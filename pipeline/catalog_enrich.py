@@ -17,6 +17,7 @@
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -78,8 +79,9 @@ def one(c, tid, kind):
                time.time(), tid, kind))
 
 
-def _fetch(tid, kind):
-    d = _tmdb("/%s/%d" % (kind, tid))
+def _fetch(tid, kind, d=None):
+    if d is None:
+        d = _tmdb("/%s/%d" % (kind, tid))
     genres = ",".join(g.get("name", "") for g in (d.get("genres") or []))
     if kind == "movie":
         runtime = int(d.get("runtime") or 0); seasons = eps = 0
@@ -105,6 +107,51 @@ def _write(c, r):
               (r["genres"], r["vote"], r["runtime"], r["seasons"], r["eps"], r["status"],
                r["lang"], r["tagline"], r["backdrop"], r["over"], r["poster"],
                r["date"], time.time(), r["tid"], r["kind"]))
+
+
+def fetch_one(tid, kind, apply=True):
+    """补/刷单条（--fetch-one 用）：catalog 里没有就先插，再落 enrich 字段。
+
+    与批量路径的差别只有两点：① 没有目录行时先插一条 tmdb 行；
+    ② date 还是「年-01-01」占位时用 TMDB 的首播/上映日覆盖。
+    """
+    d = _tmdb("/%s/%d" % (kind, tid))
+    r = _fetch(tid, kind, d)
+    title = d.get("name") or d.get("title") or ""
+    date = r["date"] or ""
+    c = sqlite3.connect(DB, timeout=60)
+    ensure_cols(c)
+    cur = c.execute("select title, date, poster, enriched from catalog where tmdb_id=? and kind=?",
+                    (tid, kind)).fetchone()
+    if cur is None:
+        c.execute("insert into catalog(tmdb_id,kind,title,orig_title,date,poster,overview,source,"
+                  "popularity,vote,updated) values(?,?,?,?,?,?,?,?,?,?,?)",
+                  (tid, kind, title, d.get("original_name") or d.get("original_title") or "",
+                   date, r["poster"], r["over"][:600], "tmdb",
+                   float(d.get("popularity") or 0), r["vote"], time.time()))
+        action = "insert"
+    else:
+        action = "update"
+    _write(c, r)
+    if cur is not None and date and re.match(r"^\d{4}-01-01$", cur[1] or ""):
+        c.execute("update catalog set date=? where tmdb_id=? and kind=?", (date, tid, kind))
+    if not apply:
+        c.rollback()
+        print("[dry] %s %s/%d  %s (%s)  genres=%s vote=%.1f seasons=%d eps=%d -> 未写库"
+              % (action, kind, tid, title, date, r["genres"], r["vote"], r["seasons"], r["eps"]))
+        c.close()
+        return 0
+    c.commit()
+    got = c.execute("select title,date,genres,vote,runtime,seasons,eps_total,status,lang,"
+                    "enriched,substr(overview,1,40) from catalog where tmdb_id=? and kind=?",
+                    (tid, kind)).fetchone()
+    c.close()
+    print(json.dumps({"ok": True, "action": action, "tmdb": tid, "kind": kind,
+                      "title": got[0], "date": got[1], "genres": got[2], "vote": got[3],
+                      "runtime": got[4], "seasons": got[5], "eps": got[6],
+                      "status": got[7], "lang": got[8], "enriched": got[9],
+                      "overview": got[10]}, ensure_ascii=False))
+    return 0
 
 
 def run_parallel(workers=8, batch=200):
@@ -172,7 +219,13 @@ if __name__ == "__main__":
     ap.add_argument("--loop", action="store_true")
     ap.add_argument("--parallel", action="store_true")
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--fetch-one", nargs=2, metavar=("TMDB", "KIND"),
+                    help="只补一条：--fetch-one 4114 tv [--dry]")
+    ap.add_argument("--dry", action="store_true", help="配合 --fetch-one：只打印不写库")
     a = ap.parse_args()
+    if a.fetch_one:
+        tid, kind = a.fetch_one
+        sys.exit(fetch_one(int(tid), kind, apply=not a.dry))
     if a.parallel:
         run_parallel(a.workers)
     else:

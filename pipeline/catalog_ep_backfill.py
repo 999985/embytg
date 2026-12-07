@@ -87,8 +87,14 @@ def fetch_show(tid, seasons):
     for n in range(1, seasons + 1):
         try:
             d = _tmdb(SEASON_URL % (tid, n))
+        except urllib.error.HTTPError as e:
+            # 404 = TMDB 没这一季（catalog 的季数比实际多），记永久缺失，别每次重试
+            states.append((tid, n, -1.0 if e.code == 404 else 0.0, -1))
+            if e.code != 404:
+                print("    ! tv/%d S%d: %s" % (tid, n, str(e)[:70]))
+            continue
         except Exception as e:                                 # noqa: BLE001
-            states.append((tid, n, 0.0, -1))                   # -1 = 这一季抓失败
+            states.append((tid, n, 0.0, -1))                   # 0 = 这一季抓失败，下轮重试
             print("    ! tv/%d S%d: %s" % (tid, n, str(e)[:70]))
             continue
         eps = d.get("episodes") or []
@@ -128,7 +134,7 @@ def pending(c, only, force):
         args = list(only)
     if not force:
         sql += (" and (select count(*) from catalog_ep_state s where s.tmdb_id=c.tmdb_id"
-                " and s.fetched_at>0 and s.season between 1 and c.seasons) < c.seasons")
+                " and s.fetched_at<>0 and s.season between 1 and c.seasons) < c.seasons")
     sql += " order by c.seasons asc, c.tmdb_id"
     return c.execute(sql, args).fetchall()
 
