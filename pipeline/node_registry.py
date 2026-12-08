@@ -25,6 +25,8 @@ ops_facts / tunnel_heal 仍写死 `awsnode`/2201。AWS 退役后后果立刻出�
 """
 import json
 import os
+import re
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PATH = os.path.join(HERE, "config", "nodes.json")
@@ -159,6 +161,88 @@ def by_name(name, p=None):
         if n["name"] == name:
             return n
     return None
+
+
+# ── 槽位归属（E433）────────────────────────────────────────────────────
+# runner.env 里的 `TG_NODE_SLOTS` 只是这份注册表的**投影**，不是真源。
+# 2026-12-09 02:07 现场：有人把「本机跑 1/2/3/5」按字面写成 `TG_NODE_SLOTS=3 4 5 6`
+# （该变量的语义是「远程节点持有的槽」），02:16 本机 lane 3/5 被 ensure_lanes 当
+# 远程号 stop，02:20 session_guard 更把 3/5 的 session 从 runner.env 里**摘掉**，
+# 1.5 小时里产能只剩一半，而注册表（本文件）从头到尾没变过：oracle 1/2/3/5、
+# node2 4。同一个变量被四种代码各读一遍，只有注册表是唯一的账。
+def remote_slots(p=None):
+    """远程节点持有的槽 = 注册表里 local!=true 的节点的 lanes 并集。
+
+    文件缺失/坏掉时返回空集，调用方必须自己决定回退（不许猜一个槽）。
+    """
+    out = set()
+    for n in load(p).get("nodes") or []:
+        if isinstance(n, dict) and not n.get("local"):
+            for s in n.get("lanes") or []:
+                try:
+                    out.add(int(s))
+                except (TypeError, ValueError):
+                    pass
+    return out
+
+
+def local_slots(p=None):
+    """本机（local=true）应该持有的槽。"""
+    out = set()
+    for n in load(p).get("nodes") or []:
+        if isinstance(n, dict) and n.get("local"):
+            for s in n.get("lanes") or []:
+                try:
+                    out.add(int(s))
+                except (TypeError, ValueError):
+                    pass
+    return out
+
+
+def parse_node_slots(txt):
+    """从 runner.env 文本解析 TG_NODE_SLOTS → set(int)。缺失=空集。"""
+    m = re.search(r"^TG_NODE_SLOTS=(.*)$", txt, re.M)
+    if not m:
+        return set()
+    return {int(x) for x in re.findall(r"\d+", m.group(1))}
+
+
+def sync_env_slots(env_path, apply=True, p=None):
+    """把 runner.env 的 TG_NODE_SLOTS 校正为注册表推导值。
+
+    返回 (old, want, changed)。注册表为空（文件缺失）时 changed=False 且不动文件 ——
+    「观测不到」不能写成「正常」，更不能把配置改成空。
+    """
+    want = remote_slots(p)
+    if not want:
+        return (set(), set(), False)
+    try:
+        with open(env_path, encoding="utf-8", errors="replace") as fh:
+            txt = fh.read()
+    except OSError:
+        return (set(), want, False)
+    old = parse_node_slots(txt)
+    if old == want:
+        return (old, want, False)
+    if not apply:
+        return (old, want, True)
+    lines = []
+    for ln in txt.splitlines():
+        if ln.startswith("TG_NODE_SLOTS="):
+            lines.append('TG_NODE_SLOTS="%s"' % " ".join(str(x) for x in sorted(want)))
+        else:
+            lines.append(ln)
+    tmp = env_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o600)
+    try:
+        import shutil
+        shutil.copy2(env_path, env_path + ".bak.slotsync_%s" % time.strftime("%Y%m%d_%H%M%S"))
+    except OSError:
+        pass
+    os.replace(tmp, env_path)
+    return (old, want, True)
 
 
 if __name__ == "__main__":

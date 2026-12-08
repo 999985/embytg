@@ -11,6 +11,19 @@ LOG=/opt/embytg-runner/logs/ensure_lanes.log
 BASE=$(dirname "$ENV")          # ENV 被测试替换时 BASE 跟着走，标记路径才不会指到生产目录
 mkdir -p "$(dirname "$LOG")"
 
+# E433（2026-12-09）：TG_NODE_SLOTS 只是 pipeline/config/nodes.json 的投影。
+# 02:07 有人按字面「本机跑 1/2/3/5」写成 "3 4 5 6"，这里据此 stop 掉 lane 3/5，
+# session_guard 随后把 3/5 的 session 摘了 —— 1.5h 产能减半。先按注册表校正，
+# 校正失败（注册表缺失）就不动文件，绝不把「观测不到」当成「远程持有」。
+python3 - "$ENV" <<'PYEOF' 2>/dev/null || true
+import sys
+sys.path.insert(0, "/opt/embytg/pipeline")
+import node_registry as NR
+old, want, changed = NR.sync_env_slots(sys.argv[1])
+if changed:
+    print("%s TG_NODE_SLOTS 校正 %s → %s（注册表为准）"
+          % (__import__("time").strftime("%F %T"), sorted(old), sorted(want)))
+PYEOF
 TG_NODE_SLOTS=$(grep -m1 '^TG_NODE_SLOTS=' "$ENV" | cut -d= -f2- | sed 's/"//g')
 N=0
 for k in $(sed -n 's/^\(TG_SESSION_STRING[_0-9]*\)=.*/\1/p' "$ENV" 2>/dev/null); do

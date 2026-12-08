@@ -158,6 +158,47 @@ def register(manifest, segments, dry=False):
         return None
 
     parent = ensure_folder_chain(segments)
+
+    # 2026-12-09（E434）：**收尾是可重试的，登记必须幂等。**
+    # 现场：Healin' Good S01E05 首轮登记成功（7 段全落），随后 post_ingest 判
+    # no_nfo → 整单 FAIL → runner 的 retry/resume 从第一步重跑登记，撞
+    # `file_parts(channel_id,message_id)` 唯一约束，第二次起必然死在这一行
+    # （4 轮 resume 全部同一个 duplicate key，claim 只能等人工）。
+    # 旧码只信「INSERT 成功」，不知道同一批分片可能已经属于一行 files。
+    # 处理：先按 (channel_id,message_id) 反查归属 ——
+    #   · 全部属于同一行、同名同父 → 复用它（trashed 就复活成 active，与
+    #     autofix 的 trashed_newer 同一手法），不插第二行；
+    #   · 分片散落在多行/名字不同 → 这是真冲突，报清楚，不猜。
+    pairs = ",".join("(%d,%d)" % (int(p.get("channel_id") or default_ch),
+                                  int(p["message_id"])) for p in parts)
+    try:
+        probe = run_sql("SET search_path TO teldrive,public; "
+                        "SELECT p.file_id, count(*) FROM file_parts p "
+                        "WHERE (p.channel_id,p.message_id) IN (%s) GROUP BY p.file_id;" % pairs)
+    except Exception:                                          # noqa: BLE001
+        probe = ""
+    owners = [ln.split("|") for ln in probe.splitlines() if ln.strip()]
+    if owners:
+        ids = {ln[0] for ln in owners}
+        if len(ids) != 1:
+            raise RuntimeError("分片已属于多行 files（%d 个 file_id），拒绝猜测：%s"
+                               % (len(ids), ",".join(sorted(ids))))
+        fid = ids.pop()
+        got = run_sql("SET search_path TO teldrive,public; "
+                      "SELECT name,parent_id,status FROM files WHERE id=%s;" % q(fid))
+        cols = (got.split("|") + ["", "", ""])[:3]
+        if cols[0] != name or (cols[1] or "") != (parent or ""):
+            raise RuntimeError("分片已登记到别的文件（id=%s name=%r parent=%r），拒绝覆盖"
+                               % (fid, cols[0], cols[1]))
+        if cols[2] != "active":
+            run_sql("SET search_path TO teldrive,public; "
+                    "UPDATE files SET status='active', deleted_at=null, updated_at=now() "
+                    "WHERE id=%s;" % q(fid))
+        print(json.dumps({"ok": True, "file_id": fid, "path": "/".join(segments + [name]),
+                          "size": size, "parts": len(parts), "reused": True,
+                          "was": cols[2]}, ensure_ascii=False))
+        return fid
+
     sql = ("SET search_path TO teldrive,public;\nBEGIN;\n"
            "WITH f AS (INSERT INTO files "
            "(user_id,parent_id,name,kind,mime_type,size,encryption,status,mod_time,generation) "

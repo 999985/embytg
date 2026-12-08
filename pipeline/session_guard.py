@@ -92,6 +92,32 @@ def main():
     except Exception:                                          # noqa: BLE001
         remote = set()
 
+    # 2026-12-09（E433）：**归属的真源是注册表，不是 runner.env 里的投影。**
+    # 02:07 有人把「本机跑 1/2/3/5」按字面写成 TG_NODE_SLOTS="3 4 5 6"，
+    # 02:16 ensure_lanes 据此把 lane 3/5 停掉、02:20 这里把 3/5 的 session
+    # 从 runner.env 里摘掉（本轮 strip_remote），到 03:40 才发现，少跑 1.5h。
+    # 摘 session 是不可逆动作，不能建立在一个「可能写反的派生值」上：
+    # 先按 nodes.json 校正 env（有人加节点只改注册表，此处自动生效），
+    # 再用注册表的结果判哪些号属于远程。
+    authoritative = False
+    try:
+        import node_registry as NR
+        want = NR.remote_slots()
+        if want:
+            authoritative = True
+            old_env, want2, changed = NR.sync_env_slots(ENV, apply=a.apply)
+            if changed:
+                line = "sync_node_slots env=%s registry=%s%s" % (
+                    sorted(old_env), sorted(want2),
+                    "" if a.apply else " (dry)")
+                print("  %s TG_NODE_SLOTS %s → %s（以注册表为准）"
+                      % ("已校正" if a.apply else "[dry] 将校正",
+                         sorted(old_env) or "?", sorted(want2)))
+                log(line)
+            remote = want
+    except Exception as e:                                     # noqa: BLE001
+        log("registry_slots_failed %s" % str(e)[:80])
+
     def slot_of(key):
         return 1 if key == "TG_SESSION_STRING" else int(key.rsplit("_", 1)[1])
 
@@ -118,7 +144,13 @@ def main():
               % (sorted(remote), len(live)))
         log("refuse_strip_all remote=%s" % ",".join(str(x) for x in sorted(remote)))
         return 3
-    if leaked:
+    if leaked and not authoritative:
+        # 注册表读不到时 remote 只能来自 env 本身 —— 那等于「用可能写反的值证明自己」。
+        # 摘 session 不可逆，宁可不动：留一条可查的日志，等注册表恢复。
+        print("  !! 跳过摘除：槽位归属注册表不可用（config/nodes.json 缺失/损坏），"
+              "不拿 env 自己证明自己")
+        log("refuse_strip_no_registry %s" % ",".join(sorted(leaked)))
+    elif leaked:
         lines = [l for l in open(ENV, encoding="utf-8").read().splitlines()
                  if not re.match(r"^(%s)=" % "|".join(re.escape(k) for k in leaked), l)]
         shutil.copy2(ENV, ENV + ".bak.strip_%s" % time.strftime("%Y%m%d_%H%M%S"))

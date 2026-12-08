@@ -69,6 +69,7 @@
   "nfo_gen.py",
   "nfo_sidecar.py",
   "node_registry.py",
+  "pertitle_migrate.py",
   "post_ingest.py",
   "quarantine_audit.py",
   "read_verify.py",
