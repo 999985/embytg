@@ -99,6 +99,21 @@ def main():
     con.commit()
     con.close()
 
+    # 2026-12-08：改名后必须**跟着改侧车名**。
+    # 实测：非凡家庭 S01E01 2160p.mp4 → SD.mp4，.nfo 仍叫 2160p.nfo，
+    # Emby 找不到同名侧车（契约 C4 立刻掉 2 条），而且旧 nfo 成了孤儿。
+    try:
+        MNT = "/opt/embytg/mnt/embytg"
+        _old_p = os.path.join(MNT, a.rel)
+        _new_p = os.path.join(MNT, new_rel)
+        _old_n = os.path.splitext(_old_p)[0] + ".nfo"
+        _new_n = os.path.splitext(_new_p)[0] + ".nfo"
+        if os.path.exists(_old_n) and not os.path.exists(_new_n):
+            os.replace(_old_n, _new_n)
+            print("  侧车改名 → %s" % os.path.basename(_new_n))
+    except Exception as e:                                       # noqa: BLE001
+        print("  侧车改名失败：%s" % str(e)[:60])
+
     sys.path.insert(0, HERE)
     import nfo_gen as NG
     try:
@@ -106,8 +121,10 @@ def main():
         print("  侧车已重写")
     except Exception as e:                                        # noqa: BLE001
         print("  侧车失败：%s" % str(e)[:60])
-    subprocess.run(["docker", "restart", "teldrive"], capture_output=True)
-    time.sleep(30)
+    # 批量改名时不重启 teldrive（每条 30s 睡不起），由调用方统一刷 VFS
+    if os.environ.get("RETITLE_KEEP_RUNNING") != "1":
+        subprocess.run(["docker", "restart", "teldrive"], capture_output=True)
+        time.sleep(30)
     import read_verify as RV
     print("  读回：%s" % (RV.verify(new_rel),))
     return 0

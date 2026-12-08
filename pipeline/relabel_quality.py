@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""relabel_quality.py —— 修正「文件名画质高报」的存量（标 2160p 实为 1080p 等）。
+
+为什么要做：文件名里的画质档位是给人看的，客户端和用户都按它判断「这是不是 4K」。
+实测 2442 条高报（大量剧集整季标 2160p 实际全是 1080p），属于假 4K 的另一种形态：
+不是码率不够，而是名字说谎。
+
+判定一律用台账里的真实 width/height（`resource_state`），不看名字——名字正是被纠正的对象。
+改名走唯一出口 `retitle_tmdb.py`（它负责 teldrive 行、state_key、侧车 NFO、送扫），
+本脚本只负责挑对象、算新名字、控节奏。
+
+用法：
+    python3 relabel_quality.py --limit 20 --dry-run
+    python3 relabel_quality.py --limit 200 --apply
+"""
+import argparse
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DB = os.path.join(HERE, "tg.db")
+RETITLE = os.path.join(HERE, "retitle_tmdb.py")
+LOG = os.path.join(HERE, "logs", "relabel_quality.log")
+RANK = {"2160p": 4, "1080p": 3, "720p": 2, "SD": 1}
+NAME_RE = re.compile(r"-\s*(2160p|1080p|720p|SD)(?=[.\s]|$)")
+
+
+def log(msg):
+    line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line)
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
+def tier_of(w, h):
+    if w >= 3000 or h >= 1800:
+        return "2160p"
+    if w >= 1700 or h >= 1000:
+        return "1080p"
+    if w >= 1200 or h >= 700:
+        return "720p"
+    return "SD"
+
+
+def _vfs_refresh(reldir):
+    """改名后让 teldrive 的 VFS 立刻看到新名字（否则挂载点还是旧名，契约 C4 会掉）。"""
+    try:
+        subprocess.run(["curl", "-sS", "-X", "POST", "http://127.0.0.1:5572/vfs/refresh",
+                        "-H", "Content-Type: application/json",
+                        "-d", json.dumps({"dir": reldir, "recursive": True})],
+                       capture_output=True, timeout=60)
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
+def targets(limit):
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
+    rows = con.execute(
+        "select rel, coalesce(width,0), coalesce(height,0) from resource_state "
+        "where coalesce(width,0) > 0 and rel like '%-%'"
+    ).fetchall()
+    con.close()
+    out = []
+    for rel, w, h in rows:
+        m = NAME_RE.search(rel)
+        if not m:
+            continue
+        named, real = m.group(1), tier_of(w, h)
+        if RANK[named] <= RANK[real]:
+            continue                       # 只修高报，低报不动（改名不改内容）
+        new_rel = rel[:m.start(1)] + real + rel[m.end(1):]
+        out.append({"rel": rel, "new_rel": new_rel, "named": named, "real": real})
+    out.sort(key=lambda x: RANK[x["named"]] - RANK[x["real"]], reverse=True)
+    return out[:limit], len(out)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--limit", type=int, default=50)
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+
+    todo, total = targets(a.limit)
+    log("=== 高报待修 %d 条（本轮取 %d）===" % (total, len(todo)))
+    ok = fail = 0
+    for i, x in enumerate(todo, 1):
+        log("[%d/%d] %s  标%s→实%s" % (i, len(todo), x["rel"].split("/")[-1][:56],
+                                      x["named"], x["real"]))
+        if not a.apply:
+            continue
+        env = dict(os.environ, RETITLE_KEEP_RUNNING="1")
+        r = subprocess.run(
+            [sys.executable, RETITLE, "--rel", x["rel"],
+             "--new-name", x["new_rel"].split("/")[-1], "--apply"],
+            capture_output=True, text=True, timeout=900, env=env)
+        _vfs_refresh(os.path.dirname(x["new_rel"]))
+        tail = (r.stdout or "").strip().splitlines()[-3:]
+        if r.returncode == 0 and "登记" in (r.stdout or ""):
+            ok += 1
+            log("   ✓ %s" % " / ".join(t.strip() for t in tail)[:100])
+        else:
+            fail += 1
+            log("   ✗ rc=%s %s" % (r.returncode, (r.stderr or r.stdout or "")[-120:].replace("\n", " ")))
+    log("=== 结束：成功 %d / 失败 %d / 本轮 %d / 待修总量 %d ===" % (ok, fail, len(todo), total))
+    return 0 if fail == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
