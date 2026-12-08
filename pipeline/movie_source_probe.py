@@ -45,20 +45,83 @@ def sources():
         return []
 
 
+CLIENT_CACHE = os.path.join(HERE, "logs", "source_client.json")
+COOLDOWN = os.path.join(HERE, "logs", "source_cooldown.json")
+
+
+def _cool_get(lab):
+    try:
+        d = json.load(open(COOLDOWN, encoding="utf-8")) or {}
+        return float(d.get(lab, 0))
+    except Exception:                                          # noqa: BLE001
+        return 0.0
+
+
+def _cool_set(lab, secs=900):
+    try:
+        d = {}
+        if os.path.exists(COOLDOWN):
+            d = json.load(open(COOLDOWN, encoding="utf-8")) or {}
+        d[lab] = time.time() + secs
+        json.dump(d, open(COOLDOWN, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    except Exception:                                          # noqa: BLE001
+        pass
+CLIENT_NAMES = ["Hills Windows", "embytg", "Emby for Windows", "Emby Web", "Emby Theater"]
+
+
+def _client_ok_map():
+    try:
+        return json.load(open(CLIENT_CACHE, encoding="utf-8")) or {}
+    except Exception:                                          # noqa: BLE001
+        return {}
+
+
+def _save_client(lab, name):
+    m = _client_ok_map()
+    m[lab] = name
+    try:
+        os.makedirs(os.path.dirname(CLIENT_CACHE), exist_ok=True)
+        json.dump(m, open(CLIENT_CACHE, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
 def _login(src):
-    """每个源只登一次；返回 (base, token) 或 None。"""
+    """每个源只登一次；返回 (base, token) 或 None。
+
+    2026-12-08：这些源是**魔改 Emby**，各自对 X-Emby-Authorization 里的 Client 名做白名单：
+    lite 只认 "Hills Windows"，yusen6 只认 "embytg"，写死任何一个都会让另一批源 401。
+    所以按候选名单逐个试，成功的那个记进 logs/source_client.json，下次直接用。
+    """
     lab = src.get("label")
     if lab in _SESS:
         return _SESS[lab]
+    # 429 = 被限流，别继续试（会把账号彻底锁死）：冷却 15 分钟
+    if _cool_get(lab) > time.time():
+        SRC_STATUS[lab] = "限流冷却中"
+        return None
     base = (src.get("urls") or [""])[0].rstrip("/")
     tok = src.get("token") or ""
     if not tok and src.get("user"):
-        body = json.dumps({"Username": src["user"], "Pw": src["pw"]}).encode()
-        code, raw = _post(base + "/Users/AuthenticateByName", body, proxy=_proxy_for(lab))
-        try:
-            tok = json.loads(raw).get("AccessToken") or ""
-        except Exception:                                  # noqa: BLE001
-            tok = ""
+        known = _client_ok_map().get(lab)
+        order = ([known] if known else []) + [c for c in CLIENT_NAMES if c != known]
+        proxy = _proxy_for(lab)
+        for client in order:
+            body = json.dumps({"Username": src["user"], "Pw": src["pw"]}).encode()
+            code, raw = _post(base + "/Users/AuthenticateByName", body,
+                              proxy=proxy, client=client)
+            try:
+                tok = json.loads(raw).get("AccessToken") or ""
+            except Exception:                                  # noqa: BLE001
+                tok = ""
+            if tok:
+                if known != client:
+                    _save_client(lab, client)
+                break
+            if code == 429:
+                _cool_set(lab, 900)
+                SRC_STATUS[lab] = "限流冷却中"
+                return None
     _SESS[lab] = (base, tok) if tok else None
     return _SESS[lab]
 
@@ -72,14 +135,14 @@ def _proxy_for(label):
         return ""
 
 
-def _curl(url, token="", body=None, proxy=""):
-    """统一走 curl：需要代理时加 --socks5-hostname，其余行为与 urllib 版一致。"""
+def _curl(url, token="", body=None, proxy="", client="Hills Windows"):
+    """统一走 curl：需要代理时加 --socks5-hostname；Client 名按源可换（魔改 Emby 各有白名单）。"""
     cmd = ["curl", "-sS", "--max-time", "40", "-w", "\n%{http_code}"]
     if proxy:
         cmd += ["--socks5-hostname", proxy.replace("socks5h://", "").replace("socks5://", "")]
     cmd += ["-A", UA, "-H", "Accept: application/json"]
-    auth = ('MediaBrowser Client="embytg", Device="probe", DeviceId="probe", Version="1.0"'
-            + (', Token="%s"' % token if token else ""))
+    auth = ('MediaBrowser Client="%s", Device="Windows", DeviceId="probe", Version="1.5.1"'
+            % client) + (', Token="%s"' % token if token else "")
     cmd += ["-H", "X-Emby-Authorization: " + auth]
     if token:
         cmd += ["-H", "X-Emby-Token: " + token]
@@ -96,15 +159,15 @@ def _curl(url, token="", body=None, proxy=""):
         return 0, str(e)[:80]
 
 
-def _post(url, body, proxy=""):
+def _post(url, body, proxy="", client="Hills Windows"):
     import urllib.request
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json", "User-Agent": UA,
         "X-Emby-Authorization": 'MediaBrowser Client="embytg", Device="probe", '
                                 'DeviceId="probe", Version="1.0"',
     })
-    if proxy:
-        return _curl(url, body=body, proxy=proxy)
+    if proxy or client != "Hills Windows":
+        return _curl(url, body=body, proxy=proxy, client=client)
     try:
         with urllib.request.urlopen(req, timeout=25) as r:
             return r.status, r.read().decode("utf-8", "ignore")
