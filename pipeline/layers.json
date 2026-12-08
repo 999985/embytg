@@ -287,6 +287,7 @@
   "upgrade_from_channels.py",
   "watch_lanes.py",
   "watchdog_quick.py",
+  "web_deploy.sh",
   "web_lookup.py",
   "webapp.py"
  ]

@@ -205,7 +205,7 @@ def api_title(qs):
             "status": status or "", "have": idx.get((tid, kind), 0),
             "files": hits[:60], "season_map": {str(k): sorted(v) for k, v in seasons_map.items()},
             "episodes": episodes,
-            "backdrop": backdrop or "", "todb": bool(todb_id), "landed": int(landed_ts or 0), "fav": bool(fav), "req": bool(req)}
+            "backdrop": backdrop or "", "todb": bool(todb_id), "fav": bool(fav), "req": bool(req)}
 
 
 _COV = {"ts": 0, "data": None}
@@ -253,6 +253,16 @@ def api_coverage(qs):
         rows = [[s["show"], s["tmdb"], s["season"], s["have"], s["max"],
                  ("缺 %d" % len(s["gaps"])) if s["gaps"] else "齐"]
                 for s in d["series"]]
+    elif view == "low":
+        cols = ["片名", "TMDB", "画质", "码率", "兜底线", "差距"]
+        rows = []
+        for m in d["movies"]:
+            if not m["low"]:
+                continue
+            floor = {"2160p": 2.0, "1080p": 0.8, "720p": 0.4}.get(m["tier"], 0.4)
+            rows.append([m["name"], m["tmdb"], m["tier"], "%.2f Mbps" % m["mbps"],
+                         "%.1f Mbps" % floor, "%.2f Mbps" % (m["mbps"] - floor)])
+        rows.sort(key=lambda r: float(r[5].split()[0]))
     elif view == "gap":
         cols = ["剧名", "季", "已有", "缺哪些集"]
         rows = [[s["show"], s["season"], s["have"],
@@ -294,7 +304,7 @@ def api_favlist(qs):
                       "poster": ("" if local else poster), "local": local,
                       "have": idx.get((tid, k), 0), "src": src,
                       "vote": round(vote, 1), "seasons": seasons, "eps_total": eps_total,
-                      "genres": genres, "runtime": runtime, "todb": bool(todb_id), "landed": int(landed_ts or 0),
+                      "genres": genres, "runtime": runtime, "todb": bool(todb_id),
                       "fav": kind == "fav", "req": kind == "req", "ts": ts})
     return {"total": len(items), "have": sum(1 for x in items if x["have"]), "items": items, "page": 0}
 

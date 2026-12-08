@@ -169,6 +169,15 @@ release_leases() {
     [ -n "$k" ] || continue
     kill "$k" 2>/dev/null || true
   done
+  # 2026-12-08（E424）：**外部节点的控制面心跳循环也必须收。**
+  # 本机心跳父死自删（上面那个循环），但远程心跳是另一个 ssh 子进程，
+  # 退出时没人 kill 它 → 控制面 /opt/embytg-runner/run/<run_id>.hb 留成孤儿，
+  # autofix 每 30 分钟把 slot4 的这类文件当「僵尸心跳」清 1-2 个（实测全天 ~50 个），
+  # 这 10 分钟里 claim_reap 看到的「活心跳」属于一条已经结束的 run。
+  if [ -n "${RUN_HB_REMOTE_PID:-}" ]; then
+    kill "$RUN_HB_REMOTE_PID" 2>/dev/null || true
+    RUN_HB_REMOTE_PID=""
+  fi
   for k in "${RUN_KEYS[@]:-}"; do
     [ -n "$k" ] || continue
     # 已经落地 manifest = 上传成功，只是登记/收尾失败 → **保留 claim** 交给下一轮
@@ -180,6 +189,10 @@ release_leases() {
       ssh_o "cd /opt/embytg/pipeline && $SYSPY -c \"import gha_state as G; G.abandon_run('$k')\"" >/dev/null 2>&1 || true
     fi
     rm -f "$BASE/run/$k.hb" 2>/dev/null || true
+    # E424：外部节点的心跳写在**控制面**，本机 rm 删不到它；ssh_o 在本机时
+    # 直接本地执行（等价于上一行），外部节点走 mux 一次 rm。删不掉的（ssh 断）
+    # 由 autofix 的 10 分钟兜底，不影响判活（心跳 180s 就过期了）。
+    ssh_o "rm -f /opt/embytg-runner/run/$k.hb" >/dev/null 2>&1 || true
   done
 }
 trap release_leases EXIT
