@@ -321,7 +321,10 @@ def log_fallback(where, detail):
 def _selfcheck():
     bad = []
 
+    stats = {"n": 0}
+
     def chk(cond, msg):
+        stats["n"] += 1
         if not cond:
             bad.append(msg)
 
@@ -333,8 +336,12 @@ def _selfcheck():
     chk(tier(3840, 2160) == "2160p", "3840x2160 应判 2160p")
 
     # 2) 两条线分开
+    # 2026-12-08（E422）：准入线 11-23 已由 4.0 下调到 2.0，这条断言没跟着改，
+    # 自检从 11-23 起一直 FAIL（judge 是对的，测试是错的）。按现值重写并补边界。
     chk(judge(3840, 2160, 3.0, "stock")["ok"] is False, "4K@3.0 存量已达标，不该进 P1")
-    chk(judge(3840, 2160, 3.0, "admit")["ok"] is False, "4K@3.0 不够准入线 4.0")
+    chk(judge(3840, 2160, 3.0, "admit")["ok"] is True, "4K@3.0 应过准入线 2.0")
+    chk(judge(3840, 2160, 2.0, "admit")["ok"] is True, "4K@2.0 边界应准入")
+    chk(judge(3840, 2160, 1.99, "admit")["reason"] == "fake_4k", "4K@1.99 应判假 4K")
     chk(judge(3840, 2160, 4.5, "admit")["ok"] is True, "4K@4.5 应准入")
     chk(judge(1920, 1080, 1.0, "stock")["ok"] is False, "1080p@1.0 存量已达标（线 0.8）")
     chk(judge(1920, 1080, 1.0, "admit")["ok"] is False, "1080p@1.0 不够准入线 2.0")
@@ -375,12 +382,15 @@ def _selfcheck():
         for b in bad:
             print("  -", b)
         return False
-    print("selfcheck: PASS (%d 条断言)" % 18)
+    print("selfcheck: PASS (%d 条断言)" % stats["n"])
     return True
 
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0)
     if args and args[0] == "--selfcheck":
         sys.exit(0 if _selfcheck() else 1)
     if len(args) >= 3 and "x" in args[0]:

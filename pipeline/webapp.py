@@ -202,6 +202,69 @@ def api_title(qs):
             "backdrop": backdrop or "", "todb": bool(todb_id), "fav": bool(fav), "req": bool(req)}
 
 
+_COV = {"ts": 0, "data": None}
+
+
+def coverage_data(ttl=120):
+    """覆盖看板数据（与 coverage_page.py 同一套算法，进程内缓存 2 分钟）。"""
+    if _COV["data"] and time.time() - _COV["ts"] < ttl:
+        return _COV["data"]
+    try:
+        import coverage_page as CP
+        rows = CP.load()
+        movies, series = CP.build(rows)
+        names = [s["show"] for s in series]
+        qmiss = CP.queue_missing(movies, names)
+    except Exception as e:                                     # noqa: BLE001
+        return {"err": str(e)[:120]}
+    low = sum(1 for m in movies if m["low"])
+    tiers = {}
+    for m in movies:
+        tiers[m["tier"]] = tiers.get(m["tier"], 0) + 1
+    data = {"movies": movies, "series": series, "qmiss": qmiss,
+            "summary": {"movies": len(movies), "series": len(series),
+                        "gap": sum(1 for s in series if s["gaps"]), "low": low,
+                        "queue": sum(len(v) for v in qmiss.values()),
+                        "t2160": tiers.get("2160p", 0), "t1080": tiers.get("1080p", 0)}}
+    _COV.update({"ts": time.time(), "data": data})
+    return data
+
+
+def api_coverage(qs):
+    d = coverage_data()
+    if d.get("err"):
+        return {"ok": False, "why": d["err"]}
+    view = (qs.get("view") or ["movie"])[0]
+    page = int((qs.get("page") or ["0"])[0] or 0)
+    size = int((qs.get("size") or ["50"])[0] or 50)
+    q = (qs.get("q") or [""])[0].strip().lower()
+    if view == "movie":
+        cols = ["片名", "TMDB", "画质", "码率", "大小"]
+        rows = [[m["name"], m["tmdb"], m["tier"], "%.1f Mbps" % m["mbps"], "%.2f GB" % m["gb"]]
+                for m in d["movies"]]
+    elif view == "series":
+        cols = ["剧名", "TMDB", "季", "已有集", "最大集号", "缺口"]
+        rows = [[s["show"], s["tmdb"], s["season"], s["have"], s["max"],
+                 ("缺 %d" % len(s["gaps"])) if s["gaps"] else "齐"]
+                for s in d["series"]]
+    elif view == "gap":
+        cols = ["剧名", "季", "已有", "缺哪些集"]
+        rows = [[s["show"], s["season"], s["have"],
+                 ", ".join(str(x) for x in s["gaps"][:14]) + (" …" if len(s["gaps"]) > 14 else "")]
+                for s in d["series"] if s["gaps"]]
+    elif view in ("qnew", "qfill", "qupg"):
+        lane = {"qnew": "new", "qfill": "fill", "qupg": "upgrade"}[view]
+        cols = ["片名"]
+        rows = [[t] for t in d["qmiss"].get(lane, [])]
+    else:
+        return {"ok": False, "why": "unknown view"}
+    if q:
+        rows = [r for r in rows if q in " ".join(str(c) for c in r).lower()]
+    total = len(rows)
+    return {"ok": True, "view": view, "cols": cols, "total": total, "page": page,
+            "rows": rows[page * size:(page + 1) * size], "summary": d["summary"]}
+
+
 def api_favlist(qs):
     """收藏 / 求片清单：与 api_list 同一种 item 形状，前端复用同一套卡片。"""
     kind = (qs.get("kind") or ["fav"])[0]
@@ -317,6 +380,8 @@ class H(http.server.SimpleHTTPRequestHandler):
                 self._json(api_meta())
             elif path == "/api/title":
                 self._json(api_title(qs))
+            elif path == "/api/coverage":
+                    self._json(api_coverage(qs))
             elif path == "/api/favlist":
                 self._json(api_favlist(qs))
             elif path == "/api/deleted":
@@ -331,7 +396,12 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_header("Location", "/catalog?t=%s" % qs.get("t", [""])[0])
             self.end_headers()
             return
-        fname = {"catalog": "app2.html", "coverage": "coverage.html"}.get(path.strip("/"))
+        if path.strip("/") == "coverage":
+            self.send_response(302)
+            self.send_header("Location", "/catalog?t=%s&view=cov" % qs.get("t", [""])[0])
+            self.end_headers()
+            return
+        fname = {"catalog": "app2.html"}.get(path.strip("/"))
         if fname:
             fp = os.path.join(ROOT, fname)
             if not os.path.exists(fp):
