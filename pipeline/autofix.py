@@ -30,6 +30,12 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# 项目子脚本一律用系统解释器：autofix 可能被 Hermes 的 venv（python3.14）拉起，
+# 那个环境没有项目依赖，子脚本非零退出会被记成「处置失败 / blocked」。
+# 2026-12-09 07:10 实测：Hermes venv 下拉 claim_reap 返回非零 → stale_lock blocked，
+# 而同一命令用 /usr/bin/python3 跑是 0。解释器不该跟着调用方漂移。
+PY = os.environ.get("EMBYTG_PY") or (
+    "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable)
 DB = os.path.join(HERE, "tg.db")
 LOG = os.path.join(HERE, "logs", "autofix.jsonl")
 SLOT_DIR = os.path.join(HERE, ".gha_slots")
@@ -151,7 +157,7 @@ def fix_stale_lock(apply):
     # 有人看见告警才释放，那条 lane 空转。这里接上：白名单项 stale_lock 一并收。
     # 判据不在这里重写：SAFE_AGE_MIN / 心跳证据全用 claim_reap 自己的（单一真源）。
     try:
-        cmd = [sys.executable, os.path.join(HERE, "claim_reap.py")]
+        cmd = [PY, os.path.join(HERE, "claim_reap.py")]
         if apply:
             cmd.append("--apply")
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
@@ -453,13 +459,13 @@ def fix_contract(apply):
         except Exception as e:                                 # noqa: BLE001
             out["blocked"].append("trashed_parent：%s" % str(e)[:120])
     if any("C4" in x for x in fails):
-        r = subprocess.run([sys.executable, os.path.join(HERE, "nfo_gen.py")],
+        r = subprocess.run([PY, os.path.join(HERE, "nfo_gen.py")],
                            capture_output=True, text=True, timeout=900)
         out["fixed"].append("nfo_gen rc=%d" % r.returncode)
         if r.returncode != 0:
             out["blocked"].append("nfo_gen 失败：%s" % (r.stderr or "")[-160:])
     if any(("C1" in x or "C3" in x or "C7" in x) for x in fails):
-        r = subprocess.run([sys.executable, os.path.join(HERE, "emby_gap_fix.py"), "--apply"],
+        r = subprocess.run([PY, os.path.join(HERE, "emby_gap_fix.py"), "--apply"],
                            capture_output=True, text=True, timeout=900)
         out["fixed"].append("emby_gap_fix rc=%d" % r.returncode)
         if r.returncode != 0:
@@ -467,7 +473,7 @@ def fix_contract(apply):
 
     # 复核：必须拿真实输出说话，不能只看 rc
     try:
-        r = subprocess.run([sys.executable, os.path.join(HERE, "integrity_contract.py"),
+        r = subprocess.run([PY, os.path.join(HERE, "integrity_contract.py"),
                             "--json"], capture_output=True, text=True, timeout=900)
         line = [x for x in (r.stdout or "").splitlines() if x.strip().startswith("{")]
         after = json.loads(line[-1]) if line else {}
