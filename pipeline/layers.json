@@ -70,6 +70,7 @@
   "nfo_sidecar.py",
   "node_registry.py",
   "pertitle_migrate.py",
+ "pertitle_loop.sh",
   "post_ingest.py",
   "quarantine_audit.py",
   "read_verify.py",

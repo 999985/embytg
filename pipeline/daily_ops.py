@@ -1908,6 +1908,30 @@ select count(*) from tree
     except Exception as e:                                          # noqa: BLE001
         line(False, "孤儿/重复条目", str(e)[:60])
 
+    # 5.99) 重复剧（同一个 tmdb 两个 Series 行）—— E433，2026-12-09
+    # 事故：剧目录改名（(未知)→(年份) / 补 {tmdb=…}）时漏搬目录里剩下的单个文件，
+    # 旧目录留成空壳 Series；用户搜索只命中空壳那条（Path 不等于剧目录），
+    # post_ingest 的「用户搜索」判失败。5.98 只查同 Path 重复，看不见这种「两个目录」。
+    sec("5.99) 重复剧（同 tmdb 多个 Series）")
+    try:
+        _ldb = "/var/lib/docker/volumes/embytg_embydata/_data/data/library.db"
+        _c = sqlite3.connect("file:%s?mode=ro" % _ldb, uri=True, timeout=15)
+        try:
+            _dup = _c.execute(
+                "select json_extract(ProviderIds,'$.Tmdb') t, count(*) n, group_concat(Id) "
+                "from MediaItems where type=6 and ProviderIds is not null "
+                "and json_valid(ProviderIds) "
+                "and json_extract(ProviderIds,'$.Tmdb') is not null "
+                "group by t having count(*)>1").fetchall()
+        finally:
+            _c.close()
+        line(not _dup, "重复剧(tmdb)",
+             ("同 tmdb 多 Series %d 组：%s → 处理见 ERRORS E433"
+              % (len(_dup), ";".join("tmdb=%s[%s]" % (r[0], r[2]) for r in _dup[:4])))
+             if _dup else "同 tmdb 多 Series 0 组")
+    except Exception as e:                                          # noqa: BLE001
+        line(False, "重复剧(tmdb)", str(e)[:60])
+
     # 6) 源服
     sec("6) 源服可用性")
     try:

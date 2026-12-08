@@ -22,14 +22,19 @@
 用法：
   python3 pertitle_migrate.py --dry-run [--limit 5]
   python3 pertitle_migrate.py --apply   [--limit 5]
+  python3 pertitle_migrate.py --apply --limit 10 --genre 剧情片   # 题材 worker
 
 约束：
   · 只动选中的片；只改显式列出的 teldrive 行（视频 + 同名侧车）；
   · 旧 Emby 条目只在旧路径确认不存在后删除；
   · 不碰字幕内容（字幕文件只随目录搬家，字节不变）；
-  · 全程持有 pipeline/.resource_state.lock，避免与全量台账重建交错。
+  · 串行模式（无 --genre）全程持有 pipeline/.resource_state.lock，避免与全量台账重建交错。
+  · 题材模式（--genre）持 /run/embytg-pertitle-<题材>.lock，同一题材不会并发；
+    另持 /run/embytg-pertitle.lock 的共享锁，与串行服务互斥（二者只能活一个）。
+    台账锁改为“每次 DB 写入短暂持排他锁”，否则 4 个 worker 会把 --scan 饿死。
 """
 import argparse
+import contextlib
 import fcntl
 import json
 import os
@@ -51,6 +56,8 @@ LOG = os.path.join(LOGDIR, "pertitle_migrate.log")
 JOURNAL_DIR = os.path.join(HERE, "tmp", "pertitle_journal")
 RS_LOCK = os.path.join(HERE, ".resource_state.lock")
 RUN_LOCK = os.path.join(HERE, ".pertitle_migrate.lock")
+GLOBAL_LOCK = "/run/embytg-pertitle.lock"          # 串行 loop 的锁；题材 worker 只取共享锁
+PARALLEL_MODE = False                              # --genre 时置 True：台账锁降为“写时短暂持锁”
 RC = "http://127.0.0.1:5572"
 
 PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
@@ -125,6 +132,27 @@ def pexists(p):
         return os.path.exists(p)
     except OSError:
         return None
+
+
+@contextlib.contextmanager
+def rs_guard():
+    """台账写锁。
+
+    串行模式：main() 已全程持有排他锁，这里什么都不做。
+    题材模式：只在真正读/写 tg.db 的瞬间持排他锁。若像串行那样整轮持锁，
+    4 个 worker 会把 resource_state.py --scan（同一把锁）饿死；改成写时短暂
+    持锁后，--scan 在两次写之间就能插进来。
+    """
+    if not PARALLEL_MODE:
+        yield
+        return
+    fd = os.open(RS_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def wait_until(fn, timeout, interval=3.0):
@@ -281,14 +309,17 @@ def build_plan(rel, size, emby_item, m):
     }
 
 
-def select_plans(limit):
+def select_plans(limit, genre=None):
     con = tg_connect()
     try:
-        rows = con.execute(
-            "select rel,size,emby_item from resource_state "
-            "where kind='movie' and rel like 'Movies/%' "
-            "and (length(rel)-length(replace(rel,'/','')))=2 "
-            "order by size asc, rel asc").fetchall()
+        sql = ("select rel,size,emby_item from resource_state "
+               "where kind='movie' and rel like 'Movies/%' "
+               "and (length(rel)-length(replace(rel,'/','')))=2 ")
+        args = []
+        if genre:
+            sql += "and rel like ? "
+            args.append("Movies/%s/%%" % genre)
+        rows = con.execute(sql + "order by size asc, rel asc", args).fetchall()
     finally:
         con.close()
     out, skipped = [], []
@@ -431,6 +462,11 @@ def vfs_refresh(genre):
 
 # ---------------------------------------------------------------- 台账（tg.db）
 def snapshot_db(plan):
+    with rs_guard():
+        return _snapshot_db(plan)
+
+
+def _snapshot_db(plan):
     con = tg_connect()
     try:
         rs = con.execute("select * from resource_state where rel=?", (plan["rel"],)).fetchone()
@@ -467,7 +503,14 @@ def db_stage1(plan, snap):
         n = con.execute("update resource_state set path=?, rel=? where rel=?",
                         (new_abs, new_rel, old_rel)).rowcount
         if n != 1:
-            raise RuntimeError("resource_state 更新 %d 行（预期 1）" % n)
+            # 题材并行时 resource_state.py --scan 可能恰好在“搬家完成”与“本更新”
+            # 之间重建了台账，此时行已经是 new_rel（挂载上路径已存在）。只有
+            # “新旧两行都不在”才算真失败 —— 否则这里会把一部好片误回滚。
+            n_new = con.execute("select count(*) from resource_state where rel=?",
+                                (new_rel,)).fetchone()[0]
+            if not (n == 0 and n_new == 1):
+                raise RuntimeError("resource_state 更新 %d 行（预期 1；new_rel 命中 %d 行）"
+                                   % (n, n_new))
         for r in snap["rv"]:
             p = r["path"]
             np = p
@@ -483,20 +526,25 @@ def db_stage1(plan, snap):
                         ("local:" + new_dir + poster[len("local:" + old_dir):],
                          plan["tmdb"]))
 
-    tg_tx(_do)
+    with rs_guard():
+        tg_tx(_do)
 
 
-def db_stage2(plan, new_item_id):
+def db_stage2(plan, new_item_id, old_item_id=None):
     """新条目建好后补 emby_item / subs_emb.item_id。"""
     new_abs = plan["new_path"]
+    old_abs = plan["old_path"]
+    old_id = str(old_item_id or plan.get("emby_item") or "-")
 
     def _do(con):
         con.execute("update resource_state set emby_item=?, emby_at=? where rel=?",
                     (str(new_item_id), int(time.time()), plan["new_rel"]))
-        con.execute("update subs_emb set item_id=?, rel=? where rel=?",
-                    (str(new_item_id), new_abs, new_abs))
+        # subs_emb.rel 在 stage1 没动（那时还不知道新 item id），这里按旧 rel/旧 id 一起定位
+        con.execute("update subs_emb set item_id=?, rel=? where rel=? or item_id=?",
+                    (str(new_item_id), new_abs, old_abs, old_id))
 
-    tg_tx(_do)
+    with rs_guard():
+        tg_tx(_do)
 
 
 def db_restore(plan, snap, new_item_id=None):
@@ -532,7 +580,8 @@ def db_restore(plan, snap, new_item_id=None):
                         "values (?,?,?,?,?,?)",
                         (r["item_id"], r["rel"], r["emb"], r["ext"], r["langs"], r["ts"]))
 
-    tg_tx(_do)
+    with rs_guard():
+        tg_tx(_do)
 
 
 # ---------------------------------------------------------------- 单部迁移
@@ -640,8 +689,14 @@ def migrate_one(plan, dry=False):
             raise RuntimeError("搬运行数不符: %d != %d" % (len(moved), len(plan["sidecars"])))
 
         st["phase"] = "restart"
-        say("  restart teldrive + vfs refresh")
-        td_restart()
+        # 2026-12-09 实测：teldrive 每次请求都直接读 Postgres，改完 name/parent_id
+        # 只要 vfs/forget+refresh 就能看到新路径，**不需要重启容器**。
+        # 之前每部都 docker restart（~15s/部），4040 部等于白烧 17 小时。
+        if os.environ.get("PERTITLE_RESTART", "0") == "1":
+            say("  restart teldrive（按环境变量要求）")
+            td_restart()
+        else:
+            say("  vfs refresh（不重启 teldrive）")
         vfs_refresh(plan["genre"])
 
         def _visible():
@@ -701,7 +756,7 @@ def migrate_one(plan, dry=False):
 
         item = wait_until(_ident, 60, 3.0) or item
         st["phase"] = "db2"
-        db_stage2(plan, item["Id"])
+        db_stage2(plan, item["Id"], st.get("old_item"))
         journal_write(plan, st)
 
         st["phase"] = "verify"
@@ -756,7 +811,8 @@ def rollback(plan, st, snap):
             except Exception as e:                            # noqa: BLE001
                 notes.append("td:%s" % str(e)[:100])
             try:
-                td_restart()
+                if os.environ.get("PERTITLE_RESTART", "0") == "1":
+                    td_restart()
                 vfs_refresh(plan["genre"])
             except Exception as e:                            # noqa: BLE001
                 notes.append("refresh:%s" % str(e)[:100])
@@ -797,24 +853,49 @@ def rollback(plan, st, snap):
 
 # ---------------------------------------------------------------- main
 def main():
+    global PARALLEL_MODE
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=5)
+    ap.add_argument("--genre", default="", help="只迁该题材（Movies/<genre>），并改用题材锁")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--dry-run", action="store_true")
     g.add_argument("--apply", action="store_true")
     a = ap.parse_args()
     apply = bool(a.apply)
+    genre = (a.genre or "").strip().strip("/")
     if a.limit <= 0:
         say("--limit 必须 > 0")
         return 2
 
-    # 单实例
-    run_fd = os.open(RUN_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+    # 单实例：串行用全局锁；题材模式用题材锁（同题材不并发，不同题材可并行）
+    if genre:
+        safe = re.sub(r"[^\w\u4e00-\u9fff.-]+", "_", genre)
+        run_lock_path = "/run/embytg-pertitle-%s.lock" % safe
+    else:
+        run_lock_path = RUN_LOCK
+    run_fd = os.open(run_lock_path, os.O_CREAT | os.O_RDWR, 0o644)
     try:
         fcntl.flock(run_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        say("另一个 pertitle_migrate 正在跑（%s 被占用）" % RUN_LOCK)
+        say("另一个 pertitle_migrate 正在跑（%s 被占用）" % run_lock_path)
         return 3
+
+    global_fd = None
+    if genre:
+        # 题材 worker 只持全局锁的“共享”份：彼此可共存，但串行 loop 的独占锁
+        # 会立刻失败 → 串行服务与并行 worker 永远不会同时动库。
+        global_fd = os.open(GLOBAL_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(global_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            say("串行 per-title 服务正在跑（%s 被独占），题材 worker 退出" % GLOBAL_LOCK)
+            return 3
+        PARALLEL_MODE = True
+        try:
+            pg_tree_id("Movies/" + genre)
+        except Exception as e:                                # noqa: BLE001
+            say("题材不存在或 teldrive 读取失败: %s" % str(e)[:200])
+            return 2
 
     if apply:
         if sh(["systemctl", "is-active", "embytg-mount"]).strip() != "active":
@@ -824,9 +905,10 @@ def main():
             say("teldrive 容器未运行")
             return 4
 
-    plans, skipped = select_plans(a.limit)
-    say("=== 选中 %d 部（--limit %d）%s ===" % (len(plans), a.limit,
-                                             "DRY-RUN" if not apply else "APPLY"))
+    plans, skipped = select_plans(a.limit, genre or None)
+    say("=== 选中 %d 部（--limit %d%s）%s ==="
+        % (len(plans), a.limit, (" --genre " + genre) if genre else "",
+           "DRY-RUN" if not apply else "APPLY"))
     for p in plans:
         say("  %8.1fMB %s" % (p["size"] / 1e6, p["rel"]))
     for rel, why in skipped[:10]:
@@ -839,12 +921,15 @@ def main():
             migrate_one(p, dry=True)
         return 0
 
-    # 全量台账重建与本脚本互斥（--scan 也 flock 同一文件）
-    rs_fd = os.open(RS_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
-    t_wait = time.time()
-    fcntl.flock(rs_fd, fcntl.LOCK_EX)
-    if time.time() - t_wait > 2:
-        say("（等待 resource_state --scan 释放锁 %.0fs）" % (time.time() - t_wait))
+    # 全量台账重建与本脚本互斥（--scan 也 flock 同一文件）。
+    # 串行：整轮持排他锁（原行为不变）。题材并行：db 写入处由 rs_guard() 短暂持锁。
+    rs_fd = None
+    if not PARALLEL_MODE:
+        rs_fd = os.open(RS_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+        t_wait = time.time()
+        fcntl.flock(rs_fd, fcntl.LOCK_EX)
+        if time.time() - t_wait > 2:
+            say("（等待 resource_state --scan 释放锁 %.0fs）" % (time.time() - t_wait))
     try:
         results = []
         for i, p in enumerate(plans, 1):
@@ -854,8 +939,9 @@ def main():
         say("\n=== 完成：成功 %d / 失败 %d ===" % (ok, len(results) - ok))
         return 0 if ok == len(plans) else 1
     finally:
-        fcntl.flock(rs_fd, fcntl.LOCK_UN)
-        os.close(rs_fd)
+        if rs_fd is not None:
+            fcntl.flock(rs_fd, fcntl.LOCK_UN)
+            os.close(rs_fd)
 
 
 if __name__ == "__main__":

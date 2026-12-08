@@ -51,14 +51,27 @@ def tier_of(w, h):
 
 
 def _vfs_refresh(reldir):
-    """改名后让 teldrive 的 VFS 立刻看到新名字（否则挂载点还是旧名，契约 C4 会掉）。"""
+    """改名后让 teldrive 的 VFS 立刻看到新名字（否则挂载点还是旧名，契约 C1 会掉）。
+
+    E434（2026-12-09）：原来只发 `vfs/refresh`，而且 `recursive` 传的是 bool ——
+    实测 rclone 对 bool 直接 500，响应还被吞掉，于是改名后挂载点一直显示旧名；
+    Emby 依据旧名入库，契约 C1 立刻报「仅Emby / 缺Emby」各 N 条（乔家的儿女 10 对）。
+    正确顺序与参数：先 `vfs/forget` 丢掉整棵目录缓存，再
+    `vfs/refresh`（recursive 必须传字符串 "true"），失败要能看见。
+    """
+    body = json.dumps({"dir": reldir})
     try:
-        subprocess.run(["curl", "-sS", "-X", "POST", "http://127.0.0.1:5572/vfs/refresh",
-                        "-H", "Content-Type: application/json",
-                        "-d", json.dumps({"dir": reldir, "recursive": True})],
+        subprocess.run(["curl", "-sS", "-X", "POST", "http://127.0.0.1:5572/vfs/forget",
+                        "-H", "Content-Type: application/json", "-d", body],
                        capture_output=True, timeout=60)
-    except Exception:                                          # noqa: BLE001
-        pass
+        r = subprocess.run(["curl", "-sS", "-X", "POST", "http://127.0.0.1:5572/vfs/refresh",
+                            "-H", "Content-Type: application/json",
+                            "-d", json.dumps({"dir": reldir, "recursive": "true"})],
+                           capture_output=True, text=True, timeout=120)
+        if r.returncode != 0 or '"OK"' not in (r.stdout or ""):
+            print("  ⚠ vfs refresh 未确认: %s" % ((r.stdout or r.stderr or "")[:120],))
+    except Exception as e:                                      # noqa: BLE001
+        print("  ⚠ vfs refresh 异常: %s" % str(e)[:100])
 
 
 def targets(limit):

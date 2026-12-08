@@ -32,9 +32,13 @@ ISO3 = {"zho", "chi", "eng", "jpn", "kor", "fra", "fre", "deu", "ger", "spa",
         "rus", "ita", "por", "tha", "vie", "ara", "cht", "chs"}
 
 
-def rows():
+def rows(genre=None):
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
-    r = con.execute("select rel, kind from resource_state").fetchall()
+    if genre:
+        r = con.execute("select rel, kind from resource_state where rel like ?",
+                        ("Movies/%s/%%" % genre,)).fetchall()
+    else:
+        r = con.execute("select rel, kind from resource_state").fetchall()
     con.close()
     return r
 
@@ -124,10 +128,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--limit", type=int, default=5)
+    ap.add_argument("--genre", default="", help="只体检 Movies/<genre>/ 下的条目")
     a = ap.parse_args()
 
+    genre = (a.genre or "").strip().strip("/")
     counts, samples = {}, {}
-    for rel, kind in rows():
+    for rel, kind in rows(genre or None):
         fname = os.path.basename(rel)
         bad = check_movie(rel) if kind == "movie" else check_episode(rel)
         bad = list(bad or [])
@@ -137,14 +143,15 @@ def main():
             if len(samples.setdefault(b, [])) < a.limit:
                 samples[b].append(rel)
     if a.json:
-        print(json.dumps({"counts": counts, "samples": samples}, ensure_ascii=False, indent=1))
+        print(json.dumps({"genre": genre, "counts": counts, "samples": samples},
+                         ensure_ascii=False, indent=1))
         return 0
-    print("=== 命名规范体检（官方文档口径）===")
+    print("=== 命名规范体检（官方文档口径）%s ===" % (("· " + genre) if genre else ""))
     for k in sorted(counts, key=lambda x: -counts[x]):
         print("  %-26s %5d" % (k, counts[k]))
         for s in samples.get(k, [])[:2]:
             print("      · %s" % s[-88:])
-    print("  合计条目: %d" % len(rows()))
+    print("  合计条目: %d" % len(rows(genre or None)))
     return 0
 
 
