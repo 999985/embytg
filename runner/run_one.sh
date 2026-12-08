@@ -1043,6 +1043,23 @@ if [ "$UPLOAD_OK" != "1" ]; then
     fi
   fi
   cancel_claim upload_failed
+  # 2026-12-09（产能官）：**放弃 claim 必须回查，不能"调过就算"。**
+  # 实测 slot5 06:08 ZERO_PROGRESS 退出后，06:10–06:38 连续 15 轮
+  # `NOJOB reason=no_session`（约 30 分钟零产量），06:39 才自愈。no_session
+  # 的唯一来源是 session_slot() 抢不到 slot:N 锁，而该锁只由 cancel_claim →
+  # gha_cancel 里的 GS.slot_release 归还；这一环没做成就是「自己的死锁把自己
+  # 钉死」，且日志里只有 no_session，看不出是谁的锁。
+  # 所以这里回查两件事：claim 行还在不在、slotN 锁还是不是我这个 run_id。
+  # 归还调用只删 run_id 匹配的锁（GS.slot_release 自带判据），不会碰别人。
+  if ssh_o "ls /opt/embytg/pipeline/.gha_claims/ 2>/dev/null | grep -q '$RUN_KEY'"; then
+    log "CANCEL_VERIFY_FAILED claim_still_present run=$RUN_KEY，重试取消"
+    cancel_claim upload_failed_retry
+  fi
+  if [ -n "${SLOT:-}" ] && ssh_o "test -f /opt/embytg/pipeline/.gha_slots/slot'$SLOT'.lock"; then
+    log "SLOT_LOCK_ORPHAN slot=$SLOT run=$RUN_KEY 仍挂着，显式归还（只删 run_id 匹配）"
+    ssh_o "cd /opt/embytg/pipeline && python3 -c \"import gha_state as GS; print('slot_release', GS.slot_release($SLOT, '$RUN_KEY'))\"" \
+      >>"$BASE/logs/cancel.log" 2>&1 || true
+  fi
   CLAIM_ACTIVE=0
   exit 1
 fi

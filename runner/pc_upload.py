@@ -604,6 +604,66 @@ def md5_file(path):
     return h.hexdigest()
 
 
+# 2026-12-09（产能官）：租约续约与退出释放。
+# 旧代码 acquire(ttl=1800) 之后既不续约也不释放，两个方向的实害：
+#   ① 进程被 SIGKILL / 上传失败退出 → 这个号被钉死最多 30 分钟，同槽 lane
+#      整段刷 no_session（实测 slot5 06:10–06:38 连续 15 轮、约 30 分钟零产量，
+#      时长恰好等于 TTL）；
+#   ② 上传时长超过 30 分钟（实测已有 28.8 分钟的单文件）→ 租约在**上传途中**
+#      过期，别的机器可以合法拿到同一份 session → 双 IP 登录 → AuthKeyDuplicated
+#      废号（红线，必须人工重新登录）。
+# 现在：后台每 PC_LEASE_RENEW_SECS 续一次；正常退出主动释放，把号立刻让给下一条 lane。
+_LEASE = {}
+_LEASE_STARTED = {"v": False}
+LEASE_RENEW_SECS = int(os.getenv("PC_LEASE_RENEW_SECS") or 300)
+
+
+def _lease_keepalive():
+    while True:
+        time.sleep(LEASE_RENEW_SECS)
+        st = dict(_LEASE)
+        if not st:
+            continue
+        try:
+            import slot_lease as _SL2
+            ok = _SL2.renew(int(st["slot"]), st["owner"], ttl=1800,
+                            cred=st.get("cred") or "")
+        except Exception as _e:                            # noqa: BLE001
+            print("SESSION_LEASE_RENEW_ERR %s（下轮再试）" % _e, flush=True)
+            continue
+        if not ok:
+            # 租约已经不归自己：继续传 = 两台机器同时用同一 session = 废号。
+            print("SESSION_LEASE_LOST slot=%s 凭据 %s 已不归本进程（判定：租约被他人续走），"
+                  "立即停止上传以免双 IP 登录" % (st["slot"], st.get("cred")), flush=True)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(9)
+
+
+def _lease_release_final():
+    st = dict(_LEASE)
+    if not st:
+        return
+    try:
+        import slot_lease as _SL3
+        _SL3.release(int(st["slot"]), st["owner"], cred=st.get("cred") or "")
+    except Exception:                                      # noqa: BLE001
+        pass
+
+
+def _lease_start_keepalive():
+    if _LEASE_STARTED["v"]:
+        return
+    _LEASE_STARTED["v"] = True
+    try:
+        import atexit
+        import threading
+        atexit.register(_lease_release_final)
+        threading.Thread(target=_lease_keepalive, daemon=True).start()
+    except Exception:                                      # noqa: BLE001
+        _LEASE_STARTED["v"] = False
+
+
 def _lease_gate(session_slot, sess_str):
     """跨机凭据闸门（E349 / E406）：同一 session 只允许一台机器在用。
 
@@ -664,14 +724,19 @@ def _lease_gate(session_slot, sess_str):
             raise SystemExit(9)
 
     _row = _rows.get(_key)
+    _owner = "pc_upload-%s-%d" % (_me, os.getpid())
     if not _row or float(_row[2] or 0) <= _now:
         _ok, _r = _SL.acquire(int(session_slot),
-                              owner="pc_upload-%s-%d" % (_me, os.getpid()),
+                              owner=_owner,
                               ttl=1800, cred=_cred, note="pc_upload")
         if not _ok:
             print("SESSION_LEASE_DENIED slot=%s 凭据 %s 被 %s 持有，拒绝上传"
                   % (session_slot, _cred, (_r[1] if _r else "?")), flush=True)
             raise SystemExit(9)
+    # 2026-12-09（产能官）：记下自己这份租约，交给续约线程 + 退出释放。
+    _LEASE.update({"slot": int(session_slot), "cred": _cred,
+                   "owner": _owner, "key": _key})
+    _lease_start_keepalive()
     return True
 
 

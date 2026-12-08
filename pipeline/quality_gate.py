@@ -75,7 +75,13 @@ STOCK_FLOOR_DEFAULT = 0.6
 # 原来新片准入要 4.0，而 upgrade 收 2.0 —— 同一部 3.2Mbps 的 4K：
 # 新片阶段被拒（于是落 1080p），当晚 upgrade 又把它收进来。等于自己制造返工。
 ADMIT_MIN_MBPS = {"2160p": _env_float("QG_ADMIT_2160", 2.0),
+                  "1440p": _env_float("QG_ADMIT_1440", 2.0),   # 2026-12-09 补：漏了这一档
                   "1080p": _env_float("QG_ADMIT_1080", 2.0)}   # 达到此值 = 可交付
+# 2026-12-09：1440p 原本不在表里 → judge() 走 `need is None` 分支，**不看码率直接否**。
+# 实测近 7 日 43 条 1440p（p10 2.51Mbps）全被判 below_1080p，等于这一档在准入线里被删档。
+# 1440p 介于 1080p/2160p 之间，给同一条线（2.0），可用 QG_ADMIT_1440 覆盖。
+# 720p/sd 仍然不设准入线（策略上不做首收首选），但 reason 改成 tier_below_policy，
+# 与「1080p 但码率不够」区分开，否则统计里两种完全不同的原因混成一堆。
 FLOOR_MBPS = 2.0                                              # 假 4K 一票否决线
 
 RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "sd": 0}
@@ -225,7 +231,7 @@ def judge(width, height, mbps_val, line="admit"):
 
     need = ADMIT_MIN_MBPS.get(t)
     if need is None:
-        out["reason"] = "below_1080p"
+        out["reason"] = "tier_below_policy"      # 720p/sd：策略上不做准入首选（≠ 码率不够）
         return out
     out["ok"] = m >= need
     out["reason"] = "" if out["ok"] else "below_admit_line"

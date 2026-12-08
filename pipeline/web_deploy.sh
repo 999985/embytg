@@ -20,7 +20,10 @@ if [ "$MODE" = "--check" ]; then
   exit 0
 fi
 
-systemctl restart embytg-coverage.service || { echo "✗ systemctl restart 失败"; exit 3; }
+# 2026-12-09 E431：`embytg-coverage.service` 与 `embytg-web.service` 同绑 :8899，
+# 旧单元每 10s EADDRINUSE 被拉起（NRestarts 720+），已 disable --now 退役；
+# 现役单元是 embytg-web.service。这里跟着改，否则发布会直接 exit 3。
+systemctl restart embytg-web.service || { echo "✗ systemctl restart embytg-web.service 失败"; exit 3; }
 T=$(cat /opt/embytg/config/coverage_token.txt 2>/dev/null)
 code=""
 for i in $(seq 1 20); do
@@ -31,5 +34,5 @@ for i in $(seq 1 20); do
   fi
   sleep 0.5
 done
-echo "✗ 重启后 /catalog 仍非 200（最后 $code）；journalctl -u embytg-coverage -n 50 看原因"
+echo "✗ 重启后 /catalog 仍非 200（最后 $code）；journalctl -u embytg-web -n 50 看原因"
 exit 4

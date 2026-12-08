@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import socket
 import sqlite3
 import sys
@@ -36,6 +37,8 @@ DEFAULT_TTL = 1800
 # 所以：连接仍设 busy_timeout，另加有限次重试（只对 locked/busy 生效）。
 LEASE_BUSY_MS = int(os.environ.get("EMBYTG_LEASE_BUSY_MS") or 30000)
 LEASE_RETRY = max(1, int(os.environ.get("EMBYTG_LEASE_RETRY") or 3))
+# 死持有者回收的宽限（秒）：刚 acquire 的租约先不判死，避免 exec 空窗误杀。
+DEAD_OWNER_GRACE = float(os.environ.get("EMBYTG_LEASE_DEAD_GRACE") or 90)
 
 SCHEMA = """
 create table if not exists cred_leases (
@@ -101,8 +104,84 @@ def conn():
     return c
 
 
+_OWNER_PID_RE = re.compile(r"-(\d+)$")
+
+
+def owner_pid(owner):
+    """从 owner 里取进程号：pc_upload-<host>-<pid> / pc_upload-<pid> / drop-old-<pid>。"""
+    m = _OWNER_PID_RE.search(str(owner or ""))
+    return int(m.group(1)) if m else 0
+
+
+def pid_alive(pid):
+    """pid 还活着吗。认不出（0/1）或查不了时返回 True —— 宁可少回收。"""
+    try:
+        pid = int(pid or 0)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 1:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def owner_is_local(owner):
+    """owner 是不是本机进程。远端 owner 带的是它自己的 hostname，一律不碰。"""
+    o = str(owner or "")
+    if not o:
+        return False
+    if re.fullmatch(r"(pc_upload|drop-old)-\d+", o):
+        return True                      # 旧格式：客户端节点没有 pipeline 目录，只可能是本机
+    me = ""
+    try:
+        me = socket.gethostname()
+    except Exception:                    # noqa: BLE001
+        me = ""
+    if o == "localhost" or (me and o == me):
+        return True
+    return bool(me) and me in o
+
+
+def reap_dead_owners(c, now=None):
+    """回收「持有者进程已死」的租约（2026-12-09，产能官）。
+
+    事故形状：slot5 06:08 ZERO_PROGRESS 上传失败后，pc_upload 进程死了，但
+    `acct:<指纹>` 租约还挂着 expires=+1800s —— 06:10–06:38 slot5 连续 15 轮
+    no_session（约 30 分钟零产量），时长恰好等于 TTL。旧版 _reap 只按
+    `expires < now` 回收，死进程的租约必须等满 TTL 才放，期间该号谁也拿不到。
+
+    三条同时成立才删：
+      ① owner 里带进程号，且该 owner 属于本机（远端 owner 一律不碰）；
+      ② 该 pid 在 /proc 里已不存在；
+      ③ since 已超过 DEAD_OWNER_GRACE（防止「刚 acquire、还没 exec」的空窗误杀）。
+    方向必须偏保守：误放生 = 同一 session 双 IP 登录 = AuthKeyDuplicated 废号。
+    """
+    base = now or time.time()
+    freed = 0
+    rows = c.execute("select key, owner, since from cred_leases").fetchall()
+    for key, owner, since in rows:
+        pid = owner_pid(owner)
+        if not pid or not owner_is_local(owner):
+            continue
+        if base - float(since or 0) < DEAD_OWNER_GRACE:
+            continue
+        if pid_alive(pid):
+            continue
+        freed += c.execute("delete from cred_leases where key=? and owner=?",
+                           (key, owner)).rowcount or 0
+    return freed
+
+
 def _reap(c):
     n = c.execute("delete from cred_leases where expires < ?", (time.time(),)).rowcount
+    n += reap_dead_owners(c)
     c.commit()
     return n
 
