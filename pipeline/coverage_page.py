@@ -139,25 +139,40 @@ def render(movies, series, qmiss):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>库覆盖看板</title>
 <style>
-:root{--bg:#0b1220;--card:#131c2e;--fg:#e6edf7;--dim:#8b9ab3;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--line:#22304a}
+:root{--bg:#f7f8fa;--card:#fff;--fg:#1f2329;--dim:#8a8f99;--ok:#15803d;--warn:#b45309;--bad:#b42318;--line:#e7e9ed}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,"PingFang SC","Microsoft YaHei",sans-serif}
 .wrap{max-width:1280px;margin:0 auto;padding:20px}
-h1{font-size:20px;margin:0 0 4px}.sub{color:var(--dim);font-size:12px;margin-bottom:16px}
+h1{font-size:19px;margin:0 0 4px;letter-spacing:.01em}.sub{color:var(--dim);font-size:12px;margin-bottom:16px}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
 .card b{display:block;font-size:22px;margin-top:2px}.card span{color:var(--dim);font-size:12px}
 .tabs{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
 .tab{padding:6px 12px;border:1px solid var(--line);border-radius:999px;cursor:pointer;color:var(--dim);font-size:13px}
-.tab.on{background:#1f6feb33;border-color:#1f6feb;color:#cfe3ff}
-input[type=search]{width:100%;padding:9px 12px;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);margin-bottom:12px}
+.tab.on{background:#f2f3f5;border-color:#e5e7eb;color:#111827;font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.bar{display:flex;align-items:center;gap:10px;margin:0 0 12px}
+.sbox{position:relative;flex:1;max-width:420px}
+.sbox input{width:100%;padding:9px 12px 9px 32px;background:#fff;border:1px solid var(--line);border-radius:10px;color:var(--fg);font-size:13px;outline:none}
+.sbox input:focus{border-color:#c9ccd2}
+.sbox .i{position:absolute;left:11px;top:9px;color:#9aa1ab;font-size:12px}
+.cnt{color:var(--dim);font-size:12.5px}
 table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}td:first-child,th:first-child{max-width:560px;overflow:hidden;text-overflow:ellipsis}td:not(:first-child){text-align:right;font-variant-numeric:tabular-nums}
-th{color:var(--dim);font-weight:600;position:sticky;top:0;background:var(--bg);cursor:pointer}
-tr:hover td{background:#182338}
+.tbl{background:#fff;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+th,td{padding:9px 12px;border-bottom:1px solid #f0f1f3;text-align:left;white-space:nowrap}td:first-child,th:first-child{max-width:560px;overflow:hidden;text-overflow:ellipsis}td:not(:first-child){text-align:right;font-variant-numeric:tabular-nums}
+th{color:#5b616b;font-weight:600;font-size:12.5px;position:sticky;top:0;background:#fafbfc;cursor:pointer;border-bottom:1px solid var(--line)}
+td{font-variant-numeric:tabular-nums}
+tr:hover td{background:#f4f5f7}
 .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.dim{color:var(--dim)}
 .pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;border:1px solid var(--line)}
 .mono{font-variant-numeric:tabular-nums}
-</style></head><body><div class="wrap">
+.top{position:sticky;top:0;z-index:10;display:flex;align-items:center;gap:14px;height:56px;padding:0 22px;
+  background:#fff;border-bottom:1px solid var(--line);margin-bottom:0}
+.brand{display:flex;align-items:center;gap:9px;font-size:15px;font-weight:600;color:var(--fg);text-decoration:none}
+.logo{width:26px;height:26px;border-radius:8px;background:#111827;color:#fff;display:grid;place-items:center;font-size:13px;font-weight:700}
+.crumb{color:var(--dim);font-size:13px}.crumb b{color:var(--fg);font-weight:600}
+</style></head><body>
+<div class="top"><a class="brand" href="/"><span class="logo">E</span> 片库</a>
+<span class="crumb">首页 / <b>覆盖看板</b></span></div>
+<div class="wrap">
 <h1>库覆盖看板</h1><div class="sub">数据源：本地台账 resource_state + 三个队列；生成时间 __TS__</div>
 <div class="cards">
 <div class="card"><span>电影</span><b>__NM__</b></div>
@@ -168,13 +183,13 @@ tr:hover td{background:#182338}
 <div class="card"><span>2160p / 1080p</span><b>__T2160__ / __T1080__</b></div>
 </div>
 <div class="tabs" id="tabs"></div>
-<input type="search" id="q" placeholder="搜索片名 / tmdb id …">
-<table id="t"><thead></thead><tbody></tbody></table>
+<div class="bar"><div class="sbox"><span class="i">🔍</span><input type="search" id="q" placeholder="搜索片名 / TMDB ID"></div><span class="cnt" id="cnt"></span></div>
+<div class="tbl"><table id="t"><thead></thead><tbody></tbody></table></div>
 <script>
 const D=__DATA__;
 const VIEWS={
- movie:{label:'电影（有资源）',cols:['片名','tmdb','画质','码率','大小'],rows:D.movies.map(m=>[m.name,m.tmdb,m.tier,m.mbps+' Mbps',m.gb+' GB']),raw:D.movies.map(m=>m.name+' '+m.tmdb)},
- series:{label:'剧集（有资源）',cols:['剧名','tmdb','季','已有集','最大集号','缺口'],rows:D.series.map(s=>[s.show,s.tmdb,s.season,s.have,s.max,s.gap?('<span class="warn">缺'+s.gap+'</span>'):'<span class="ok">齐</span>']),raw:D.series.map(s=>s.show+' '+s.tmdb)},
+ movie:{label:'电影（有资源）',cols:['片名','TMDB','画质','码率','大小'],rows:D.movies.map(m=>[m.name,m.tmdb,m.tier,(+m.mbps).toFixed(1)+' Mbps',m.gb+' GB']),raw:D.movies.map(m=>m.name+' '+m.tmdb)},
+ series:{label:'剧集（有资源）',cols:['剧名','TMDB','季','已有集','最大集号','缺口'],rows:D.series.map(s=>[s.show,s.tmdb,s.season,s.have,s.max,s.gap?('<span class="warn">缺'+s.gap+'</span>'):'<span class="ok">齐</span>']),raw:D.series.map(s=>s.show+' '+s.tmdb)},
  gap:{label:'缺集明细',cols:['剧名','季','已有','缺哪些集'],rows:D.series.filter(s=>s.gap).map(s=>[s.show,s.season,s.have,s.gap_list.join(', ')+(s.gap>12?' …':'')]),raw:D.series.filter(s=>s.gap).map(s=>s.show)},
  qnew:{label:'队列·新片未入库',cols:['片名'],rows:D.queue.new.map(t=>[t]),raw:D.queue.new},
  qfill:{label:'队列·补缺未入库',cols:['片名'],rows:D.queue.fill.map(t=>[t]),raw:D.queue.fill}
@@ -185,13 +200,16 @@ function draw(){
   th.innerHTML='<tr>'+v.cols.map(c=>'<th>'+c+'</th>').join('')+'</tr>';
   tb.innerHTML=v.rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('');
   document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('on',e.dataset.k===cur));
+  document.getElementById('cnt').textContent='共 '+v.rows.length+' 条';
 }
 const tabs=document.getElementById('tabs');
 Object.entries(VIEWS).forEach(([k,v])=>{const b=document.createElement('div');b.className='tab';b.dataset.k=k;b.textContent=v.label+' ('+v.rows.length+')';b.onclick=()=>{cur=k;draw();};tabs.appendChild(b);});
 document.getElementById('q').oninput=e=>{
   const s=e.target.value.trim().toLowerCase();
   const v=VIEWS[cur],tb=document.querySelector('#t tbody');
-  tb.innerHTML=v.rows.filter((r,i)=>(v.raw[i]||'').toLowerCase().includes(s)).map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('');
+  const hit=v.rows.filter((r,i)=>(v.raw[i]||'').toLowerCase().includes(s));
+  tb.innerHTML=hit.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('');
+  document.getElementById('cnt').textContent=s?('命中 '+hit.length+' 条'):('共 '+v.rows.length+' 条');
 };
 draw();
 </script></div></body></html>""".replace("__DATA__", data).replace("__TS__", time.strftime("%F %H:%M")) \

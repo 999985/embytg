@@ -86,6 +86,10 @@ def api_list(qs):
     if genre:
         where.append("genres like ?")
         args.append("%%%s%%" % genre)
+    kindf = (qs.get("kind") or [""])[0]
+    if kindf in ("movie", "tv"):
+        where.append("kind=?")
+        args.append(kindf)
     if year:
         where.append("substr(date,1,4)=?")
         args.append(year)
@@ -198,6 +202,74 @@ def api_title(qs):
             "backdrop": backdrop or "", "todb": bool(todb_id), "fav": bool(fav), "req": bool(req)}
 
 
+def api_favlist(qs):
+    """收藏 / 求片清单：与 api_list 同一种 item 形状，前端复用同一套卡片。"""
+    kind = (qs.get("kind") or ["fav"])[0]
+    table = "cat_fav" if kind == "fav" else "cat_req"
+    idx = resource_index()
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+    try:
+        rows = con.execute(
+            "select c.tmdb_id,c.kind,c.title,c.date,c.poster,c.overview,c.source,"
+            "coalesce(c.vote,0),coalesce(c.seasons,0),coalesce(c.eps_total,0),"
+            "coalesce(c.genres,''),coalesce(c.runtime,0),coalesce(c.todb_id,0),t.ts "
+            "from %s t join catalog c on c.tmdb_id=t.tmdb_id and c.kind=t.kind "
+            "order by t.ts desc" % table).fetchall()
+    except Exception:                                          # noqa: BLE001
+        rows = []
+    con.close()
+    items = []
+    for tid, k, title, date, poster, overview, src, vote, seasons, eps_total, genres, runtime, todb_id, ts in rows:
+        local = bool(poster and poster.startswith("local:"))
+        items.append({"tmdb": tid, "kind": k, "title": title, "date": date,
+                      "poster": ("" if local else poster), "local": local,
+                      "have": idx.get((tid, k), 0), "src": src,
+                      "vote": round(vote, 1), "seasons": seasons, "eps_total": eps_total,
+                      "genres": genres, "runtime": runtime, "todb": bool(todb_id),
+                      "fav": kind == "fav", "req": kind == "req", "ts": ts})
+    return {"total": len(items), "have": sum(1 for x in items if x["have"]), "items": items, "page": 0}
+
+
+def api_deleted():
+    """仅已删除：state_key 登记过（曾入库）但 resource_state 里已经没有的条目。
+    这类条目多半不在 catalog 里（老片/换过 id），所以标题直接用入库时记的 name。"""
+    idx = resource_index()
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+    ever = {}
+    try:
+        for k, v in con.execute("select k, val from state_key"):
+            g = re.search(r"\|id:(\d+)\|", k)
+            if not g:
+                continue
+            tid = int(g.group(1))
+            kind = "tv" if k.startswith("tv") else "movie"
+            if (tid, kind) in idx:
+                continue
+            try:
+                meta = json.loads(v or "{}")
+            except Exception:                                  # noqa: BLE001
+                meta = {}
+            nm = (meta.get("name") or "").strip()
+            cur = ever.get((tid, kind))
+            if not cur or (nm and not cur["title"]):
+                ever[(tid, kind)] = {"tmdb": tid, "kind": kind, "title": nm,
+                                     "ch": meta.get("ch") or "", "ts": meta.get("ts") or 0}
+    except Exception:                                          # noqa: BLE001
+        pass
+    con.close()
+    items = []
+    for (tid, kind), it in ever.items():
+        title = re.sub(r"\.(mkv|mp4|mov|m4v|avi)$", "", it["title"] or "")
+        title = re.sub(r"\s*-\s*(2160p|1080p|720p|SD).*$", "", title, flags=re.I)
+        items.append({"tmdb": tid, "kind": kind, "title": title or ("#%d" % tid),
+                      "date": "", "poster": "", "local": False, "have": 0,
+                      "src": it["ch"], "vote": 0, "seasons": 0, "eps_total": 0,
+                      "genres": "", "runtime": 0, "todb": False,
+                      "fav": False, "req": False, "deleted": True})
+    items.sort(key=lambda x: (x["title"] or ""))
+    return {"total": len(items), "have": 0, "items": items, "page": 0}
+
+
 def api_toggle(kind, body):
     tid, k = int(body.get("tmdb")), body.get("kind") or "movie"
     table = "cat_fav" if kind == "fav" else "cat_req"
@@ -245,6 +317,10 @@ class H(http.server.SimpleHTTPRequestHandler):
                 self._json(api_meta())
             elif path == "/api/title":
                 self._json(api_title(qs))
+            elif path == "/api/favlist":
+                self._json(api_favlist(qs))
+            elif path == "/api/deleted":
+                self._json(api_deleted())
             elif path == "/api/sync":
                 self._json(self._do_sync())
             else:
