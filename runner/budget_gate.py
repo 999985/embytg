@@ -496,8 +496,12 @@ def evaluate(lane, now=None):
     elif allow <= 0.0:
         out.update({"rc": 75, "ok": False, "reason": "reserve_new",
                     "wait_sec": 900 + random.randint(0, 120)})
-    elif used_eff >= allow:
-        # 超速：等一个窗口的 1/4，让滑动窗口衰减；至少 300s
+    elif _pacing and used_eff >= allow:
+        # 2026-12-09（E435）：这条「超速」判据只在开启 pacing 时成立。
+        # pacing 关掉时 allow = 日剩余额度（GB/天），而 used_eff 是**滑动窗口落盘量**
+        # （GB/小时），量纲不同：今天 1 小时落盘 228GB（大量零出站转存）≥ allow 220
+        # → 闸门报 pacing 连续拒片，可本机出口只用了 97.7/318GB。
+        # 关掉 pacing 的语义就是「日额度有剩就全速」，所以这里必须跳过。
         wait = max(300, int(window / 4) + random.randint(0, 90))
         out.update({"rc": 75, "ok": False, "reason": "pacing", "wait_sec": wait})
     else:

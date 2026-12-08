@@ -8,9 +8,12 @@
   与电影迁移无关。拿全局数字当闸门只会把别人的在途洗版算成迁移的错。
 
 闸门（迁移能影响的全部范围）：
-  1. 全局 teldrive ↔ 台账 必须相等（only_td = only_led = 0）；
-  2. Movies/ 下三方集合必须完全相等（only_td/only_led/only_emby/missing_emby = 0）。
-  TV 侧的差额只报数、不判负，但会与基线对比，涨了要人看。
+  1. Movies/ 下三方集合必须完全相等
+     （only_td / only_led / only_emby / missing_emby 全为 0）；
+  2. 全局 only_td / only_led 只作参考、不判负 —— TV 侧的洗版/上传由别的 lane
+     负责，它们的在途差异与电影迁移无关，拿它当闸门只会产生假 P1。
+     （2026-12-09 实测：全局 only_led=3 / missing=4 全部在 TV/，电影侧 0。）
+  3. TV 侧数字与基线对比，只报 delta，涨了写进输出供人看。
 
 用法：python3 pertitle_c1_gate.py [--json] [--baseline FILE]
 退出码 0=通过，1=不通过，2=取数失败。
@@ -25,6 +28,19 @@ sys.path.insert(0, "/opt/embytg/pipeline")
 import integrity_contract as IC                                  # noqa: E402
 
 DB = "/opt/embytg/pipeline/tg.db"
+
+
+def judge(res):
+    """闸门判据（纯函数）：只判迁移的作用域 Movies/。
+
+    2026-12-09 04:54 假 P1：上一版要求「全局三数相等」，把 TV 侧洗版/改名的
+    在途差异（only_led=3 / missing=4，全在 TV/）算成电影迁移的错，刚通过的
+    批次被整批判失败。判据必须是：迁移能影响的 Movie 四方差集全为 0；
+    TV 侧只随基线报 delta，不判负。
+    """
+    m = res.get("movie") or {}
+    return all(int(m.get(k) or 0) == 0
+               for k in ("only_td", "only_led", "only_emby", "missing_emby"))
 
 
 def compute():
@@ -72,10 +88,7 @@ def compute():
         "global": {"only_td": len(only_td), "only_led": len(only_led),
                    "only_emby": len(only_emby), "missing_emby": len(missing)},
     }
-    ok = (res["global"]["only_td"] == 0 and res["global"]["only_led"] == 0
-          and res["movie"]["only_td"] == 0 and res["movie"]["only_led"] == 0
-          and res["movie"]["only_emby"] == 0 and res["movie"]["missing_emby"] == 0)
-    res["pass"] = bool(ok)
+    res["pass"] = bool(judge(res))
     return res
 
 

@@ -658,6 +658,21 @@ def journal_write(plan, state):
 
 def migrate_one(plan, dry=False):
     t0 = time.time()
+    T = {"t0": t0}
+
+    def mark(k):
+        T[k] = time.time()
+
+    def phases():
+        keys = [("pre", "t0", "pre"), ("move", "pre", "move"), ("refresh", "move", "refresh"),
+                ("vis", "refresh", "vis"), ("db1", "vis", "db1"), ("del", "db1", "del"),
+                ("scan", "del", "scan"), ("find", "scan", "find"), ("verify", "find", "verify")]
+        out = []
+        for name, a, b in keys:
+            if a in T and b in T:
+                out.append("%s=%.1f" % (name, T[b] - T[a]))
+        return " ".join(out)
+
     old_short = plan["rel"]
     if dry:
         say("[DRY] %s" % old_short)
@@ -678,6 +693,7 @@ def migrate_one(plan, dry=False):
         old_id, old_item = old_emby_item(plan)
         st["old_item"] = old_id
         jpath = journal_write(plan, st)
+        mark("pre")
 
         say("  [%s] 建目录并搬家 (%d 行)" % (plan["folder_name"], len(plan["sidecars"])))
         st["phase"] = "move"
@@ -685,6 +701,7 @@ def migrate_one(plan, dry=False):
         st["folder_id"] = folder_id
         st["moved"] = moved
         journal_write(plan, st)
+        mark("move")
         if len(moved) != len(plan["sidecars"]):
             raise RuntimeError("搬运行数不符: %d != %d" % (len(moved), len(plan["sidecars"])))
 
@@ -698,6 +715,7 @@ def migrate_one(plan, dry=False):
         else:
             say("  vfs refresh（不重启 teldrive）")
         vfs_refresh(plan["genre"])
+        mark("refresh")
 
         def _visible():
             return (pexists(plan["old_path"]) is False
@@ -706,11 +724,13 @@ def migrate_one(plan, dry=False):
         if not wait_until(_visible, 60, 2.0):
             raise RuntimeError("刷新后旧路径仍存在或新目录不可见 (old=%s new=%s)"
                                % (pexists(plan["old_path"]), pexists(plan["new_dir_host"])))
+        mark("vis")
 
         st["phase"] = "db1"
         db_stage1(plan, snap)
         st["db1"] = True
         journal_write(plan, st)
+        mark("db1")
 
         # 删旧条目前再确认一次：路径必须不存在
         if pexists(plan["old_path"]) is not False:
@@ -720,6 +740,7 @@ def migrate_one(plan, dry=False):
             emby_delete(old_id)
             st["old_deleted"] = True
             journal_write(plan, st)
+        mark("del")
 
         st["phase"] = "scan"
         say("  送扫新目录 + 文件路径")
@@ -734,6 +755,7 @@ def migrate_one(plan, dry=False):
         st["scan_file"] = r2
         if r2.get("Failed") or r2.get("PathNotFound") or r2.get("ParentNotFound"):
             raise RuntimeError("文件送扫失败: %s" % r2)
+        mark("scan")
 
         def _find():
             return emby_find_movie(PREFIX + "/" + plan["new_rel"])
@@ -743,6 +765,7 @@ def migrate_one(plan, dry=False):
             raise RuntimeError("送扫后 120s 内未按 Path 查到新 Movie 条目")
         st["new_item"] = item["Id"]
         journal_write(plan, st)
+        mark("find")
 
         def _ident():
             it = emby_find_movie(PREFIX + "/" + plan["new_rel"])
@@ -769,6 +792,7 @@ def migrate_one(plan, dry=False):
         code = wait_until(lambda: (stream_code(item["Id"]) == 206) and 206, 90, 4.0)
         if code != 206:
             raise RuntimeError("验播失败: stream=%s" % stream_code(item["Id"]))
+        mark("verify")
 
         st["phase"] = "done"
         try:
@@ -780,12 +804,12 @@ def migrate_one(plan, dry=False):
         n_side = len([k for k in plan["sidecars"] if k["name"] != plan["fname"]])
         log_result(
             "OK old=%s new=%s folder=%s old_item=%s new_item=%s stream=206 year=%s "
-            "tmdb=%s sidecars=%d title=%s title_ok=%d elapsed=%.1fs"
+            "tmdb=%s sidecars=%d title=%s title_ok=%d elapsed=%.1fs phases=[%s]"
             % (json.dumps(plan["rel"], ensure_ascii=False),
                json.dumps(plan["new_rel"], ensure_ascii=False), folder_id,
                st.get("old_item") or "-", item["Id"], year, tmdb,
                n_side, json.dumps(item.get("Name") or "", ensure_ascii=False),
-               1 if title_ok else 0, time.time() - t0))
+               1 if title_ok else 0, time.time() - t0, phases()))
         return {"ok": True, "new_item": item["Id"], "stream": 206,
                 "year": year, "tmdb": tmdb, "title": item.get("Name"),
                 "title_ok": title_ok, "sidecars": n_side}
@@ -794,9 +818,9 @@ def migrate_one(plan, dry=False):
         say("  ✗ 失败: %s" % st["error"])
         rb = rollback(plan, st, snap)
         log_result(
-            "FAIL old=%s err=%s rollback=%s elapsed=%.1fs"
+            "FAIL old=%s err=%s rollback=%s elapsed=%.1fs phases=[%s]"
             % (json.dumps(plan["rel"], ensure_ascii=False),
-               json.dumps(st["error"], ensure_ascii=False), rb, time.time() - t0))
+               json.dumps(st["error"], ensure_ascii=False), rb, time.time() - t0, phases()))
         return {"ok": False, "error": st["error"], "rollback": rb}
 
 
@@ -851,11 +875,265 @@ def rollback(plan, st, snap):
     return "ok"
 
 
+# ---------------------------------------------------------------- 批量迁移
+def batch_prepare(p):
+    """选片→快照→建目录+搬家（不做 refresh、不送扫、不动 Emby）。"""
+    preflight(p)
+    snap = snapshot_db(p)
+    old_id, _old_item = old_emby_item(p)
+    st = {"phase": "batch_prepare", "folder_id": None, "old_deleted": False,
+          "db1": False, "new_item": None, "old_item": old_id}
+    jpath = journal_write(p, st)
+    st["phase"] = "move"
+    folder_id, moved = td_move(p)
+    st["folder_id"] = folder_id
+    st["moved"] = moved
+    journal_write(p, st)
+    if len(moved) != len(p["sidecars"]):
+        raise RuntimeError("搬运行数不符: %d != %d" % (len(moved), len(p["sidecars"])))
+    st["phase"] = "moved"
+    return snap, st, jpath
+
+
+def _visible(p):
+    return pexists(p["old_path"]) is False and pexists(p["new_dir_host"]) is True
+
+
+def migrate_batch(plans):
+    """批量：N 部搬家全做完 → 每个题材一次 refresh → 一次送扫 → 逐个回查/验播。
+
+   2026-12-09 改造原因：单部一次 refresh(≈4-7s) + 一次 scan_paths，单部中位 9.4s。
+   批量后 refresh/扫描成本被 N 摊薄，实测目标 ≤3s/部。逐部事务与回滚不变：
+   任何一部失败只回滚它自己，绝不整批回滚。
+   """
+    t0 = time.time()
+    items = []
+    T = {"prepare": 0.0, "refresh": 0.0, "visit": 0.0, "db1": 0.0, "del": 0.0,
+         "scan": 0.0, "find": 0.0, "db2": 0.0, "verify": 0.0}
+
+    def stamp(k, a):
+        T[k] = T.get(k, 0.0) + (time.time() - a)
+
+    def drop(it, err, kind="fail"):
+        it["alive"] = False
+        it["error"] = str(err)[:300]
+        say("  ✗ [%s] %s" % (it["p"]["folder_name"], it["error"]))
+
+    # ---- 1) 全部搬家
+    a = time.time()
+    for p in plans:
+        it = {"p": p, "snap": None, "st": {"phase": "batch_prepare", "folder_id": None,
+                                          "old_deleted": False, "db1": False,
+                                          "new_item": None}, "jpath": None,
+              "alive": True, "item": None, "error": "", "rb": "na", "t0": time.time()}
+        items.append(it)
+        try:
+            it["snap"], it["st"], it["jpath"] = batch_prepare(p)
+            it["st"]["alive"] = True
+            say("  [move] %s ← %d 行" % (p["folder_name"], len(p["st"]["moved"])))
+        except Exception as e:                                # noqa: BLE001
+            it["st"] = it["st"] or {}
+            it["st"]["error"] = str(e)[:300]
+            drop(it, e)
+    stamp("prepare", a)
+    alive = [it for it in items if it["alive"]]
+    if not alive:
+        return items, (time.time() - t0), T
+
+    # ---- 2) 每个题材一次 forget+refresh（本批涉及的题材目录）
+    a = time.time()
+    genres = sorted({it["p"]["genre"] for it in alive})
+    say("  刷新题材 %d 个: %s" % (len(genres), "、".join(genres)))
+    for g in genres:
+        vfs_refresh(g)
+    stamp("refresh", a)
+
+    # ---- 3) 可见性：旧扁平路径消失 + 新目录出现
+    a = time.time()
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        pend = [it for it in alive if not _visible(it["p"])]
+        if not pend:
+            break
+        time.sleep(2.0)
+    for it in list(alive):
+        if not _visible(it["p"]):
+            drop(it, "刷新后旧路径仍存在或新目录不可见 (old=%s new=%s)"
+                 % (pexists(it["p"]["old_path"]), pexists(it["p"]["new_dir_host"])))
+            alive.remove(it)
+    stamp("visit", a)
+    if not alive:
+        return items, (time.time() - t0), T
+
+    # ---- 4) 台账 stage1（rel/path/read_verify/catalog.poster）
+    a = time.time()
+    for it in list(alive):
+        try:
+            db_stage1(it["p"], it["snap"])
+            it["st"]["db1"] = True
+            it["st"]["phase"] = "db1"
+            journal_write(it["p"], it["st"])
+        except Exception as e:                                # noqa: BLE001
+            drop(it, "台账 stage1: %s" % e)
+            alive.remove(it)
+    stamp("db1", a)
+
+    # ---- 5) 删旧 Emby 条目（旧路径已确认不存在）
+    a = time.time()
+    for it in list(alive):
+        try:
+            if pexists(it["p"]["old_path"]) is not False:
+                raise RuntimeError("旧路径仍存在，拒绝删除 Emby 条目")
+            old_id = it["st"].get("old_item")
+            if old_id:
+                it["st"]["phase"] = "emby_delete"
+                emby_delete(old_id)
+                it["st"]["old_deleted"] = True
+                journal_write(it["p"], it["st"])
+        except Exception as e:                                # noqa: BLE001
+            drop(it, "删旧条目: %s" % e)
+            alive.remove(it)
+    stamp("del", a)
+
+    # ---- 6) 一次送扫：N 个新目录 + N 个视频文件
+    if alive:
+        a = time.time()
+        paths = []
+        for it in alive:
+            paths.append(it["p"]["new_dir_container"])
+            paths.append(PREFIX + "/" + it["p"]["new_rel"])
+        say("  一次送扫 %d 条路径（%d 部）" % (len(paths), len(alive)))
+        try:
+            r = _EMBY["ES"].scan_paths(paths)
+        except Exception as e:                                # noqa: BLE001
+            r = {"Failed": len(alive), "err": str(e)[:200]}
+        say("  扫描结果: %s" % {k: v for k, v in r.items() if k != "ids"})
+        stamp("scan", a)
+
+    # ---- 7) 按 Path 逐个回查（双向差集：拿不到的部单独回滚）
+    a = time.time()
+    if alive:
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            pend = [it for it in alive if not it["item"]]
+            if not pend:
+                break
+            for it in pend:
+                try:
+                    it["item"] = emby_find_movie(PREFIX + "/" + it["p"]["new_rel"])
+                except Exception:                             # noqa: BLE001
+                    it["item"] = None
+            if alive and not [it for it in alive if not it["item"]]:
+                break
+            time.sleep(3.0)
+        for it in list(alive):
+            if not it["item"]:
+                drop(it, "送扫后 180s 内未按 Path 查到新 Movie 条目")
+                alive.remove(it)
+    stamp("find", a)
+
+    # ---- 8) 台账 stage2 + 侧车/身份校验
+    a = time.time()
+    for it in list(alive):
+        try:
+            p, item = it["p"], it["item"]
+            year = item.get("ProductionYear")
+            tmdb = (item.get("ProviderIds") or {}).get("Tmdb")
+            if str(year) != str(p["year"]) or str(tmdb) != str(p["tmdb"]):
+                raise RuntimeError("身份不符: year=%s tmdb=%s（预期 %s/%s）"
+                                   % (year, tmdb, p["year"], p["tmdb"]))
+            db_stage2(p, item["Id"], it["st"].get("old_item"))
+            it["st"]["phase"] = "db2"
+            it["st"]["new_item"] = item["Id"]
+            journal_write(p, it["st"])
+            verify_sidecars(p)
+        except Exception as e:                                # noqa: BLE001
+            drop(it, "stage2/侧车: %s" % e)
+            alive.remove(it)
+    stamp("db2", a)
+
+    # ---- 9) 并行验播 206（每部都验，并发 6，仍逐部判定）
+    a = time.time()
+    if alive:
+        from concurrent.futures import ThreadPoolExecutor
+        def _chk(it):
+            return wait_until(lambda: (stream_code(it["item"]["Id"]) == 206) and 206,
+                              90, 3.0) == 206
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            oks = list(ex.map(_chk, alive))
+        for it, ok in zip(list(alive), oks):
+            if not ok:
+                drop(it, "验播失败: stream=%s" % stream_code(it["item"]["Id"]))
+                alive.remove(it)
+    stamp("verify", a)
+
+    # ---- 10) 逐部记账；失败只回滚自己
+    batch_elapsed = time.time() - t0
+    for it in items:
+        p = it["p"]
+        if it["alive"]:
+            it["st"]["phase"] = "done"
+            try:
+                if it["jpath"] and os.path.exists(it["jpath"]):
+                    os.remove(it["jpath"])
+            except OSError:
+                pass
+            item = it["item"]
+            title_ok = (item.get("Name") or "").strip().startswith(p["title_expected"].strip())
+            n_side = len([k for k in p["sidecars"] if k["name"] != p["fname"]])
+            log_result(
+                "OK batch=%d/%d old=%s new=%s old_item=%s new_item=%s stream=206 "
+                "year=%s tmdb=%s sidecars=%d title_ok=%d elapsed=%.1fs"
+                % (len(plans), len(items), json.dumps(p["rel"], ensure_ascii=False),
+                   json.dumps(p["new_rel"], ensure_ascii=False),
+                   it["st"].get("old_item") or "-", item["Id"],
+                   item.get("ProductionYear"), (item.get("ProviderIds") or {}).get("Tmdb"),
+                   n_side, 1 if title_ok else 0, time.time() - it["t0"]))
+            it["ok"] = True
+        else:
+            try:
+                it["rb"] = rollback(p, it["st"], it["snap"]) if it["snap"] else "na"
+            except Exception as e:                            # noqa: BLE001
+                it["rb"] = "partial(%s)" % str(e)[:120]
+            log_result(
+                "FAIL batch=%d/%d old=%s err=%s rollback=%s elapsed=%.1fs"
+                % (len(plans), len(items), json.dumps(p["rel"], ensure_ascii=False),
+                   json.dumps(it["error"], ensure_ascii=False), it["rb"],
+                   time.time() - it["t0"]))
+            it["ok"] = False
+    say("\n=== 批量完成：成功 %d / 失败 %d，%.1fs，单部均 %.2fs ===\n  阶段: %s"
+        % (sum(1 for it in items if it["ok"]), sum(1 for it in items if not it["ok"]),
+           batch_elapsed, batch_elapsed / max(1, len(items)),
+           " ".join("%s=%.1f" % (k, v) for k, v in T.items())))
+    return items, batch_elapsed, T
+
+
+def batch_c1_check():
+    """批后 C1 核对（只判 Movies/ 四方差集）。失败返回 False，绝不“继续跑着看”。"""
+    sys.path.insert(0, HERE)
+    try:
+        import pertitle_c1_gate as G
+        res = G.compute()
+    except Exception as e:                                    # noqa: BLE001
+        say("  ⚠ C1 取数失败（按不通过处理）: %s" % str(e)[:200])
+        return False
+    m = res.get("movie") or {}
+    ok = bool(res.get("pass"))
+    say("  C1 电影侧: only_td=%s only_led=%s only_emby=%s missing_emby=%s -> %s"
+        % (m.get("only_td"), m.get("only_led"), m.get("only_emby"),
+           m.get("missing_emby"), "PASS" if ok else "FAIL"))
+    if not ok:
+        log_result("C1_FAIL movie=%s" % json.dumps(m, ensure_ascii=False)[:400])
+    return ok
+
+
 # ---------------------------------------------------------------- main
 def main():
     global PARALLEL_MODE
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=5)
+    ap.add_argument("--batch", type=int, default=20,
+                    help="批量大小：N 部一起搬家/刷新/送扫（1=旧单部模式）")
     ap.add_argument("--genre", default="", help="只迁该题材（Movies/<genre>），并改用题材锁")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--dry-run", action="store_true")
@@ -865,6 +1143,9 @@ def main():
     genre = (a.genre or "").strip().strip("/")
     if a.limit <= 0:
         say("--limit 必须 > 0")
+        return 2
+    if a.batch < 1:
+        say("--batch 必须 >= 1")
         return 2
 
     # 单实例：串行用全局锁；题材模式用题材锁（同题材不并发，不同题材可并行）
@@ -904,6 +1185,20 @@ def main():
         if sh(["docker", "inspect", "-f", "{{.State.Running}}", "teldrive"]).strip() != "true":
             say("teldrive 容器未运行")
             return 4
+        # 上次被 kill 留下的半截 journal：先补完/清理，状态含糊就停手。
+        # 这一步会写 tg.db，必须持台账锁（串行 rs_guard 是空操作，锁在这里显式拿）。
+        if a.batch > 1:
+            import pertitle_resume as R
+            rfd = os.open(RS_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(rfd, fcntl.LOCK_EX)
+                rc_r = R.run_all(apply=True)
+            finally:
+                fcntl.flock(rfd, fcntl.LOCK_UN)
+                os.close(rfd)
+            if rc_r != 0:
+                say("!! 残留 journal 状态不明，先人工处理再跑批量")
+                return 6
 
     plans, skipped = select_plans(a.limit, genre or None)
     say("=== 选中 %d 部（--limit %d%s）%s ==="
@@ -932,9 +1227,23 @@ def main():
             say("（等待 resource_state --scan 释放锁 %.0fs）" % (time.time() - t_wait))
     try:
         results = []
-        for i, p in enumerate(plans, 1):
-            say("\n=== [%d/%d] %s ===" % (i, len(plans), p["rel"]))
-            results.append(migrate_one(p))
+        if a.batch > 1:
+            # 批量模式：每批 N 部，批内 refresh/送扫各一次；批后立刻核对 C1。
+            for i in range(0, len(plans), a.batch):
+                chunk = plans[i:i + a.batch]
+                say("\n=== 第 %d 批（%d 部） ===" % (i // a.batch + 1, len(chunk)))
+                items, el, ph = migrate_batch(chunk)
+                results.extend([{"ok": bool(it.get("ok"))} for it in items])
+                g = batch_c1_check()
+                if not g:
+                    say("!!! 本批 C1 不平衡，停止后续批次（已成功的部不回滚，先人工看）")
+                    return 5
+                say("批耗时 %.1fs / %d 部 = %.2fs/部"
+                    % (el, len(items), el / max(1, len(items))))
+        else:
+            for i, p in enumerate(plans, 1):
+                say("\n=== [%d/%d] %s ===" % (i, len(plans), p["rel"]))
+                results.append(migrate_one(p))
         ok = sum(1 for r in results if r and r.get("ok"))
         say("\n=== 完成：成功 %d / 失败 %d ===" % (ok, len(results) - ok))
         return 0 if ok == len(plans) else 1

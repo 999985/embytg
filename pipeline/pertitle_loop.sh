@@ -34,20 +34,18 @@ while :; do
   say "--- 第 $round 块：剩 $left 部，本块 $CHUNK 部 ---"
   /usr/bin/python3 pertitle_migrate.py --apply --limit "$CHUNK" >>"$LOG" 2>&1
   rc=$?
-  # 每块后核对契约，C1 必须三方相等
+  # 每块后核对契约：只判电影侧（迁移的作用域）。
+  # 2026-12-09 修：旧代码用 re.findall(r'(\d+)') 抓整行，把 "C1" 里的 1 当成
+  # teldrive 计数 → 差值恒为 25055，每块必停必报 P1（当天两次假警报）。
   c1=$(/usr/bin/python3 integrity_contract.py 2>/dev/null | grep -a '^  C1' | head -1)
   say "契约: ${c1:-取不到}"
-  diff=$(echo "$c1" | /usr/bin/python3 -c "
-import sys,re
-s=sys.stdin.read()
-m=re.findall(r'(\d+)', s)
-print(abs(int(m[0])-int(m[1]))+abs(int(m[1])-int(m[2])) if len(m)>=3 else 999)")
-  if [ "$diff" != "0" ]; then
-    say "!!! C1 不平衡（差 $diff），停止批量，等人工看"
+  if ! /usr/bin/python3 pertitle_c1_gate.py > logs/pertitle_gate_last.txt 2>&1; then
+    say "!!! 电影侧 C1 闸门失败（差额在 Movies/），停止批量，等人工看"
+    sed -n '1,12p' logs/pertitle_gate_last.txt | tee -a "$LOG"
     /usr/bin/python3 - <<PY
 import sys; sys.path.insert(0,'/opt/embytg/pipeline')
 import alert
-alert.alert("P1","pertitle_c1_break","per-title 迁移中 C1 不平衡，已停止批量：$c1")
+alert.alert("P1","pertitle_c1_break","per-title 迁移中电影侧 C1 不平衡，已停止批量（详见 logs/pertitle_gate_last.txt）")
 PY
     break
   fi
