@@ -442,8 +442,8 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if not self._tok_ok(qs, self.headers):
-            self.send_error(403, "token required: /catalog?t=...")
+        if not (_cookie_auth(self.headers) or self._tok_ok(qs, self.headers)):
+            self.send_error(403, "password required")
             return
         path = u.path
         if path == "/poster":
@@ -508,6 +508,11 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_header("Expires", "0")
             if qs.get("t"):
                 self.send_header("Set-Cookie", "cvg_token=%s; Path=/; Max-Age=2592000" % qs["t"][0])
+            if _cookie_auth(self.headers):
+                # 每次访问都续期：30 天不活动才失效
+                self.send_header("Set-Cookie",
+                                 "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
+                                 % (AUTH_COOKIE, _auth_value(), AUTH_MAX_AGE))
             self.end_headers()
             self.wfile.write(body)
             return
@@ -516,7 +521,30 @@ class H(http.server.SimpleHTTPRequestHandler):
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
-        if not self._tok_ok(qs, self.headers):
+        if u.path == "/login":
+            ln = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(ln).decode("utf-8", "ignore") if ln else ""
+            form = urllib.parse.parse_qs(raw)
+            given = (form.get("p") or [""])[0].strip()
+            if given == PASS_CODE:
+                self.send_response(302)
+                self.send_header("Location", "/catalog")
+                # 30 天滑动：每次登录/访问都续期，超过 30 天不活动才失效
+                self.send_header("Set-Cookie",
+                                 "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
+                                 % (AUTH_COOKIE, _auth_value(), AUTH_MAX_AGE))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = LOGIN_HTML.replace("__ERR__", '<div class="err">密码不对</div>').encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if not (_cookie_auth(self.headers) or self._tok_ok(qs, self.headers)):
             self.send_error(403)
             return
         ln = int(self.headers.get("Content-Length") or 0)
@@ -543,10 +571,34 @@ class H(http.server.SimpleHTTPRequestHandler):
         row = con.execute("select poster from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone()
         con.close()
         rel = (row[0] or "") if row else ""
-        if not rel.startswith("local:"):
-            self.send_error(404, "no local poster")
+        # 2026-12-09：三种情况都要能出图
+        #   ① local: 且文件在 → 直接吐（最快）
+        #   ② local: 但文件名变了（改名批次后 catalog 里的路径是旧的）→ 同目录按 tmdb 找一次
+        #   ③ 存的是 TMDB 路径（catalog 里 271 条）→ 302 到 CDN，别直接 404
+        if rel.startswith("local:"):
+            fp = os.path.join("/opt/embytg/mnt/embytg", rel[6:])
+            if not os.path.exists(fp):
+                _dir = os.path.dirname(fp)
+                _hit = ""
+                try:
+                    for _f in os.listdir(_dir):
+                        if "{tmdb=%d}" % tid in _f and "poster" in _f.lower():
+                            _hit = os.path.join(_dir, _f)
+                            break
+                except OSError:
+                    _hit = ""
+                if _hit:
+                    fp = _hit
+        elif rel.startswith("/"):
+            self.send_response(302)
+            self.send_header("Location", "https://image.tmdb.org/t/p/w342" + rel)
+            self.send_header("Cache-Control", "max-age=86400")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
-        fp = os.path.join("/opt/embytg/mnt/embytg", rel[6:])
+        else:
+            self.send_error(404, "no poster")
+            return
         try:
             body = open(fp, "rb").read()
         except OSError:

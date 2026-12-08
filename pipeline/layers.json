@@ -19,7 +19,8 @@
   "status_now.py",
   "teldrive_session_guard.py",
   "relabel_quality.py",
-  "invariant_audit.py"
+  "invariant_audit.py",
+  "poster_repair.py"
  ],
  "generated": "2026-12-08",
  "legacy": [
