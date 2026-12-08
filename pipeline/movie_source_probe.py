@@ -90,10 +90,15 @@ def _get(url, token):
         return 0, str(e)[:80]
 
 
+SRC_STATUS = {}
+
+
 def search_movie(src, title, year):
     """在一个源里按片名搜电影，返回候选列表（已算码率）。"""
+    lb = src.get("label") or "?"
     s = _login(src)
     if not s:
+        SRC_STATUS[lb] = "登录失败/被拦截"
         return []
     base, tok = s
     q = urllib.parse.urlencode({
@@ -103,7 +108,9 @@ def search_movie(src, title, year):
     })
     code, raw = _get(base + "/Items?" + q, tok)
     if code != 200:
+        SRC_STATUS[lb] = "搜索 HTTP %s" % code
         return []
+    SRC_STATUS[lb] = "ok"
     try:
         items = json.loads(raw).get("Items") or []
     except Exception:                                      # noqa: BLE001
@@ -192,6 +199,7 @@ def main():
 
     srcs = [s for s in sources() if not s.get("disabled")]
     print("  探测 %d 部电影 × %d 个源" % (len(rows), len(srcs)))
+    health = {}
     results = []
     for rel, size, dur in rows:
         cur = size * 8 / dur / 1e6
@@ -204,7 +212,19 @@ def main():
             title = base[:m.start()].strip()
         cands = []
         for s in srcs:
-            cands += search_movie(s, title, year)
+            lb = s.get("label") or "?"
+            h = health.setdefault(lb, {"ok": 0, "fail": 0, "err": ""})
+            try:
+                cands += search_movie(s, title, year)
+                st = SRC_STATUS.get(lb, "ok")
+                if st == "ok":
+                    h["ok"] += 1
+                else:
+                    h["fail"] += 1
+                    h["err"] = st
+            except Exception as e:                       # noqa: BLE001
+                h["fail"] += 1
+                h["err"] = str(e)[:80]
             time.sleep(a.sleep)
         good = [c for c in cands if better_than(cur, c)]
         good.sort(key=lambda c: -c["mbps"])

@@ -664,10 +664,25 @@ for L in $LANES_ORDER; do
   # 那个 session 租约永远不会被回收 → 四个号全被"僵尸心跳"钉死 →
   # 所有 lane 刷 no_session（实测 09:00-09:33 有 13 次/半小时）。
   # 现在用 `kill -0 $$` 跟父进程绑定：父进程一没，心跳自己退出并删掉自己的文件。
-  ( exec 9>&- 8>&-; while kill -0 $$ 2>/dev/null; do
+  # 2026-12-08：**判活改用 flock，不用 kill -0 $$。**
+  # kill -0 只看 PID 是否存在，父进程死后 PID 被别的进程复用 → 心跳永远判「活着」，
+  # 租约永不回收（slot1 曾因此空转一整天）。flock 是内核持有的，进程一死必释放。
+  ALIVE="$BASE/run/$RUN_KEY.alive"
+  : >"$ALIVE" 2>/dev/null || true
+  exec 7>&- 2>/dev/null || true
+  exec 7>"$ALIVE" 2>/dev/null || true
+  flock -n 7 2>/dev/null || true
+  ( exec 9>&- 8>&- 7>&-
+    exec 6>"$ALIVE" 2>/dev/null || exit 0
+    while :; do
+      if flock -n 6 2>/dev/null; then          # 拿到锁 = 父进程已不在
+        rm -f "$BASE/run/$RUN_KEY.hb" "$ALIVE" 2>/dev/null
+        exit 0
+      fi
       date +%s >"$BASE/run/$RUN_KEY.hb" 2>/dev/null || break
       sleep 30
-    done; rm -f "$BASE/run/$RUN_KEY.hb" 2>/dev/null ) &
+    done
+    rm -f "$BASE/run/$RUN_KEY.hb" 2>/dev/null ) &
   RUN_HB_PID=$!
   # 2026-11-30：**外部执行方（个人 PC / 将来的云盒）必须把心跳写到控制面。**
   # 控制面只认 /opt/embytg-runner/run/<run_id>.hb；外部机器的本地心跳控制面看不见，
@@ -676,7 +691,13 @@ for L in $LANES_ORDER; do
   # 实测 2026-11-30 slot5（个人 PC）领走国色芳华 S02E14 后掉线，控制面无任何存活证据。
   # 口径统一成「谁跑谁往控制面写」：本机控制面直写（上面那个循环），外部走 ssh_o。
   if [ "${EMBYTG_LOCAL_CONTROL:-0}" != "1" ]; then
-    ( while kill -0 $$ 2>/dev/null; do
+    ( exec 7>&-
+      exec 6>"$ALIVE" 2>/dev/null || exit 0
+      while :; do
+        if flock -n 6 2>/dev/null; then        # 父进程没了就停
+          ssh_o "rm -f /opt/embytg-runner/run/$RUN_KEY.hb" >/dev/null 2>&1
+          exit 0
+        fi
         ssh_o "mkdir -p /opt/embytg-runner/run && date +%s > /opt/embytg-runner/run/$RUN_KEY.hb" >/dev/null 2>&1
         sleep 60
       done ) &

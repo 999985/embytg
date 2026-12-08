@@ -94,9 +94,14 @@ def build(rows):
         eps = sorted(set(s["eps"]))
         if not eps:
             continue
-        gaps = [e for e in range(1, max(eps) + 1) if e not in eps]
+        # 长期连载（最大集号 > 200）不计缺口：按 1..max 补集只会得到「1,2,3…1157」的噪音
+        if max(eps) > 200:
+            gaps, longrun = [], True
+        else:
+            gaps = [e for e in range(1, max(eps) + 1) if e not in eps]
+            longrun = False
         out.append({"show": show, "tmdb": s["tmdb"], "season": s["season"],
-                    "have": len(eps), "max": max(eps), "gaps": gaps})
+                    "have": len(eps), "max": max(eps), "gaps": gaps, "longrun": longrun})
     out.sort(key=lambda x: (-len(x["gaps"]), -x["have"]))
     return movies, out
 

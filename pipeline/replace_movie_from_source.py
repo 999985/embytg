@@ -87,6 +87,33 @@ def _vfs(dir_rel):
                        capture_output=True, text=True)
 
 
+
+def _budget_ok(need_gb):
+    """本机出口额度是否够下 need_gb —— 唯一判定入口是 ingest_quota.py --check。
+
+    2026-12-08（E425）：换片是独立于 runner 的下载路径，原来完全不问预算闸门。
+    实测 18:02 本机出口已 354.5/309GB（daily_exhausted）时它仍在拉 15GB 的片，
+    一天超出用户自限 45GB。所有「要下载一个文件」的入口都必须先问这一句
+    （ingest_quota 文件头的约定），否则 300GB/天 的自限只对 runner 生效。
+    取不到闸门（脚本异常/超时/其它 rc）不拦 —— 与 budget_gate 的 budget_unknown
+    口径一致：不知道预算就把整条链锁死，比超一点更糟。
+    """
+    if os.environ.get("EMBYTG_BUDGET_FORCE") == "1":
+        return True
+    try:
+        r = subprocess.run([sys.executable, os.path.join(HERE, "ingest_quota.py"),
+                            "--check", "--need", "%.2f" % max(float(need_gb), 0.01)],
+                           capture_output=True, text=True, timeout=90)
+    except Exception:                                          # noqa: BLE001
+        return True
+    if r.returncode == 0:
+        return True
+    if r.returncode == 3:
+        line = [l.strip() for l in (r.stdout or "").splitlines() if "超限" in l]
+        print("  %s" % (line[-1] if line else "本机出口额度不足"))
+        return False
+    return True
+
 def _wait_mount(rel, size, timeout=180):
     p = os.path.join(MNT, rel)
     t0 = time.time()
@@ -468,6 +495,11 @@ def main():
         # Download 返回 403「User does not have access to DownloadContent feature」，
         # 而 /Videos/<id>/stream?Static=true 返回 206 正常出字节。
         # 入库路径（tgpipe.pull）本来就走 stream，这里跟它对齐。
+        # 下载前必须问预算（换片路径不经过 runner 的 budget_gate）。
+        need_gb = float((d or {}).get("size") or 0) / 1e9
+        if not a.dry and not _budget_ok(max(need_gb, 0.5)):
+            print("  ⛔ 本机出口额度不足（需 %.1f GB），本次不下载；额度 00:00 重置" % max(need_gb, 0.5))
+            return 7
         url = "%s/Videos/%s/stream?Static=true&api_key=%s" % (base, a.src_id, token)
         print("  下载 → %s" % dst)
         if a.dry:

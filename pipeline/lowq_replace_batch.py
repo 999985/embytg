@@ -169,6 +169,20 @@ def heal_cascade(rel):
     return True, "已恢复（曾被级联软删）"
 
 
+
+def budget_left():
+    """本机出口还剩多少 GB（唯一判定入口 ingest_quota.left_gb → budget_gate）。
+
+    2026-12-08（E425）：本脚本自己只有「单次运行 --max-gb」的局部预算，
+    从不问机器日额度 —— 18:02 本机出口已 354.5/309GB 时它还在拉 15GB 的片。
+    取不到闸门返回 None（不拦，和 budget_unknown 口径一致）。
+    """
+    try:
+        import ingest_quota
+        return float(ingest_quota.left_gb())
+    except Exception:                                          # noqa: BLE001
+        return None
+
 def replace(rel, cand):
     minutes = max(1, int((cand.get("dur_sec") or 0) / 60) - 3)
     cmd = [sys.executable, os.path.join(HERE, "replace_movie_from_source.py"),
@@ -206,6 +220,13 @@ def main():
     budget = a.max_gb
     used = 0.0
     for n, it in enumerate(items, 1):
+        left = budget_left()
+        if left is not None and left < 0.5:
+            log("[%d/%d] 本机出口额度已耗尽（余 %.1fGB），本轮停止，余下 %d 部留到明天"
+                % (n, len(items), left, len(items) - n + 1))
+            for rest in items[n - 1:]:
+                results.append({**rest, "status": "deferred", "why": "budget"})
+            break
         if used >= budget:
             log("[%d/%d] 本轮额度已用 %.0fGB，剩余留到下一轮" % (n, len(items), used))
             results.append({**it, "status": "deferred"})
@@ -242,6 +263,12 @@ def main():
                 best["source"], best["id"], best.get("mbps") or 0,
                 int((best.get("size") or 0) / 1e9)))
             results.append({**it, "status": "dry", "pick": best})
+            continue
+        need_gb = (best.get("size") or 0) / 1e9
+        left = budget_left()
+        if left is not None and need_gb > 0 and left < need_gb:
+            log("  跳过：本机出口额度不足（余 %.1fGB < 需 %.1fGB）" % (left, need_gb))
+            results.append({**it, "status": "deferred", "why": "budget"})
             continue
         used += (best.get("size") or 0) / 1e9
         ok, rc, tail = replace(rel, best)

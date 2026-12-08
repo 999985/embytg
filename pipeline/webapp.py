@@ -227,10 +227,12 @@ def coverage_data(ttl=120):
     tiers = {}
     for m in movies:
         tiers[m["tier"]] = tiers.get(m["tier"], 0) + 1
+    longrun = sum(1 for x in series if x.get("longrun"))
     data = {"movies": movies, "series": series, "qmiss": qmiss,
             "summary": {"movies": len(movies), "series": len(series),
                         "gap": sum(1 for s in series if s["gaps"]), "low": low,
                         "queue": sum(len(v) for v in qmiss.values()),
+                        "longrun": longrun,
                         "t2160": tiers.get("2160p", 0), "t1080": tiers.get("1080p", 0)}}
     _COV.update({"ts": time.time(), "data": data})
     return data
