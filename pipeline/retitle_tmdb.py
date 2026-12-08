@@ -99,6 +99,25 @@ def main():
     con.commit()
     con.close()
 
+    # 2026-12-08：改名会把台账里的 width/height 丢成 0（重新登记时没有实测值）。
+    # 实测：非凡家庭 E01-E05 保住了 1024x576，E06-E08 变 0x0 → 契约里的
+    # 「未探测」检查立刻多 3 条。改名不改内容，实测值必须原样带过去。
+    try:
+        _c = sqlite3.connect("file:%s?mode=ro" % os.path.join(HERE, "tg.db"), uri=True, timeout=30)
+        _row = _c.execute("select width,height,dur_sec from resource_state where rel=?",
+                          (a.rel,)).fetchone()
+        _c.close()
+        if _row and (_row[0] or _row[1]):
+            _w, _h, _d = int(_row[0] or 0), int(_row[1] or 0), float(_row[2] or 0)
+            _u = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=60)
+            _u.execute("update resource_state set width=?, height=?, dur_sec=? where rel=?",
+                       (_w, _h, _d, new_rel))
+            _u.commit()
+            _u.close()
+            print("  实测分辨率随行迁移：%dx%d" % (_w, _h))
+    except Exception as e:                                       # noqa: BLE001
+        print("  分辨率迁移失败：%s" % str(e)[:60])
+
     # 2026-12-08：改名后必须**跟着改侧车名**。
     # 实测：非凡家庭 S01E01 2160p.mp4 → SD.mp4，.nfo 仍叫 2160p.nfo，
     # Emby 找不到同名侧车（契约 C4 立刻掉 2 条），而且旧 nfo 成了孤儿。

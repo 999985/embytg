@@ -103,6 +103,15 @@ def main():
              "--new-name", x["new_rel"].split("/")[-1], "--apply"],
             capture_output=True, text=True, timeout=900, env=env)
         _vfs_refresh(os.path.dirname(x["new_rel"]))
+        # 改名后 Emby 会留着**旧路径**的条目（文件已不存在）→ 每次都多 1 条幽灵条目。
+        # 实测 5 条改名 → C1 立刻 24987 vs 台账 24982。这里删掉旧条目；
+        # 只在「新文件确实在挂载上」时才删，避免误删。
+        try:
+            if os.path.exists(os.path.join("/opt/embytg/mnt/embytg", x["new_rel"])):
+                import emby_scan as ES
+                ES.delete_items_by_path([x["rel"]])
+        except Exception as e:                               # noqa: BLE001
+            log("   ! 删旧条目失败：%s" % str(e)[:60])
         tail = (r.stdout or "").strip().splitlines()[-3:]
         if r.returncode == 0 and "登记" in (r.stdout or ""):
             ok += 1

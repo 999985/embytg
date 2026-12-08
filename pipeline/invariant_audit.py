@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""invariant_audit.py —— 入库不变量日检：只报「新出现」的脏数据，不让人去海里捞。
+
+背景（2026-12-08 用户口径）：「以后千万不要我们从海量里面找错误，数据越大越难」。
+靠人定期翻库找错是不可持续的，必须让机器每天自己算一遍不变量，
+并且**只对新增违例报警**——存量违例在修，不重复吵。
+
+检查项（全部基于 tg.db 台账 + 挂载点，不猜）：
+    A1 画质高报   文件名标 2160p/1080p，实测宽高不是那个档
+    A2 假 4K      2160p 且码率 < 2.0 Mbps
+    A3 未探测      width=0（入库没跑 ffprobe）
+    A4 零字节      size=0
+    A5 缺 TMDB     rel 里没有 {tmdb=}
+    A6 缺 NFO      挂载上没有同名 .nfo
+    A7 重复键      (tmdb, kind, season, ep) 出现多个不同路径
+
+判定：与 logs/invariant_baseline.json 里昨天的违例集合做差集，
+      差集非空 = 今天有新的脏数据进来 → 写 alert + 打印明细（含落地时间）。
+
+用法：
+    python3 invariant_audit.py            # 只报告，更新基线
+    python3 invariant_audit.py --no-write # 只报告，不动基线
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DB = os.path.join(HERE, "tg.db")
+MNT = "/opt/embytg/mnt/embytg"
+BASE = os.path.join(HERE, "logs", "invariant_baseline.json")
+RANK = {"2160p": 4, "1080p": 3, "720p": 2, "SD": 1}
+FLOOR4K = 2.0
+
+
+def tier_of(w, h):
+    if w >= 3000 or h >= 1800:
+        return "2160p"
+    if w >= 1700 or h >= 1000:
+        return "1080p"
+    if w >= 1200 or h >= 700:
+        return "720p"
+    return "SD"
+
+
+def collect():
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
+    rows = con.execute(
+        "select rel, coalesce(width,0), coalesce(height,0), coalesce(size,0), "
+        "coalesce(dur_sec,0), coalesce(landed_at,0), coalesce(kind,'') "
+        "from resource_state"
+    ).fetchall()
+    con.close()
+
+    bad = {}
+    keys = {}
+    for rel, w, h, size, dur, landed, kind in rows:
+        m = re.search(r"-\s*(2160p|1080p|720p|SD)(?=[.\s]|$)", rel)
+        if size == 0:
+            bad.setdefault("A4_zero_size", set()).add(rel)
+        if w == 0:
+            bad.setdefault("A3_unprobed", set()).add(rel)
+        if m and w:
+            named, real = m.group(1), tier_of(w, h)
+            if RANK[named] > RANK[real]:
+                bad.setdefault("A1_label_over", set()).add(rel)
+        if (w >= 3000 or h >= 1800) and dur and size:
+            if size * 8 / 1e6 / dur < FLOOR4K:
+                bad.setdefault("A2_fake4k", set()).add(rel)
+        if "{tmdb=" not in rel:
+            bad.setdefault("A5_no_tmdb", set()).add(rel)
+        if kind == "episode":
+            mm = re.search(r"S(\d{1,2})E(\d{1,3})", os.path.basename(rel))
+            mt = re.search(r"\{tmdb=(\d+)\}", rel)
+            if mm and mt:
+                keys.setdefault((mt.group(1), int(mm.group(1)), int(mm.group(2))), []).append(rel)
+        p = os.path.join(MNT, rel)
+        if os.path.exists(p) and not os.path.exists(os.path.splitext(p)[0] + ".nfo"):
+            bad.setdefault("A6_no_nfo", set()).add(rel)
+    for k, v in keys.items():
+        if len(set(v)) > 1:
+            bad.setdefault("A7_dup_key", set()).update(v)
+
+    landed_of = {r[0]: r[5] for r in rows}
+    return bad, landed_of
+
+
+def load_base():
+    try:
+        d = json.load(open(BASE, encoding="utf-8"))
+        return {k: set(v) for k, v in d.items() if k != "_meta"}, d.get("_meta", {})
+    except Exception:                                          # noqa: BLE001
+        return {}, {}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--no-write", action="store_true")
+    a = ap.parse_args()
+
+    bad, landed = collect()
+    old, meta = load_base()
+    print("=== 不变量日检 %s ===" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
+
+    new_total = 0
+    for k in sorted(bad):
+        cur = bad[k]
+        prev = old.get(k, set())
+        new = cur - prev
+        gone = prev - cur
+        print("  %-14s 现有 %5d  新增 %4d  已修 %4d" % (k, len(cur), len(new), len(gone)))
+        if new:
+            new_total += len(new)
+            for rel in sorted(new, key=lambda r: -landed.get(r, 0))[:5]:
+                ts = landed.get(rel, 0)
+                when = datetime.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M") if ts else "未知"
+                print("      ↑ %s  %s" % (when, rel[-96:]))
+
+    if new_total:
+        msg = "脏数据新增 %d 条，明细见 logs/invariant_audit.log（各检查项已列出落地时间）" % new_total
+        print("  !! %s" % msg)
+        try:
+            sys.path.insert(0, HERE)
+            import alert
+            alert.send("P1", "入库不变量", msg, {"new": new_total,
+                                                 "classes": {k: len(v) for k, v in bad.items()}})
+        except Exception as e:                                 # noqa: BLE001
+            print("  (告警发送失败: %s)" % str(e)[:80])
+    else:
+        print("  没有新增违例（存量在按计划清理）")
+
+    if not a.no_write:
+        payload = {k: sorted(v) for k, v in bad.items()}
+        payload["_meta"] = {"at": datetime.datetime.now().isoformat(timespec="seconds"),
+                            "total": {k: len(v) for k, v in bad.items()}}
+        os.makedirs(os.path.dirname(BASE), exist_ok=True)
+        json.dump(payload, open(BASE, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        print("  基线已更新 → %s" % BASE)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

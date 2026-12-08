@@ -17,7 +17,8 @@
   "runner_report.py",
   "self_audit.py",
   "status_now.py",
-  "teldrive_session_guard.py"
+  "teldrive_session_guard.py",
+  "relabel_quality.py"
  ],
  "generated": "2026-12-08",
  "legacy": [
