@@ -522,12 +522,30 @@ def main():
             return 0
 
         t0 = time.time()
+        # 2026-12-09：换源下载**没有体积上限**，实测一个 1983 年的片子被拉到 11.4GB
+        # （源把整档当流推），把 99G 的盘吃掉一大块。这里按台账记录的体积设硬闸：
+        # curl 侧 --max-filesize 只在有 Content-Length 时生效，所以下载完再核一次。
+        _cap = 0
+        try:
+            _cap = int((d or {}).get("size") or 0)
+        except Exception:
+            _cap = 0
         cmd = ["curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "5", "-A", SRC_UA] + _proxy_args(a.src) + [
                "-o", dst]
+        if _cap > 0:
+            cmd += ["--max-filesize", str(int(_cap * 1.2))]
         if a.limit_rate:
             cmd += ["--limit-rate", a.limit_rate]
         cmd.append(url)
         r = subprocess.run(cmd, capture_output=True, text=True)
+        if _cap > 0 and os.path.exists(dst) and os.path.getsize(dst) > _cap * 1.2:
+            _got = os.path.getsize(dst)
+            print("  [x] 下载体积异常 %d > 台账 %d（×1.2），删除并放弃这一条" % (_got, _cap))
+            try:
+                os.remove(dst)
+            except Exception:
+                pass
+            return 8
         if r.returncode != 0:
             # 2026-12-04：部分源（如 ct.cdn.bgp.yt）对**不带 Range** 的整档 GET 返回 413，
             # curl 报 rc=22（HTTP error）。改为固定窗长分段拉取（每段自带 Range → 206）。
