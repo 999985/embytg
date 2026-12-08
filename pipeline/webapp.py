@@ -401,6 +401,20 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_header("Location", "/catalog?t=%s&view=cov" % qs.get("t", [""])[0])
             self.end_headers()
             return
+        if path.startswith("/fonts/"):
+            name = os.path.basename(path)
+            fp = os.path.join(ROOT, "fonts", name)
+            if name.endswith(".woff2") and os.path.exists(fp):
+                body = open(fp, "rb").read()
+                self.send_response(200)
+                self.send_header("Content-Type", "font/woff2")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_error(404)
+            return
         fname = {"catalog": "app2.html"}.get(path.strip("/"))
         if fname:
             fp = os.path.join(ROOT, fname)

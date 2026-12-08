@@ -137,7 +137,11 @@ def main():
         sk = series_key(p)
         if not sk:
             continue
-        key = "%s/%s" % (sk["lib"], sk["dir"])
+        # 2026-12-08（E423）：键必须带季号。原来只按剧目录分组，meta["season"]
+        # 取的是该目录第一个候选集的季 → 多季剧里 S03 的集拿 S02 的 TMDB 表查，
+        # 写出 <season>2</season> 的错 NFO（实测怪奇物语 S03E07 被写成
+        # S02E07「失踪的姐妹」、S03E08 被写成 S02E08「夺心魔」）。
+        key = "%s/%s/Season %02d" % (sk["lib"], sk["dir"], sk["season"])
         cand.setdefault(key, {"meta": sk, "eps": []})["eps"].append(
             {"id": it.get("Id"), "ep": int((m.group(1) or m.group(2))) if m else None,
              "path": p, "name": nm, "noplot": not ov, "is_stem": is_stem})
