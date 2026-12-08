@@ -301,6 +301,8 @@
   "veto.py",
   "source_stats.py",
   "source_policy.py",
-  "pt_search.py"
+  "pt_search.py",
+  "naming_audit.py",
+  "playback_probe.py"
  ]
 }
