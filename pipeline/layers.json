@@ -21,7 +21,8 @@
   "relabel_quality.py",
   "invariant_audit.py",
   "poster_repair.py",
-  "cspt_watch.py"
+  "cspt_watch.py",
+  "env_guard.py"
  ],
  "generated": "2026-12-08",
  "legacy": [
@@ -299,6 +300,7 @@
   "webapp.py",
   "veto.py",
   "source_stats.py",
-  "source_policy.py"
+  "source_policy.py",
+  "pt_search.py"
  ]
 }

@@ -41,8 +41,11 @@ TH = os.path.join(HERE, ".thresholds.json")
 #   留 30 分钟余量 → 150。原来的 720（12 小时）是因为当时以为"慢源单集可跑 4 小时"，
 #   但服务根本不允许跑那么久；实测过一个 209 分钟的僵尸 claim 因此一直没被报出来，
 #   那条 lane 空转了 3.6 小时（五分之一产能）。
-DEFAULTS = {"disk_warn_gb": 20.0, "disk_crit_gb": 12.0, "claim_stale_min": 150}
-CLAMP = {"disk_warn_gb": (15.0, 40.0), "disk_crit_gb": (8.0, 20.0)}
+# 2026-12-09：用户要求「多预留空间」。原来 warn 20G / crit 12G 太贴底线，
+# 一旦某天换源或大文件把盘吃掉十几 G 就直接撞红。现在把钳位下限抬到 30/18，
+# 即永远至少留 30G 才开始告警、留 18G 才到严重级，给人工处置留出时间窗。
+DEFAULTS = {"disk_warn_gb": 30.0, "disk_crit_gb": 18.0, "claim_stale_min": 150}
+CLAMP = {"disk_warn_gb": (30.0, 45.0), "disk_crit_gb": (18.0, 26.0)}
 
 
 def sample():
