@@ -233,6 +233,18 @@ def main():
         print("    %-40s 现 %.2fMbps | 找到 %d | 值得换 %d %s" % (
             title[:40], cur, len(cands), len(good),
             ("→ %.2fMbps %s" % (good[0]["mbps"], good[0]["source"])) if good else ""))
+    bad = {k: v for k, v in health.items() if v["fail"]}
+    if bad:
+        print("  ⚠ 以下源本次不可用（它们里面的更好拷贝看不到）：")
+        for k, v in sorted(bad.items(), key=lambda x: -x[1]["fail"]):
+            print("    %-26s 失败 %d 次  %s" % (k, v["fail"], v["err"]))
+    try:
+        os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
+        json.dump({"generated_at": int(time.time()), "health": health},
+                  open(os.path.join(HERE, "logs", "source_health.json"), "w", encoding="utf-8"),
+                  ensure_ascii=False, indent=1)
+    except Exception:                                    # noqa: BLE001
+        pass
     have = sum(1 for x in results if x["better"])
     print("  有更好拷贝的电影: %d / %d" % (have, len(results)))
     if a.json:

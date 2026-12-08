@@ -139,9 +139,16 @@ def pick(cands, cur_mbps, floor, cur_tier, max_gb=30.0):
           and 0 < (c.get("size") or 0) <= max_gb * 1e9]
     if not ok:
         return None
+    # 2026-12-08：**先看体积，再看档位。**
+    # 上传是瓶颈（实测 slot 1.9–2.6MB/s，15GB 要 2 小时且会僵死），
+    # 而"够用的画质"只需要 ≥max(兜底×1.3, 现值×1.5)。同档位里挑最小的，
+    # 只有体积相近（差 20% 内）才用更高档位决胜。
+    ok.sort(key=lambda c: (c.get("size") or 0))
+    small = ok[0].get("size") or 0
+    near = [c for c in ok if (c.get("size") or 0) <= small * 1.2]
     rank = {"2160p": 3, "1080p": 2, "720p": 1, "SD": 0}
-    ok.sort(key=lambda c: (-rank.get(c.get("tier"), 0), c.get("size") or 0))
-    return ok
+    near.sort(key=lambda c: -rank.get(c.get("tier"), 0))
+    return near
 
 
 def _psql(sql):
