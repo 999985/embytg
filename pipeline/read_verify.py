@@ -12,6 +12,13 @@
 尾部单独测是因为 teldrive 的尾读最容易超时（历史问题），而尾部读不出来
 等于「不能拖进度条」。
 
+复查节奏（E421，2026-12-08）
+  轮转只挑 **ok_at 早于 `RV_REVERIFY_DAYS`（默认 7 天）** 的条目；不到期就空手退出。
+  首次验证（无记录）与坏片 6h 重试不受影响。此前兜底分支没有时间条件，
+  unit 实际 7×24 在跑（24h 12.9h），每次 64KB 探针会拉 16MiB 分片
+  （teldrive cache.disk.chunk-size），全天约 500GB Telegram 读并把 6GB
+  缓存整轮冲掉，prewarm 的头部活不过一小时。
+
 用法
   python3 read_verify.py --rel "<rel>"        # 验一条（入库后调用）
   python3 read_verify.py --backfill 200       # 轮转验最久没验过的 200 条
@@ -38,6 +45,17 @@ MOUNT_ERR_MARKS = ("Errno 107", "Transport endpoint is not connected",
                    "Transport endpoint is not connected")
 MOUNT_RETRY_WAIT = int(os.environ.get("RV_MOUNT_RETRY_WAIT", "5"))
 MOUNT_RETRY_N = int(os.environ.get("RV_MOUNT_RETRY_N", "3"))
+
+# E421（2026-12-08）：**整库复查窗口。**
+# 兜底分支原来不带任何时间条件，「最久没验的 N 条」永远非空 → 这个 unit 从不休息
+# （实测 24h 53 轮 / 12.9h 在跑，24,887 条整库每 ~2.6 天读一遍）。代价被严重低估：
+# 每个探针是 3 个 64KB range，而 teldrive 的 cache.disk.chunk-size=16MiB —— 一个
+# 64KB 探针要拉 16MiB 分片，一轮 400 条 = 19.2GB Telegram 读，全天约 500GB
+# （vnstat rx 今日 1.04TB，媒体下载只有 ~320GB）。这些读还会把 6GB 磁盘缓存整轮
+# 冲掉：prewarm 预热的头部活不过一小时（同一文件刚预热 0.1s、隔一小时 13.3s），
+# 「起播快」实际上没生效。
+# 首次验证（read_verify 无行）不受窗口影响，仍在下一轮就被验；坏片 6h 重试也不变。
+REVERIFY_DAYS = float(os.environ.get("RV_REVERIFY_DAYS", "7"))
 
 # E411：Errno 5（EIO）不是「这一条坏了」的证据。rclone 在挂载被重活占满、
 # 后端分片暂时取不到时会对**整片目录**回 EIO（12-07 20:53–21:12 国漫 9 条
@@ -277,19 +295,26 @@ def targets(c, mode, n):
         (int(time.time()) - 6 * 3600, n)).fetchall()
     if rows:
         return [r[0] for r in rows]
-    # 全部验过一轮 → 挑最久没验的
-    rows = c.execute("SELECT path FROM read_verify WHERE ok_at>0 ORDER BY ok_at ASC LIMIT ?",
-                     (n,)).fetchall()
+    # 全部验过一轮 → 只挑**已到期**的（ok_at 早于复查窗口）。
+    # E421：不带 ok_at 条件的「最久没验的 N 条」永远非空，unit 就永不休息。
+    cut = int(time.time() - REVERIFY_DAYS * 86400)
+    rows = c.execute("SELECT path FROM read_verify WHERE ok_at>0 AND ok_at<? "
+                     "ORDER BY ok_at ASC LIMIT ?", (cut, n)).fetchall()
     return [r[0] for r in rows]
 
 
 def stats(c):
-    total = c.execute("SELECT count(*) FROM read_verify").fetchone()[0]
-    ok = c.execute("SELECT count(*) FROM read_verify WHERE ok_at>fail_at").fetchone()[0]
+    # E421：只统计**台账里还在**的路径。read_verify 是 append 语义，删片/洗版
+    # 不碰这张表；幽灵行攒到 287 条时覆盖率报成 101.2%（25181/24894）——
+    # 分母是台账、分子是历史，两个集合不同，这个数已经没有意义了。
+    # 幽灵行本身由 verify() 读到「路径不存在」时删除（E299），这里只修口径。
+    live = "FROM read_verify v JOIN resource_state r ON r.rel=v.path"
+    total = c.execute("SELECT count(*) " + live).fetchone()[0]
+    ok = c.execute("SELECT count(*) " + live + " WHERE v.ok_at>v.fail_at").fetchone()[0]
     bad = c.execute(
-        "SELECT count(*) FROM read_verify WHERE fail_at>ok_at AND ("
-        " path LIKE '%.mp4' OR path LIKE '%.mkv' OR path LIKE '%.ts'"
-        " OR path LIKE '%.mov' OR path LIKE '%.m4v')").fetchone()[0]
+        "SELECT count(*) " + live + " WHERE v.fail_at>v.ok_at AND ("
+        " v.path LIKE '%.mp4' OR v.path LIKE '%.mkv' OR v.path LIKE '%.ts'"
+        " OR v.path LIKE '%.mov' OR v.path LIKE '%.m4v')").fetchone()[0]
     led = c.execute("SELECT count(*) FROM resource_state").fetchone()[0]
     return {"台账": led, "验过": total, "可读": ok, "失败": bad,
             "覆盖": round(100.0 * ok / led, 1) if led else 0.0}
@@ -342,6 +367,17 @@ def main():
             c.close()
             return 0
     todo = targets(c, "retry" if a.retry else "backfill", n)
+    if not todo:
+        row = c.execute("SELECT min(ok_at) FROM read_verify WHERE ok_at>0").fetchone()
+        oldest = int((row or [0])[0] or 0)
+        nxt = oldest + REVERIFY_DAYS * 86400
+        print("无到期项（复查窗口 %.0f 天；最早 ok_at %s，下次到期 %s）"
+              % (REVERIFY_DAYS,
+                 time.strftime("%m-%d %H:%M", time.localtime(oldest)) if oldest else "无",
+                 time.strftime("%m-%d %H:%M", time.localtime(nxt)) if oldest else "无"),
+              flush=True)
+        c.close()
+        return 0
     print("待验 %d 条" % len(todo), flush=True)
     bad = 0
     # E298：每轮自动验，跑满 200 条在慢盘上会超过 systemd 的 TimeoutStartSec=1800

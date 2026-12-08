@@ -291,16 +291,20 @@ def main():
         # 只统计视频：侧车失败不代表字节丢失，混进来会让「读不出」失去意义。
         # 2026-12-02 E297 更正：侧车读不出不是「挂载刷新滞后」，是后端
         # hash_enabled=true 让读到 EOF 的 close 报 EIO（已修，daily_ops §4.792 抽查）。
-        _vid = ("(path like '%.mp4' or path like '%.mkv' or path like '%.ts' "
-                "or path like '%.mov' or path like '%.m4v')")
-        rv = con.execute("select count(*) from read_verify where " + _vid).fetchone()[0]
-        okv = con.execute("select count(*) from read_verify where ok_at>fail_at and "
+        # E421：分子分母必须是同一个集合。read_verify 是 append 语义，删片/洗版
+        # 不碰它 → 幽灵行把覆盖率顶到 101.2%（25181/24894），且幽灵的 fail_at
+        # 会被当成「读不出」。join 台账只统计还在的路径（idx_rs_rel 有索引）。
+        _vid = ("(v.path like '%.mp4' or v.path like '%.mkv' or v.path like '%.ts' "
+                "or v.path like '%.mov' or v.path like '%.m4v')")
+        _live = "from read_verify v join resource_state r on r.rel=v.path where "
+        rv = con.execute("select count(*) " + _live + _vid).fetchone()[0]
+        okv = con.execute("select count(*) " + _live + "v.ok_at>v.fail_at and "
                           + _vid).fetchone()[0]
-        badv = con.execute("select count(*) from read_verify where fail_at>ok_at and "
+        badv = con.execute("select count(*) " + _live + "v.fail_at>v.ok_at and "
                            + _vid).fetchone()[0]
         fails = [list(x) for x in con.execute(
-            "select path, err from read_verify where fail_at>ok_at and " + _vid +
-            " order by fail_at desc limit 20")]
+            "select v.path, v.err " + _live + "v.fail_at>v.ok_at and " + _vid +
+            " order by v.fail_at desc limit 20")]
         # 已知欠账：台账标了 bytes_lost 的（消息已删，字节确实没了）。
         # 这类不能算「没有被发现的问题」，因为已经记账了 —— 否则每天的邮件
         # 永远是同一批已经处理过的条目，真正的新闻会被淹没。
@@ -358,9 +362,9 @@ def main():
         if mount_hic and _mount_active():
             transient += [u[0] for u in mount_hic]
             unknown = [u for u in unknown if not _is_mount_err(u[1])]
-        n_known = sum(1 for f in
-                      con.execute("select path from read_verify where fail_at>ok_at")
-                      if f[0] in known)
+        n_known = sum(1 for f in con.execute(
+            "select v.path from read_verify v join resource_state r on r.rel=v.path "
+            "where v.fail_at>v.ok_at") if f[0] in known)
     except sqlite3.OperationalError:
         rv = okv = badv = 0
         fails, unknown, n_known = [], [], 0
