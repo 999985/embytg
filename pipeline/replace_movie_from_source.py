@@ -31,6 +31,8 @@ WORK = os.path.join(RUNNER, "work", "replace")
 MNT = "/opt/embytg/mnt/embytg"
 TGDB = os.path.join(HERE, "tg.db")
 BACKUP = os.path.join(HERE, "logs", "replace_backup")
+SRC_UA = "Hills Windows/1.5.1 (windows; 19041.vb_release.191206-1406)"
+
 PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
         "-d", "teldrive", "-Atq", "-F", "\t"]
 MIME = {".mkv": "video/x-matroska", ".mp4": "video/mp4", ".avi": "video/x-msvideo",
@@ -125,6 +127,18 @@ def _wait_mount(rel, size, timeout=180):
             pass
         time.sleep(3)
     return False
+
+
+def _proxy_args(label):
+    """源站按出口地区封禁时走本地 SOCKS（config/source_proxy.json）。"""
+    try:
+        d = json.load(open(os.path.join(HERE, "config", "source_proxy.json"), encoding="utf-8"))
+        v = (d or {}).get(label) or ""
+        if not v:
+            return []
+        return ["--socks5-hostname", v.replace("socks5h://", "").replace("socks5://", "")]
+    except Exception:                                          # noqa: BLE001
+        return []
 
 
 def _emby_url():
@@ -503,12 +517,12 @@ def main():
         url = "%s/Videos/%s/stream?Static=true&api_key=%s" % (base, a.src_id, token)
         print("  下载 → %s" % dst)
         if a.dry:
-            r = subprocess.run(["curl", "-sS", "-I", url], capture_output=True, text=True)
+            r = subprocess.run(["curl", "-sS", "-I", "-A", SRC_UA] + _proxy_args(a.src) + [url], capture_output=True, text=True)
             print("  [dry] HEAD %s" % (r.stdout.strip().splitlines()[:1] or "无响应"))
             return 0
 
         t0 = time.time()
-        cmd = ["curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "5",
+        cmd = ["curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "5", "-A", SRC_UA] + _proxy_args(a.src) + [
                "-o", dst]
         if a.limit_rate:
             cmd += ["--limit-rate", a.limit_rate]
@@ -519,7 +533,7 @@ def main():
             # curl 报 rc=22（HTTP error）。改为固定窗长分段拉取（每段自带 Range → 206）。
             size = int((d or {}).get("size") or 0)
             if not size:
-                h = subprocess.run(["curl", "-sSIL", url], capture_output=True, text=True)
+                h = subprocess.run(["curl", "-sSIL", "-A", SRC_UA] + _proxy_args(a.src) + [url], capture_output=True, text=True)
                 for line in (h.stdout or "").splitlines():
                     if line.lower().startswith("content-length:"):
                         try:

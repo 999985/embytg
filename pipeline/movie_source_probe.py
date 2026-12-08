@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -53,7 +54,7 @@ def _login(src):
     tok = src.get("token") or ""
     if not tok and src.get("user"):
         body = json.dumps({"Username": src["user"], "Pw": src["pw"]}).encode()
-        code, raw = _post(base + "/Users/AuthenticateByName", body)
+        code, raw = _post(base + "/Users/AuthenticateByName", body, proxy=_proxy_for(lab))
         try:
             tok = json.loads(raw).get("AccessToken") or ""
         except Exception:                                  # noqa: BLE001
@@ -62,13 +63,48 @@ def _login(src):
     return _SESS[lab]
 
 
-def _post(url, body):
+def _proxy_for(label):
+    """源站按出口地区封禁时走本地 SOCKS（config/source_proxy.json）。"""
+    try:
+        d = json.load(open(os.path.join(HERE, "config", "source_proxy.json"), encoding="utf-8"))
+        return (d or {}).get(label) or ""
+    except Exception:                                          # noqa: BLE001
+        return ""
+
+
+def _curl(url, token="", body=None, proxy=""):
+    """统一走 curl：需要代理时加 --socks5-hostname，其余行为与 urllib 版一致。"""
+    cmd = ["curl", "-sS", "--max-time", "40", "-w", "\n%{http_code}"]
+    if proxy:
+        cmd += ["--socks5-hostname", proxy.replace("socks5h://", "").replace("socks5://", "")]
+    cmd += ["-A", UA, "-H", "Accept: application/json"]
+    auth = ('MediaBrowser Client="embytg", Device="probe", DeviceId="probe", Version="1.0"'
+            + (', Token="%s"' % token if token else ""))
+    cmd += ["-H", "X-Emby-Authorization: " + auth]
+    if token:
+        cmd += ["-H", "X-Emby-Token: " + token]
+    if body is not None:
+        cmd += ["-X", "POST", "-H", "Content-Type: application/json", "--data-binary", "@-"]
+    cmd.append(url)
+    try:
+        r = subprocess.run(cmd, input=(body.decode() if isinstance(body, bytes) else (body or "")),
+                           capture_output=True, text=True, timeout=50)
+        out = r.stdout or ""
+        head, _, code = out.rpartition("\n")
+        return int(code.strip() or 0), head
+    except Exception as e:                                     # noqa: BLE001
+        return 0, str(e)[:80]
+
+
+def _post(url, body, proxy=""):
     import urllib.request
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json", "User-Agent": UA,
         "X-Emby-Authorization": 'MediaBrowser Client="embytg", Device="probe", '
                                 'DeviceId="probe", Version="1.0"',
     })
+    if proxy:
+        return _curl(url, body=body, proxy=proxy)
     try:
         with urllib.request.urlopen(req, timeout=25) as r:
             return r.status, r.read().decode("utf-8", "ignore")
@@ -76,13 +112,15 @@ def _post(url, body):
         return 0, str(e)[:80]
 
 
-def _get(url, token):
+def _get(url, token, proxy=""):
     import urllib.request
     req = urllib.request.Request(url, headers={
         "User-Agent": UA, "X-Emby-Token": token,
         "X-Emby-Authorization": 'MediaBrowser Client="embytg", Device="probe", '
                                 'DeviceId="probe", Version="1.0", Token="%s"' % token,
     })
+    if proxy:
+        return _curl(url, token=token, proxy=proxy)
     try:
         with urllib.request.urlopen(req, timeout=40) as r:
             return r.status, r.read().decode("utf-8", "ignore")
@@ -106,7 +144,7 @@ def search_movie(src, title, year):
         "Fields": "Path,MediaSources,Width,Height,ProductionYear",
         "Limit": "20",
     })
-    code, raw = _get(base + "/Items?" + q, tok)
+    code, raw = _get(base + "/Items?" + q, tok, proxy=_proxy_for(lb))
     if code != 200:
         SRC_STATUS[lb] = "搜索 HTTP %s" % code
         return []
