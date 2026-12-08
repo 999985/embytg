@@ -47,19 +47,21 @@ def resource_index(ttl=120):
     """tmdb → 资源数。电影按文件数，剧按集数。缓存 2 分钟。"""
     if time.time() - _res_idx["ts"] < ttl and _res_idx["map"]:
         return _res_idx["map"]
-    m = {}
+    m, ts = {}, {}
     try:
         con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
-        for rel, in con.execute("select rel from resource_state"):
+        for rel, landed in con.execute("select rel, coalesce(landed_at,0) from resource_state"):
             g = re.search(r"\{tmdb=(\d+)\}", rel)
             if not g:
                 continue
             key = (int(g.group(1)), "tv" if rel.startswith("TV/") else "movie")
             m[key] = m.get(key, 0) + 1
+            if landed and landed > ts.get(key, 0):
+                ts[key] = landed
         con.close()
     except Exception:                                          # noqa: BLE001
         pass
-    _res_idx.update({"ts": time.time(), "map": m})
+    _res_idx.update({"ts": time.time(), "map": m, "landed": ts})
     return m
 
 
@@ -70,6 +72,7 @@ def api_list(qs):
     sort = (qs.get("sort") or ["hot"])[0]
     size = 60
     idx = resource_index()
+    landed_map = _res_idx.get("landed") or {}
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
     where, args = [], []
     if tab == "tv":
@@ -112,8 +115,11 @@ def api_list(qs):
             continue
         if tab == "deleted" and n > 0:
             continue
-        pool.append((tid, kind, title, date, poster, overview, src, n, vote, seasons, eps_total, genres, runtime, todb_id))
-    if sort == "res":
+        pool.append((tid, kind, title, date, poster, overview, src, n, vote, seasons, eps_total, genres, runtime, todb_id,
+                     landed_map.get((tid, kind), 0)))
+    if sort == "landed":
+        pool.sort(key=lambda x: (-x[14], x[2] or ""))
+    elif sort == "res":
         pool.sort(key=lambda x: (-x[7], x[2] or ""))
     elif sort == "new":
         pool.sort(key=lambda x: (x[3] or "", x[0]), reverse=True)
@@ -125,13 +131,13 @@ def api_list(qs):
         pool.sort(key=lambda x: (-(x[7] > 0), x[2] or ""))
     total, have = len(pool), sum(1 for x in pool if x[7])
     items = []
-    for tid, kind, title, date, poster, overview, src, n, vote, seasons, eps_total, genres, runtime, todb_id in pool[page * size:(page + 1) * size]:
+    for tid, kind, title, date, poster, overview, src, n, vote, seasons, eps_total, genres, runtime, todb_id, landed_ts in pool[page * size:(page + 1) * size]:
         local = bool(poster and poster.startswith("local:"))
         items.append({"tmdb": tid, "kind": kind, "title": title, "date": date,
                       "poster": ("" if local else poster), "local": local, "have": n, "src": src,
                       "vote": round(vote, 1), "seasons": seasons, "eps_total": eps_total,
                       "genres": genres, "runtime": runtime,
-                      "todb": bool(todb_id), "fav": (tid, kind) in favs, "req": (tid, kind) in reqs})
+                      "todb": bool(todb_id), "landed": int(landed_ts or 0), "fav": (tid, kind) in favs, "req": (tid, kind) in reqs})
     return {"total": total, "have": have, "items": items, "page": page}
 
 
@@ -199,7 +205,7 @@ def api_title(qs):
             "status": status or "", "have": idx.get((tid, kind), 0),
             "files": hits[:60], "season_map": {str(k): sorted(v) for k, v in seasons_map.items()},
             "episodes": episodes,
-            "backdrop": backdrop or "", "todb": bool(todb_id), "fav": bool(fav), "req": bool(req)}
+            "backdrop": backdrop or "", "todb": bool(todb_id), "landed": int(landed_ts or 0), "fav": bool(fav), "req": bool(req)}
 
 
 _COV = {"ts": 0, "data": None}
@@ -288,7 +294,7 @@ def api_favlist(qs):
                       "poster": ("" if local else poster), "local": local,
                       "have": idx.get((tid, k), 0), "src": src,
                       "vote": round(vote, 1), "seasons": seasons, "eps_total": eps_total,
-                      "genres": genres, "runtime": runtime, "todb": bool(todb_id),
+                      "genres": genres, "runtime": runtime, "todb": bool(todb_id), "landed": int(landed_ts or 0),
                       "fav": kind == "fav", "req": kind == "req", "ts": ts})
     return {"total": len(items), "have": sum(1 for x in items if x["have"]), "items": items, "page": 0}
 
