@@ -304,6 +304,7 @@
   "watchdog_quick.py",
   "web_deploy.sh",
   "web_lookup.py",
-  "webapp.py"
+  "webapp.py",
+  "hardsub_probe.py"
  ]
 }
