@@ -112,6 +112,43 @@ def _write_tx(c, body):
             raise
 
 
+def lock_holders(path=None):
+    """当前持有 tg.db 写锁的进程，返回 ['pid=123 /usr/bin/python3 …', …]。
+
+    2026-12-08（E411）：台账重建撞锁失败时日志里只有一句 `database is locked`，
+    复盘时不知道是谁占着锁，只能从头考古。这里直接读 /proc/locks：
+    SQLite 的 fcntl 锁落在 db 与 -shm 两个 inode 上，两个都查。
+    """
+    out = []
+    base = path or DB_PATH
+    try:
+        inos = {os.stat(base).st_ino, os.stat(base + "-shm").st_ino}
+    except OSError:
+        return out
+    try:
+        with open("/proc/locks", encoding="utf-8") as fh:
+            for ln in fh:
+                p = ln.split()
+                if len(p) < 6 or p[3] != "WRITE":
+                    continue
+                try:
+                    ino = int(p[5].rsplit(":", 1)[1])
+                except (ValueError, IndexError):
+                    continue
+                if ino not in inos:
+                    continue
+                pid = p[4]
+                try:
+                    cmd = open("/proc/%s/cmdline" % pid, "rb").read()
+                    cmd = cmd.replace(b"\0", b" ").decode("utf-8", "replace").strip()[:90]
+                except OSError:
+                    cmd = "<gone>"
+                out.append("pid=%s %s" % (pid, cmd))
+    except OSError:
+        pass
+    return out
+
+
 def _init_schema(c):
     c.executescript("""
     CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);

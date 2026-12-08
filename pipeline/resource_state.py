@@ -29,6 +29,8 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
+import tgstore
+
 DB = "/opt/embytg/pipeline/tg.db"
 CFG = "/opt/embytg/config.json"
 MNT = "/opt/embytg/mnt/embytg"
@@ -269,6 +271,26 @@ def _tmdb_of(full):
     return None
 
 
+def _tg_write(c, body):
+    """在 tgstore 的 IMMEDIATE 写事务里执行 body(c)（**单一实现**，见 tgstore._write_tx）。
+
+    2026-12-08（E411）：12-07 21:37 台账重建整轮失败 —— `_stage_reset` 直接发裸
+    `DROP/CREATE TABLE`，撞上并发写者时 busy_timeout 60s 到点就抛
+    'database is locked'，20 秒的重建白跑、台账不刷新（systemd 记 exit-code）。
+    项目里早就有正确写法（tgstore._write_tx：BEGIN IMMEDIATE 排队 + 有界重试，
+    E237 修的就是同一类 DEFERRED→BUSY_SNAPSHOT 问题），台账重建却绕过它。
+    现在统一走同一个实现，不在第二个地方再写一遍重试逻辑。
+    """
+    try:
+        return tgstore._write_tx(c, body)
+    except sqlite3.OperationalError as e:
+        if tgstore._is_locked(e):
+            print("  ! tg.db 写锁等不到：%s；持有者 %s"
+                  % (str(e)[:60], ", ".join(tgstore.lock_holders()) or "未知"),
+                  flush=True)
+        raise
+
+
 def _stage_reset(c):
     """建立/清空影子表 resource_state_new（结构与索引与真表完全一致）。
 
@@ -294,68 +316,67 @@ def _stage_reset(c):
                  "CREATE TABLE resource_state_new", ddl, count=1)
     if "resource_state_new" not in ddl:
         raise RuntimeError("_stage_reset: 无法从真表 DDL 派生影子表，DDL=%r" % ddl[:200])
-    c.execute("DROP TABLE IF EXISTS resource_state_new")
-    c.execute(ddl)
-    for (isql,) in c.execute("SELECT sql FROM sqlite_master WHERE type='index' "
-                             "AND tbl_name='resource_state' AND sql IS NOT NULL").fetchall():
-        # SQLite 的索引名是**全局**的，不是 per-table：沿用 idx_rs_* 会撞名报
-        # "index idx_rs_stage already exists"。影子表一律用 _new 后缀（插入时就建好
-        # 索引，换表时不用再等），换表后 _stage_swap 再把索引名改回规范名。
-        isql = isql.replace(" ON resource_state", " ON resource_state_new")
-        for nm in ("idx_rs_stage", "idx_rs_lib", "idx_rs_tmdb",
-                   "idx_rs_scraped", "idx_rs_rel"):
-            isql = isql.replace(" " + nm + " ", " " + nm + "_new ")
-        c.execute(isql)
-    c.commit()
+    def _ddl(cc):
+        cc.execute("DROP TABLE IF EXISTS resource_state_new")
+        cc.execute(ddl)
+        for (isql,) in cc.execute("SELECT sql FROM sqlite_master WHERE type='index' "
+                                 "AND tbl_name='resource_state' AND sql IS NOT NULL").fetchall():
+            # SQLite 的索引名是**全局**的，不是 per-table：沿用 idx_rs_* 会撞名报
+            # "index idx_rs_stage already exists"。影子表一律用 _new 后缀（插入时就建好
+            # 索引，换表时不用再等），换表后 _stage_swap 再把索引名改回规范名。
+            isql = isql.replace(" ON resource_state", " ON resource_state_new")
+            for nm in ("idx_rs_stage", "idx_rs_lib", "idx_rs_tmdb",
+                       "idx_rs_scraped", "idx_rs_rel"):
+                isql = isql.replace(" " + nm + " ", " " + nm + "_new ")
+            cc.execute(isql)
+    _tg_write(c, _ddl)
 
 
 def _stage_swap(c):
-    """一次事务内把影子表换成真表。毫秒级，且原子。"""
-    # Python 的 sqlite3 在 legacy isolation 下会隐式持有事务，
-    # 不先收尾就 BEGIN IMMEDIATE 会报 "cannot start a transaction within a transaction"。
-    c.commit()
-    c.execute("BEGIN IMMEDIATE")
-    try:
+    """一次事务内把影子表换成真表。毫秒级，且原子。
+
+    2026-12-08（E411）：换表也走 _tg_write（BEGIN IMMEDIATE + 有界重试）。
+    原来是裸 `BEGIN IMMEDIATE`，撞上并发写者时 busy_timeout 到点即抛
+    'database is locked' —— 影子表建好了却换不上，整轮重建照样白跑。
+    """
+    def _swap(cc):
         # 依赖 resource_state 的**视图**挡住 ALTER TABLE RENAME：
         # SQLite 会把视图里 FROM 的表名一起改写成 resource_state_old，
         # 于是 RENAME 时校验看见「no such table: resource_state_old」直接失败，
         # 更糟的是失败后视图已被写坏（reconcile.py 建的 v_episode_health 就是这样
         # 从 resource_state 变成 resource_state_old 的）。所以换表前先备份视图 SQL、
         # 删视图、换表、再按原 SQL 重建 —— 全程仍在同一事务内。
-        views = {n: s for n, s in c.execute(
+        views = {n: s for n, s in cc.execute(
             "SELECT name, sql FROM sqlite_master WHERE type='view' AND sql IS NOT NULL"
             " AND sql LIKE '%resource_state%'").fetchall()}
         for n in views:
-            c.execute("DROP VIEW IF EXISTS %s" % n)
+            cc.execute("DROP VIEW IF EXISTS %s" % n)
         # 换表前把人工/流程写的 note 抓下来：影子表是从磁盘重新扫出来的，
         # 新建行的 note 恒为空，ON CONFLICT 的 coalesce 只挡得住「同一次重建里
         # 重复插入」，挡不住「跨重建整体覆盖」（2026-12-01 实测：22 条
         # incomplete:* 与 bytes_lost 标记在一次 --scan 后全没了）。
-        old_notes = {p: n for p, n in c.execute(
+        old_notes = {p: n for p, n in cc.execute(
             "SELECT path, note FROM resource_state WHERE coalesce(note,'')<>''").fetchall()}
-        c.execute("DROP TABLE IF EXISTS resource_state_old")
-        c.execute("ALTER TABLE resource_state RENAME TO resource_state_old")
-        c.execute("ALTER TABLE resource_state_new RENAME TO resource_state")
-        c.execute("DROP TABLE resource_state_old")
+        cc.execute("DROP TABLE IF EXISTS resource_state_old")
+        cc.execute("ALTER TABLE resource_state RENAME TO resource_state_old")
+        cc.execute("ALTER TABLE resource_state_new RENAME TO resource_state")
+        cc.execute("DROP TABLE resource_state_old")
         # 把换表前抓到的 note 还回去（新表里为空才写，避免覆盖本次扫描新写的）
         if old_notes:
-            c.executemany("UPDATE resource_state SET note=? WHERE path=? "
-                          "AND coalesce(note,'')=''",
-                          [(n, p) for p, n in old_notes.items()])
+            cc.executemany("UPDATE resource_state SET note=? WHERE path=? "
+                           "AND coalesce(note,'')=''",
+                           [(n, p) for p, n in old_notes.items()])
         # 索引名改回规范名（旧的 idx_rs_* 已随 old 表一起消失）
         for nm, col in (("idx_rs_stage", "stage"), ("idx_rs_lib", "lib"),
                         ("idx_rs_tmdb", "tmdb"), ("idx_rs_scraped", "scraped_at"),
                         ("idx_rs_rel", "rel")):
-            c.execute("DROP INDEX IF EXISTS %s_new" % nm)
-            c.execute("CREATE INDEX IF NOT EXISTS %s ON resource_state(%s)" % (nm, col))
+            cc.execute("DROP INDEX IF EXISTS %s_new" % nm)
+            cc.execute("CREATE INDEX IF NOT EXISTS %s ON resource_state(%s)" % (nm, col))
         # 视图按换表前抓到的原 SQL 重建（原 SQL 里写的是 resource_state）
         for nm, vsql in views.items():
-            c.execute("DROP VIEW IF EXISTS %s" % nm)
-            c.execute(vsql)
-        c.commit()
-    except Exception:
-        c.rollback()
-        raise
+            cc.execute("DROP VIEW IF EXISTS %s" % nm)
+            cc.execute(vsql)
+    _tg_write(c, _swap)
 
 def episode_scraped_ts(nfos, rel):
     """剧集侧车的归属判据：只认**本集同名** `.nfo` 的 mtime。
@@ -492,16 +513,18 @@ def scan(c):
         # 同一事务、同一 SQL、同一提交节奏（E237 的亚秒锁语义不变），
         # 只是把每行的解析开销降到 C 层循环。
         if len(rows) >= 500:
-            c.executemany(_UPSERT_SQL, rows)
+            # 2026-12-08（E411）：批量写也走 IMMEDIATE 事务。legacy isolation 下
+            # executemany 会隐式发 **DEFERRED** BEGIN —— 先拿读快照、写时才升级，
+            # 中间别的进程一提交就是 SQLITE_BUSY_SNAPSHOT（瞬间 locked，
+            # busy_timeout 不生效，E237 已用双连接复现）。
+            _tg_write(c, lambda cc, r=list(rows): cc.executemany(_UPSERT_SQL, r))
             cnt += len(rows)
             rows.clear()
-            c.commit()
             print("  %d 条 %.0fs" % (cnt, time.time() - t0), flush=True)
     if rows:
-        c.executemany(_UPSERT_SQL, rows)
+        _tg_write(c, lambda cc, r=list(rows): cc.executemany(_UPSERT_SQL, r))
         cnt += len(rows)
         rows.clear()
-    c.commit()
     _stage_swap(c)
     print("DONE 落库 %d 条并原子换表 %.1fs" % (cnt, time.time() - t0))
 
