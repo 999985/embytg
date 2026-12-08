@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""source_stats.py —— 源站效能账本。
+
+2026-12-08 用户口径：「源站 14 个里 8 个能用，但每个源贡献多少集、拒绝率多少、
+平均码率多少，完全没有账」——调度是平权轮询，烂源和好源吃一样的并发。
+
+这里只做两件事：
+  1. `record(...)`：每次落地/失败写一行（谁、哪条、结果、原因、码率、耗时）；
+  2. `report()`：按源聚合出「产出、成功率、拒绝原因分布、中位码率」，
+     并给出 0~1 的权重 `weight`（成功率 × 码率归一），供调度排序用。
+
+表结构（建在 tg.db，随备份一起走）：
+    source_stat(ts REAL, src TEXT, lane TEXT, tmdb INT, season INT, ep INT,
+                result TEXT, reason TEXT, mbps REAL, size INT, secs REAL)
+
+用法：
+    python3 source_stats.py                 # 打印近 14 天报表
+    python3 source_stats.py --days 3 --json # 机器可读
+"""
+import argparse
+import json
+import os
+import sqlite3
+import statistics
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DB = os.path.join(HERE, "tg.db")
+
+DDL = """create table if not exists source_stat (
+    ts      real not null,
+    src     text not null,
+    lane    text,
+    tmdb    integer,
+    season  integer,
+    ep      integer,
+    result  text,
+    reason  text,
+    mbps    real,
+    size    integer,
+    secs    real
+)"""
+IDX = "create index if not exists source_stat_ts on source_stat(ts)"
+
+
+def _conn(write=False):
+    con = sqlite3.connect(DB, timeout=30) if write else \
+        sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=15)
+    if write:
+        con.execute(DDL)
+        con.execute(IDX)
+    return con
+
+
+def record(src, lane, tmdb=0, season=0, ep=0, result="ok", reason="",
+           mbps=None, size=0, secs=None):
+    """写一行。任何异常都不许影响主流程（这是记账，不是闸门）。"""
+    if not src:
+        return
+    try:
+        con = _conn(write=True)
+        con.execute(
+            "insert into source_stat(ts,src,lane,tmdb,season,ep,result,reason,mbps,size,secs)"
+            " values(?,?,?,?,?,?,?,?,?,?,?)",
+            (time.time(), str(src), str(lane or ""), int(tmdb or 0), int(season or 0),
+             int(ep or 0), str(result), str(reason or "")[:120],
+             None if mbps is None else float(mbps), int(size or 0),
+             None if secs is None else float(secs)))
+        con.commit()
+        con.close()
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
+def report(days=14):
+    since = time.time() - days * 86400
+    con = _conn()
+    rows = con.execute(
+        "select src, result, reason, mbps, secs from source_stat where ts>=?", (since,)
+    ).fetchall()
+    con.close()
+    agg = {}
+    for src, result, reason, mbps, secs in rows:
+        a = agg.setdefault(src, {"n": 0, "ok": 0, "fail": 0, "reasons": {},
+                                 "mbps": [], "secs": []})
+        a["n"] += 1
+        if result == "ok":
+            a["ok"] += 1
+        else:
+            a["fail"] += 1
+            a["reasons"][reason or "unknown"] = a["reasons"].get(reason or "unknown", 0) + 1
+        if mbps:
+            a["mbps"].append(float(mbps))
+        if secs:
+            a["secs"].append(float(secs))
+    if not agg:
+        return {"days": days, "sources": {}, "note": "还没有样本"}
+    top_mbps = max([statistics.median(v["mbps"]) for v in agg.values() if v["mbps"]] or [1])
+    out = {}
+    for src, a in agg.items():
+        rate = a["ok"] / a["n"] if a["n"] else 0.0
+        med = statistics.median(a["mbps"]) if a["mbps"] else 0.0
+        out[src] = {
+            "n": a["n"], "ok": a["ok"], "fail": a["fail"],
+            "success_rate": round(rate, 3),
+            "median_mbps": round(med, 2),
+            "median_secs": round(statistics.median(a["secs"]), 1) if a["secs"] else None,
+            "top_reasons": dict(sorted(a["reasons"].items(), key=lambda kv: -kv[1])[:3]),
+            # 权重：成功率 70% + 码率相对值 30%，烂源自然沉底
+            "weight": round(0.7 * rate + 0.3 * (med / top_mbps if top_mbps else 0), 3),
+        }
+    return {"days": days, "sources": out}
+
+
+_W = {"t": 0.0, "m": {}}
+
+
+def weights(days=14, ttl=600):
+    """带缓存的全源权重表（调度热路径每秒可能问很多次）。"""
+    if time.time() - _W["t"] > ttl:
+        try:
+            r = report(days)
+            _W["m"] = {k: float(v["weight"]) for k, v in (r.get("sources") or {}).items()}
+        except Exception:                                      # noqa: BLE001
+            _W["m"] = {}
+        _W["t"] = time.time()
+    return _W["m"]
+
+
+def weight(src, days=14):
+    """调度用的单源权重；没有样本返回 0.5（中性，不奖励也不惩罚）。"""
+    r = report(days)
+    v = (r.get("sources") or {}).get(src)
+    return float(v["weight"]) if v else 0.5
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--days", type=int, default=14)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    r = report(a.days)
+    if a.json:
+        print(json.dumps(r, ensure_ascii=False, indent=1))
+    else:
+        print("=== 源站效能（近 %d 天）===" % a.days)
+        if not r["sources"]:
+            print("  " + r.get("note", "无样本"))
+        for src, v in sorted(r["sources"].items(), key=lambda kv: -kv[1]["weight"]):
+            print("  %-24s 样本%3d 成功%3d 失败%3d 成功率%5.1f%% 中位%5.2fMbps 权重%.2f  %s"
+                  % (src, v["n"], v["ok"], v["fail"], v["success_rate"] * 100,
+                     v["median_mbps"], v["weight"], v["top_reasons"] or ""))

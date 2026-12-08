@@ -175,6 +175,7 @@ def load_upgrade(limit):
         _LOWQ_STOCK = _QG.STOCK_MIN_MBPS.get("2160p", 2.0)
     except Exception:                                      # noqa: BLE001
         _LOWQ_STOCK = 2.0
+    _veto_skip = 0
     candidates = []
     for sid, s in series.items():
         eps = s.pop("eps")
@@ -187,6 +188,14 @@ def load_upgrade(limit):
             _is_lowq = bool(_hit and (_mbps <= 0 or _mbps < _LOWQ_STOCK))
             if v["rank"] >= 4 and not _is_lowq:
                 continue
+            # 2026-12-08：假 4K 持久拒绝 —— 命中过的集不再反复搜源（TTL 30 天）
+            try:
+                import veto as _VETO
+                if _VETO.denied(s.get("tmdb"), season, ep):
+                    _veto_skip += 1
+                    continue
+            except Exception:
+                pass
             candidates.append({
                 **s,
                 "season": season,

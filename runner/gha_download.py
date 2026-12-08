@@ -226,7 +226,7 @@ def probe_media(path):
         raise RuntimeError("ffprobe 未安装，拒绝用源站元数据猜画质")
     cmd = [
         exe, "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,codec_name",
+        "-show_entries", "stream=width,height,codec_name:format=duration",
         "-of", "json", path,
     ]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
@@ -240,10 +240,18 @@ def probe_media(path):
         raise RuntimeError("ffprobe 输出无法解析：%r" % (e,))
     if width <= 0 or height <= 0:
         raise RuntimeError("ffprobe 未返回有效宽高")
+    # 2026-12-08：必须带时长，否则入库闸算不出码率，假 4K 会凭「码率未知」混进来
+    # （实测 温暖的弦 S01E01 3820x2160 只有 1.50Mbps，12-07 就是这么进来的）。
+    dur = 0.0
+    try:
+        dur = float((json.loads(p.stdout).get("format") or {}).get("duration") or 0)
+    except Exception:                                          # noqa: BLE001
+        dur = 0.0
     return {
         "width": width,
         "height": height,
         "codec": str(stream.get("codec_name") or ""),
+        "duration": dur,
         "quality": quality_from_dims(width, height),
     }
 
@@ -285,6 +293,7 @@ def apply_actual_quality(job_file, payload, job, target, probe):
         "source_reported_quality": reported,
         "actual_width": int(probe["width"]),
         "actual_height": int(probe["height"]),
+        "actual_duration": float(probe.get("duration") or 0),
         "actual_quality": actual,
     })
     if payload.get("job") is job:
@@ -301,6 +310,7 @@ def apply_actual_quality(job_file, payload, job, target, probe):
             "src": new_target,
             "actual_width": int(probe["width"]),
             "actual_height": int(probe["height"]),
+            "actual_duration": float(probe.get("duration") or 0),
             "actual_quality": actual,
         })
         with open(new_manifest, "w", encoding="utf-8") as f:
@@ -822,6 +832,15 @@ def main():
             except Exception as e:  # noqa: BLE001
                 raise QualityRejected("真实画质探测失败：%s" % str(e)[:300])
             actual_rank = Q_RANK.get(probe["quality"], 0)
+            # 2026-12-08：**假 4K 入库否决**（用户红线：一票否决）。
+            # 以前这里只比分辨率档位不看码率 —— 温暖的弦 S01E01 3820x2160 实际 1.50 Mbps，
+            # 12-07 照样入库，再靠事后洗版去捞，等于自己制造返工。
+            if probe.get("quality") == "2160p" and float(probe.get("duration") or 0) > 0:
+                _mbps = os.path.getsize(target) * 8.0 / float(probe["duration"]) / 1e6
+                if _mbps < 2.0:
+                    raise QualityRejected(
+                        "假 4K 拒收：2160p 实测只有 %.2f Mbps（门槛 2.0）" % _mbps)
+            
             if job.get("lane") == "new" and actual_rank < 2:
                 raise QualityRejected(
                     "实测画质低于新增线门槛：%s (%dx%d)" % (

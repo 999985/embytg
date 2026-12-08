@@ -82,6 +82,7 @@ import source_pull as SP        # noqa: E402
 import src_guard as SG          # noqa: E402
 import lane_queue as LQ         # noqa: E402
 import quality_gate as QG       # noqa: E402 —— 画质判据唯一入口（两条线：STOCK/ADMIT）
+import veto as _VETO            # noqa: E402 —— 假 4K 持久拒绝
 
 LOCK = os.path.join(HERE, ".gha_next.lock")
 
@@ -1305,6 +1306,14 @@ def fill_target(item, ep, cands, min_bytes, max_bytes):
     q = c["quality"]["label"]
     if rank_of(q) < 1:
         return None, "below_720"
+    if c.get("qg_fake4k"):
+        # 2026-12-08（用户红线：假 4K 不入库）：不再兜底收进，记持久拒绝防反复搜
+        _VETO.mark(item.get("tmdb"), item.get("season"), ep,
+                   {"where": "fill", "label": q,
+                    "mbps": (c.get("qg") or {}).get("mbps")})
+        QG.log_reject("fill_veto", "%s S%sE%s" % (item.get("series"), item.get("season"), ep),
+                      c.get("size"), 0, q, (c.get("qg") or {}).get("mbps"), "fake_4k_veto")
+        return None, "fake_4k_veto"
     if not c.get("qg_admit"):
         # 无高画质源兜底：收入当前最高版本防空集，单独记账，不计入达标产出
         QG.log_fallback("fill", {"series": item.get("series"), "season": item.get("season"),
@@ -1506,6 +1515,17 @@ def upgrade_target(item, cands, min_bytes, max_bytes):
     good, reasons = valid_candidates(good, min_bytes, max_bytes, item=item)
     if not good:
         return None, "no_higher_quality" + ((":" + ",".join(reasons[:4])) if reasons else "")
+    # 2026-12-08（用户红线：假 4K 不入库）：洗版也不许换成假 4K
+    fake = [c for c in good if c.get("qg_fake4k")]
+    if fake:
+        for _f in fake:
+            _VETO.mark(item.get("tmdb"), item.get("season"), item.get("ep"),
+                       {"where": "upgrade", "label": ((_f.get("quality") or {}).get("label")),
+                        "mbps": (_f.get("qg") or {}).get("mbps")})
+        good = [c for c in good if not c.get("qg_fake4k")]
+        if not good:
+            return None, "fake_4k_veto"
+
     # 排序（红线 1）：先看质量门禁是否放行，再按 best_pick 的
     # 「真2160p > 达标1080p > 同档 HEVC/AV1 > 更高码率」排。
     try:
@@ -2395,6 +2415,15 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
         c = good[0]
         q = c["quality"]["label"]
         if rank_of(q) < 2:
+            _bad_quality += 1
+            continue
+        if c.get("qg_fake4k"):
+            # 2026-12-08（用户红线：假 4K 不入库）：new 车道同样不兜底
+            _VETO.mark(item2.get("tmdb"), season, ep,
+                       {"where": "new", "label": q,
+                        "mbps": (c.get("qg") or {}).get("mbps")})
+            QG.log_reject("new_veto", "%s S%sE%s" % (series_name, season, ep),
+                          c.get("size"), 0, q, (c.get("qg") or {}).get("mbps"), "fake_4k_veto")
             _bad_quality += 1
             continue
         if not c.get("qg_admit"):

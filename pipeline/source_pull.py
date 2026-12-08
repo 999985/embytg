@@ -1069,6 +1069,16 @@ def _ordered_sources(g, exclude=None, max_hosts=0, order_labels=None, host_pref=
     # 近 3 小时产出从 45 集掉到 14 集。
     # 正确语义：max_hosts 限制的是「拿到几个源的候选」（见 resolve_candidates 的计数），
     # 而不是「允许看几个源」。顺序照旧保留，供上游按优先级试。
+    # 2026-12-08：按源站效能加权排序（成功率 70% + 码率 30%），并留 0.15 随机探索，
+    # 避免低权重源再也拿不到样本、权重被永久冻死。
+    try:
+        import random as _rnd
+        import source_stats as _SS
+        _w = _SS.weights()
+        if _w and len(order) > 1:
+            order.sort(key=lambda s: -(_w.get(s.label, 0.5) + _rnd.uniform(0, 0.15)))
+    except Exception:
+        pass
     return order
 
 

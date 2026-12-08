@@ -199,6 +199,7 @@ def filter_episode_ghosts(ghosts, em, td_paths=(), visible_eps=None):
     """
     visible_eps = visible_eps or _series_visible_eps
     ghost_paths = {p for _, p in ghosts}
+    by_id = {row[0]: row for row in em if len(row) >= 6}
     td_by_ep = {}
     for p in td_paths:
         m = EP_RE.search(os.path.basename(p))
@@ -206,7 +207,7 @@ def filter_episode_ghosts(ghosts, em, td_paths=(), visible_eps=None):
             td_by_ep.setdefault((os.path.dirname(p), int(m.group(1)), int(m.group(2))), []).append(p)
     cache, deletable = {}, []
     for row in ghosts:
-        meta = next((x for x in em if x[0] == row[0]), None)
+        meta = by_id.get(row[0])
         if not (meta and len(meta) >= 6 and meta[5] == "Episode" and meta[2]):
             deletable.append(row)
             continue

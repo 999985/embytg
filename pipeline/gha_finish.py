@@ -972,6 +972,17 @@ def main():
                 "lane_done": LQ.is_done(job.get("lane")),
                 "size": sum(p["plain_size"] for p in td_parts(fid)),
             }, ensure_ascii=False))
+            # 2026-12-08：源站效能账 —— 谁产出的、多大、多快，落 source_stat
+            try:
+                import source_stats as _SS
+                _sz = sum(p["plain_size"] for p in td_parts(fid))
+                _rt = float(job.get("runtime") or 0) / 1e7      # RunTimeTicks(100ns) → 秒
+                _mb = (_sz * 8.0 / _rt / 1e6) if _rt > 0 else None
+                _SS.record(job.get("source_label"), job.get("lane"), job.get("tmdb"),
+                           job.get("season"), job.get("ep"), "ok", "", _mb, _sz,
+                           time.time() - float(job.get("claimed_at") or time.time()))
+            except Exception:
+                pass
             return 0
     except Exception as e:                                 # noqa: BLE001
         rollback = ""
@@ -999,6 +1010,13 @@ def main():
                     write_journal(d, "failed", {"error": str(e)[:500]})
             except Exception:                              # noqa: BLE001
                 pass
+        try:
+            import source_stats as _SS2
+            _SS2.record(job.get("source_label"), job.get("lane"), job.get("tmdb"),
+                        job.get("season"), job.get("ep"), "fail", str(e)[:120],
+                        None, 0, time.time() - float(job.get("claimed_at") or time.time()))
+        except Exception:
+            pass
         log_agent("abort", "失败：%s%s" % (
             str(e)[:300], ("；旧版回滚=" + rollback) if rollback else ""))
         print(json.dumps({"ok": False, "error": str(e)[:500],
