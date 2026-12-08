@@ -123,6 +123,77 @@ def sanity_floors(counts, prev=None, floor=0.90, minimum=1000):
     return problems
 
 
+def pertitle_inflight(jdir=None, now=None, window=1800):
+    """per-title 迁移在途的电影 rel/new_rel（journal 新鲜才算）。
+
+    2026-12-09：批量模式把「搬 20 部 → 删旧 Emby 条目 → 一次送扫」拆开做，
+    删完旧条目到扫描建出新条目之间，整批 20 部的台账 rel 都「缺 Emby」，
+    契约会报 n_missing_emby=20。journal 是迁移工具自己写的现场记录
+    （tmp/pertitle_journal/*.json，30 分钟内有效），拿它当在途凭据；
+    过期的 journal 不算，避免掩盖真问题。
+    """
+    jdir = jdir or os.path.join(HERE, "tmp", "pertitle_journal")
+    now = time.time() if now is None else now
+    out = set()
+    for f in glob.glob(os.path.join(jdir, "*.json")):
+        try:
+            j = json.load(open(f, encoding="utf-8"))
+            if now - time.mktime(time.strptime(j.get("ts", ""), "%Y-%m-%dT%H:%M:%S%z")) > window:
+                continue
+        except Exception:                                        # noqa: BLE001
+            continue
+        plan = j.get("plan") or {}
+        for k in ("rel", "new_rel"):
+            if plan.get(k):
+                out.add(plan[k])
+    return out
+
+
+def pair_moves(a, b):
+    """在途搬家配对：同 basename、不同路径 = 同一部片正在换目录。
+
+    2026-12-09：per-title 迁移（扁平文件 → 同名文件夹）刚改完 teldrive 的
+    目录、台账/Emby 还没跟上时，C1 会看到「同 basename 分别只在一侧」的
+    一对差集，把正常搬家判成数据错乱（实测一条就能让 daily_ops 红、迁移
+    批次停摆）。搬家只改目录不改文件名，所以同 basename 成对出现 = 在途；
+    真正的丢失/幽灵只有单侧，配对后必然残留，不会因此漏报。
+    返回 (a 剩余, b 剩余, 配对成功的数量)。
+    """
+    b_by_base = {}
+    for p in b:
+        b_by_base.setdefault(p.rsplit("/", 1)[-1], []).append(p)
+    a_left, n = set(), 0
+    for p in a:
+        lst = b_by_base.get(p.rsplit("/", 1)[-1])
+        if lst:
+            lst.pop()
+            n += 1
+        else:
+            a_left.add(p)
+    b_left = {x for v in b_by_base.values() for x in v}
+    return a_left, b_left, n
+
+
+def nfo_gaps(led, td, nfo, fresh):
+    """C4：台账 rel 缺同名 .nfo 的清单（排除刚落地与在途搬家）。
+
+    在途搬家时台账还指旧扁平路径，旧路径的同名 .nfo 已经跟着视频搬到新目录；
+    若另一目录里存在同 basename 的 .nfo，说明是搬家窗口，不是缺口。
+    """
+    nfo_bases = {p.rsplit("/", 1)[-1] for p in nfo}
+    out = []
+    for rel in led:
+        if rel in fresh:
+            continue
+        if os.path.splitext(rel)[0] + ".nfo" in nfo:
+            continue
+        base = os.path.basename(os.path.splitext(rel)[0]) + ".nfo"
+        if rel not in td and base in nfo_bases:      # 旧侧 + 新目录有同名侧车 = 在途
+            continue
+        out.append(rel)
+    return out
+
+
 def size_mismatches(ledger_rows, td_sizes):
     """台账 rel→size 与 teldrive 全路径→size 逐条比。
 
@@ -250,6 +321,16 @@ def main():
     # 2026-12-01：缺这条宽限时，四条 lane 每上传一集，下一分钟的契约就报
     # 「缺Emby 1 条」—— 和当初只对 only_td 加宽限是同一个坑的另一半。
     missing_emby = (led - eb) - fresh
+    # 在途搬家（同 basename 分别只在一侧）不算差：per-title 迁移只改目录不改
+    # 文件名，teldrive 先动、台账/Emby 后跟，窗口内两侧各缺一条是正常流水。
+    # journal 里挂着（30 分钟内写过）的电影整条豁免：批量模式删旧 Emby 到送扫
+    # 建新条目之间，整批都会「缺 Emby」，只靠 basename 配对盖不住。
+    _inflight = pertitle_inflight()
+    only_led = led - td
+    only_td, only_led, _np1 = pair_moves(only_td, only_led)
+    only_td, only_led = only_td - _inflight, only_led - _inflight
+    missing_emby, only_emby, _np2 = pair_moves(missing_emby, only_emby)
+    missing_emby, only_emby = missing_emby - _inflight, only_emby - _inflight
     # 覆盖分工（2026-12-01 量化）：五账 reconcile 的 key_of 只认 SxxExx，
     # 剧集 18,524 条参与，电影 4,192 条完全不参与 —— 电影只靠本契约的
     # C1/C2/C3/C4/C7 兜。这个数字放进结论，防止把「五账差异 0」当成全库结论。
@@ -259,12 +340,14 @@ def main():
     c1 = {"teldrive": len(td), "ledger": len(led), "emby": len(eb),
           "reconcile覆盖_剧集": _ep, "reconcile未覆盖_电影": len(_vids) - _ep,
           "宽限跳过": len((td - led) & newcomer),
-          "仅teldrive": sorted(only_td)[:10], "仅台账": sorted(led - td)[:10],
+          "仅teldrive": sorted(only_td)[:10], "仅台账": sorted(only_led)[:10],
           "仅Emby": sorted(only_emby)[:10], "缺Emby": sorted(missing_emby)[:10],
           "宽限Emby": len((eb - led) & td),
           "宽限claim": len(((eb - led) - td) & _claiming),
           "宽限缺Emby": len(led - eb) - len(missing_emby),
-          "n_only_td": len(only_td), "n_only_led": len(led - td),
+          "宽限搬家": _np1 + _np2,
+          "宽限pertitle": len(_inflight),
+          "n_only_td": len(only_td), "n_only_led": len(only_led),
           "n_only_emby": len(only_emby), "n_missing_emby": len(missing_emby)}
     res["C1"] = c1
 
@@ -282,8 +365,7 @@ def main():
     nfo = set()
     for r in psql(TREE + " select path from down where lower(path) like '%.nfo'"):
         nfo.add(r[0])
-    missing_nfo = [rel for rel in led
-                   if os.path.splitext(rel)[0] + ".nfo" not in nfo and rel not in fresh]
+    missing_nfo = [r for r in nfo_gaps(led, td, nfo, fresh) if r not in _inflight]
     res["C4"] = {"n_missing": len(missing_nfo), "sample": sorted(missing_nfo)[:10]}
 
     # C5 读回

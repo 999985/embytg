@@ -56,6 +56,7 @@ LOG = os.path.join(LOGDIR, "pertitle_migrate.log")
 JOURNAL_DIR = os.path.join(HERE, "tmp", "pertitle_journal")
 RS_LOCK = os.path.join(HERE, ".resource_state.lock")
 RUN_LOCK = os.path.join(HERE, ".pertitle_migrate.lock")
+SKIP_FILE = os.path.join(HERE, "pertitle_skip.txt")   # 一行一个 rel；# 开头是注释
 GLOBAL_LOCK = "/run/embytg-pertitle.lock"          # 串行 loop 的锁；题材 worker 只取共享锁
 PARALLEL_MODE = False                              # --genre 时置 True：台账锁降为“写时短暂持锁”
 RC = "http://127.0.0.1:5572"
@@ -309,7 +310,36 @@ def build_plan(rel, size, emby_item, m):
     }
 
 
-def select_plans(limit, genre=None):
+def load_skip():
+    """显式跳过名单（命名/年份本身有问题、迁不动的片）。
+
+    2026-12-09 实例：`天上再见 (2019) {tmdb=430424}` 的 NFO 写 2017（TMDB 430424
+    确实是 2017 的 Au revoir là-haut），文件名年份错。迁移的身份校验会（正确地）拒绝，
+    每一块都要白等 180s 才回滚 —— 这种片进名单，等改名后再迁。
+    """
+    out = set()
+    try:
+        with open(SKIP_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    out.add(line)
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def select_plans(limit, genre=None, cache=None):
+    """选出可迁的扁平电影。
+
+    cache：同一轮选片内共享的 {"gid": {...}, "kids": {...}, "planned": set()}。
+    以前每个候选都要跑一次整树递归查 genre_id + 一次 td_children，20 部就是 20 次
+    全树递归（实测占批量前期 ~10s）。genre 目录 id 不会在选片期变，缓存即可。
+    """
+    cache = cache if cache is not None else {}
+    gid_cache = cache.setdefault("gid", {})
+    kids_cache = cache.setdefault("kids", {})
+    planned = cache.setdefault("planned", set())
     con = tg_connect()
     try:
         sql = ("select rel,size,emby_item from resource_state "
@@ -323,18 +353,30 @@ def select_plans(limit, genre=None):
     finally:
         con.close()
     out, skipped = [], []
+    skip = load_skip()
     for rel, size, item in rows:
         m = MOVIE_RE.match(rel)
         if not m:
             continue
+        if rel in skip:
+            skipped.append((rel, "在 pertitle_skip.txt 名单里"))
+            continue
         p = build_plan(rel, size, item, m)
+        g = p["genre"]
         try:
-            gid = pg_tree_id("Movies/" + p["genre"])
-            kids = td_children(gid)
+            gid = gid_cache.get(g)
+            if gid is None:
+                gid = pg_tree_id("Movies/" + g)
+                gid_cache[g] = gid
+            kids = kids_cache.get(g)
+            if kids is None:
+                kids = td_children(gid)
+                kids_cache[g] = kids
         except Exception as e:                                # noqa: BLE001
             skipped.append((rel, "teldrive 读取失败: %s" % str(e)[:80]))
             continue
-        if any(k["kind"] == "folder" and k["name"] == p["folder_name"] for k in kids):
+        if any(k["kind"] == "folder" and k["name"] == p["folder_name"] for k in kids) \
+                or p["folder_name"] in planned:
             skipped.append((rel, "目标目录已存在"))
             continue
         if pexists(p["new_dir_host"]):
@@ -346,9 +388,42 @@ def select_plans(limit, genre=None):
         if not p["sidecars"]:
             skipped.append((rel, "无侧车（NFO/海报），不符合 C4 前提"))
             continue
+        planned.add(p["folder_name"])
         out.append(p)
         if len(out) >= limit:
             break
+    return out, skipped
+
+
+def select_batch_plans(n):
+    """批量选片：先按「该题材最小一部的 size」排序，整批尽量只落在一个题材。
+
+    一次 refresh 的题材数越少，批量越省；跨题材时也能退化成 2-3 个题材。
+    """
+    con = tg_connect()
+    try:
+        rows = con.execute(
+            "select rel,size,emby_item from resource_state where kind='movie' "
+            "and rel like 'Movies/%' "
+            "and (length(rel)-length(replace(rel,'/','')))=2").fetchall()
+    finally:
+        con.close()
+    per = {}
+    for rel, size, item in rows:
+        m = MOVIE_RE.match(rel)
+        if not m:
+            continue
+        per.setdefault(m.group("genre"), []).append(int(size or 0))
+    order = sorted(per, key=lambda g: min(per[g]))
+    cache = {}
+    out, skipped = [], []
+    for g in order:
+        need = n - len(out)
+        if need <= 0:
+            break
+        pl, sk = select_plans(need, g, cache)
+        out += pl
+        skipped += sk
     return out, skipped
 
 
@@ -542,6 +617,22 @@ def db_stage2(plan, new_item_id, old_item_id=None):
         # subs_emb.rel 在 stage1 没动（那时还不知道新 item id），这里按旧 rel/旧 id 一起定位
         con.execute("update subs_emb set item_id=?, rel=? where rel=? or item_id=?",
                     (str(new_item_id), new_abs, old_abs, old_id))
+
+    with rs_guard():
+        tg_tx(_do)
+
+
+def db_fix_item_id(plan, item_id):
+    """旧条目重扫后 Emby 会给新 id：台账里的 emby_item/subs_emb.item_id 必须跟着换。
+
+    2026-12-09 受控演练发现：回滚把旧条目重建成了 186974，台账却还写着被删的
+    85736 —— C1 只比 rel 集合所以看不出来，但后续按 id 找条目会全部落空。
+    """
+    def _do(con):
+        con.execute("update resource_state set emby_item=?, emby_at=? where rel=?",
+                    (str(item_id), int(time.time()), plan["rel"]))
+        con.execute("update subs_emb set item_id=? where rel=?",
+                    (str(item_id), plan["old_path"]))
 
     with rs_guard():
         tg_tx(_do)
@@ -864,6 +955,12 @@ def rollback(plan, st, snap):
                 it = wait_until(lambda: emby_find_movie(PREFIX + "/" + plan["rel"]), 90, 3.0)
                 if not it:
                     notes.append("旧条目未重建")
+                else:
+                    # 重扫会分配新 id：台账必须跟上，否则指着一个已删除的条目
+                    try:
+                        db_fix_item_id(plan, it["Id"])
+                    except Exception as e:                # noqa: BLE001
+                        notes.append("台账 id:%s" % str(e)[:80])
         except Exception as e:                                # noqa: BLE001
             notes.append("emby:%s" % str(e)[:120])
     except Exception as e:                                    # noqa: BLE001
@@ -919,22 +1016,28 @@ def migrate_batch(plans):
         it["error"] = str(err)[:300]
         say("  ✗ [%s] %s" % (it["p"]["folder_name"], it["error"]))
 
-    # ---- 1) 全部搬家
+    # ---- 1) 全部搬家（4 线程：每部自己的 psql 事务互不相干，refresh/扫描仍未开始）
     a = time.time()
-    for p in plans:
+
+    def _prep(p):
         it = {"p": p, "snap": None, "st": {"phase": "batch_prepare", "folder_id": None,
                                           "old_deleted": False, "db1": False,
                                           "new_item": None}, "jpath": None,
               "alive": True, "item": None, "error": "", "rb": "na", "t0": time.time()}
-        items.append(it)
         try:
             it["snap"], it["st"], it["jpath"] = batch_prepare(p)
-            it["st"]["alive"] = True
-            say("  [move] %s ← %d 行" % (p["folder_name"], len(p["st"]["moved"])))
+            say("  [move] %s ← %d 行" % (p["folder_name"], len(it["st"]["moved"])))
         except Exception as e:                                # noqa: BLE001
-            it["st"] = it["st"] or {}
             it["st"]["error"] = str(e)[:300]
-            drop(it, e)
+            it["alive"] = False
+            it["error"] = str(e)[:300]
+            say("  ✗ [%s] %s" % (p["folder_name"], it["error"]))
+        return it
+
+    emby_init()
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        items = list(ex.map(_prep, plans))
     stamp("prepare", a)
     alive = [it for it in items if it["alive"]]
     if not alive:
@@ -1200,7 +1303,10 @@ def main():
                 say("!! 残留 journal 状态不明，先人工处理再跑批量")
                 return 6
 
-    plans, skipped = select_plans(a.limit, genre or None)
+    if a.batch > 1 and not genre:
+        plans, skipped = select_batch_plans(a.limit)
+    else:
+        plans, skipped = select_plans(a.limit, genre or None)
     say("=== 选中 %d 部（--limit %d%s）%s ==="
         % (len(plans), a.limit, (" --genre " + genre) if genre else "",
            "DRY-RUN" if not apply else "APPLY"))

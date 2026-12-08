@@ -12,6 +12,7 @@ exec 9>"$LOCK"
 flock -n 9 || { echo "已有实例在跑"; exit 0; }
 
 CHUNK="${CHUNK:-40}"
+BATCH="${BATCH:-20}"          # 每批 N 部：一次 refresh、一次送扫（2026-12-09 批量化）
 LOG=logs/pertitle_loop.log
 say() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
 
@@ -19,9 +20,17 @@ remaining() {
   /usr/bin/python3 - <<'PY'
 import sqlite3
 c = sqlite3.connect('file:/opt/embytg/pipeline/tg.db?mode=ro', uri=True)
-n = c.execute("""select count(*) from resource_state where kind='movie'
- and rel like 'Movies/%' and (length(rel)-length(replace(rel,'/','')))=2""").fetchone()[0]
-print(n)
+rows = {r[0] for r in c.execute("""select rel from resource_state where kind='movie'
+ and rel like 'Movies/%' and (length(rel)-length(replace(rel,'/','')))=2""")}
+skip = set()
+try:
+    for line in open('/opt/embytg/pipeline/pertitle_skip.txt', encoding='utf-8'):
+        line = line.strip()
+        if line and not line.startswith('#'):
+            skip.add(line)
+except FileNotFoundError:
+    pass
+print(len(rows - skip))
 PY
 }
 
@@ -32,7 +41,7 @@ while :; do
   if [ "$left" -le 0 ]; then say "=== 完成：全部迁完 ==="; break; fi
   round=$((round+1))
   say "--- 第 $round 块：剩 $left 部，本块 $CHUNK 部 ---"
-  /usr/bin/python3 pertitle_migrate.py --apply --limit "$CHUNK" >>"$LOG" 2>&1
+  /usr/bin/python3 pertitle_migrate.py --apply --limit "$CHUNK" --batch "$BATCH" >>"$LOG" 2>&1
   rc=$?
   # 每块后核对契约：只判电影侧（迁移的作用域）。
   # 2026-12-09 修：旧代码用 re.findall(r'(\d+)') 抓整行，把 "C1" 里的 1 当成

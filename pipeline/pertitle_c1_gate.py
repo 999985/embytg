@@ -43,6 +43,11 @@ def judge(res):
                for k in ("only_td", "only_led", "only_emby", "missing_emby"))
 
 
+# 在途搬家配对与契约共用同一实现（integrity_contract.pair_moves）：
+# 两边判据一旦分叉，就会出现「闸门放行、daily_ops 却红」的分裂。
+pair_moves = IC.pair_moves
+
+
 def compute():
     td, newcomer = IC.teldrive_video_paths()
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
@@ -70,11 +75,17 @@ def compute():
     m_eb, t_eb, o_eb = split(only_emby)
     m_mi, t_mi, o_mi = split(missing)
 
+    # 在途搬家（同 basename 成对出现）不算差：td↔led 是「teldrive 已搬、台账未改」，
+    # missing↔emby 是「台账已改、Emby 未刷」。真实损坏只会在配对后单侧残留。
+    m_td, m_led, n_pair1 = pair_moves(m_td, m_led)
+    m_mi, m_eb, n_pair2 = pair_moves(m_mi, m_eb)
+
     res = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "counts": {"teldrive": len(td), "ledger": len(led), "emby": len(eb)},
         "movie": {"only_td": len(m_td), "only_led": len(m_led),
                   "only_emby": len(m_eb), "missing_emby": len(m_mi),
+                  "inflight_pairs": n_pair1 + n_pair2,
                   "samples": {"only_td": sorted(m_td)[:10],
                               "only_led": sorted(m_led)[:10],
                               "only_emby": sorted(m_eb)[:10],
@@ -102,6 +113,20 @@ def main():
     except Exception as e:                                        # noqa: BLE001
         print("C1 闸门取数失败: %s" % str(e)[:300], file=sys.stderr)
         return 2
+
+    # 单部搬家的收尾窗口（删旧 Emby → 扫新路径）只有几秒，首采可能正好撞进去。
+    # 电影侧残差 ≤3 时等 60s 复采一次；复采仍 FAIL 才是真问题（宁停不错）。
+    def _left(r):
+        return sum(int(r["movie"].get(k) or 0)
+                   for k in ("only_td", "only_led", "only_emby", "missing_emby"))
+    if not res["pass"] and _left(res) <= 3:
+        time.sleep(60)
+        try:
+            res2 = compute()
+            res2["retried"] = True
+            res = res2
+        except Exception as e:                                    # noqa: BLE001
+            print("C1 闸门复采失败（保留首采）: %s" % str(e)[:200], file=sys.stderr)
     if a.baseline:
         try:
             b = json.load(open(a.baseline, encoding="utf-8"))

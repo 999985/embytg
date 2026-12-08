@@ -47,20 +47,27 @@ def flat_count():
         return -1, -1
 
 
-def c1_mismatch(c1):
-    """C1 行三方计数不相等 → True。
+def c1_problem(d, now=None):
+    """从契约 JSON 判 C1，返回 (是否需要告警, 展示文本)。
 
-    2026-12-09 04:48 假 P1：旧实现用 re.findall(r"\\d+") 抓整行，
-    把标题「C1 三方集合」里的 1 也当成一个计数 → {1, 25058} 恒不相等，
-    三方其实全等也照样告警。判据必须只认 teldrive/台账/Emby 后面的三个数，
-    且「取不到」不算异常（integrity_contract 挂了由别的检查报）。
+    2026-12-09 04:48 假 P1：旧实现从 C1 文本行里用正则抓数字，把标题「C1」
+    里的 1 也当成计数，三方全等 25058/25058/25058 照样报「不相等」。
+    现在判据只认契约 verdict（已含新落地/claim/在途搬家宽限）；
+    计数只用于展示，且「文件缺失/超过 1 小时」时不判，避免拿化石告警。
     """
-    import re as _re
-    m = _re.search(r"teldrive\s+(\d+)\s*/\s*台账\s+(\d+)\s*/\s*Emby\s+(\d+)", c1 or "")
-    if not m:
-        return False
-    nums = [int(x) for x in m.groups()]
-    return len(set(nums)) > 1
+    if not isinstance(d, dict) or "C1" not in d:
+        return False, "取不到"
+    c = d["C1"]
+    text = "C1 三方集合   teldrive %s / 台账 %s / Emby %s" % (
+        c.get("teldrive", 0), c.get("ledger", 0), c.get("emby", 0))
+    now = time.time() if now is None else now
+    try:
+        stale = now - float(d.get("ts") or 0) > 3600
+    except Exception:                                              # noqa: BLE001
+        stale = True
+    if stale:
+        return False, text
+    return (not bool((d.get("verdict") or {}).get("C1_三方集合", True))), text
 
 
 def main():
@@ -69,7 +76,14 @@ def main():
     disk = sh("df --output=avail -BG / | tail -1 | tr -dc '0-9'") or "0"
     emby = sh("curl -s -o /dev/null -w '%{http_code}' --max-time 10 " + EMBY + "/System/Info/Public")
     svc = sh("systemctl is-active embytg-pertitle embytg-pertitle-parallel 2>/dev/null | tr '\\n' ','")
-    c1 = sh("cd %s && timeout 240 /usr/bin/python3 integrity_contract.py 2>/dev/null | grep -a '^  C1'" % HERE)
+    c1, c1_ok = "取不到", True
+    try:
+        _d = json.load(open(os.path.join(HERE, "logs", "integrity_contract.json"),
+                            encoding="utf-8"))
+        _bad, c1 = c1_problem(_d)
+        c1_ok = not _bad
+    except Exception:                                          # noqa: BLE001
+        pass
     row = {"ts": now, "flat": flat, "total": total, "disk_gb": int(disk or 0),
            "emby": emby, "svc": svc, "c1": c1}
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
@@ -82,7 +96,7 @@ def main():
         problems.append("Emby 不可达（HTTP %s）" % emby)
     if int(disk or 0) < 8:
         problems.append("磁盘剩余 %sG < 8G" % disk)
-    if c1_mismatch(c1):
+    if not c1_ok:
         problems.append("C1 不相等：%s" % c1.strip()[:60])
     # 迁移是否卡住：服务 active 但 30 分钟 flat 数没降
     running = "active" in svc

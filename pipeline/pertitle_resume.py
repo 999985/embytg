@@ -71,8 +71,22 @@ def resume_one(jpath, apply):
     if not apply:
         return "would-resume"
     t0 = time.time()
-    snap = M.snapshot_db(plan)
-    M.db_stage1(plan, snap)
+    snap = None
+    try:
+        snap = M.snapshot_db(plan)
+    except Exception as e:                                    # noqa: BLE001
+        # 台账可能已被 resource_state.py --scan 重建：旧 rel 消失、新 rel 已在。
+        # 这时没有可回滚的旧行，stage1 无事可做，直接补后半段。
+        import sqlite3 as _s
+        c = _s.connect("file:%s?mode=ro" % M.DB, uri=True)
+        hit = c.execute("select count(*) from resource_state where rel=?",
+                        (plan["new_rel"],)).fetchone()[0]
+        c.close()
+        if not hit:
+            raise RuntimeError("台账既无旧 rel 也无新 rel: %s" % str(e)[:160])
+        print("  （台账已被 --scan 重建，跳过 stage1）")
+    if snap is not None:
+        M.db_stage1(plan, snap)
     old_id = st.get("old_item") or plan.get("emby_item")
     if old_id and not st.get("old_deleted"):
         it = M.emby_item_by_id(old_id)
