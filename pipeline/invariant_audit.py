@@ -38,6 +38,25 @@ RANK = {"2160p": 4, "1080p": 3, "720p": 2, "SD": 1}
 FLOOR4K = 2.0
 
 
+def norm_key(rel):
+    """把 per-title 迁移前后的同一文件归一成同一个键。
+
+    2026-12-09：per-title 布局把 `Movies/剧情片/旁观者 (2025) {tmdb=N} - 2160p.mp4`
+    搬成 `Movies/剧情片/旁观者 (2025) {tmdb=N}/旁观者 (2025) {tmdb=N} - 2160p.mp4`，
+    rel 字符串变了但文件没变 —— 直接用 rel 做差集就会把搬迁报成「新增脏数据」
+    （实测 A2 新增 3 / 已修 3 精确互换，全是 11-08 的老片子）。
+    规则：父目录名与文件 stem 相同（或 stem = 父目录 + " - 版本"）时，折叠成父目录形式。
+    """
+    parts = rel.split("/")
+    if len(parts) >= 3:
+        fname = parts[-1]
+        stem = os.path.splitext(fname)[0]
+        parent = parts[-2]
+        if stem == parent or stem.startswith(parent + " - ") or re.sub(r" - .+$", "", stem) == parent:
+            return "/".join(parts[:-2] + [fname])
+    return rel
+
+
 def tier_of(w, h):
     if w >= 3000 or h >= 1800:
         return "2160p"
@@ -59,36 +78,38 @@ def collect():
 
     bad = {}
     keys = {}
+    landed_of = {}
     for rel, w, h, size, dur, landed, kind, note in rows:
+        k = norm_key(rel)
+        landed_of[k] = landed
         m = re.search(r"-\s*(2160p|1080p|720p|SD)(?=[.\s]|$)", rel)
         if size == 0:
-            bad.setdefault("A4_zero_size", set()).add(rel)
+            bad.setdefault("A4_zero_size", set()).add(k)
         if w == 0:
-            bad.setdefault("A3_unprobed", set()).add(rel)
+            bad.setdefault("A3_unprobed", set()).add(k)
         if m and w:
             named, real = m.group(1), tier_of(w, h)
             if RANK[named] > RANK[real]:
-                bad.setdefault("A1_label_over", set()).add(rel)
+                bad.setdefault("A1_label_over", set()).add(k)
         if (w >= 3000 or h >= 1800) and dur and size:
             if size * 8 / 1e6 / dur < FLOOR4K:
-                bad.setdefault("A2_fake4k", set()).add(rel)
+                bad.setdefault("A2_fake4k", set()).add(k)
         # A5 只算「新出现的无 ID」：已经人工确认为 identity_unknown 的（TMDB 无此片）
         # 不再计入，否则存量噪音会淹没真正的漏网（用户口径：不要从海里找错误）
         if "{tmdb=" not in rel and note != "identity_unknown":
-            bad.setdefault("A5_no_tmdb", set()).add(rel)
+            bad.setdefault("A5_no_tmdb", set()).add(k)
         if kind == "episode":
             mm = re.search(r"S(\d{1,2})E(\d{1,3})", os.path.basename(rel))
             mt = re.search(r"\{tmdb=(\d+)\}", rel)
             if mm and mt:
-                keys.setdefault((mt.group(1), int(mm.group(1)), int(mm.group(2))), []).append(rel)
+                keys.setdefault((mt.group(1), int(mm.group(1)), int(mm.group(2))), []).append(k)
         p = os.path.join(MNT, rel)
         if os.path.exists(p) and not os.path.exists(os.path.splitext(p)[0] + ".nfo"):
-            bad.setdefault("A6_no_nfo", set()).add(rel)
+            bad.setdefault("A6_no_nfo", set()).add(k)
     for k, v in keys.items():
         if len(set(v)) > 1:
             bad.setdefault("A7_dup_key", set()).update(v)
 
-    landed_of = {r[0]: r[5] for r in rows}
     return bad, landed_of
 
 
@@ -127,10 +148,9 @@ def main():
         msg = "脏数据新增 %d 条，明细见 logs/invariant_audit.log（各检查项已列出落地时间）" % new_total
         print("  !! %s" % msg)
         try:
-            sys.path.insert(0, HERE)
             import alert
-            alert.send("P1", "入库不变量", msg, {"new": new_total,
-                                                 "classes": {k: len(v) for k, v in bad.items()}})
+            alert.alert("P1", "入库不变量", msg, {"new": new_total,
+                                                "classes": {k: len(v) for k, v in bad.items()}})
         except Exception as e:                                 # noqa: BLE001
             print("  (告警发送失败: %s)" % str(e)[:80])
     else:

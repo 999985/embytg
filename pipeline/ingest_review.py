@@ -29,6 +29,7 @@ import os
 import re
 import sqlite3
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -148,6 +149,12 @@ def episode_has_real_title(lib, sdir, ep_no, season=None, cache={}):
     `re.search(r"Season\\s*(\\d+)")`，而剧目录永远不带 Season → 恒等于 1：
     法警小队 S02E05 拿 S1E5 的「迷失少女」比对，判成「源有标题」→ 收尾 FAIL
     （S02+ 的占位集全中）。现在调用方传集实际所在季，缺省时才算 1。
+
+    2026-12-09（E436）：**404 不是「查询失败」。** 遗留错位剧（源把单片 40 集的
+    数风流人物 命名成 S05/S06，TMDB 只有 S1）里，season/5 返回 404 被通用 except
+    当成「查不到就保守判有标题」→ 收尾恒 FAIL，每轮都在报同一部。
+    404 是数据源**明确回答「没有这一季」**，等价于「本集没有源标题」，应豁免；
+    只有超时/连接错误这类真失败才保守返回 True。
     """
     key = (sdir, int(season or 0), int(ep_no))
     if key in cache:
@@ -172,6 +179,8 @@ def episode_has_real_title(lib, sdir, ep_no, season=None, cache={}):
                 cache[key] = bool(nm) and not PLACEHOLDER.match(nm)
                 return cache[key]
         cache[key] = False
+    except urllib.error.HTTPError as e:
+        cache[key] = False if e.code == 404 else True   # 404=源无此季，非查询失败
     except Exception:                                      # noqa: BLE001
         cache[key] = True                  # 查询失败不豁免，保持原判据
     return cache[key]

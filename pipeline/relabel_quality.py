@@ -74,6 +74,20 @@ def _vfs_refresh(reldir):
         print("  ⚠ vfs refresh 异常: %s" % str(e)[:100])
 
 
+def _err_tail(text, width=200):
+    """失败原因要留住那句异常，而不是最后 120 个字符。
+
+    2026-12-09（E435）：04:21/04:22 两条失败在日志里只剩
+    `.rel))                  ^^^^^^^^^^^^^^^ sqlite3.OperationalError: database is locked`，
+    前面「哪一句 SQL、哪个调用点」全被截掉了，复盘只能重跑。
+    """
+    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if "Error" in ln or "错误" in ln or "失败" in ln:
+            return ln.strip()[:width]
+    return (lines[-1].strip()[:width] if lines else "")
+
+
 def targets(limit):
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
     rows = con.execute(
@@ -119,19 +133,31 @@ def main():
         # 改名后 Emby 会留着**旧路径**的条目（文件已不存在）→ 每次都多 1 条幽灵条目。
         # 实测 5 条改名 → C1 立刻 24987 vs 台账 24982。这里删掉旧条目；
         # 只在「新文件确实在挂载上」时才删，避免误删。
-        try:
-            if os.path.exists(os.path.join("/opt/embytg/mnt/embytg", x["new_rel"])):
+        if os.path.exists(os.path.join("/opt/embytg/mnt/embytg", x["new_rel"])):
+            try:
                 import emby_scan as ES
                 ES.delete_items_by_path([x["rel"]])
-        except Exception as e:                               # noqa: BLE001
-            log("   ! 删旧条目失败：%s" % str(e)[:60])
+                # 2026-12-09（E435）：删了旧条目却从不送扫新路径 —— 改名后整晚
+                # 都「缺 Emby」，要等 embygap（30 分钟）才补齐；contract C1 每轮红。
+                # 改名后立刻 TargetedScan 新路径建条目（唯一出口）。
+                _r = ES.scan_paths([x["new_rel"]])
+                if _r.get("Created") or _r.get("Refreshed"):
+                    log("     送扫 %s：Created %d / Refreshed %d"
+                        % (os.path.basename(x["new_rel"])[:40],
+                           _r.get("Created", 0), _r.get("Refreshed", 0)))
+                else:
+                    log("     ! 送扫未建条目：%s" % json.dumps(_r, ensure_ascii=False)[:120])
+            except Exception as e:                           # noqa: BLE001
+                log("   ! 改名后删旧/送扫失败：%s" % str(e)[:80])
         tail = (r.stdout or "").strip().splitlines()[-3:]
+        if r.returncode == 0 and "rel 更新 0 行" in (r.stdout or ""):
+            log("     ! 台账没命中（rel 更新 0 行）：磁盘已改名而台账没跟上，C1 会报差异")
         if r.returncode == 0 and "登记" in (r.stdout or ""):
             ok += 1
             log("   ✓ %s" % " / ".join(t.strip() for t in tail)[:100])
         else:
             fail += 1
-            log("   ✗ rc=%s %s" % (r.returncode, (r.stderr or r.stdout or "")[-120:].replace("\n", " ")))
+            log("   ✗ rc=%s %s" % (r.returncode, _err_tail(r.stderr or r.stdout or "")))
     log("=== 结束：成功 %d / 失败 %d / 本轮 %d / 待修总量 %d ===" % (ok, fail, len(todo), total))
     return 0 if fail == 0 else 1
 

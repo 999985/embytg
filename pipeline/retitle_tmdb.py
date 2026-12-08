@@ -10,14 +10,57 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
+
+import tgstore
 
 HERE = "/opt/embytg/pipeline"
 BK = os.path.join(HERE, "logs", "retitle_backup")
 PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive", "-d", "teldrive", "-Atq", "-F", "\t"]
 CH = 4413117262
+
+
+def update_ledger(c, rel, new_rel, tmdb=0, drop_id=False):
+    """台账 rel 迁移：**只改调用方明确指定的列**，没指定的一律原样保留。
+
+    2026-12-09（E435）：原来是 `set rel=?, tmdb=?, note=?` 无条件覆盖。
+    relabel_quality 批处理只传 `--rel/--new-name`（不带 --tmdb），a.tmdb 默认 0，
+    于是每改一条名就把该行 tmdb 清成 0、note 清成空串 —— 判重键正是 tmdb id
+    （见 MISTAKES：判重不用文件名），清掉后到下一轮 rsscan 从目录名重算之前，
+    同一部片会被当成「无 id」；identity_unknown 的标记也会被无声抹掉。
+    """
+    sets, vals = ["rel=?"], [new_rel]
+    if drop_id:
+        sets += ["tmdb=NULL", "note='identity_unknown'"]
+    elif tmdb:
+        sets += ["tmdb=?", "note=''"]
+        vals.append(tmdb)
+    vals.append(rel)
+    return c.execute("update resource_state set %s where rel=?" % ", ".join(sets),
+                     tuple(vals)).rowcount
+
+
+def _tg_write(body):
+    """tg.db 的每次写都走 tgstore._write_tx（BEGIN IMMEDIATE 排队 + 有界重试）。
+
+    2026-12-09（E435）：relabel_quality 04:21/04:22 两轮各丢 1 条改名，日志只有
+    `sqlite3.OperationalError: database is locked`。根因是本文件自己开一条
+    DEFERRED 连接发裸 UPDATE：并发写者（reconcile / 4 条 lane / pc_register）
+    提交后，升级写锁变成 SQLITE_BUSY_SNAPSHOT，busy_timeout 完全不生效
+    （E237 同一类；台账重建 E417 就是改成走 tgstore._write_tx 才不丢轮）。
+    """
+    c = tgstore._get_conn()
+    try:
+        return tgstore._write_tx(c, body)
+    except sqlite3.OperationalError as e:
+        if not tgstore._is_locked(e):
+            raise
+        print("  ! tg.db 写锁等不到：%s；持有者 %s"
+              % (str(e)[:60], ", ".join(tgstore.lock_holders()) or "未知"))
+        raise
 
 
 def psql(sql):
@@ -91,13 +134,8 @@ def main():
     print("  登记：%s" % ("OK" if r.returncode == 0 else "rc=%d %s" % (r.returncode, (r.stdout or "")[-120:])))
 
     new_rel = folder + "/" + new_name
-    import sqlite3
-    con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=30)
-    con.execute("update resource_state set rel=?, tmdb=?, note=? where rel=?",
-                (new_rel, (None if a.drop_id else a.tmdb),
-                 ("identity_unknown" if a.drop_id else ""), a.rel))
-    con.commit()
-    con.close()
+    _n = _tg_write(lambda c: update_ledger(c, a.rel, new_rel, a.tmdb, a.drop_id))
+    print("  台账：rel 更新 %d 行" % _n)
 
     # 2026-12-08：改名会把台账里的 width/height 丢成 0（重新登记时没有实测值）。
     # 实测：非凡家庭 E01-E05 保住了 1024x576，E06-E08 变 0x0 → 契约里的
@@ -109,11 +147,9 @@ def main():
         _c.close()
         if _row and (_row[0] or _row[1]):
             _w, _h, _d = int(_row[0] or 0), int(_row[1] or 0), float(_row[2] or 0)
-            _u = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=60)
-            _u.execute("update resource_state set width=?, height=?, dur_sec=? where rel=?",
-                       (_w, _h, _d, new_rel))
-            _u.commit()
-            _u.close()
+            _tg_write(lambda c: c.execute(
+                "update resource_state set width=?, height=?, dur_sec=? where rel=?",
+                (_w, _h, _d, new_rel)))
             print("  实测分辨率随行迁移：%dx%d" % (_w, _h))
     except Exception as e:                                       # noqa: BLE001
         print("  分辨率迁移失败：%s" % str(e)[:60])

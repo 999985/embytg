@@ -24,9 +24,20 @@ import os
 import re
 import sqlite3
 import sys
+import time
 
 DB = "/opt/embytg/pipeline/tg.db"
 MNT = "/opt/embytg/mnt/embytg"
+BASE = "/opt/embytg/pipeline/logs/naming_baseline.json"
+
+# per-title 迁移会让同一文件的 rel 变形，比对键用与 invariant_audit 同一套归一函数，
+# 免得「文件没变、路径变了」被报成新增违例（2026-12-09 实测 A2 精确互换 3+3）。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from invariant_audit import norm_key as _norm_key
+except Exception:                                              # noqa: BLE001
+    def _norm_key(rel):
+        return rel
 ISO2 = {"zh", "en", "ja", "ko", "fr", "de", "es", "ru", "it", "pt", "th", "vi", "ar"}
 ISO3 = {"zho", "chi", "eng", "jpn", "kor", "fra", "fre", "deu", "ger", "spa",
         "rus", "ita", "por", "tha", "vie", "ara", "cht", "chs"}
@@ -129,29 +140,56 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--limit", type=int, default=5)
     ap.add_argument("--genre", default="", help="只体检 Movies/<genre>/ 下的条目")
+    ap.add_argument("--no-write", action="store_true", help="不动基线")
     a = ap.parse_args()
 
     genre = (a.genre or "").strip().strip("/")
-    counts, samples = {}, {}
-    for rel, kind in rows(genre or None):
+    counts, samples, keys = {}, {}, {}
+    rows_all = rows(genre or None)
+    for rel, kind in rows_all:
         fname = os.path.basename(rel)
         bad = check_movie(rel) if kind == "movie" else check_episode(rel)
         bad = list(bad or [])
         bad += subtitle_issues(rel, fname)
         for b in bad:
             counts[b] = counts.get(b, 0) + 1
+            keys["%s\t%s" % (b, _norm_key(rel))] = rel
             if len(samples.setdefault(b, [])) < a.limit:
                 samples[b].append(rel)
+
+    # 增量对比：只报相对基线的「新增」，存量不重复吵（用户口径：不要从海里找错误）
+    old = {}
+    if not genre:
+        try:
+            old = json.load(open(BASE, encoding="utf-8"))
+            old = {k: v for k, v in old.items() if k != "_meta"}
+        except Exception:                                        # noqa: BLE001
+            old = {}
+    new_keys = {k: rel for k, rel in keys.items() if k not in old}
+    gone = len(old) - (len(keys) - len(new_keys))
+
     if a.json:
-        print(json.dumps({"genre": genre, "counts": counts, "samples": samples},
+        print(json.dumps({"genre": genre, "counts": counts, "samples": samples,
+                          "new": {k.split("\t")[0]: sum(1 for x in new_keys if x.split("\t")[0] == k.split("\t")[0]) for k in new_keys},
+                          "new_total": len(new_keys), "fixed": max(gone, 0)},
                          ensure_ascii=False, indent=1))
-        return 0
-    print("=== 命名规范体检（官方文档口径）%s ===" % (("· " + genre) if genre else ""))
-    for k in sorted(counts, key=lambda x: -counts[x]):
-        print("  %-26s %5d" % (k, counts[k]))
-        for s in samples.get(k, [])[:2]:
-            print("      · %s" % s[-88:])
-    print("  合计条目: %d" % len(rows(genre or None)))
+    else:
+        print("=== 命名规范体检（官方文档口径）%s ===" % (("· " + genre) if genre else ""))
+        for k in sorted(counts, key=lambda x: -counts[x]):
+            nn = sum(1 for x in new_keys if x.split("\t")[0] == k)
+            print("  %-26s %5d  新增 %3d" % (k, counts[k], nn))
+            for s in [new_keys[x] for x in sorted(new_keys) if x.split("\t")[0] == k][:2]:
+                print("      ↑ %s" % s[-88:])
+        print("  合计条目: %d  新增违例: %d  已修: %d" % (len(rows_all), len(new_keys), max(gone, 0)))
+
+    if not a.no_write and not genre:
+        payload = {k: v for k, v in keys.items()}
+        payload["_meta"] = {"at": time.strftime("%F %T"), "total": len(keys)}
+        os.makedirs(os.path.dirname(BASE), exist_ok=True)
+        tmp = BASE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, BASE)
     return 0
 
 
