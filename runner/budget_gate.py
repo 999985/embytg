@@ -56,6 +56,9 @@ DEFAULT_CFG = {"daily_gb": 300.0, "monthly_gb": 10000.0, "safety_gb": 9000.0,
                "month_start": "2026-11-10"}
 NEW_LANES = {"new", "new2", "new3", "new4", "new5"}
 COUNTED_KINDS = ("episode", "movie")
+# _local_slots() 在 evaluate() 里被问三次（今日/窗口/本月），推导结果按进程缓存；
+# 测试改 env 后把 BG._LOCAL_SLOTS_CACHE 置 None 即可重算。
+_LOCAL_SLOTS_CACHE = None
 
 
 def env_f(name, default):
@@ -108,13 +111,83 @@ def _worker_in(worker, slots):
     return w.lstrip("-") in slots
 
 
+def _session_slot_keys(env):
+    """从 `KEY=VALUE` 映射里认出本机持有的 session 槽位。
+
+    `TG_SESSION_STRING` 是 1 号，`TG_SESSION_STRING_N` 是 N 号（run_one 的约定）。
+    """
+    slots = set()
+    for k, v in env.items():
+        if not v:
+            continue
+        if k == "TG_SESSION_STRING":
+            slots.add("1")
+        elif k.startswith("TG_SESSION_STRING_"):
+            suf = k[len("TG_SESSION_STRING_"):]
+            if suf.isdigit():
+                slots.add(str(int(suf)))
+    return slots
+
+
+def _session_slots_from_file(path):
+    """进程 env 里没有 session 时（autoops/人工直接跑）读 runner.env 兜底。"""
+    env = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+    except Exception:                                              # noqa: BLE001
+        return set()
+    return _session_slot_keys(env)
+
+
+def _local_slots():
+    """本机上传槽位集合 = 本机实际持有 session 的那些槽。
+
+    2026-12-08（E420）：`TG_BUDGET_SLOTS="1,2"` 是 12-03 写下的常量，当时本机
+    确实只有 1/2 两个号；slot3/5 迁回甲骨文后没人改它 → 闸门只看见本机 72% 的
+    落地量（实测 09:40 台账 265.67GB 只算 191.28GB、窗口 4.53 只算 3.90），
+    于是把「已经超速」判成 ok：同一时刻 reason 由 pacing 变 ok，四条 lane 在只剩
+    5.69GB 时照样领活（单笔上限 5GB+），日上限被击穿的风险全压在这行常量上。
+
+    槽位不是常量，是「本机持有哪些 session」的投影：默认按 TG_SESSION_STRING*
+    键名推导，加号/迁槽自动生效（用户口径：加一个就该自动生效）。显式写死时
+    仍以显式值为准，但漏掉的本机 session 槽会被并进来并在 stderr 留一行 ——
+    少算本机流量永远是错的方向。
+    """
+    global _LOCAL_SLOTS_CACHE
+    raw = (os.environ.get("TG_BUDGET_SLOTS") or "").strip()
+    derived = _session_slot_keys(os.environ)
+    if not derived:
+        derived = _session_slots_from_file(os.path.join(BASE, "runner.env"))
+    key = (raw, tuple(sorted(derived, key=int)))
+    if _LOCAL_SLOTS_CACHE and _LOCAL_SLOTS_CACHE[0] == key:
+        return _LOCAL_SLOTS_CACHE[1]
+    if raw and raw.lower() not in ("auto", "*"):
+        explicit = _slot_tokens(raw)
+        missing = derived - explicit
+        if missing:
+            print("# 预算归属：TG_BUDGET_SLOTS=%r 漏了本机 session 槽 %s，已并入"
+                  % (raw, ",".join(sorted(missing, key=int))),
+                  file=sys.stderr, flush=True)
+            explicit |= missing
+        _LOCAL_SLOTS_CACHE = (key, explicit)
+        return explicit
+    _LOCAL_SLOTS_CACHE = (key, derived)
+    return derived
+
+
 def _sum_between(con, t_from, t_to=None):
     # 2026-12-03：**只算本机上传的部分。**
     # 原来直接 sum(resource_state.size)，而这张表是全库台账 —— PC 和 AWS 上传的
     # 也一并算进来，甲骨文被自己的闸门按 3 倍量卡住（实测今日全库 392GB，
     # 甲骨文本机只有 slot1 81.6 + slot2 43.7 = 125GB）。
     # 归属数据在 .landings/<day>.jsonl（gha_finish 落），按 worker=slotN 过滤。
-    slots = _slot_tokens(os.environ.get("TG_BUDGET_SLOTS"))
+    slots = _local_slots()
     if slots:
         import json as _json
         import time as _time
@@ -129,18 +202,19 @@ def _sum_between(con, t_from, t_to=None):
             if not os.path.exists(p):
                 continue
             seen_file = True
-            for line in open(p, encoding="utf-8"):
-                try:
-                    r = _json.loads(line)
-                except Exception:                                 # noqa: BLE001
-                    continue
-                if not _worker_in(r.get("worker"), slots):
-                    continue
-                ts = r.get("ts") or 0
-                if ts < t_from or (t_to is not None and ts >= t_to):
-                    continue
-                total += r.get("size") or 0
-                n += 1
+            with open(p, encoding="utf-8") as _fh:
+                for line in _fh:
+                    try:
+                        r = _json.loads(line)
+                    except Exception:                             # noqa: BLE001
+                        continue
+                    if not _worker_in(r.get("worker"), slots):
+                        continue
+                    ts = r.get("ts") or 0
+                    if ts < t_from or (t_to is not None and ts >= t_to):
+                        continue
+                    total += r.get("size") or 0
+                    n += 1
         if seen_file:
             # 只算**本机**的落地字节。区间内一个归因文件都没有（新机器/新一天刚开始）
             # 才退回全库台账，宁可多算也不少算。

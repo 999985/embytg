@@ -182,6 +182,18 @@ NEW_DONE_BURST_N = max(1, int(os.environ.get("NEW_DONE_BURST_N") or 50))
 NEW_DONE_BURST_WIN = max(1, int(os.environ.get("NEW_DONE_BURST_WIN") or 300))
 BURST_STAT = os.path.join(HERE, "logs", ".new_done_burst.json")
 
+# E419（2026-12-08 自省）：停泊表是**整份读写**的，规模闸门必须在这里。
+# 实测 20,540 条 / 2.5MB：单次读 36ms、单次写 101ms（全程持排它锁），而 18,765 条
+# （91%）的 next_check 早已过去 —— 停泊已结束，记录只贡献体积与写放大。
+# ① 过期超过 NEW_DONE_PRUNE_DAYS 天的记录在写入时顺手删掉（停泊本身早结束，
+#    升级判定只在过期后很短时间内才需要 prev）；
+# ② 读侧按 (路径, mtime, size) 快照缓存 60s：`new_done_hot()` 原来**每次调用**
+#    都整份 json.load，而 run_new 的「源全饱和」分支对 items[:200] 逐条调它 →
+#    一轮 7.2s 纯解析，5 万集时 200×90ms=18s。
+NEW_DONE_PRUNE_DAYS = float(os.environ.get("NEW_DONE_PRUNE_DAYS") or 1.0)
+NEW_DONE_PRUNE_AT = max(0, int(os.environ.get("NEW_DONE_PRUNE_AT") or 4000))
+NEW_DONE_CACHE_TTL = float(os.environ.get("NEW_DONE_CACHE_TTL") or 60)
+
 # 2026-11-17（E160）：「源站没有这一集」的按集冷却时长（小时）。
 # 之前这种负证据一条都不落，同一集每轮重搜（今日 335 次源请求里 238 次
 # 落在重复 target 上）。默认 6h：新上架的集最多晚 6h 被补到，
@@ -1532,9 +1544,72 @@ def upgrade_target(item, cands, min_bytes, max_bytes):
     return (target, c), ""
 
 
-def new_done_hot(video_id):
+def _new_done_sig():
+    try:
+        st = os.stat(NEW_DONE)
+        # inode 必须进签名：本机文件系统 mtime_ns 粒度粗到同一毫秒内的两次
+        # os.replace 会给出**完全相同**的 mtime，只靠 (mtime,size) 会把刚写完的
+        # 新内容当成旧快照（实测 78 字节前后同尺寸时 100% 复现）。
+        return (NEW_DONE, st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (NEW_DONE, None, None, None)
+
+
+_ND_SNAP = {"sig": None, "ts": 0.0, "d": {}, "hot": set()}
+
+
+def _new_done_snapshot():
+    """整份停泊表读一次，按 (路径, mtime, size) 缓存；60s 后重算 hot 集合。
+
+    2026-12-08（E419）：`new_done_hot()` 原来**每次调用都 json.load 整份文件**。
+    实测 20,540 条 / 2.5MB 单次解析 36ms；`run_new` 的「源全饱和」分支对
+    `items[:200]` 逐条调它 → 一轮 7.2s 纯解析（5 万集时 200×90ms=18s）。
+    改快照后同一轮只解析一次；写方 `mark_new_done` 用 os.replace 换文件，
+    mtime/size 必变 → 下一次读自动重载，不存在脏读。
+    """
+    sig = _new_done_sig()
+    now = time.time()
+    c = _ND_SNAP
+    if c["sig"] == sig and now - c["ts"] < NEW_DONE_CACHE_TTL:
+        return c["d"]
     try:
         d = json.load(open(NEW_DONE, encoding="utf-8"))
+    except Exception:                                      # noqa: BLE001
+        d = {}
+    c["sig"] = sig
+    c["ts"] = now
+    c["d"] = d
+    c["hot"] = {str(k) for k, v in d.items()
+                if isinstance(v, dict) and now < float(v.get("next_check") or 0)}
+    return d
+
+
+def prune_new_done(d, now=None, days=None):
+    """删掉「停泊早已结束」的记录，返回删除条数（原地改 d）。
+
+    只删 next_check 已经过去超过 `days` 天（默认 1）的条目：停泊本身早就结束，
+    升级判定（同 reason 连续两次 → 7 天）只在过期后很短时间内才需要 prev，
+    再往前的记录既不影响领片也不影响冷却，只让每次写入多搬一份字节。
+    """
+    now = time.time() if now is None else now
+    days = NEW_DONE_PRUNE_DAYS if days is None else float(days)
+    cut = now - days * 86400
+    drop = []
+    for k, v in d.items():
+        try:
+            nc = float((v or {}).get("next_check") or 0)
+        except Exception:                                  # noqa: BLE001
+            continue
+        if 0 < nc < cut:
+            drop.append(k)
+    for k in drop:
+        d.pop(k, None)
+    return len(drop)
+
+
+def new_done_hot(video_id):
+    try:
+        d = _new_done_snapshot()
         rec = d.get(str(video_id)) or {}
         return time.time() < float(rec.get("next_check") or 0)
     except Exception:                                      # noqa: BLE001
@@ -1546,12 +1621,11 @@ def new_done_hot_set():
 
     2026-11-14：`new_done_hot()` 每条都重读一次 JSON（30 次/轮），
     而选源时需要"这个源还有没有未冷却的条目"——必须批量算。
+    2026-12-08（E419）：改走进程内快照，同一轮不再重复解析。
     """
     try:
-        d = json.load(open(NEW_DONE, encoding="utf-8"))
-        now = time.time()
-        return {str(k) for k, v in d.items()
-                if isinstance(v, dict) and now < float(v.get("next_check") or 0)}
+        _new_done_snapshot()
+        return set(_ND_SNAP["hot"])
     except Exception:                                      # noqa: BLE001
         return set()
 
@@ -1668,6 +1742,9 @@ def mark_new_done_many(keys, days: float = 7, reason=""):
                 d = json.load(open(NEW_DONE, encoding="utf-8"))
             except Exception:                              # noqa: BLE001
                 d = {}
+            # E419：按规模闸门清掉早已结束的停泊（批量写没有 prev 语义）。
+            if len(d) > NEW_DONE_PRUNE_AT:
+                prune_new_done(d)
             for k in keys:
                 d[k] = {"ts": now, "next_check": nxt, "reason": str(reason or "")[:80]}
             tmp = NEW_DONE + ".tmp.%d" % os.getpid()
@@ -1794,6 +1871,9 @@ def mark_new_done(video_id, days: float = 7, reason="", escalate_days: float = 0
             except Exception:                              # noqa: BLE001
                 d = {}
             prev = d.get(str(video_id)) or {}
+            # E419：prev 已取到，按规模闸门清掉早已结束的停泊再写回。
+            if len(d) > NEW_DONE_PRUNE_AT:
+                prune_new_done(d)
             if escalate_days and prev.get("reason") == str(reason):
                 # E410：爆发闸门 —— 同一源在窗口内已经有一大批同 reason 的负记录，
                 # 说明是目录故障（一次坏应答可以连坐几千条），不是「逐条确认」。
