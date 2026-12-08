@@ -29,7 +29,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "tg.db")
 LOG = os.path.join(HERE, "logs", "lowq_replace.log")
-OUT = os.path.join(HERE, "logs", "lowq_replace_result.json")
+OUT = os.path.join(HERE, "logs", "lowq_replace_result_%s.json" % time.strftime("%Y%m%d_%H%M"))
 FLOOR = {"2160p": 2.0, "1080p": 0.8, "720p": 0.4}
 
 

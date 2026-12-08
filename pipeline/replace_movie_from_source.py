@@ -394,6 +394,21 @@ def _finish_staged(a, path, got, t0):
     if d.returncode != 0:
         raise SystemExit("drop_old 失败 rc=%d（旧片仍在 .dup）" % d.returncode)
 
+        # ⑥ 级联自愈：drop_old 删旧条目时 Emby 按 base name 级联，会把同名新文件也置 trash
+        #   （2026-12-08 芳华/本杰明/谍影重重3 各中一次，8GB 文件静默消失）
+        try:
+            qn = "'" + name.replace("'", "''") + "'"
+            st = subprocess.run(PSQL + ["-c", "select status from files where name=%s "
+                                        "order by created_at desc limit 1" % qn],
+                                capture_output=True, text=True)
+            lines = [x.strip() for x in (st.stdout or "").splitlines() if x.strip()]
+            if lines and lines[-1] != "active":
+                subprocess.run(PSQL + ["-c", "update files set status='active', deleted_at=null "
+                                       "where name=%s" % qn], capture_output=True, text=True)
+                print("  级联自愈：%s 曾被软删，已恢复 active" % name[-40:], flush=True)
+        except Exception:                                       # noqa: BLE001
+            pass
+
     try:
         os.remove(path)
         print("  本地副本已清理（省 %.2f GB）" % (got / 1e9), flush=True)
