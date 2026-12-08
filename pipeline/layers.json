@@ -171,6 +171,7 @@
   "lane_guard.py",
   "library_census.py",
   "log_prune.py",
+  "lowq_replace_batch.py",
   "make_bots.py",
   "make_bots2.py",
   "make_bots3.py",
