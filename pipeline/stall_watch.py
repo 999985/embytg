@@ -29,6 +29,7 @@
     python3 stall_watch.py --alert    # 判定停摆时调用 alert.py
 """
 import argparse
+import datetime
 import glob
 import json
 import os
@@ -208,6 +209,27 @@ def paused():
     return [m for m in PAUSE_MARKERS if os.path.exists(os.path.join(HERE, m))]
 
 
+def _period_expired(reason, ts, now):
+    """硬停状态是否属于「上一个预算周期」。
+
+    2026-12-09 00:18 实测：`.budget_gate_state.json` 还是 12-08 23:58 写的
+    （rc=3 reason=daily_exhausted，remaining=-38.11GB）。日额度在 00:00 重置，
+    那份状态只说明「昨天用完了」；但 gate_hold 只按 age(20min) < 45min 采信，
+    于是把新一天 00:00-00:24 的零出片判成「按设计停」，真停摆会被压住。
+    日停只在同一天内有效；月停只在同一个月内有效。节流（pacing 等）不分周期。
+    """
+    try:
+        a = datetime.datetime.fromtimestamp(float(ts))
+        b = datetime.datetime.fromtimestamp(float(now))
+    except (TypeError, ValueError, OSError):
+        return True
+    if reason == "daily_exhausted":
+        return a.date() != b.date()
+    if reason == "month_exhausted":
+        return (a.year, a.month) != (b.year, b.month)
+    return False
+
+
 def gate_hold(now=None, path=None, mark=None):
     """字节预算闸门此刻是不是「按设计停」。
 
@@ -246,7 +268,9 @@ def gate_hold(now=None, path=None, mark=None):
         return None
     reason = str(d.get("reason") or "")
     age = now - ts
-    holding = (rc != 0 and reason in GATE_HOLD_REASONS and age <= GATE_STALE_SEC)
+    expired = _period_expired(reason, ts, now)
+    holding = (rc != 0 and reason in GATE_HOLD_REASONS
+               and age <= GATE_STALE_SEC and not expired)
 
     # 连续按住时长：只在「这一刻在按」时累加，放行/状态过期就清零
     since = 0.0
@@ -278,6 +302,7 @@ def gate_hold(now=None, path=None, mark=None):
         "remaining_gb": d.get("remaining_gb"),
         "daily_gb": d.get("daily_gb"),
         "hold_sec": int(now - since) if holding and since else 0,
+        "period_expired": bool(expired),
     }
 
 
@@ -441,6 +466,9 @@ def main():
         _log("  字节闸门：reason=%s 按住 %d 分钟（余 %s/%s GB，状态 %ds 前）"
              % (gate["reason"], gate.get("hold_sec", 0) // 60,
                 gate.get("remaining_gb"), gate.get("daily_gb"), gate.get("age_sec", 0)))
+    elif gate and gate.get("period_expired"):
+        _log("  字节闸门：上期状态已失效（reason=%s，状态 %ds 前；新周期重新计额）"
+             % (gate.get("reason"), gate.get("age_sec", 0)))
     elif gate:
         _log("  字节闸门：放行（reason=%s，状态 %ds 前）"
              % (gate.get("reason"), gate.get("age_sec", 0)))

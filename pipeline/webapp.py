@@ -29,6 +29,55 @@ ROOT = "/opt/embytg/www"
 PIPE = "/opt/embytg/pipeline"
 DB = os.path.join(PIPE, "tg.db")
 TOKEN_FILE = "/opt/embytg/config/coverage_token.txt"
+# 2026-12-09（用户）：进片库要密码 5261，30 天不活动自动失效。
+PASS_CODE = os.environ.get("CVG_PASS") or "5261"
+SECRET_FILE = "/opt/embytg/config/.catalog_secret"
+AUTH_COOKIE = "cvg_auth"
+AUTH_MAX_AGE = 30 * 86400          # 30 天滑动窗口：每次访问都续期
+
+
+def _secret():
+    try:
+        return open(SECRET_FILE, encoding="utf-8").read().strip()
+    except Exception:                                          # noqa: BLE001
+        pass
+    try:
+        import secrets as _sec
+        v = _sec.token_hex(32)
+        os.makedirs(os.path.dirname(SECRET_FILE), exist_ok=True)
+        with open(SECRET_FILE, "w", encoding="utf-8") as f:
+            f.write(v)
+        os.chmod(SECRET_FILE, 0o600)
+        return v
+    except Exception:                                          # noqa: BLE001
+        return "cvg-fallback-secret"
+
+
+def _auth_value():
+    import hashlib
+    return hashlib.sha256((_secret() + "|" + PASS_CODE).encode()).hexdigest()[:40]
+
+
+def _cookie_auth(headers):
+    ck = headers.get("Cookie") or ""
+    m = re.search(r"(?:^|;\s*)" + AUTH_COOKIE + r"=([0-9a-f]{40})", ck)
+    return bool(m) and m.group(1) == _auth_value()
+
+
+LOGIN_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>片库 · 验证</title>
+<style>body{margin:0;height:100vh;display:grid;place-items:center;background:#f5f6f8;
+font:15px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#2a2f36}
+.box{background:#fff;border:1px solid #e6e8eb;border-radius:14px;padding:30px 28px;width:min(92vw,340px);
+box-shadow:0 10px 30px rgba(20,30,50,.07)}h1{font-size:17px;margin:0 0 4px}
+p{color:#7a8089;font-size:13px;margin:0 0 18px}input{width:100%;box-sizing:border-box;padding:11px 12px;
+border:1px solid #dfe2e7;border-radius:9px;font-size:16px;letter-spacing:2px}
+button{margin-top:14px;width:100%;padding:11px;border:0;border-radius:9px;background:#111;color:#fff;
+font-size:15px;cursor:pointer}.err{color:#c0392b;font-size:13px;margin-top:10px}</style></head><body>
+<form class="box" method="POST" action="/login"><h1>片库</h1><p>请输入访问密码</p>
+<input name="p" type="password" inputmode="numeric" autofocus autocomplete="current-password" placeholder="密码">
+<button type="submit">进入</button>__ERR__</form></body></html>"""
+
 _sync_lock = threading.Lock()
 _last_sync = [0.0]
 
@@ -384,6 +433,15 @@ class H(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
+        if u.path in ("/", "/catalog") and not _cookie_auth(self.headers):
+            body = LOGIN_HTML.replace("__ERR__", "").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if not self._tok_ok(qs, self.headers):
             self.send_error(403, "token required: /catalog?t=...")
             return
@@ -443,6 +501,11 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            # 2026-12-09：页面必须不缓存。否则改了默认排序/样式，用户浏览器还在用旧 HTML，
+            # 表现成「选项写着最新入库、列表其实是旧的」——这类问题最难查。
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
             if qs.get("t"):
                 self.send_header("Set-Cookie", "cvg_token=%s; Path=/; Max-Age=2592000" % qs["t"][0])
             self.end_headers()
@@ -512,6 +575,7 @@ class H(http.server.SimpleHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(b)
 

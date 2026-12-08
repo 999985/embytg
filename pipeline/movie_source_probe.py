@@ -245,7 +245,20 @@ def search_movie(src, title, year):
         "Fields": "Path,MediaSources,Width,Height,ProductionYear",
         "Limit": "20",
     })
-    code, raw = _get(base + "/Items?" + q, tok, proxy=_proxy_for(lb))
+    # 2026-12-09：按源策略换入口 —— emos 的 /Items 稳定 502，只认 /Users/{uid}/Items
+    _ip = _policy_items_path(lb)
+    if _ip:
+        _uid = ""
+        c2, r2 = _get(base + "/Users/Me", tok, proxy=_proxy_for(lb))
+        if c2 == 200:
+            try:
+                _uid = str(json.loads(r2).get("Id") or "")
+            except Exception:                                  # noqa: BLE001
+                _uid = ""
+        _path_prefix = _ip.replace("{uid}", _uid) if _uid else ""
+    else:
+        _path_prefix = ""
+    code, raw = _get(base + (_path_prefix or "/Items") + "?" + q, tok, proxy=_proxy_for(lb))
     if code != 200:
         SRC_STATUS[lb] = "搜索 HTTP %s" % code
         return []

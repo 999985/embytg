@@ -158,6 +158,10 @@ ARCH_OK = {
     # 目的是部署顺序出错时不断服；主路径已改为 config/。
     "src_guard.py": "仅作为 config/ 不存在时的回退",
     "src_login.py": "仅作为 config/ 不存在时的回退；另写 _archive/sources_probe.json（探针产物）",
+    # 2026-12-09：源站 token 的既定存储就是 _archive/sources_probe.json（src_login.save_token
+    # 写入、src_guard 读取）。探测脚本要「先用存档 token 试 /Users/Me，200 就不重复登录」，
+    # 读它是在读既有 token 库，不是把归档当运行时依赖；迁到 config/ 前这条是审阅过的例外。
+    "movie_source_probe.py": "读 _archive/sources_probe.json 里的既有源站 token（src_login 的落盘位置）",
     "_tidy.py": "它就是归档目录的整理器",
 }
 

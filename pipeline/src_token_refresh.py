@@ -56,7 +56,12 @@ def check(src, dry=False):
         # probe 的 _get 把 HTTPError 归一成 code=0，401 只能从错误串里认
         _unauth = (code == 401) or ("401" in str(raw)) or ("Unauthorized" in str(raw))
         if not _unauth:
-            return "probe_%s" % code
+            # 拿不准（这家的 /Users/Me 可能不认 token 头，或偶发 5xx）：没法验证就去登一次。
+            # 只有「连不上」才跳过，避免对已挂的站反复打。
+            _dead = any(k in str(raw).lower() for k in
+                        ("timed out", "refused", "ssl", "certificate", "name or service"))
+            if _dead:
+                return "probe_%s" % code
     # 需要登录
     if not src.get("user"):
         return "no_cred"
