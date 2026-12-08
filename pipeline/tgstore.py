@@ -115,7 +115,7 @@ def _write_tx(c, body):
 def lock_holders(path=None):
     """当前持有 tg.db 写锁的进程，返回 ['pid=123 /usr/bin/python3 …', …]。
 
-    2026-12-08（E411）：台账重建撞锁失败时日志里只有一句 `database is locked`，
+    2026-12-08（E417）：台账重建撞锁失败时日志里只有一句 `database is locked`，
     复盘时不知道是谁占着锁，只能从头考古。这里直接读 /proc/locks：
     SQLite 的 fcntl 锁落在 db 与 -shm 两个 inode 上，两个都查。
     """

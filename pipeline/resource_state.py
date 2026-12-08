@@ -274,7 +274,7 @@ def _tmdb_of(full):
 def _tg_write(c, body):
     """在 tgstore 的 IMMEDIATE 写事务里执行 body(c)（**单一实现**，见 tgstore._write_tx）。
 
-    2026-12-08（E411）：12-07 21:37 台账重建整轮失败 —— `_stage_reset` 直接发裸
+    2026-12-08（E417）：12-07 21:37 台账重建整轮失败 —— `_stage_reset` 直接发裸
     `DROP/CREATE TABLE`，撞上并发写者时 busy_timeout 60s 到点就抛
     'database is locked'，20 秒的重建白跑、台账不刷新（systemd 记 exit-code）。
     项目里早就有正确写法（tgstore._write_tx：BEGIN IMMEDIATE 排队 + 有界重试，
@@ -335,7 +335,7 @@ def _stage_reset(c):
 def _stage_swap(c):
     """一次事务内把影子表换成真表。毫秒级，且原子。
 
-    2026-12-08（E411）：换表也走 _tg_write（BEGIN IMMEDIATE + 有界重试）。
+    2026-12-08（E417）：换表也走 _tg_write（BEGIN IMMEDIATE + 有界重试）。
     原来是裸 `BEGIN IMMEDIATE`，撞上并发写者时 busy_timeout 到点即抛
     'database is locked' —— 影子表建好了却换不上，整轮重建照样白跑。
     """
@@ -513,7 +513,7 @@ def scan(c):
         # 同一事务、同一 SQL、同一提交节奏（E237 的亚秒锁语义不变），
         # 只是把每行的解析开销降到 C 层循环。
         if len(rows) >= 500:
-            # 2026-12-08（E411）：批量写也走 IMMEDIATE 事务。legacy isolation 下
+            # 2026-12-08（E417）：批量写也走 IMMEDIATE 事务。legacy isolation 下
             # executemany 会隐式发 **DEFERRED** BEGIN —— 先拿读快照、写时才升级，
             # 中间别的进程一提交就是 SQLITE_BUSY_SNAPSHOT（瞬间 locked，
             # busy_timeout 不生效，E237 已用双连接复现）。

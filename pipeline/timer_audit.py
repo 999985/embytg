@@ -318,7 +318,16 @@ LANE_HOLD_WARN_SEC = int(os.environ.get("TIMER_AUDIT_LANE_HOLD_SEC", 1200))
 # （bot session 没有 GetHistory，按 E074 主动让路）。
 # 这两类退出码只记 job_reject（不进失败数）；只有单次巡检里策略放弃堆到 POLICY_SPIKE，
 # 才说明源池/会话能力出问题（假 4K 泛滥、bot 会话全被派到需要 resume scan 的活），报一条 warn。
-POLICY_REASONS = {"quality_rejected", "resume_scan_needs_user_session"}
+#
+# 2026-12-08（E418）：同一条道理漏了两个**设计内的闸门**，于是 08:05 天天报
+# 「整单失败×9~12」（12-05/06/07/08 连续四天）：
+#   source_too_slow —— E216 的整单 ETA 闸门：用本轮实测速率推剩余 ETA，超 6000s
+#                      立刻早停 rc=7，manifest 保留区段，换号/换源重排。主动放弃。
+#   source_budget   —— 源日额度闸门：额度用完就换源，条目回队列。不是崩溃。
+# 这两类只记 job_reject；真正该看的「领到活却下载/上传失败」（download_rc_* /
+# zero_progress / upload_rc_*）仍然照报 —— 别把真故障一起静音。
+POLICY_REASONS = {"quality_rejected", "resume_scan_needs_user_session",
+                  "source_too_slow", "source_budget"}
 POLICY_SPIKE = int(os.environ.get("TIMER_AUDIT_POLICY_SPIKE", 8))
 
 
