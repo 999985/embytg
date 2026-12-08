@@ -295,6 +295,7 @@
   "web_lookup.py",
   "webapp.py",
   "veto.py",
-  "source_stats.py"
+  "source_stats.py",
+  "source_policy.py"
  ]
 }

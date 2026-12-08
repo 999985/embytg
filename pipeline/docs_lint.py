@@ -220,6 +220,10 @@ def check_layers():
         bad.append({"kind": "layer_missing",
                     "detail": "%s 未声明所属层（写进 pipeline/layers.json）" % f})
     for f in sorted(set(declared) - actual):
+        # 子目录里的文件（如 tests/test_*.py）不在 os.listdir(PIPE) 的结果里，
+        # 不能只按「顶层文件名集合」判存在，否则声明越正确越红（E429）。
+        if os.path.isfile(os.path.join(PIPE, f)):
+            continue
         bad.append({"kind": "layer_stale",
                     "detail": "%s 已不存在，从 layers.json 删掉" % f})
     for f, ks in declared.items():

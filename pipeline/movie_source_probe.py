@@ -86,6 +86,15 @@ def _save_client(lab, name):
         pass
 
 
+def _archived_token(label):
+    """读 _archive/sources_probe.json 里已存的 token（生产链路写进去的）。"""
+    try:
+        d = json.load(open(os.path.join(HERE, "_archive", "sources_probe.json"), encoding="utf-8"))
+        return ((d.get("by_label") or {}).get(label) or {}).get("token") or ""
+    except Exception:                                          # noqa: BLE001
+        return ""
+
+
 def _login(src):
     """每个源只登一次；返回 (base, token) 或 None。
 
@@ -94,8 +103,21 @@ def _login(src):
     所以按候选名单逐个试，成功的那个记进 logs/source_client.json，下次直接用。
     """
     lab = src.get("label")
+    # 2026-12-09（用户：lite 就是 sntp）：**别反复登录**。
+    # lite / emos 都是账号级登录限流，探测脚本每次重登会把它们打到 429
+    # （今天 lite 就是这样被我试到限流的）。生产链路早就把 token 存进
+    # _archive/sources_probe.json 了，这里先用存档 token 探一下，能用就不登。
     if lab in _SESS:
         return _SESS[lab]
+    _arch = _archived_token(lab)
+    if _arch:
+        _base = (src.get("urls") or [""])[0].rstrip("/")
+        _proxy = _proxy_for(lab)
+        code, _ = _get(_base + "/Users/Me", _arch, proxy=_proxy)
+        if code == 200:
+            _SESS[lab] = (_base, _arch)
+            return _SESS[lab]
+        # 存档 token 失效 → 继续走下面的正常登录流程（不要在这里 return）
     # 429 = 被限流，别继续试（会把账号彻底锁死）：冷却 15 分钟
     if _cool_get(lab) > time.time():
         SRC_STATUS[lab] = "限流冷却中"
@@ -117,6 +139,13 @@ def _login(src):
             if tok:
                 if known != client:
                     _save_client(lab, client)
+                # 2026-12-09：**拿到 token 就存档**，否则每个进程都重登一次，
+                # lite/emos 这种账号级限流的源会被反复登录打到 429。
+                try:
+                    import src_login as _SL
+                    _SL.save_token(lab, base, tok)
+                except Exception:                              # noqa: BLE001
+                    pass
                 break
             if code == 429:
                 _cool_set(lab, 900)
@@ -173,6 +202,15 @@ def _post(url, body, proxy="", client="Hills Windows"):
             return r.status, r.read().decode("utf-8", "ignore")
     except Exception as e:                                 # noqa: BLE001
         return 0, str(e)[:80]
+
+
+def _policy_items_path(label):
+    """部分魔改站 /Items 直接 502，只认 /Users/{uid}/Items（emos 就是）。"""
+    try:
+        import source_policy as _POL
+        return (_POL.get(label) or {}).get("items_path") or ""
+    except Exception:                                          # noqa: BLE001
+        return ""
 
 
 def _get(url, token, proxy=""):

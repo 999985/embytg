@@ -923,6 +923,16 @@ class Guard:
             if wait > 0:
                 time.sleep(wait)
             st.select_host(host)
+            # 2026-12-09（每个源特点不同）：有些魔改站的 /Items 直接 502，但 /Users/{uid}/Items 正常。
+            # emos.enic65.eu.org 就是这种：/Items 稳定 502（5s 超时），换个路径 200。
+            try:
+                import source_policy as _POL
+                _ip = (_POL.get(st.label) or {}).get("items_path") or ""
+                if _ip and path.startswith("/Items"):
+                    _ip = _ip.replace("{uid}", self._uid_for(st))
+                    path = _ip + path[len("/Items"):]
+            except Exception:
+                pass
             url = st.host + path
             req = urllib.request.Request(url, headers={
                 "User-Agent": st.ua, "X-Emby-Token": st.token,

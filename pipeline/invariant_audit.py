@@ -52,14 +52,14 @@ def collect():
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
     rows = con.execute(
         "select rel, coalesce(width,0), coalesce(height,0), coalesce(size,0), "
-        "coalesce(dur_sec,0), coalesce(landed_at,0), coalesce(kind,'') "
-        "from resource_state"
+        "coalesce(dur_sec,0), coalesce(landed_at,0), coalesce(kind,''), "
+        "coalesce(note,'') from resource_state"
     ).fetchall()
     con.close()
 
     bad = {}
     keys = {}
-    for rel, w, h, size, dur, landed, kind in rows:
+    for rel, w, h, size, dur, landed, kind, note in rows:
         m = re.search(r"-\s*(2160p|1080p|720p|SD)(?=[.\s]|$)", rel)
         if size == 0:
             bad.setdefault("A4_zero_size", set()).add(rel)
@@ -72,7 +72,9 @@ def collect():
         if (w >= 3000 or h >= 1800) and dur and size:
             if size * 8 / 1e6 / dur < FLOOR4K:
                 bad.setdefault("A2_fake4k", set()).add(rel)
-        if "{tmdb=" not in rel:
+        # A5 只算「新出现的无 ID」：已经人工确认为 identity_unknown 的（TMDB 无此片）
+        # 不再计入，否则存量噪音会淹没真正的漏网（用户口径：不要从海里找错误）
+        if "{tmdb=" not in rel and note != "identity_unknown":
             bad.setdefault("A5_no_tmdb", set()).add(rel)
         if kind == "episode":
             mm = re.search(r"S(\d{1,2})E(\d{1,3})", os.path.basename(rel))

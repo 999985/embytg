@@ -1079,6 +1079,16 @@ def _ordered_sources(g, exclude=None, max_hosts=0, order_labels=None, host_pref=
             order.sort(key=lambda s: -(_w.get(s.label, 0.5) + _rnd.uniform(0, 0.15)))
     except Exception:
         pass
+    # 2026-12-09（用户：每个源特点不同，不能一刀切）：按 source_policy 的 tier 分主次。
+    # 车道过滤不放这里 —— 这个函数不知道车道；由调用方用 order_labels 传进来。
+    try:
+        import source_policy as _SP2
+        import source_stats as _SS3
+        _tw = _SS3.weights()
+        order.sort(key=lambda s: (_SP2.tier_rank(s.label),
+                                  -(_tw.get(s.label, 0.5))))
+    except Exception:
+        pass
     return order
 
 
