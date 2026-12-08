@@ -131,20 +131,42 @@ def verify(c):
     return False, (r.stdout or r.stderr or "")[:40]
 
 
-def pick(cands, cur_mbps, floor, cur_tier, max_gb=25.0):
+def pick(cands, cur_mbps, floor, cur_tier, max_gb=30.0):
     """质量达标（≥max(兜底×1.3, 现值×1.5)）→ 体积 ≤12GB → 优先 2160p → 体积小的优先。
     当前是假 4K（2160p 但码率低于兜底）时，允许换成真 1080p 高码率。"""
     need = max(floor * 1.3, cur_mbps * 1.5)
     ok = [c for c in cands if (c.get("mbps") or 0) >= need
           and 0 < (c.get("size") or 0) <= max_gb * 1e9]
     if not ok:
-        ok = [c for c in cands if (c.get("mbps") or 0) >= need
-              and (c.get("size") or 0) <= 25e9]
-    if not ok:
         return None
     rank = {"2160p": 3, "1080p": 2, "720p": 1, "SD": 0}
     ok.sort(key=lambda c: (-rank.get(c.get("tier"), 0), c.get("size") or 0))
     return ok
+
+
+def _psql(sql):
+    r = subprocess.run(["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
+                        "-d", "teldrive", "-Atq", "-c", sql], capture_output=True, text=True)
+    return (r.stdout or "").strip()
+
+
+def heal_cascade(rel):
+    """换片后 Emby 删旧条目会按 base name 级联软删同名新文件（E309 同款）。
+    这里回读一次，发现 trashed 立刻恢复。"""
+    base = os.path.basename(rel)
+    q = "'" + base.replace("'", "''") + "'"
+    st = _psql("select status from files where name=%s order by created_at desc limit 1" % q)
+    if st == "active":
+        return True, "active"
+    if not st:
+        return False, "行不存在"
+    _psql("update files set status='active', deleted_at=null where name=%s" % q)
+    folder = os.path.dirname(rel)
+    subprocess.run(["rclone", "rc", "vfs/forget", "--config", "/opt/embytg/config/rclone.conf",
+                    "dir=" + folder], capture_output=True)
+    subprocess.run(["rclone", "rc", "vfs/refresh", "--config", "/opt/embytg/config/rclone.conf",
+                    "dir=" + folder, "recursive=true"], capture_output=True)
+    return True, "已恢复（曾被级联软删）"
 
 
 def replace(rel, cand):
@@ -223,12 +245,23 @@ def main():
             continue
         used += (best.get("size") or 0) / 1e9
         ok, rc, tail = replace(rel, best)
+        if ok:
+            fixed, why = heal_cascade(rel)
+            log("  复核：%s %s" % (os.path.basename(rel)[:36], why))
+            if not fixed:
+                ok = False
         results.append({**it, "status": "done" if ok else "fail", "rc": rc,
                         "pick": {"source": best["source"], "id": best["id"],
                                  "mbps": best.get("mbps"), "gb": round((best.get("size") or 0) / 1e9, 2)},
                         "tail": tail})
         os.makedirs(os.path.dirname(OUT), exist_ok=True)
         json.dump(results, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+    if any(r["status"] == "done" for r in results) and not a.dry:
+        log("重建台账（resource_state --scan）…")
+        subprocess.run([sys.executable, os.path.join(HERE, "resource_state.py"), "--scan"],
+                       cwd=HERE, timeout=3600)
+        log("台账已重建")
 
     ok_n = sum(1 for r in results if r["status"] == "done")
     log("=== 结束：成功 %d / 共 %d ===" % (ok_n, len(results)))
