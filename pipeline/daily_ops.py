@@ -1612,6 +1612,9 @@ select count(*) from tree
     # 现在直接问 budget_gate（它量的是 enp0s6 的 tx，与计费一致）。
     try:
         sys.path.insert(0, "/opt/embytg-runner")
+        # E420：daily_ops 的进程 env 里没有 TG_SESSION_STRING*（那是 runner 的），
+        # 不显式要 auto 的话闸门会退回「全库台账」口径 —— 这里要与 runner 同一把尺子。
+        os.environ.setdefault("TG_BUDGET_SLOTS", "auto")
         import budget_gate as _BG
         _g = _BG.evaluate("new")
         _dt, _mt = _g.get("used_today_gb", 0), _g.get("used_month_gb", 0)
@@ -1627,6 +1630,56 @@ select count(*) from tree
                 _b_note))
     except Exception as e:                                          # noqa: BLE001
         line(False, "出站流量", str(e)[:70])
+
+    # E420（2026-12-08）：闸门的「本机归属」必须等于本机 session 槽的落地量。
+    # 事故：runner.env 的 TG_BUDGET_SLOTS="1,2" 是 12-03 的常量，slot3/5 迁回后
+    # 没人改 → 闸门只看见 72% 的本机流量，把「已超速」判成 ok（09:40 实测台账
+    # 265.67GB 只算 191.28GB）。这里**不信闸门自己的 _sum_between**，从 .landings
+    # 独立复算一遍：谁把槽位集合写错/写死，这一项当轮就红，不用等日终对账。
+    try:
+        _slots = set()
+        _envp = "/opt/embytg-runner/runner.env"
+        if os.path.exists(_envp):
+            for _l in open(_envp, encoding="utf-8"):
+                _l = _l.strip()
+                if not _l or _l.startswith("#") or "=" not in _l:
+                    continue
+                _k, _v = _l.split("=", 1)
+                _k, _v = _k.strip(), _v.strip().strip('"').strip("'")
+                if not _v:
+                    continue
+                if _k == "TG_SESSION_STRING":
+                    _slots.add("1")
+                elif _k.startswith("TG_SESSION_STRING_"):
+                    _sfx = _k[len("TG_SESSION_STRING_"):]
+                    if _sfx.isdigit():
+                        _slots.add(str(int(_sfx)))
+        _lp = os.path.join("/opt/embytg/pipeline/.landings",
+                           time.strftime("%Y-%m-%d") + ".jsonl")
+        if _slots and os.path.exists(_lp):
+            _ind = 0.0
+            for _ln in open(_lp, encoding="utf-8"):
+                try:
+                    _r = json.loads(_ln)
+                except Exception:                                # noqa: BLE001
+                    continue
+                _w = str(_r.get("worker") or "")
+                if _w.startswith("slot"):
+                    _w = _w[4:]
+                if _w in _slots:
+                    _ind += float(_r.get("size") or 0)
+            _ind /= 1e9
+            _gate = float(_g.get("used_today_ledger_gb") or 0)
+            _gap = abs(_ind - _gate)
+            _ok = _gap <= max(2.0, 0.05 * max(_ind, 1.0))
+            line(_ok, "预算归属",
+                 "闸门 %.1fGB / 独立复算 %.1fGB（本机槽 %s）%s"
+                 % (_gate, _ind, ",".join(sorted(_slots, key=int)),
+                    "" if _ok else " ← 槽位集合与 .landings 不一致，闸门在按错的口径限速"))
+        else:
+            line(True, "预算归属", "今日无归因文件或无 session，跳过")
+    except Exception as e:                                          # noqa: BLE001
+        line(False, "预算归属", str(e)[:70])
 
     # 5.9) teldrive part 完整性（2026-11-24 升级后新增）
     # plain_size 缺失会让 teldrive 的偏移计算错位 → 播放到某个位置就断。

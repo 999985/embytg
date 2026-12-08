@@ -154,31 +154,35 @@ def _local_slots():
     于是把「已经超速」判成 ok：同一时刻 reason 由 pacing 变 ok，四条 lane 在只剩
     5.69GB 时照样领活（单笔上限 5GB+），日上限被击穿的风险全压在这行常量上。
 
-    槽位不是常量，是「本机持有哪些 session」的投影：默认按 TG_SESSION_STRING*
-    键名推导，加号/迁槽自动生效（用户口径：加一个就该自动生效）。显式写死时
-    仍以显式值为准，但漏掉的本机 session 槽会被并进来并在 stderr 留一行 ——
-    少算本机流量永远是错的方向。
+    三种写法：
+      · 不设置        → 不做归属过滤（旧语义：退回全库台账），测试/离线工具靠它隔离；
+      · "auto"/"*"    → 按本机 session 键名推导（进程 env 优先，其次 runner.env）——
+                        加号/迁槽自动生效，用户口径「加一个就该自动生效」；
+      · 显式 "1,2,3"  → 以显式值为准，但**进程 env 里实际持有**的 session 槽会被
+                        并进来并在 stderr 留一行：少算本机流量永远是错的方向。
     """
     global _LOCAL_SLOTS_CACHE
     raw = (os.environ.get("TG_BUDGET_SLOTS") or "").strip()
-    derived = _session_slot_keys(os.environ)
-    if not derived:
-        derived = _session_slots_from_file(os.path.join(BASE, "runner.env"))
-    key = (raw, tuple(sorted(derived, key=int)))
+    low = raw.lower()
+    env_slots = _session_slot_keys(os.environ)
+    if not raw:
+        return set()
+    missing = set()
+    if low in ("auto", "*"):
+        slots = env_slots or _session_slots_from_file(os.path.join(BASE, "runner.env"))
+    else:
+        slots = _slot_tokens(raw)
+        missing = env_slots - slots
+        slots = slots | missing
+    key = (raw, tuple(sorted(slots, key=int)))
     if _LOCAL_SLOTS_CACHE and _LOCAL_SLOTS_CACHE[0] == key:
-        return _LOCAL_SLOTS_CACHE[1]
-    if raw and raw.lower() not in ("auto", "*"):
-        explicit = _slot_tokens(raw)
-        missing = derived - explicit
-        if missing:
-            print("# 预算归属：TG_BUDGET_SLOTS=%r 漏了本机 session 槽 %s，已并入"
-                  % (raw, ",".join(sorted(missing, key=int))),
-                  file=sys.stderr, flush=True)
-            explicit |= missing
-        _LOCAL_SLOTS_CACHE = (key, explicit)
-        return explicit
-    _LOCAL_SLOTS_CACHE = (key, derived)
-    return derived
+        return _LOCAL_SLOTS_CACHE[1]          # evaluate() 一轮问三次，只推导/告警一次
+    if missing:
+        print("# 预算归属：TG_BUDGET_SLOTS=%r 漏了本机 session 槽 %s，已并入"
+              % (raw, ",".join(sorted(missing, key=int))),
+              file=sys.stderr, flush=True)
+    _LOCAL_SLOTS_CACHE = (key, slots)
+    return slots
 
 
 def _sum_between(con, t_from, t_to=None):
