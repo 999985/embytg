@@ -247,11 +247,27 @@ def probe_media(path):
         dur = float((json.loads(p.stdout).get("format") or {}).get("duration") or 0)
     except Exception:                                          # noqa: BLE001
         dur = 0.0
+    # 2026-12-09：字幕也是选片维度。全库实测 83.1% 条目没有字幕轨（外挂 0 条），
+    # 内封是唯一可靠来源，落地时必须把字幕轨数记下来，否则选片永远看不见它。
+    subs_n, subs_langs = 0, ""
+    try:
+        ps = subprocess.run([exe, "-v", "error", "-select_streams", "s",
+                             "-show_entries", "stream_tags=language",
+                             "-of", "json", path],
+                            capture_output=True, text=True, timeout=120)
+        st = json.loads(ps.stdout or "{}").get("streams") or []
+        subs_n = len(st)
+        subs_langs = ",".join(sorted({str((x.get("tags") or {}).get("language") or "")
+                                      for x in st} - {""}))[:60]
+    except Exception:                                          # noqa: BLE001
+        pass
     return {
         "width": width,
         "height": height,
         "codec": str(stream.get("codec_name") or ""),
         "duration": dur,
+        "subs": subs_n,
+        "subs_langs": subs_langs,
         "quality": quality_from_dims(width, height),
     }
 
@@ -871,9 +887,10 @@ def main():
                 target = apply_actual_quality(a.job, payload, job, target, probe)
             except Exception as e:  # noqa: BLE001
                 raise QualityRejected("真实画质修正失败：%s" % str(e)[:300])
-            print("MEDIA=%s\nSIZE=%d\nACTUAL=%dx%d %s" % (
+            print("MEDIA=%s\nSIZE=%d\nACTUAL=%dx%d %s\nSUBS=%d %s" % (
                 target, os.path.getsize(target), probe["width"],
-                probe["height"], probe["quality"]))
+                probe["height"], probe["quality"], probe.get("subs", 0),
+                probe.get("subs_langs", "")))
             return 0
         except QualityRejected as e:
             print("QUALITY_REJECTED: %s" % e, file=sys.stderr)

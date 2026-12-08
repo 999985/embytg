@@ -389,6 +389,36 @@ def budget_verdict(left_gb, gate):
     return False, "（超额但闸门仍放行：reason=%s）" % (gate.get("reason") or "ok")
 
 
+UNIT_STORM_MAX = int(os.environ.get("UNIT_STORM_MAX", "30"))
+
+
+def unit_storm_offenders(rows, limit=None):
+    """挑出「自己把自己重启死」的 systemd 单元。
+
+    真实事故 2026-12-09：`embytg-coverage.service` 与 `embytg-web.service`
+    **同时绑 :8899**，前者每次启动都 EADDRINUSE 退出，systemd 每 10s 拉起一次，
+    重启计数 719、日志连刷 6 小时，没有任何检查在看 NRestarts —— 直到人工翻
+    journal 才发现。判据做成可执行的：enabled 且仍在 auto-restart/failed 且
+    NRestarts ≥ limit 才算风暴；disabled/masked 单元的历史计数不算（不该再被拉起）。
+
+    rows 元素：(unit, UnitFileState, ActiveState, NRestarts)
+    """
+    lim = UNIT_STORM_MAX if limit is None else limit
+    bad = []
+    for u, en, act, n in rows:
+        if not en or en in ("disabled", "masked", "linked"):
+            continue
+        if act not in ("activating", "failed", "auto-restart"):
+            continue
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            continue
+        if n >= lim:
+            bad.append((u, n, act))
+    return bad
+
+
 def prewarm_rv_liveness():
     """契约 C5 之前先给「未解释读回失败」做实测定性。
 
@@ -1126,12 +1156,24 @@ select count(*) from tree
     # 这里必须真跑：测试写了不跑等于没写。实测 test_ingest_breaker
     # 已经红了很久而无人发现，就是"没有人跑"的代价。
     sec("4.70) 回归测试")
+    # 超时不能写死 180s：套件每天在长（12-09 实测 1176 tests / 185.8s），一旦越过阈值
+    # sh() 抛 TimeoutExpired 被吞成 rc=1 且无 "Ran/OK" 行 → 只报「无输出」，
+    # 看起来像测试崩了，实际是体检自己超时（真红了反而看不见）。按 SCALING 原则改成
+    # 环境变量可覆盖，并把超时原因写进明细。
+    _test_timeout = int(os.environ.get("EMBYTG_TEST_TIMEOUT", "600"))
     try:
         _rc, _out = sh("%s -m unittest discover -s %s"
-                       % (sys.executable, os.path.join(HERE, "tests")), timeout=180)
+                       % (sys.executable, os.path.join(HERE, "tests")),
+                       timeout=_test_timeout)
         _tail = [l for l in (_out or "").splitlines() if l.startswith(("OK", "FAILED", "Ran "))]
         _ok = _rc == 0 and any(l.startswith("OK") for l in _tail)
-        line(_ok, "回归测试", " | ".join(_tail[-2:]) or "无输出")
+        if not _tail and not _ok:
+            _why = (_out or "").strip().splitlines() or ["无输出"]
+            _detail = ("超时 >%ds 或崩溃：%s" % (_test_timeout, _why[0][:60])
+                       if "timed out" in _why[0] else "无输出")
+        else:
+            _detail = " | ".join(_tail[-2:])
+        line(_ok, "回归测试", _detail)
         if not _ok:
             for l in (_out or "").splitlines():
                 if l.startswith(("FAIL:", "ERROR:")):
@@ -1227,6 +1269,40 @@ select count(*) from tree
             line(False, "任务问题", "%s: %s" % (p_.get("kind"), p_.get("detail")))
     except Exception as e:                                          # noqa: BLE001
         line(False, "cron_lint", str(e)[:60])
+
+    # 4.705) 单元重启风暴（2026-12-09）
+    # 事故：embytg-coverage.service 与 embytg-web.service 同绑 :8899 → 前者每 10s
+    # EADDRINUSE 退出并被拉起，重启计数 719、刷了 6 小时日志无人发现。
+    # 「没人看 NRestarts」才是根因，所以把它做成每天必跑的判据。
+    sec("4.705) 单元重启风暴")
+    try:
+        _rc0, _out = sh("systemctl list-units 'embytg-*' --all --no-legend --plain "
+                        "| awk '{print $1}'", timeout=60)
+        _units = [u for u in (_out or "").split() if u.endswith((".service", ".timer"))]
+        _bad = []
+        if _units:
+            _rc1, _s = sh("systemctl show -p Id -p UnitFileState -p ActiveState "
+                          "-p NRestarts " + " ".join(_units), timeout=180)
+            # systemctl show 多单元时按空行分块；用 Id= 对齐，不靠顺序猜。
+            _blocks, _cur = [], {}
+            for _ln in (_s or "").splitlines():
+                if not _ln.strip():
+                    if _cur:
+                        _blocks.append(_cur)
+                    _cur = {}
+                    continue
+                if "=" in _ln:
+                    _k, _v = _ln.split("=", 1)
+                    _cur[_k] = _v
+            if _cur:
+                _blocks.append(_cur)
+            _bad = unit_storm_offenders([(b.get("Id", "?"), b.get("UnitFileState"),
+                                          b.get("ActiveState"), b.get("NRestarts"))
+                                         for b in _blocks])
+        line(not _bad, "重启风暴",
+             "无" if not _bad else "；".join("%s 重启 %d 次（%s）" % b for b in _bad))
+    except Exception as e:                                          # noqa: BLE001
+        line(False, "重启风暴", str(e)[:60])
 
     # 4.72) 刮削缺口报告新鲜度（2026-11-14）
     # status_now 读 docs/NFO_GAPS_<date>.md，超过 12h 就标 STALE、**不计入结论**，

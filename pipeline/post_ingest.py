@@ -603,12 +603,36 @@ def wait_series_ready(series_list, timeout=90, only_file=None):
     return False, [x[1] for x in pending]
 
 
-def read_text(path, attempts=2, pause=1.0, timeout=25):
+MOUNT_ERR_MARKS = ("Errno 5", "Input/output error", "Connection reset",
+                   "EOF", "Transport endpoint", "Stale file handle")
+
+
+def _mount_unsettled(err):
+    """读失败是「挂载层没稳」还是「这条文件坏了」。
+
+    E411 同口径：teldrive 重启 / 后端分片取不到时，FUSE 对整片路径回 EIO 或
+    ConnectionReset，跟单个文件损坏长得一样。挂载层的问题几分钟内自己会好，
+    文件损坏不会 —— 所以只有前一种值得多等几秒。判据只能看错误文本，因为
+    Python 层拿不到「目录可读性」之外的信息。
+    """
+    s = str(err or "")
+    return any(m in s for m in MOUNT_ERR_MARKS)
+
+
+def read_text(path, attempts=2, pause=1.0, timeout=25,
+              mount_attempts=3, mount_pause=5.0):
     """读挂载上的文本（NFO）。
 
     必须走子进程硬超时：teldrive 卡住时 FUSE 的 read 会在内核里 D 状态挂着
     （2026-12-02 实测单个 .nfo 卡 10 分钟，Python 层 try/except 完全救不了，
     只能 kill 进程）。子进程 + subprocess timeout 是唯一能掐断的办法。
+
+    2026-12-09：`碰撞搜查线 S01E07` 的 NFO 在 02:39 收尾验收里读失败（Errno 5），
+    同一时刻 teldrive 容器正在被重启（docker events 02:39:04 stop / 02:39:09 start），
+    几秒后同一文件 4~6s 正常读出 —— 这属于挂载层瞬时故障，不是数据缺陷。
+    原来的 2 次 ×1s 撑不过一次容器重启，于是整单判 FAIL（历史上这种误判会
+    卡住 claim、拖死上传）。现在：错误文本命中挂载类标记时，额外再等
+    mount_attempts 次 × 5s（一次容器重启 5~15s 足够），文件真坏仍然会抛出去。
     """
     code = ("import sys;d=open(sys.argv[1],encoding='utf-8',errors='ignore').read();"
             "sys.stdout.write(d)")
@@ -624,6 +648,17 @@ def read_text(path, attempts=2, pause=1.0, timeout=25):
             last = OSError("读超时 >%ds（FUSE 挂死）" % timeout)
         if i + 1 < attempts:
             time.sleep(pause)
+    if mount_attempts > 0 and _mount_unsettled(last):
+        for _ in range(mount_attempts):
+            time.sleep(mount_pause)
+            try:
+                r = subprocess.run([sys.executable, "-c", code, path],
+                                   capture_output=True, text=True, timeout=timeout)
+                if r.returncode == 0:
+                    return r.stdout
+                last = OSError((r.stderr or "read failed").strip()[:80])
+            except subprocess.TimeoutExpired:
+                last = OSError("读超时 >%ds（FUSE 挂死）" % timeout)
     raise last if last is not None else OSError("read failed: %s" % path)
 
 
