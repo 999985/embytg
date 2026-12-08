@@ -153,12 +153,25 @@ def _dir_canary(p, timeout=15):
     return False if tried else None
 
 
-def _probe_once(p):
-    """三窗口读一次（头/中/尾）。返回 (ok, err)。"""
+# E426：7 天复查按次轮转三窗口（见 _rot_window）。
+_ROT_WINDOWS = ("head", "mid", "tail")
+
+
+def _rot_window(tries):
+    """第 n 次复查只读第 n%3 个窗口。"""
+    try:
+        return _ROT_WINDOWS[int(tries) % len(_ROT_WINDOWS)]
+    except Exception:                                      # noqa: BLE001
+        return "all"
+
+
+def _probe_once(p, windows="all"):
+    """读一次：windows=all 读头/中/尾三窗口，否则只读一个窗口。返回 (ok, err)。"""
     ok, err = True, ""
     # 必须用子进程 + 硬超时：FUSE 上的读会永久阻塞，进程内 read() 没法超时，
     # 线程也救不了（线程卡在内核态）。2026-12-01 窗口审计因此卡死 12 分钟。
-    cmd = [sys.executable, os.path.join(HERE, "_read_probe.py"), p, str(CHUNK)]
+    cmd = [sys.executable, os.path.join(HERE, "_read_probe.py"), p, str(CHUNK),
+           windows]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=READ_TIMEOUT)
         if r.returncode != 0:
@@ -188,8 +201,15 @@ def _probe_once(p):
     return ok, err
 
 
-def verify(rel, c=None):
-    """验一条。返回 (ok, err, ms)。写 read_verify。"""
+def verify(rel, c=None, rotate=False):
+    """验一条。返回 (ok, err, ms)。写 read_verify。
+
+    E426：rotate=True 只用于 7 天复查（targets 的兜底分支）。理由见 _rot_window：
+    复查问的是「字节还在不在」，按次轮转三窗口，同一个文件每三次复查覆盖三个窗口，
+    长期覆盖率不变、单次成本降到 1/3（teldrive vfs 以 16MiB 为单位，一条 48→16MiB）。
+    首验（无行）与 retry 仍走三窗口 —— 上传截断/尾坏是入库当刻才有的风险。
+    单窗失败一律用三窗口复探确认后才记账，假失败率不升。
+    """
     own = c is None
     if own:
         c = conn(True)
@@ -206,7 +226,20 @@ def verify(rel, c=None):
             c.close()
         return True, "已删除（清掉读回行）", 0
     t0 = time.time()
-    ok, err = _probe_once(p)
+    win = "all"
+    if rotate:
+        try:
+            row = c.execute("SELECT coalesce(tries,0) FROM read_verify WHERE path=?",
+                            (rel,)).fetchone()
+        except Exception:                                  # noqa: BLE001
+            row = None
+        win = _rot_window((row[0] if row else 0))
+    ok, err = _probe_once(p, win)
+    if not ok and win != "all":
+        # 单窗失败不足以判死：先按原来的三窗口口径复探一次
+        ok, err = _probe_once(p, "all")
+        if ok:
+            err = ""
     if not ok and (_is_mount_err(err) or _is_eio(err)):
         # E376：挂载重挂是秒级事件（05:00:05 stop → 05:00:11 起来）。等一小会儿
         # 再探，最多 3 次；仍挂死才记账（那种情况 mount 单元/daily_ops 会报）。
@@ -279,7 +312,7 @@ def targets(c, mode, n):
             " path LIKE '%.mp4' OR path LIKE '%.mkv' OR path LIKE '%.ts'"
             " OR path LIKE '%.mov' OR path LIKE '%.m4v') "
             "ORDER BY fail_at DESC LIMIT ?", (n,)).fetchall()
-        return [r[0] for r in rows]
+        return [(r[0], False) for r in rows]
     # 刚失败过的 6 小时内不再重验：坏文件每条要 25–60 秒（读超时），
     # 不排除的话每 20 分钟一轮都会把它们重新挑出来，200 条的预算全耗在
     # 同一批修不好的文件上（实测：连续三轮回合失败数不变，覆盖度却几乎不涨）。
@@ -294,13 +327,13 @@ def targets(c, mode, n):
         "ORDER BY (v.err LIKE '%Errno 107%') DESC, coalesce(v.ok_at,0) ASC LIMIT ?",
         (int(time.time()) - 6 * 3600, n)).fetchall()
     if rows:
-        return [r[0] for r in rows]
+        return [(r[0], False) for r in rows]
     # 全部验过一轮 → 只挑**已到期**的（ok_at 早于复查窗口）。
     # E421：不带 ok_at 条件的「最久没验的 N 条」永远非空，unit 就永不休息。
     cut = int(time.time() - REVERIFY_DAYS * 86400)
     rows = c.execute("SELECT path FROM read_verify WHERE ok_at>0 AND ok_at<? "
                      "ORDER BY ok_at ASC LIMIT ?", (cut, n)).fetchall()
-    return [r[0] for r in rows]
+    return [(r[0], True) for r in rows]     # 到期复查：按次轮转单窗口（E426）
 
 
 def stats(c):
@@ -385,13 +418,13 @@ def main():
     # 到点自己收手：进度是逐条 commit 的，下一轮接着往后验。
     t0 = time.time()
     done = 0
-    for i, rel in enumerate(todo, 1):
+    for i, (rel, rot) in enumerate(todo, 1):
         if a.max_seconds and time.time() - t0 > a.max_seconds:
             print("  ⏹ 预算 %.0fs 用尽，本轮停在 %d/%d（累计失败 %d）"
                   % (a.max_seconds, i - 1, len(todo), bad), flush=True)
             done = i - 1
             break
-        ok, err, ms = verify(rel, c)
+        ok, err, ms = verify(rel, c, rotate=rot)
         done = i
         if not ok:
             bad += 1
