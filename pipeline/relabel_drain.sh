@@ -1,0 +1,62 @@
+#!/bin/bash
+# relabel_drain.sh —— 连续清空「文件名画质高报」存量（标 2160p 实为 1080p/SD）。
+#
+# 为什么要有：embytg-relabel.service 每晚只修 200 条，存量 2132 条按这个速度要 11 晚，
+# 属于 CRON_COMMON 明令禁止的「慢车道」。本脚本一次连续跑到清零。
+#
+# 为什么先等 per-title 迁移退出：per-title 改**目录名**，本脚本改**文件名**，
+# 两者同时动同一部片会出现「目录已搬走 / 文件还在旧目录」的窗口，
+# per-title 每块结束的电影侧 C1 闸门会把它判成不平衡并停批（P1 假警报）。
+# 所以顺序执行：per-title 收工 → 再清relabel。
+#
+# 用法：systemctl start embytg-relabel-drain.service
+set -u
+cd /opt/embytg/pipeline || exit 1
+OWNER="relabel-drain"
+LOG=logs/relabel_drain.log
+LIMIT="${RELABEL_DRAIN_LIMIT:-50}"
+say() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
+
+# 1) 作业锁：TTL 3600，每轮续约（同 owner 重复 acquire 只刷新 since）
+if ! /usr/bin/python3 ops_lock.py acquire --owner "$OWNER" --ttl 3600 \
+      --why "连续清空画质高报存量(relabel)" >/dev/null; then
+  say "放弃：作业锁被别的任务持有（$(/usr/bin/python3 ops_lock.py status)）"
+  exit 3
+fi
+trap '/usr/bin/python3 /opt/embytg/pipeline/ops_lock.py release --owner "$OWNER" >/dev/null 2>&1' EXIT
+
+# 2) 等 per-title 迁移退出（最多 6 小时）
+waited=0
+while systemctl is-active -q embytg-pertitle; do
+  sleep 60; waited=$((waited + 60))
+  if [ "$waited" -ge 21600 ]; then say "放弃：等 per-title 超 6h 仍在跑"; exit 2; fi
+done
+say "per-title 已退出（等待 ${waited}s），开始连续清零"
+
+# 3) 连续跑到清零；连续 3 轮零进展就停（同一坏条目反复失败不能无限转）
+no_progress=0
+while :; do
+  /usr/bin/python3 ops_lock.py acquire --owner "$OWNER" --ttl 3600 --why "连续清空画质高报存量" >/dev/null || {
+      say "放弃：续约失败，锁已被别人取得"; exit 3; }
+  out=$(/usr/bin/python3 relabel_quality.py --limit "$LIMIT" --apply 2>&1 | tail -1)
+  echo "$out" | tee -a "$LOG"
+  left=$(echo "$out" | sed -n 's/.*待修总量 \([0-9]*\).*/\1/p')
+  ok=$(echo "$out" | sed -n 's/.*成功 \([0-9]*\).*/\1/p')
+  case "${left:-}" in ''|*[!0-9]*) say "放弃：解析不到待修总量（$out）"; exit 4;; esac
+  [ "$left" -eq 0 ] && { say "=== 清零完成 ==="; exit 0; }
+  if [ "${ok:-0}" -eq 0 ]; then
+    no_progress=$((no_progress + 1))
+    if [ "$no_progress" -ge 3 ]; then
+      say "=== 停止：连续 3 轮零进展，待修仍 $left（头部条目可能永久失败，需人工看）==="
+      /usr/bin/python3 - <<PY
+import sys; sys.path.insert(0, "/opt/embytg/pipeline")
+import alert
+alert.alert("P2", "relabel_drain_stall", "画质高报清零卡住：连续 3 轮 0 进展，待修 $left")
+PY
+      exit 5
+    fi
+  else
+    no_progress=0
+  fi
+  sleep 2
+done

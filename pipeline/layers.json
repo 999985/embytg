@@ -79,6 +79,7 @@
   "quarantine_audit.py",
   "read_verify.py",
   "reconcile.py",
+  "relabel_drain.sh",
   "rescan_libs.py",
   "resource_state.py",
   "rv_liveness.py",

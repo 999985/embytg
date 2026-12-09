@@ -26,6 +26,21 @@ import time
 
 HERE = "/opt/embytg/pipeline"
 DB = os.path.join(HERE, "tg.db")
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import tgstore                                              # noqa: E402
+
+
+def _tx(con, body):
+    """所有写都走 tgstore._write_tx（BEGIN IMMEDIATE + 指数退避）。
+
+    2026-12-09（E435）：12-08 18:12 本轮在 `delete from msg_alive` 上撞
+    `sqlite3.OperationalError: database is locked`（连接写了 timeout=30 也不生效）。
+    根因是裸写走 **DEFERRED**：先拿读快照，写时才升级写锁，中间只要有别的进程
+    提交过就立刻 BUSY_SNAPSHOT —— busy_timeout 不参与等待（E237/E417 同一类）。
+    全项目已经有唯一正确写法（tgstore._write_tx），本文件不要再各写一份。
+    """
+    return tgstore._write_tx(con, body)
 PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
         "-d", "teldrive", "-Atq", "-F", "\t"]
 
@@ -59,26 +74,32 @@ def mark_lost(pairs):
     con = sqlite3.connect(DB, timeout=30)
     con.executescript(DDL)
     now = int(time.time())
-    n = 0
-    for name, ch, mid in pairs:
-        con.execute("INSERT INTO msg_alive(name,channel,msg_id,dead_at,checked_at) "
-                    "VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
-                    "dead_at=excluded.dead_at, checked_at=excluded.checked_at",
-                    (name, str(ch), int(mid), now, now))
-        row = con.execute("select rel from resource_state where rel like ?",
-                          ("%" + name,)).fetchone()
-        if row:
-            con.execute("INSERT INTO read_verify(path,ok_at,fail_at,err,tries) "
-                        "VALUES(?,0,?,?,1) ON CONFLICT(path) DO UPDATE SET "
-                        "fail_at=excluded.fail_at, err=excluded.err",
-                        (row[0], now, "平台已删消息（核对发现）"))
-            con.execute("UPDATE resource_state SET note = trim(coalesce(note,'') || ' bytes_lost') "
-                        "WHERE rel = ? AND coalesce(note,'') NOT LIKE '%bytes_lost%'",
-                        (row[0],))
-            n += 1
-    con.commit()
-    con.close()
-    return n
+
+    def _body(c):
+        n = 0
+        for name, ch, mid in pairs:
+            c.execute("INSERT INTO msg_alive(name,channel,msg_id,dead_at,checked_at) "
+                      "VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
+                      "dead_at=excluded.dead_at, checked_at=excluded.checked_at",
+                      (name, str(ch), int(mid), now, now))
+            row = c.execute("select rel from resource_state where rel like ?",
+                            ("%" + name,)).fetchone()
+            if row:
+                c.execute("INSERT INTO read_verify(path,ok_at,fail_at,err,tries) "
+                          "VALUES(?,0,?,?,1) ON CONFLICT(path) DO UPDATE SET "
+                          "fail_at=excluded.fail_at, err=excluded.err",
+                          (row[0], now, "平台已删消息（核对发现）"))
+                c.execute("UPDATE resource_state SET note = trim(coalesce(note,'') || ' bytes_lost') "
+                          "WHERE rel = ? AND coalesce(note,'') NOT LIKE '%bytes_lost%'",
+                          (row[0],))
+                n += 1
+        return n
+
+    try:
+        # 三处写必须同生同死（msg_alive / read_verify / 台账），单事务 + 排队拿写锁
+        return _tx(con, _body)
+    finally:
+        con.close()
 
 
 MEDIA = ("mp4", "mkv", "mov", "ts", "m4v", "avi", "webm", "wmv", "flv", "iso", "rmvb", "mpg")
@@ -144,8 +165,8 @@ def rows_for(names):
     if gone:
         con = sqlite3.connect(DB, timeout=30)
         try:
-            con.executemany("delete from msg_alive where name=?", [(n,) for n in gone])
-            con.commit()
+            _tx(con, lambda c: c.executemany(
+                "delete from msg_alive where name=?", [(n,) for n in gone]))
         finally:
             con.close()
     return out
@@ -193,10 +214,9 @@ def _insert_fresh(con, rows):
         seen.add(r[0])
         fresh.append(r)
     if fresh:
-        con.executemany(
+        _tx(con, lambda c: c.executemany(
             "insert or ignore into msg_alive(name,channel,msg_id,checked_at) "
-            "values(?,?,?,0)", [(r[0], r[1], int(r[2])) for r in fresh])
-        con.commit()
+            "values(?,?,?,0)", [(r[0], r[1], int(r[2])) for r in fresh]))
         inserted = len(fresh)
     return inserted
 

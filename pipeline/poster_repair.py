@@ -68,6 +68,27 @@ def media_stem(reldir, tid):
     return ""
 
 
+def media_base(tid):
+    """从台账取这部片的**媒体文件路径**（去掉扩展名），返回绝对路径。
+
+    2026-12-09：为什么需要 —— catalog.poster 本身可能是错的（实测 让子弹飞/走私/追龙
+    三条都写成 `Movies/动作片/.poster.jpg`，即分类目录级的共用海报）。旧代码拿
+    「catalog.poster 的目录」当电影目录，`media_stem()` 在分类目录里找不到媒体文件 →
+    退回 `分类目录/.poster.jpg` → **一部片下载的海报盖掉另一部**，而且真正存在的
+    同目录侧车 `… - 1080p-poster.jpg` 被无视。所以定位必须以台账里的媒体 rel 为准。
+    """
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
+        r = con.execute("select rel from resource_state where kind='movie' and tmdb=?"
+                        " order by size desc limit 1", (tid,)).fetchone()
+        con.close()
+    except Exception:                                          # noqa: BLE001
+        return ""
+    if not r or not r[0]:
+        return ""
+    return os.path.join(MNT, os.path.splitext(r[0])[0])
+
+
 def missing_rows():
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
     rows = con.execute("select tmdb_id, kind, poster from catalog").fetchall()
@@ -78,6 +99,17 @@ def missing_rows():
         if not p.startswith("local:"):
             continue
         fp = os.path.join(MNT, p[6:])
+        base = media_base(tid) if kind == "movie" else ""
+        # 2026-12-09：catalog.poster 指向的**不是这部片自己的侧车**（典型：分类目录级
+        # `…/动作片/.poster.jpg` 被同目录几十部片共用），即使那个文件存在也是错的 ——
+        # 必须按台账里的媒体 rel 修正，否则一部片的海报冒充整类片。
+        if base:
+            want = base + "-poster.jpg"
+            if os.path.abspath(want) != os.path.abspath(fp):
+                out.append({"tmdb": tid, "kind": kind, "poster": p,
+                            "existing": want if os.path.exists(want) else "",
+                            "fix": "repath" if os.path.exists(want) else "download"})
+                continue
         if os.path.exists(fp):
             continue
         d = os.path.dirname(fp)
@@ -107,7 +139,7 @@ def main():
         todo = todo[:a.limit]
     log("=== 海报缺失 %d 条 ===" % len(todo))
     key = tmdb_key()
-    ok = fail = 0
+    ok = fail = noart = 0
     for it in todo:
         tid, kind = it["tmdb"], it["kind"]
         fp = os.path.join(MNT, (it["poster"] or "")[6:])
@@ -123,16 +155,33 @@ def main():
             continue
         if not key:
             log("  %s 没有 TMDB key，跳过下载" % tid)
-            fail += 1
+            noart += 1
             continue
         pp = tmdb_poster(tid, kind, key)
         if not pp:
-            log("  %s %s TMDB 无海报" % (tid, kind))
-            fail += 1
+            # 2026-12-09：TMDB 说「这部没有海报」是**上游缺图**，不是本单元的失败。
+            # 旧代码把它算进 fail → 每晚 exit 1 → systemd 记 failed → timer_audit
+            # 每轮报「单元新失败」→ 真失败被噪声盖住（同 E210 自激那类）。
+            log("  %s %s TMDB 无海报（上游缺图）" % (tid, kind))
+            noart += 1
             continue
         d = os.path.dirname(fp)
         stem = media_stem(d, tid)
-        dest = os.path.join(d, (stem + "-poster.jpg") if stem else ".poster.jpg")
+        if not stem and kind == "movie":
+            _b = media_base(tid)
+            if _b:
+                d, stem = os.path.dirname(_b), os.path.basename(_b)
+        if kind == "tv":
+            dest = os.path.join(d, "poster.jpg")          # 剧集：Series 根目录 poster.jpg
+            stem = ""
+        elif stem:
+            dest = os.path.join(d, stem + "-poster.jpg")  # 电影：与媒体文件同名（nfo_gen 同规则）
+        else:
+            # 定位不到媒体文件时**绝不**写分类目录级 `.poster.jpg`：那会被同目录
+            # 几百部片共用，一部片的海报直接盖掉另一部（2026-12-09 实测）。
+            log("  %s %s 台账里定位不到媒体文件，跳过（不写共用海报）" % (tid, kind))
+            fail += 1
+            continue
         log("  %s %s 下载 %s → %s" % (tid, kind, pp[:28], os.path.basename(dest)))
         if not a.apply:
             continue
@@ -155,7 +204,7 @@ def main():
         except Exception as e:                                 # noqa: BLE001
             log("    失败：%s" % str(e)[:80])
             fail += 1
-    log("=== 结束：成功 %d / 失败 %d ===" % (ok, fail))
+    log("=== 结束：成功 %d / 失败 %d / 上游缺图 %d ===" % (ok, fail, noart))
     return 0 if fail == 0 else 1
 
 
