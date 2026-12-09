@@ -207,8 +207,35 @@ ERRORS=0
 
 mkdir -p "$BASE/work" "$TG_MANIFEST_DIR" "$TG_PARTIAL_DIR" "$MEDIA_DIR"
 
-exec 9>"/run/lock/embytg-runner-slot${SLOT}.lock"
+# 2026-12-10（E448）：锁泄漏会让整条 lane 静默停摆。
+# 容器里 kill 掉 run_one 后，**容器 runtime（envd）会继承那个 flock fd**，
+# 锁永远不放；之后每个 run_one 都秒退 "already active"，start_lane 却看到
+# "已有实例在跑"，于是一小时一小时地空转（qwen 实测停了 1 小时）。
+# 判据：锁文件在 + 一个 run_one 进程都没有 → 一定是泄漏，删锁重来。
+LOCKF="/run/lock/embytg-runner-slot${SLOT}.lock"
+# 判据要精确到「锁真的被持有」：先试探一次 flock。
+# 只在「被持有 + 一个 run_one 进程都没有」时才删 —— 单纯看文件存在会误删
+# 并发启动时的合法锁（两个 run_one 同时起，会各自锁到不同 inode 上）。
+if [ -e "$LOCKF" ] && ! flock -n "$LOCKF" true 2>/dev/null; then
+  _others=$(pgrep -f "run_one\.sh" 2>/dev/null | grep -vc "^$$\$" || true)
+  if [ "${_others:-0}" -eq 0 ]; then
+    rm -f "$LOCKF" 2>/dev/null || true
+  fi
+fi
+exec 9>"$LOCKF"
 flock -n 9 || { echo "runner slot $SLOT already active"; exit 0; }
+
+# 2026-12-10（E448 同案）：kill run_one.sh **不会**带走它的 python 子进程
+# （bash 不转发信号），孤儿 gha_upload/gha_download 会继续占账号带宽和上传台账，
+# 新任务于是永远传不完（qwen 实测卡了 1 小时）。
+# 拿到锁就说明本 slot 只该有一个 runner —— 带 -slotN- 的孤儿一律清掉。
+for _p in $(pgrep -f "gha_upload\.py|gha_download\.py" 2>/dev/null); do
+  _cmd=$(tr '\0' ' ' <"/proc/$_p/cmdline" 2>/dev/null || true)
+  case "$_cmd" in
+    *"-slot${SLOT}-"*) kill -TERM "$_p" 2>/dev/null || true
+                       echo "runner slot $SLOT 清掉孤儿 ${_p}（上一轮遗留的 python 子进程）" ;;
+  esac
+done
 
 # 账号级租约在 log() 定义之后才拿（函数体里要用 log，提前调用会 command not found）
 

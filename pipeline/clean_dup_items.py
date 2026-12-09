@@ -26,8 +26,35 @@ import time
 
 DB = "/var/lib/docker/volumes/embytg_embydata/_data/data/library.db"
 BK = "/opt/embytg/backup/emby_db"
+BK_KEEP = 3          # 每次库行操作都备份 136M；无保留策略时 37 份 = 4.5G（2026-12-10 实测）
 REFS = ["MediaStreams2", "AncestorIds2", "Chapters3", "ItemLinks2", "ItemPeople2",
         "UserDataKeys2", "UserItemShares", "ItemExtradata"]
+
+
+def _snapshot_library(stamp):
+    """含 WAL 的库快照 + 保留策略：只留最近 BK_KEEP 组（stamp 为单位）。
+
+    备份是给「刚做的那一次库行操作」回滚用的，不是长期归档 —— 更老的组没有
+    回滚价值，只会把磁盘吃光。按 stamp 分组删，避免 -wal/-shm 半组残留。
+    """
+    for ext in ("", "-wal", "-shm"):
+        src = DB + ext
+        if os.path.exists(src):
+            shutil.copy2(src, "%s/library.db.%s%s" % (BK, stamp, ext))
+    groups = {}
+    try:
+        for f in os.listdir(BK):
+            m = re.match(r"^library\.db\.(\d{8}_\d{6})(-wal|-shm)?$", f)
+            if m:
+                groups.setdefault(m.group(1), []).append(os.path.join(BK, f))
+    except OSError:
+        return
+    for old in sorted(groups, reverse=True)[BK_KEEP:]:
+        for p in groups[old]:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
 
 
 def connect(ro=False):
@@ -189,10 +216,7 @@ def apply_for_paths(paths=None, max_groups=50, settle=15):
         stamp = time.strftime("%Y%m%d_%H%M%S")
         subprocess.run(["docker", "stop", "emby"], capture_output=True, timeout=120)
         time.sleep(3)
-        for ext in ("", "-wal", "-shm"):
-            src = DB + ext
-            if os.path.exists(src):
-                shutil.copy2(src, "%s/library.db.%s%s" % (BK, stamp, ext))
+        _snapshot_library(stamp)
 
         con = connect()
         n_items = n_ref = 0
@@ -261,10 +285,7 @@ def apply_repair_orphans(settle=15):
         stamp = time.strftime("%Y%m%d_%H%M%S")
         subprocess.run(["docker", "stop", "emby"], capture_output=True, timeout=120)
         time.sleep(3)
-        for ext in ("", "-wal", "-shm"):
-            src = DB + ext
-            if os.path.exists(src):
-                shutil.copy2(src, "%s/library.db.%s%s" % (BK, stamp, ext))
+        _snapshot_library(stamp)
         con = connect()
         try:
             fixed, unresolved = repair_orphans(con)
@@ -334,10 +355,7 @@ def delete_items_by_id(ids, settle=15):
         stamp = time.strftime("%Y%m%d_%H%M%S")
         subprocess.run(["docker", "stop", "emby"], capture_output=True, timeout=120)
         time.sleep(3)
-        for ext in ("", "-wal", "-shm"):
-            src = DB + ext
-            if os.path.exists(src):
-                shutil.copy2(src, "%s/library.db.%s%s" % (BK, stamp, ext))
+        _snapshot_library(stamp)
         con = connect()
         n_items = n_ref = 0
         try:

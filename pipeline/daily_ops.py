@@ -69,6 +69,31 @@ def gap_objects(gaps):
     return len(objs)
 
 
+def reclaimable_cache_gb(root="/opt/embytg/cache/varc/data"):
+    """rclone varc 冷缓存可回收量（GB）。
+
+    autofix.fix_disk 回收的就是这份数据：只删没被打开的冷文件，删了只是下次
+    首帧重下。判磁盘余量时必须把它算进来，否则五路上传的暂存高峰会把
+    瞬时 free 压到 9G，把「设计内行为」误判成故障。
+    """
+    total = 0
+    try:
+        for dp, _, fs in os.walk(root):
+            for f in fs:
+                try:
+                    # 必须用实际占用块（st_blocks），不能用 st_size：rclone varc
+                    # 的缓存文件是**稀疏预分配**的，实测 234 个文件 st_size 合计
+                    # 94.9G，实际只占 6.0G —— 按 st_size 算会把可回收量虚报 16 倍，
+                    # 磁盘判据就永远绿了。
+                    st = os.stat(os.path.join(dp, f))
+                    total += (st.st_blocks or 0) * 512
+                except OSError:
+                    pass
+    except OSError:
+        return 0.0
+    return total / 1024 ** 3
+
+
 def line(ok, name, detail=""):
     rows.append((ok, name, detail))
     print("  %s %-26s %s" % ("✔" if ok is True else ("✘" if ok is False else "•"), name, detail))
@@ -490,7 +515,15 @@ def main():
     line(out.strip() == "", "无 unhealthy 容器", out.strip() or "全部健康")
     du = shutil.disk_usage("/")
     free_g = du.free / 1024 ** 3
-    line(free_g > 15, "磁盘余量", "%.0f GB 可用" % free_g)
+    # 2026-12-10：判据必须用「可用余量 = 实际 free + 可回收冷缓存」。
+    # 五路上传在跑时 free 会在 30 分钟内从 32G 掉到 9G —— 那是设计内的暂存
+    # （run_one.sh 的 DISK_GUARD 保证 free ≥ 本单大小 + 8G），不是故障；
+    # 而 varc 冷缓存（最多 3G cap）随时可回收。只拿瞬时 free 判死，夜里跑
+    # 必 FAIL，且会掩盖真正的问题（备份无保留策略那种持续泄漏）。
+    _reclaim_g = reclaimable_cache_gb()
+    line(free_g + _reclaim_g > 15, "磁盘余量",
+         "%.0f GB 可用%s" % (free_g, ("（另 %.1fG 冷缓存可回收）" % _reclaim_g)
+                             if _reclaim_g > 0.5 else ""))
     # 改了代码 ≠ 代码生效：常驻 python 进程若比它加载的脚本旧，就是在跑旧逻辑
     # （2026-12-01 恢复演练 FAIL 的直接原因：11-23 起的 --loop 用启动时的
     #  BACKUP_FILES 打包，11-30 的修复进仓库后从未被执行）。

@@ -298,7 +298,14 @@ def fix_trashed_parent(apply):
 
 
 # ── 3. 磁盘偏低 → 回收 teldrive 冷缓存 ───────────────────────────
-def fix_disk(apply, floor_gb=12):
+def fix_disk(apply, floor_gb=16):
+    """磁盘低于 floor_gb 就清冷缓存。
+
+    2026-12-10：原来 floor_gb=12，而 daily_ops 的告警线是 free>15 —— 触发点
+    比告警线还低，等于「先报警、后自愈」，夜里五路上传把 free 压到 9G 时
+    daily_ops 必然 FAIL。触发点必须**高于**告警线（16 > 15），缓存才会在
+    告警之前被回收；缓存清的是只读冷数据，清了只是下次首帧慢一点。
+    """
     out = {"name": "disk", "found": [], "fixed": [], "blocked": []}
     st = shutil.disk_usage("/")
     free = st.free / 1e9

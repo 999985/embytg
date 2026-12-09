@@ -127,6 +127,19 @@ def backup_db():
         if os.path.exists(DB + suf):
             shutil.copy2(DB + suf, dst + suf)
     print("  备份 library.db -> %s (%d B)" % (dst, os.path.getsize(dst)))
+    # 保留策略：pre_rescan 也是 136M/次，只留最近 2 组（同上 emby_db 的教训）
+    import re as _re
+    groups = {}
+    for f in os.listdir(BKDIR):
+        m = _re.match(r"^library\.db\.pre_rescan_(\d{8}_\d{6})(-wal|-shm)?$", f)
+        if m:
+            groups.setdefault(m.group(1), []).append(os.path.join(BKDIR, f))
+    for old in sorted(groups, reverse=True)[2:]:
+        for p2 in groups[old]:
+            try:
+                os.unlink(p2)
+            except OSError:
+                pass
 
 
 def stop_task():

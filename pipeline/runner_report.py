@@ -526,6 +526,22 @@ def today_iso():
     return datetime.date.today().isoformat()
 
 
+def real_landing_rows(rows):
+    """(landed_at, scraped_at) 列表 → 真新增的 landed_at 列表 + 重登记条数。
+
+    判据（A24 同口径）：scraped_at 与 landed_at 同期 = 新件；scraped_at 远早
+    于 landed_at = 改名/重登记把 landed_at 刷成了 now，不是新片。scraped_at=0
+    （刚落账未刮削）必须算新件。
+    """
+    out, rr = [], 0
+    for la, sc in rows:
+        if sc and sc < la - 3600:
+            rr += 1
+            continue
+        out.append(la)
+    return out, rr
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
@@ -546,16 +562,26 @@ def main():
     rep["series_done_total"] = len(ts_list)
     _ep_ts = []
     ep_list = []
+    _rr = 0
+    _rows_rr = []
     try:
         _c = sqlite3.connect("file:%s?mode=ro" % os.path.join(HERE, "tg.db"),
                              uri=True, timeout=30)
-        _ep_ts = [r[0] for r in _c.execute(
-            # 不要按扩展名过滤：resource_state 本来就只装视频，而库里 .mkv 占多数，
-            # 写死 '%.mp4' 会把 mkv 全漏掉（实测王冠 S01E01 就是 mkv，导致今日计 0）。
-            "SELECT landed_at FROM resource_state WHERE landed_at > 0")]
+        # 2026-12-10（A24 同口径）：landed_at 会被**改名/重登记**刷成 now，
+        # 直接拿它数产能会把 24h 均值抬高 5 倍（实测窗口内 2733 行只有 516 行
+        # 是真新增，其余是重登记）。判据：scraped_at 与 landed_at 同期 = 新件；
+        # scraped_at 远早于 landed_at = 旧件重登记，不计入产能。
+        # scraped_at=0 表示刚落账还没刮削 —— 那是新件，必须计。
+        # 不要按扩展名过滤：resource_state 本来就只装视频，而库里 .mkv 占多数，
+        # 写死 '%.mp4' 会把 mkv 全漏掉（实测王冠 S01E01 就是 mkv，导致今日计 0）。
+        for _la, _sc in _c.execute(
+                "SELECT landed_at, scraped_at FROM resource_state WHERE landed_at > 0"):
+            _rows_rr.append((_la, _sc))
         _c.close()
+        _ep_ts, _rr = real_landing_rows(_rows_rr)
     except Exception:                                       # noqa: BLE001
         pass
+    rep["reregistered"] = _rr
     if _ep_ts:
         ep_list = sorted(_ep_ts)
         rep["done_total"] = len(ep_list)
