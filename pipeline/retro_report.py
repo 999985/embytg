@@ -25,6 +25,9 @@ from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOGS = os.path.join(HERE, "logs")
+# 契约历史的生产方在仓库根 logs/（cron-contract 写），复盘官以前只读 pipeline/logs/
+# → 契约指标恒 null。这里保留两级读取，测试可清空 EXTRA 模拟「两边都没有」。
+CONTRACT_EXTRA = ("/opt/embytg/logs/contract_history.jsonl",)
 
 
 def read_jsonl(path, limit=None):
@@ -118,17 +121,73 @@ def migrate_stats():
             "top_reasons": reasons.most_common(5)}
 
 
+def _contract_paths():
+    """契约历史的读取顺序：本地 logs/ → 生产方实际目录。
+
+    2026-12-10 实测（本轮根因）：生产方（cron-contract）写
+    `/opt/embytg/logs/contract_history.jsonl`，而复盘官只读 `pipeline/logs/`
+    （该文件不存在）→ `contract` 恒 null，C1 这条五账红线整段趋势不可见。
+    """
+    return [os.path.join(LOGS, "contract_history.jsonl")] + [
+        p for p in CONTRACT_EXTRA if p]
+
+
+def _c1_nums(r):
+    """取 C1 三元组：优先生产方真实字段 td/led/emby，兼容旧的 "a/b/c" 字符串。
+
+    只改路径不改 schema 会得到 0.0%（假红）：旧实现只找 `r["c1"]`，生产方写的却是
+    三个数字 + `c1_strict_equal`。指标从 null 变成 0% 比 null 更坏 —— 它会把
+    「五账相等」报成「全不一致」。
+    """
+    try:
+        return [int(r[k]) for k in ("td", "led", "emby")]
+    except (KeyError, TypeError, ValueError):
+        pass
+    got = [int(x) for x in re.findall(r"\d+", str(r.get("c1") or ""))]
+    return got[:3] if len(got) >= 3 else None
+
+
 def contract_health():
-    rows = read_jsonl(os.path.join(LOGS, "contract_history.jsonl"), 200)
+    rows, used = [], None
+    for p in _contract_paths():
+        rows = read_jsonl(p, 200)
+        if rows:
+            used = p
+            break
     if not rows:
         return None
-    ok = 0
+    equal = lag = mismatch = unknown = 0
     for r in rows:
-        c1 = str(r.get("c1") or "")
-        nums = [int(x) for x in re.findall(r"(\d+)", c1)][1:4]
-        if len(nums) == 3 and len(set(nums)) == 1:
-            ok += 1
-    return {"samples": len(rows), "equal_ratio": round(100.0 * ok / len(rows), 1)}
+        nums = _c1_nums(r)
+        if nums is None:
+            unknown += 1
+            continue
+        if len(set(nums)) == 1 and r.get("c1_strict_equal") is not False:
+            equal += 1
+            continue
+        try:
+            grace = int(r.get("grace_skip") or 0)
+        except (TypeError, ValueError):
+            grace = 0
+        # 滞后 ≠ 真不一致：刚落地的行还没进台账时，生产方用 grace_skip 记账。
+        # 只有差集超过宽限、或生产方已判 pass=false，才算红线破了（C1 相等率低
+        # 时要分清这两种，否则每次批量落地都会把红线刷成「不一致」）。
+        if r.get("pass") is not False and grace > 0 and (max(nums) - min(nums)) <= grace:
+            lag += 1
+        else:
+            mismatch += 1
+    n = equal + lag + mismatch
+    if not n:
+        return {"samples": len(rows), "equal_ratio": None, "equal": 0, "lag": 0,
+                "mismatch": 0, "unknown": unknown, "source": used}
+    last = rows[-1]
+    return {"samples": n, "equal_ratio": round(100.0 * equal / n, 1),
+            "settled_ratio": round(100.0 * (equal + lag) / n, 1),
+            "equal": equal, "lag": lag, "mismatch": mismatch, "unknown": unknown,
+            "source": used,
+            "latest": {"iso": last.get("iso"), "td": last.get("td"),
+                       "led": last.get("led"), "emby": last.get("emby"),
+                       "pass": last.get("pass")}}
 
 
 def alert_density():
@@ -185,7 +244,15 @@ def main():
         if mg["top_reasons"]:
             print("  失败原因  " + "; ".join("%s×%d" % (k[:28], v) for k, v in mg["top_reasons"]))
     if ct:
-        print("  契约      %d 次采样，C1 相等率 %.1f%%" % (ct["samples"], ct["equal_ratio"]))
+        detail = ""
+        if ct.get("lag") is not None:
+            detail = "（相等 %d / 滞后 %d / 真不一致 %d%s）" % (
+                ct["equal"], ct["lag"], ct["mismatch"],
+                "，无法解析 %d" % ct["unknown"] if ct.get("unknown") else "")
+        print("  契约      %d 次采样，C1 相等率 %s%%%s%s"
+              % (ct["samples"], ct["equal_ratio"], detail,
+                 "，来源 %s" % os.path.relpath(ct["source"], "/opt/embytg")
+                 if ct.get("source") else ""))
     if al:
         print("  告警 24h  %d 条 %s" % (al["last24h"], al["by_kind"]))
     if gt:
