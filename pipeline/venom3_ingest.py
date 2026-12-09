@@ -73,6 +73,10 @@ def wait_download():
             if not files:
                 raise SystemExit("种子无文件列表")
             src = os.path.join(t["downloadDir"], files[0]["name"])
+            # transmission 在容器里，downloadDir=/data；宿主挂载点是 /opt/pt。
+            # 直接 open 容器路径会 ENOENT（2026-12-10 踩过）。
+            if src.startswith("/data/"):
+                src = "/opt/pt/" + src[len("/data/"):]
             if not os.path.exists(src):
                 raise SystemExit("下载文件不存在：" + src)
             log("源文件：%s (%.2fGB)" % (src, os.path.getsize(src) / 1e9))
@@ -130,7 +134,10 @@ def main():
         uenv.setdefault(_k, _v)
     cmd = [sys.executable, os.path.join(RUNNER, "pc_upload.py"), dst,
            "--name", NAME, "--chunk-mib", "64", "--jobs", "4",
-           "--session-slot", "1", "--store-ch", "4413117262"]
+           # 2026-12-10：slot1 被 new2 lane 持续占用（传《明天，我会成为谁的女友》），
+           # 硬编码 slot1 会撞 SESSION_LEASE_LOST 自杀。改用 slot2（auto lane 此刻无
+           # pc_upload 进程、租约 owner=localhost 算本机），避免双 IP 登录。
+           "--session-slot", "2", "--store-ch", "4413117262"]
     log("上传分片…")
     r = subprocess.run(cmd, cwd=RUNNER, capture_output=True, text=True, env=uenv)
     if r.returncode != 0:
