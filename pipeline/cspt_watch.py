@@ -27,7 +27,27 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 LOG = os.path.join(HERE, "logs", "cspt_watch.log")
 
 # 分享率红线（站规：>50GB 下载需 0.4；>100GB 需 0.5。这里留余量）
-RATIO_MIN_BY_GB = [(100, 0.55), (50, 0.45), (0, 0.2)]
+# 站规原文（wiki/accountrule）：下载 >50GB 需 >0.4，>100GB >0.5，>200GB >0.6，
+# >400GB >0.7，>800GB >0.8。旧表只覆盖到 100GB，下载涨到 200GB 以上时
+# 会拿 0.55 当门槛 —— 站规要 0.6，等于漏报。现在按原文补齐，并留 0.15 余量。
+SITE_RATIO = ((800, 0.80), (400, 0.70), (200, 0.60), (100, 0.50), (50, 0.40))
+RATIO_BUFFER = 0.15
+
+
+def ratio_need(dl_gb):
+    """站规要求的分享率下限（下载量决定）。"""
+    for g, r in SITE_RATIO:
+        if dl_gb >= g:
+            return r
+    return 0.0
+
+
+def ratio_warn(dl_gb):
+    """告警线 = 站规下限 + 余量（低于它就该提醒，别等踩线）。"""
+    return max(0.2, ratio_need(dl_gb) + RATIO_BUFFER)
+
+
+RATIO_MIN_BY_GB = [(g, r + RATIO_BUFFER) for g, r in SITE_RATIO]
 
 
 def log(m):
@@ -123,7 +143,7 @@ def build_alerts(s, run):
     """把账号状态翻成告警文案。纯函数：不联网、不写文件，便于回归测试。"""
     alerts = []
     dl = s.get("downloaded") or 0
-    need = next(r for g, r in RATIO_MIN_BY_GB if dl >= g)
+    need = ratio_warn(dl)          # 站规下限 + 余量（下载量很小时也不炸）
     if (s.get("ratio") or 0) < need:
         alerts.append("分享率 %.2f 低于门槛 %.2f（下载 %.1fGB）" % (s.get("ratio") or 0, need, dl))
     if not run:

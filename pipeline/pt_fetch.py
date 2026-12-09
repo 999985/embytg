@@ -79,8 +79,28 @@ def gate(row, max_gb, acct=None):
     if acct:
         dl = acct.get("downloaded") or 0
         ratio = acct.get("ratio") or 0
-        if dl > 50 and ratio < 0.6 and not row["free"]:
-            return False, "分享率 %.2f 偏低（下载 %.1fGB），只允许免费种" % (ratio, dl)
+        # 用站规阶梯（cspt_watch.ratio_need）而不是写死的 0.6：
+        # 下载 250GB 时站规要 0.6、450GB 要 0.7，写死一个数会在高下载量时失守。
+        try:
+            import cspt_watch as W
+            need = W.ratio_warn(dl)
+        except Exception:                                      # noqa: BLE001
+            need = 0.6
+        if not row["free"]:
+            # 预测式而不是反应式：算「下完这一种之后」的分享率会不会掉到安全线以下。
+            # 反应式（等已经低了才拦）等于已经踩线了才发现。
+            up = acct.get("uploaded") or 0
+            gb = row["gb"] or 0
+            if gb > 0 and up > 0:
+                new_dl = dl + gb
+                new_ratio = up / new_dl
+                if new_ratio < W.ratio_warn(new_dl):
+                    return False, ("下完这一种分享率会掉到 %.2f（安全线 %.2f，"
+                                   "上传 %.0fGB/下载 %.1f→%.1fGB）——只允许免费种"
+                                   % (new_ratio, W.ratio_warn(new_dl), up, dl, new_dl))
+            if ratio < need:
+                return False, "分享率 %.2f 低于安全线 %.2f（下载 %.1fGB），只允许免费种" % (
+                    ratio, need, dl)
     return True, ""
 
 

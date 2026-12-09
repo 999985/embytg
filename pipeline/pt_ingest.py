@@ -273,6 +273,9 @@ def main():
     ap.add_argument("--slot", type=int, default=0)
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--skip-nfo", action="store_true")
+    ap.add_argument("--dry", action="store_true", help="只跑到画质/预算判定，不上传")
+    ap.add_argument("--allow-below-floor", action="store_true",
+                    help="低于 FLOOR 也入库（仅在「所有源都没有更好版本」时用，会写进备注）")
     ap.add_argument("--force", action="store_true",
                     help="忽略出口预算（默认预算不够就拒绝）")
     a = ap.parse_args()
@@ -285,8 +288,10 @@ def main():
         os.path.basename(a.file)[:60], info.get("size", 0) / 1024 ** 3,
         info.get("dur", 0), info.get("width", 0), info.get("height", 0),
         why, "过闸" if ok else "低于地板线"))
+    if not ok and not a.allow_below_floor:
+        raise SystemExit("画质低于 FLOOR，不入库（确认过没有更好版本时加 --allow-below-floor）")
     if not ok:
-        raise SystemExit("画质低于 FLOOR，不入库")
+        print("  ⚠ 低于地板线但按「无替代」放行：%s" % why)
     name = lib_quality_name(a.name, info.get("width"), info.get("height"))
     if name != a.name:
         print("  文件名画质词校正：%s → %s" % (a.name, name))
@@ -294,6 +299,9 @@ def main():
     # 控制面 `ingest_enabled=false` 的语义是「HTTP 拉片交给 runner」；
     # PT 是 runner 拿不到的源（BitTorrent），所以这里按**预算**放行，不看那个开关，
     # 但预算不够必须停 —— 这是唯一能挡住「月底把额度烧穿」的闸。
+    if a.dry:
+        print("（dry）目标：%s/%s" % (a.folder.rstrip("/"), a.name))
+        return 0
     need = info.get("size", 0) / 1024 ** 3
     left = Q.left_gb()
     if left < need and not a.force:

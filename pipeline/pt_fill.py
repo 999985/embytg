@@ -50,6 +50,19 @@ def quota_ok(need_gb):
     return left >= need_gb, "剩 %.1fGB / 需 %.2fGB" % (left, need_gb)
 
 
+def http_has_better(tmdb, series, season, ep):
+    """HTTP 源有没有更好的版本（有就别用 PT 的低码率凑数）。"""
+    try:
+        import src_guard as SG
+        import source_pull as SP
+        cands = SP.resolve_candidates(SG.Guard(), series, int(season), int(ep),
+                                      max_hosts=6, tmdb=int(tmdb), stats={})
+        best = max(((c["quality"].get("bitrate") or 0) for c in cands), default=0) / 1e6
+        return best, len(cands)
+    except Exception as e:                                     # noqa: BLE001
+        return 0.0, 0
+
+
 def load_items(series=None, limit_series=0):
     try:
         d = json.load(open(QUEUE, encoding="utf-8"))
@@ -70,6 +83,8 @@ def main():
     ap.add_argument("--min-seeds", type=int, default=2)
     ap.add_argument("--min-gb", type=float, default=0.1,
                     help="最小体积（默认 0.1GB）：实测有 40MB 的「集」，多半是片段/花絮")
+    ap.add_argument("--last-resort", action="store_true",
+                    help="PT 候选低于地板线时，先查 HTTP 源有没有更好的；确认没有才收（用户 2026-12-10 口径）")
     ap.add_argument("--allow-multi", action="store_true",
                     help="允许入库多集包（E03-E04 这种）。默认拒绝：一个文件装两集，"
                          "按单集命名会把两集塞进一个槽位，宁可等 HTTP 源")
@@ -168,10 +183,22 @@ def main():
         if not rel:
             print("   台账里没有这部剧的目录，跳过")
             continue
-        rr = subprocess.run([sys.executable, os.path.join(HERE, "pt_ingest.py"),
-                             "--file", src, "--folder", rel, "--name", name, "--apply"],
-                            capture_output=True, text=True)
-        print("   " + (rr.stdout or rr.stderr).strip().splitlines()[-1][:120])
+        args = [sys.executable, os.path.join(HERE, "pt_ingest.py"),
+                "--file", src, "--folder", rel, "--name", name, "--apply"]
+        rr = subprocess.run(args, capture_output=True, text=True)
+        out = (rr.stdout or rr.stderr)
+        # 低于地板线被拒：用户口径「所有服也没有替代就可以放进去」。
+        # 先查 HTTP 源有没有更好的；确实没有，才用 --allow-below-floor 放行。
+        if rr.returncode != 0 and "低于 FLOOR" in out and a.last_resort:
+            best, n = http_has_better(p["tmdb"], p["series"], p["season"], p["ep"])
+            if best > 0:
+                print("   PT 版低于地板线，但 HTTP 有 %.2f Mbps（%d 个候选）→ 等 HTTP 源"
+                      % (best, n))
+            else:
+                print("   PT 版低于地板线，HTTP 源也没有候选 → 按无替代放行")
+                rr = subprocess.run(args + ["--allow-below-floor"], capture_output=True, text=True)
+                out = (rr.stdout or rr.stderr)
+        print("   " + out.strip().splitlines()[-1][:120])
         if rr.returncode == 0:
             done += 1
     print("== 完成 %d 集 ==" % done)

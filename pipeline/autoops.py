@@ -45,13 +45,13 @@ LOCK = "/tmp/autoops.lock"
 MAX_ACTIONS_PER_CYCLE = 5
 COOLDOWN = {"autoingest_run": 3600, "mount_restart": 1800, "refresh_lib": 600, "purge_trash": 21600,
             "nfo_fill": 1800, "refresh_series": 1800, "restart_container": 1800, "alert": 3600,
-            "gha_watch": 1800, "restart_emby": 1800, "pt_disk_guard": 21600}
+            "gha_watch": 1800, "restart_emby": 1800, "pt_disk_guard": 21600, "pt_seed_topup": 43200}
 DISK_WARN_GB, DISK_CRIT_GB = 20.0, 12.0
 # PT 下载盘：/opt/pt 里的种下完就一直在做种（H&R 未开启，删种不违约），
 # 不清理会一路吃盘（实测 9.8G 躺着 4 个老种）。低于这个值就清最老的，保留最新 KEEP 个。
 PT_DIR = "/opt/pt"
 PT_DISK_FLOOR_GB = 28.0
-PT_KEEP_NEWEST = 2
+PT_KEEP_NEWEST = 6   # 2026-12-10 起主动做种攒上传，保留 6 个
 # 2026-12-07：systemd 单元「重启风暴」的判据窗口。旧判据直接拿 NRestarts
 # （**开机以来累计值**）>=3 报 P1，既不区分退出原因也没有时间窗——embytg-finalize
 # 的 --loop 检测到源码更新时会主动 exit 0 交给 systemd 重启加载新代码
@@ -1568,6 +1568,47 @@ def pt_disk_guard(st, dry):
           % (free, len(victims), gb, PT_KEEP_NEWEST))
 
 
+def pt_seed_topup(st, dry):
+    """做种数量掉到 3 以下时，补 2 个「有人在下」的免费种（用户 2026-12-10：「可以适当上传」）。
+
+    为什么要自动：分享率的分子（上传）只有靠做种才会涨，而做种数会因为
+    盘水位清理/种自然冷掉而下降。掉到 3 个以下就补，不追求做种农场。
+    """
+    try:
+        ts = _rpc_torrents_full()
+    except Exception as e:                                     # noqa: BLE001
+        audit("pt_seed_err", err=str(e)[:120])
+        return
+    seeding = [t for t in ts if (t.get("percentDone") or 0) >= 1.0
+               and (t.get("rateUpload") or 0) >= 0 and (t.get("status") or 0) in (5, 6)]
+    if len(seeding) >= 3:
+        return
+    if dry:
+        print("  [dry] 做种 %d 个 < 3 → 会补 2 个热门免费种" % len(seeding))
+        return
+    rc, out = run("%s %s/pt_seed.py --min-leech 1 --max-gb 2 --limit 2 --apply"
+                  % (sys.executable, HERE), timeout=300)
+    audit("pt_seed_topup", rc=rc, seeding_before=len(seeding),
+          tail=out.strip().splitlines()[-4:] if out.strip() else [])
+
+
+def _rpc_torrents_full():
+    import urllib.error
+    import urllib.request
+    url = "http://127.0.0.1:9091/transmission/rpc"
+    body = json.dumps({"method": "torrent-get",
+                       "arguments": {"fields": ["id", "name", "percentDone",
+                                                "rateUpload", "status"]}}).encode()
+    req = urllib.request.Request(url, data=body)
+    try:
+        r = json.load(urllib.request.urlopen(req, timeout=20))
+    except urllib.error.HTTPError as e:
+        req.add_header("X-Transmission-Session-Id",
+                       e.headers.get("X-Transmission-Session-Id") or "")
+        r = json.load(urllib.request.urlopen(req, timeout=20))
+    return (r.get("arguments") or {}).get("torrents") or []
+
+
 def daily_tasks(st, dry):
     """每天只做一次的活：自审（self_audit）+ 重排补片队列（autoingest --plan）"""
     today = time.strftime("%Y-%m-%d")
@@ -1647,6 +1688,12 @@ def cycle(dry=False):
         auto_ingest(st, f, dry)
     except Exception as e:                                          # noqa: BLE001
         audit("ingest_error", err=str(e)[:160])
+    try:
+        if cooled(st, "pt_seed_topup"):
+            pt_seed_topup(st, dry)
+            mark(st, "pt_seed_topup")
+    except Exception as e:                                          # noqa: BLE001
+        audit("pt_seed_error", err=str(e)[:160])
     try:
         if cooled(st, "pt_disk_guard"):
             pt_disk_guard(st, dry)
