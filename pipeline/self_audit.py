@@ -353,6 +353,24 @@ def main():
                    "why": "成功率与源健康都在阈值内",
                    "fix": "继续扩展覆盖面（TODB 覆盖率盘点），或压缩单集平均耗时",
                    "cost": "中"})
+    # 2026-12-09（递归自省）：`verify_improvements.py --feed` 把「改过的判据又长回去了」
+    # 写进本文件的 `improvements` 段；而这里原来是**整文件覆盖** —— 每天 09:15 就把回归
+    # 清单静默抹掉（E144 同一形状：状态住在会被每日重置的文件里，rm 一次只该丢用量、
+    # 不该丢规则）。现在保留并置顶：验出来的回归必须先于当天新发现的问题。
+    try:
+        _old = json.load(open(BACKLOG, encoding="utf-8"))
+    except Exception:                                          # noqa: BLE001
+        _old = {}
+    _imp = _old.get("improvements") or []
+    for x in reversed(_imp):
+        bl.insert(0, {"p": 1 if x.get("prio") == "P1" else 2,
+                      "item": "[回归] %s" % (x.get("id") or ""),
+                      "why": (x.get("why") or "")[:160],
+                      "fix": (x.get("how") or "")[:160],
+                      "cost": "小"})
+    rep["improvements"] = _imp
+    if _old.get("improvements_ts"):
+        rep["improvements_ts"] = _old["improvements_ts"]
     bl.sort(key=lambda x: x["p"])
     rep["backlog"] = bl
     json.dump(rep, open(BACKLOG, "w", encoding="utf-8"), ensure_ascii=False, indent=1)

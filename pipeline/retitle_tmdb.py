@@ -157,6 +157,8 @@ def main():
     ap.add_argument("--drop-id", action="store_true",
                     help="去掉文件名里的 {tmdb=...}，用于「内容与任何 TMDB 条目都不符」的片子")
     ap.add_argument("--year", type=int, default=0)
+    ap.add_argument("--no-nfo", action="store_true",
+                    help="调用方自己写 NFO（电影→剧迁移时 tmdb id 是 TV 的，不能按 movie 拉）")
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args()
 
@@ -281,19 +283,35 @@ def main():
 
     sys.path.insert(0, HERE)
     import nfo_gen as NG
-    try:
-        NG.fetch_movie({"id": a.tmdb, "media": os.path.join("/opt/embytg/mnt/embytg", new_rel)})
-        print("  侧车已重写")
-    except Exception as e:                                        # noqa: BLE001
-        print("  侧车失败：%s" % str(e)[:60])
+    if not a.no_nfo:
+        try:
+            NG.fetch_movie({"id": a.tmdb, "media": os.path.join("/opt/embytg/mnt/embytg", new_rel)})
+            print("  侧车已重写")
+        except Exception as e:                                        # noqa: BLE001
+            print("  侧车失败：%s" % str(e)[:60])
     # 2026-12-09（E437）：改名后旧路径的 Emby 条目必须删掉 —— 文件已不存在，
     # 留着就是 ghost_emby（用户点开转圈），C1 每轮报一次。新路径立刻 TargetedScan
     # 建条目（唯一出口），别等 embygap 30 分钟。
+    #
+    # 2026-12-09 10:45 巡检修根因：原来整段被 `if os.path.exists(new_rel)` 包着，
+    # 而 rclone 的 VFS 目录缓存经常在改名后几秒~几分钟里还看不见新名字（写缓存上传中），
+    # 于是「删旧条目 + 建新条目」被静默跳过 → 旧条目永久变幽灵。
+    # 实测 relabel 存量期流入 ~10 条/分，reconcile 的清幽灵上限 60 条/15min（4/分）
+    # 追不上，ghost_emby 10:12→10:45 从 158 涨到 244，daily_ops 4.68 直接红。
+    # 判据改成：**删旧条目不依赖新路径可见**（旧文件在 teldrive 已不存在，
+    # 按路径删只动索引行，不会级联删文件）；送扫失败只告警，留给 reconcile 补。
     try:
         import emby_scan as ES
-        if os.path.exists(os.path.join("/opt/embytg/mnt/embytg", new_rel)):
+        _hits = ES.delete_items_by_path([a.rel], dry=True)
+        _nhit = len(_hits) if isinstance(_hits, list) else int(_hits or 0)
+        if _nhit:
             ES.delete_items_by_path([a.rel])
-            _r = ES.scan_paths([new_rel])
+            print("  删旧 Emby 条目 %d 条：%s" % (_nhit, os.path.basename(a.rel)[:40]))
+        _r = ES.scan_paths([new_rel])
+        if not int(_r.get("Created", 0)) and not int(_r.get("Refreshed", 0)):
+            print("  送扫未建条目（VFS 可能还没看到新名）：PathNotFound %s"
+                  % _r.get("PathNotFound"))
+        else:
             print("  送扫 %s：Created %s / Refreshed %s"
                   % (os.path.basename(new_rel)[:40], _r.get("Created"), _r.get("Refreshed")))
     except Exception as e:                                       # noqa: BLE001

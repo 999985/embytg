@@ -36,6 +36,7 @@ B = c.get("emby_url", "http://127.0.0.1:8096").rstrip("/")
 HOST = "/opt/embytg/mnt/embytg"
 CTR = "/mnt/embytg"
 TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
+PLOT_RE = re.compile(r"<plot>(.*?)</plot>", re.S)
 
 
 def api(path, method="GET", body=None, timeout=120):
@@ -95,26 +96,54 @@ def nfo_title(path):
     return _html.unescape(m.group(1)).strip(), "ok"
 
 
-def fix_one(uid, e, apply):
+def nfo_plot(path):
+    """<plot> 原文（NFO 是唯一真源；没有就返回空串）。"""
+    host = path.replace(CTR, HOST)
+    nfo = os.path.splitext(host)[0] + ".nfo"
+    try:
+        with open(nfo, encoding="utf-8", errors="ignore") as f:
+            s = f.read()
+    except OSError:
+        return ""
+    m = PLOT_RE.search(s)
+    if not m or not m.group(1).strip():
+        return ""
+    import html as _html
+    return _html.unescape(m.group(1)).strip()
+
+
+def fix_one(uid, e, apply, with_overview=False):
     want, why = nfo_title(e.get("Path") or "")
     if not want:
         return why
     cur = (e.get("Name") or "").strip()
-    if cur == want:
+    plot = nfo_plot(e.get("Path") or "") if with_overview else ""
+    if cur == want and not plot:
         return "same"
     if not apply:
         return "dry"
     st, full = api("/Users/%s/Items/%s" % (uid, e["Id"]))
     if st != 200 or not isinstance(full, dict):
         return "get_fail:%s" % st
-    full["Name"] = want
+    changed = False
+    if cur != want:
+        full["Name"] = want
+        changed = True
+    # 2026-12-09：电影→剧转库时条目先被 TargetedScan 建出来、NFO 后写，
+    # Name/Overview 都停在文件名口径。Name 由本脚本负责，Overview 用 --with-overview
+    # 才写（默认不动，避免批量把全库 Overview 按 NFO 重写一遍）。
+    if plot and (full.get("Overview") or "").strip() != plot:
+        full["Overview"] = plot
+        changed = True
+    if not changed:
+        return "same"
     st2, _ = api("/Items/%s" % e["Id"], "POST", full, timeout=180)
     if st2 not in (200, 204):
         return "post_fail:%s" % st2
     return "ok"
 
 
-def run(apply=False, lib=None, workers=8, series_dirs=None):
+def run(apply=False, lib=None, workers=8, series_dirs=None, with_overview=False):
     uid = admin_uid()
     print("admin uid=%s" % uid, flush=True)
     stats, lock = {}, threading.Lock()
@@ -139,7 +168,7 @@ def run(apply=False, lib=None, workers=8, series_dirs=None):
         if not eps:
             continue
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            res = list(ex.map(lambda e: fix_one(uid, e, apply), eps))
+            res = list(ex.map(lambda e: fix_one(uid, e, apply, with_overview), eps))
         with lock:
             for r in res:
                 stats[r] = stats.get(r, 0) + 1
@@ -158,5 +187,8 @@ if __name__ == "__main__":
     ap.add_argument("--series-dir", action="append", default=[],
                     help="只处理路径包含该目录的集（可重复，post_ingest 定向收尾用）")
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--with-overview", action="store_true",
+                    help="同时按 NFO 的 <plot> 写 Episode Overview（默认不动，避免全库重写）")
     a = ap.parse_args()
-    run(apply=a.apply, lib=a.lib, workers=a.workers, series_dirs=a.series_dir)
+    run(apply=a.apply, lib=a.lib, workers=a.workers, series_dirs=a.series_dir,
+        with_overview=a.with_overview)
