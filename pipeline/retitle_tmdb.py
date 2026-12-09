@@ -71,7 +71,7 @@ def _migrate_state_key(old_name, new_name, tmdb=0, season=0, ep=0,
                        to_quality="", from_quality=""):
     """改名必须同步 dedupe 的 state_key。
 
-    E435（2026-12-09）：relabel 批量改画质名只改了 teldrive + 台账，state_key 仍是
+    E437（2026-12-09）：relabel 批量改画质名只改了 teldrive + 台账，state_key 仍是
     `…|2160p`。判重键是 tmdb id + 画质（MISTAKES：判重不用文件名），于是
     `…|1080p` 查不到 → 下一轮 fill/upgrade 认为这集还没有 1080p，白下一份。
 
@@ -129,7 +129,7 @@ def _tmdb_se(folder, name, tmdb_arg=0):
 def _lock_scan():
     """拿 `.resource_state.lock`（与 `resource_state.py --scan` 同一把）。
 
-    E435（2026-12-09 08:57）：改名与整表重建并发时，改名的台账 UPDATE
+    E437（2026-12-09 08:57）：改名与整表重建并发时，改名的台账 UPDATE
     落在即将被 `_stage_swap` drop 掉的旧表上 → 改名成功、台账没跟上，
     reconcile 立刻报 ghost_ledger + unregistered。两边必须互斥。
     扫描通常 3~20 秒，阻塞等待是划算的。
@@ -202,7 +202,7 @@ def main():
               open(bf, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print("  备份 → %s" % bf)
 
-    # 2026-12-09（E435）：改名与台账重建（resource_state.py --scan）互斥。
+    # 2026-12-09（E437）：改名与台账重建（resource_state.py --scan）互斥。
     # 现场：08:57 三更雪 S01E23 改名成功，同时另一个 --scan 正在整表替换
     # （_stage_swap：旧表 DROP + 影子表 RENAME）。改名的台账 UPDATE 落在
     # 即将被 drop 的表上 → 台账仍是 2160p、teldrive 已是 1080p →
@@ -226,7 +226,7 @@ def main():
         new_rel = folder + "/" + new_name
         # 实测值要在改名**之前**读（改完旧 rel 就没了）；改名不改内容，值必须随行迁移。
         # 2026-12-08：改名会把台账 width/height 丢成 0（非凡家庭 E06-E08 变 0x0）。
-        # 2026-12-09（E435）：原实现是改完再按旧 rel 读 —— 读不到，等于从没生效过。
+        # 2026-12-09（E437）：原实现是改完再按旧 rel 读 —— 读不到，等于从没生效过。
         _wh = None
         try:
             _c = sqlite3.connect("file:%s?mode=ro" % os.path.join(HERE, "tg.db"),
@@ -262,7 +262,7 @@ def main():
     finally:
         _unlock_scan(lk)
 
-    # 实测分辨率已在上面的锁内随行迁移（必须先读写旧 rel，见 E435 注释）。
+    # 实测分辨率已在上面的锁内随行迁移（必须先读写旧 rel，见 E437 注释）。
 
     # 2026-12-08：改名后必须**跟着改侧车名**。
     # 实测：非凡家庭 S01E01 2160p.mp4 → SD.mp4，.nfo 仍叫 2160p.nfo，
@@ -286,7 +286,7 @@ def main():
         print("  侧车已重写")
     except Exception as e:                                        # noqa: BLE001
         print("  侧车失败：%s" % str(e)[:60])
-    # 2026-12-09（E435）：改名后旧路径的 Emby 条目必须删掉 —— 文件已不存在，
+    # 2026-12-09（E437）：改名后旧路径的 Emby 条目必须删掉 —— 文件已不存在，
     # 留着就是 ghost_emby（用户点开转圈），C1 每轮报一次。新路径立刻 TargetedScan
     # 建条目（唯一出口），别等 embygap 30 分钟。
     try:

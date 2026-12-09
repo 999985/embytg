@@ -187,10 +187,17 @@ COMMIT;
 
 
 def td_restore(plan, new_folder_id):
-    """把子项搬回一个新建的旧名 folder、upload_sessions 指回去、删新 folder。"""
-    new = td_folder_row(new_folder_id)
+    """把子项搬回一个新建的旧名 folder、upload_sessions 指回去、删新 folder。
+
+    新 folder 行已不存在/已非 active 时返回 None：说明上一次回滚已经做过了，
+    这里只负责确认旧路径在。
+    """
+    try:
+        new = td_folder_row(new_folder_id)
+    except RuntimeError:
+        return None
     if new["status"] != "active":
-        raise RuntimeError("新 folder 不是 active，无法回滚: %s" % new)
+        return None
     sql = """
 BEGIN;
 WITH ins AS (
@@ -283,28 +290,59 @@ def emby_series(path):
     return hits[0] if hits else None
 
 
+LIBDB = "/var/lib/docker/volumes/embytg_embydata/_data/data/library.db"
+
+
+def _emby_db_items(series_id, typ):
+    """从 Emby library.db 直接列子项（/Shows/{id}/Episodes 刚扫完会短暂返回 0）。"""
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % LIBDB, uri=True, timeout=20)
+        try:
+            return [{"Id": str(r[0]), "Path": r[1] or "", "Name": r[2] or ""}
+                    for r in con.execute(
+                        "select Id,Path,Name from MediaItems where SeriesId=? and type=? "
+                        "order by ParentIndexNumber,IndexNumber,Id", (str(series_id), typ))]
+        finally:
+            con.close()
+    except Exception:                                          # noqa: BLE001
+        return []
+
+
 def emby_episodes(sid):
     out, start = [], 0
-    while True:
-        code, d = PM.emby_req("/Shows/%s/Episodes?Fields=Path,Name,IndexNumber,"
-                              "ParentIndexNumber,SeriesId&Limit=1000&StartIndex=%d"
-                              % (sid, start))
-        if code != 200 or not d:
-            raise RuntimeError("取 Series %s 的集失败: %s" % (sid, code))
-        items = d.get("Items") or []
-        out.extend(items)
-        if len(items) < 1000:
-            break
-        start += len(items)
+    try:
+        while True:
+            code, d = PM.emby_req("/Shows/%s/Episodes?Fields=Path,Name,IndexNumber,"
+                                  "ParentIndexNumber,SeriesId&Limit=1000&StartIndex=%d"
+                                  % (sid, start))
+            if code != 200 or not d:
+                break
+            items = d.get("Items") or []
+            out.extend(items)
+            if len(items) < 1000:
+                break
+            start += len(items)
+    except Exception:                                          # noqa: BLE001
+        out = []
+    db = _emby_db_items(sid, 8)
+    if len(db) > len(out):
+        # 合并，按 Id 去重
+        seen = {str(x.get("Id")) for x in out}
+        for x in db:
+            if str(x["Id"]) not in seen:
+                out.append(x)
     return out
 
 
 def emby_seasons(sid):
-    code, d = PM.emby_req("/Shows/%s/Seasons?Fields=Path,Name,IndexNumber&Limit=100"
-                          % sid)
-    if code != 200 or not d:
-        raise RuntimeError("取 Series %s 的季失败: %s" % (sid, code))
-    return d.get("Items") or []
+    try:
+        code, d = PM.emby_req("/Shows/%s/Seasons?Fields=Path,Name,IndexNumber&Limit=100"
+                              % sid)
+        if code == 200 and d and d.get("Items"):
+            return d.get("Items")
+    except Exception:                                          # noqa: BLE001
+        pass
+    return _emby_db_items(sid, 7)
 
 
 def emby_delete_tolerant(item_id):
@@ -496,9 +534,14 @@ def db_stage2(plan, new_sid, epmap):
                             (str(it["Id"]), int(time.time()), e["new_rel"])).rowcount
             if n != 1:
                 raise RuntimeError("resource_state emby_item 更新 %d 行: %s" % (n, e["new_rel"]))
-            # subs_emb 行已在 stage1 改到新 rel；这里按新 rel 换 item_id
+            # subs_emb 行已在 stage1 改到新 rel；先清掉同 rel 的重复行和撞 item_id 的旧行
+            nrel = PREFIX + "/" + e["new_rel"]
+            con.execute("delete from subs_emb where rel=? and item_id<>?",
+                        (nrel, str(it["Id"])))
+            con.execute("delete from subs_emb where item_id=? and rel<>?",
+                        (str(it["Id"]), nrel))
             con.execute("update subs_emb set item_id=? where rel=?",
-                        (str(it["Id"]), PREFIX + "/" + e["new_rel"]))
+                        (str(it["Id"]), nrel))
 
     with rs_lock():
         tg_tx(_do)
@@ -547,10 +590,12 @@ def db_fix_ids_after_old_rescan(plan, epmap):
             it = epmap.get(PREFIX + "/" + e["old_rel"])
             if not it:
                 continue
+            nrel = PREFIX + "/" + e["old_rel"]
             con.execute("update resource_state set emby_item=?, emby_at=? where rel=?",
                         (str(it["Id"]), int(time.time()), e["old_rel"]))
-            con.execute("update subs_emb set item_id=? where rel=?",
-                        (str(it["Id"]), PREFIX + "/" + e["old_rel"]))
+            con.execute("delete from subs_emb where rel=? and item_id<>?", (nrel, str(it["Id"])))
+            con.execute("delete from subs_emb where item_id=? and rel<>?", (str(it["Id"]), nrel))
+            con.execute("update subs_emb set item_id=? where rel=?", (str(it["Id"]), nrel))
     with rs_lock():
         tg_tx(_do)
 
@@ -996,6 +1041,8 @@ def _item_rollback(it):
     except Exception as e:                                     # noqa: BLE001
         rb = "partial(%s)" % str(e)[:150]
     it["rollback"] = rb
+    if rb == "ok":
+        journal_remove(it["p"])
     return rb
 
 
@@ -1355,6 +1402,7 @@ def main():
     if a.limit <= 0 or a.batch < 1:
         return 2
 
+    rs_fd = None
     if a.apply:
         if PM.sh(["systemctl", "is-active", "embytg-mount"]).strip() != "active":
             say("embytg-mount 不在 active")
@@ -1362,8 +1410,13 @@ def main():
         if PM.sh(["docker", "inspect", "-f", "{{.State.Running}}", "teldrive"]).strip() != "true":
             say("teldrive 未运行")
             return 4
+        # 先拿台账锁，再 recover/选剧：避免 rsscan 在选剧与快照之间重建台账
+        rs_fd = os.open(PM.RS_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(rs_fd, fcntl.LOCK_EX)
         rc = recover()
         if rc:
+            fcntl.flock(rs_fd, fcntl.LOCK_UN)
+            os.close(rs_fd)
             return rc
 
     plans, skipped = select_plans(a.limit, a.rel.strip().strip("/") or None)
@@ -1374,6 +1427,9 @@ def main():
     for d, why in skipped[:10]:
         say("  [skip] %s | %s" % (d, why))
     if not plans:
+        if rs_fd is not None:
+            fcntl.flock(rs_fd, fcntl.LOCK_UN)
+            os.close(rs_fd)
         return 0
     if not a.apply:
         for p in plans:
@@ -1382,8 +1438,6 @@ def main():
 
     ok_total = 0
     fail_all = []
-    rs_fd = os.open(PM.RS_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
-    fcntl.flock(rs_fd, fcntl.LOCK_EX)
     try:
         for i in range(0, len(plans), a.batch):
             chunk = plans[i:i + a.batch]

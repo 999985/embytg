@@ -38,7 +38,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 class EmbyUnavailable(RuntimeError):
     """Emby 连不上（重启窗口 / 正在启动）：依赖侧让路，不是数据故障。
 
-    2026-12-09（E435）：03:47 Emby 因插件自动更新自重启（日志里的
+    2026-12-09（E437）：03:47 Emby 因插件自动更新自重启（日志里的
     `-restartexitcode 3`），API 端口约 19 分钟没起来。`embytg-embygap`（03:47）与
     `embytg-reconcile`（03:50）各撞一次 `ConnectionRefusedError` → 单元 failed，
     被 timer_audit 记成新事故。与 E432 的 teldrive 重启窗口同类。
@@ -216,9 +216,9 @@ def pair_moves(a, b):
 
 
 # 画质重标改名（relabel）窗口：retitle_tmdb 删旧行 + 重建（created_at=now），
-# 台账/Emby 要几秒~几分钟才跟上。旧路径已不在树上、新路径在 1h newcomer 内、
-# 且新名字的 .nfo 已就位时，这是改名在途，不是缺口（2026-12-09 实测：
-# 09:15 纸牌屋 S06E04/E05、09:18 遮云 S01E07 都被假报成 C4 缺口）。
+# 台账/Emby 要几秒~几分钟才跟上。C1/C4 以前把「同一个文件的旧名/新名」
+# 当成缺口（2026-12-09 实测：09:15 纸牌屋 S06E04/E05、09:18 遮云 S01E07、
+# 09:24 黑吃黑 S04E02 都被假报成 C4 缺口）。判据见 nfo_gaps 与 main 的 C1 段。
 _QUALITY_TAIL = re.compile(
     r"\s*[-_ ]\s*(?:2160p|1440p|1080p|720p|576p|480p|4k|uhd|sd)\s*$", re.I)
 
@@ -309,6 +309,18 @@ def retitle_inflight(window=1800, now=None):
     return keys
 
 
+_EP_RE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,4})")
+
+
+def episode_key(path):
+    """(目录, 季, 集) —— 同目录同集唯一；改标题/改画质都能对上。电影返回 None。"""
+    if "/" not in path:
+        return None
+    d, base = path.rsplit("/", 1)
+    m = _EP_RE.search(base)
+    return (d, int(m.group(1)), int(m.group(2))) if m else None
+
+
 def nfo_gaps(led, td, nfo, fresh, renamed=None):
     """C4：台账 rel 缺同名 .nfo 的清单（排除刚落地与在途搬家/画质重标）。
 
@@ -329,10 +341,15 @@ def nfo_gaps(led, td, nfo, fresh, renamed=None):
         d, base = p.rsplit("/", 1)
         nfo_ren.add((d, _QUALITY_TAIL.sub("", os.path.splitext(base)[0])))
     td_ren = set()
+    td_ep = set()
     for p in td:
         k = rename_key(p)
         if k:
             td_ren.add((k[0], k[1]))
+        e = episode_key(p)
+        if e:
+            td_ep.add(e)
+    nfo_ep = {e for e in (episode_key(p) for p in nfo) if e}
     out = []
     for rel in led:
         if rel in fresh:
@@ -353,6 +370,9 @@ def nfo_gaps(led, td, nfo, fresh, renamed=None):
             # 电影由本契约 C1 的仅台账项在豁免窗口外抓。
             if k and k in td_ren and k in nfo_ren:
                 continue
+            e = episode_key(rel)
+            if e and e in td_ep and e in nfo_ep:
+                continue                             # 同目录同集有视频+侧车（改标题/改画质都对得上）
         out.append(rel)
     return out
 
@@ -516,13 +536,30 @@ def main():
         missing_emby = missing_emby - _mb_j
     else:
         _mb_j = set()
-    _nj = len(_led_j) + sum(1 for r in _miss_j if r not in _miss_jl) + len(_mb_j)
+    # 改标题的改名（stem 变了，日志键对不上）也会让 Emby 在「删旧→送扫建新」之间缺条目。
+    # 判据收窄到「台账 rel 的 teldrive 行是 1h 内新建的」——那才是刚改名/刚换片。
+    _mb_new = {r for r in missing_emby if r in newcomer}
+    missing_emby = missing_emby - _mb_new
+    # Emby 的 /Items 分页在扫描期间会「条目刚好在翻页边界上重建」→ 一次快照看到缺，
+    # 下一秒就在（09:40 法医秦明 S01E13 实测：第一次没查到、直接查询同一 Path 存在）。
+    # 有缺项才重查一次 Emby；两次都缺才算真缺。
+    _mb_re = 0
+    if missing_emby:
+        try:
+            _eb2 = {norm(p) for p in emby_paths()}
+            _mb_back = {r for r in missing_emby if r in _eb2}
+            missing_emby = missing_emby - _mb_back
+            _mb_re = len(_mb_back)
+        except Exception:                                    # noqa: BLE001
+            pass
+    _nj = (len(_led_j) + sum(1 for r in _miss_j if r not in _miss_jl)
+           + len(_mb_j) + len(_mb_new) + _mb_re)
     # 覆盖分工（2026-12-01 量化）：五账 reconcile 的 key_of 只认 SxxExx，
     # 剧集 18,524 条参与，电影 4,192 条完全不参与 —— 电影只靠本契约的
     # C1/C2/C3/C4/C7 兜。这个数字放进结论，防止把「五账差异 0」当成全库结论。
     import re as _re
     _vids = [r for r in led if r.lower().endswith((".mp4", ".mkv", ".ts", ".mov", ".m4v"))]
-    _ep = sum(1 for r in _vids if _re.search(r"[Ss]\d{1,2}[Ee]\d{1,3}", r.rsplit("/", 1)[-1]))
+    _ep = sum(1 for r in _vids if _re.search(r"[Ss]\d{1,2}[Ee]\d{1,4}", r.rsplit("/", 1)[-1]))
     c1 = {"teldrive": len(td), "ledger": len(led), "emby": len(eb),
           "reconcile覆盖_剧集": _ep, "reconcile未覆盖_电影": len(_vids) - _ep,
           "宽限跳过": len((td - led) & newcomer),
@@ -674,7 +711,7 @@ def main():
         "select rel from resource_state where coalesce(landed_at,0) >= ?",
         (int(time.time()) - 1800,))}
     for rel in led:
-        m = re.search(r"S(\d{1,2})E(\d{1,3})", rel)
+        m = re.search(r"S(\d{1,2})E(\d{1,4})", rel)
         if m and rel.lower().endswith((".mp4", ".mkv", ".ts", ".mov", ".m4v")):
             if rel in _recent:
                 continue

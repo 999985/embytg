@@ -130,12 +130,12 @@ def main():
              "--new-name", x["new_rel"].split("/")[-1], "--apply"],
             capture_output=True, text=True, timeout=900, env=env)
         _vfs_refresh(os.path.dirname(x["new_rel"]))
-        # 旧路径 Emby 条目删除 + 新路径送扫已由唯一出口 retitle_tmdb 负责（E435）：
+        # 旧路径 Emby 条目删除 + 新路径送扫已由唯一出口 retitle_tmdb 负责（E437）：
         # 以前在这里再写一遍，等于两个入口；retitle 失败时它会自己报错。
         tail = (r.stdout or "").strip().splitlines()[-3:]
         ledger_miss = r.returncode == 0 and "rel 更新 0 行" in (r.stdout or "")
         if ledger_miss:
-            # 2026-12-09（E435）：改名成功但台账没跟上 = 磁盘与台账分裂，
+            # 2026-12-09（E437）：改名成功但台账没跟上 = 磁盘与台账分裂，
             # 必须算失败（以前只留一行 ! 日志，仍计成功 → 永远清零不掉）。
             log("   ✗ 台账没命中（rel 更新 0 行）：磁盘已改名而台账没跟上，C1 会报差异")
             fail += 1

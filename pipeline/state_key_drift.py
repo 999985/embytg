@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """state_key_drift.py —— 让 dedupe 的 state_key 画质档位与磁盘真身一致。
 
-为什么（2026-12-09 E435）：
+为什么（2026-12-09 E437）：
   `relabel_quality.py` 批量把「标 2160p 实 1080p」的文件改名，但 `retitle_tmdb.py`
   当时只改 teldrive + 台账，**没动 state_key**。于是 dedupe 仍认为
   `tv|id:T|(S,E)|2160p` 存在（而磁盘上早已是 1080p），同时 `…|1080p` 不存在。

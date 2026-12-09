@@ -52,6 +52,7 @@ LABEL = {
     "cache_cap": "缓存上限压回",
     "contract": "契约红项补 NFO/补扫",
     "code_drift": "runner 代码漂移自动部署",
+    "statekey": "state_key 画质档位迁移",
 }
 
 

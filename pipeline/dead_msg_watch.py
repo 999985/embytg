@@ -34,7 +34,7 @@ import tgstore                                              # noqa: E402
 def _tx(con, body):
     """所有写都走 tgstore._write_tx（BEGIN IMMEDIATE + 指数退避）。
 
-    2026-12-09（E435）：12-08 18:12 本轮在 `delete from msg_alive` 上撞
+    2026-12-09（E437）：12-08 18:12 本轮在 `delete from msg_alive` 上撞
     `sqlite3.OperationalError: database is locked`（连接写了 timeout=30 也不生效）。
     根因是裸写走 **DEFERRED**：先拿读快照，写时才升级写锁，中间只要有别的进程
     提交过就立刻 BUSY_SNAPSHOT —— busy_timeout 不参与等待（E237/E417 同一类）。

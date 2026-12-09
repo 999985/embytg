@@ -17,20 +17,25 @@ LOG=logs/pertitle_loop.log
 say() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
 
 remaining() {
+  # 2026-12-09（E437）：必须问迁移器自己「还能选几部」。
+  # 旧实现用 SQL 数 resource_state 里还剩多少扁平电影，而真正可迁的还要过
+  # skip 名单 / tmdb 身份 / 侧车 三道筛子 —— 两个数永远对不上：剩 26 部时
+  # loop 每 7 秒空转一块，最后报 P2「迁移停住」假警（那些片本来就按设计停着）。
+  # 取不到（rc≠0/非数字）才退回 SQL 粗数，宁可多跑一块也不误判完成。
+  local n
+  n=$(/usr/bin/python3 /opt/embytg/pipeline/pertitle_migrate.py --count 2>/dev/null)
+  case "$n" in
+    ''|*[!0-9]*) flat_total ;;
+    *) echo "$n" ;;
+  esac
+}
+
+flat_total() {
   /usr/bin/python3 - <<'PY'
 import sqlite3
 c = sqlite3.connect('file:/opt/embytg/pipeline/tg.db?mode=ro', uri=True)
-rows = {r[0] for r in c.execute("""select rel from resource_state where kind='movie'
- and rel like 'Movies/%' and (length(rel)-length(replace(rel,'/','')))=2""")}
-skip = set()
-try:
-    for line in open('/opt/embytg/pipeline/pertitle_skip.txt', encoding='utf-8'):
-        line = line.strip()
-        if line and not line.startswith('#'):
-            skip.add(line)
-except FileNotFoundError:
-    pass
-print(len(rows - skip))
+print(c.execute("""select count(*) from resource_state where kind='movie'
+ and rel like 'Movies/%' and (length(rel)-length(replace(rel,'/','')))=2""").fetchone()[0])
 PY
 }
 
@@ -40,7 +45,10 @@ prev_left=-1
 stall=0
 while :; do
   left=$(remaining)
-  if [ "$left" -le 0 ]; then say "=== 完成：全部迁完 ==="; break; fi
+  if [ "$left" -le 0 ]; then
+    say "=== 收工：可迁 0 部（扁平电影共 $(flat_total) 部，其余在 skip 名单/身份筛子里等处置） ==="
+    break
+  fi
   # 2026-12-09：**无进展即收工**。实测剩 26 部时 migrate 每块都「选中 0 部」
   # （头部候选 `荒岛惊魂 (2005)` 因「目标目录已存在」被 skip），而 remaining()
   # 仍数得到 26 → 循环永不退出：每 7 秒空转一块，并且把「per-title 还在跑」

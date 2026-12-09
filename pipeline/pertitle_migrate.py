@@ -1241,7 +1241,17 @@ def main():
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--dry-run", action="store_true")
     g.add_argument("--apply", action="store_true")
+    ap.add_argument("--count", action="store_true",
+                    help="只打印「真正可迁」的部数（给 pertitle_loop.sh 判停用）")
     a = ap.parse_args()
+    if a.count:
+        # 2026-12-09（E437）：loop 原来用 SQL 数 resource_state 里还剩多少扁平电影，
+        # 而真正能迁的还要过 skip 名单 / tmdb 身份 / 侧车 等筛子 —— 两个数永远对不上，
+        # 剩 26 部时 loop 每 7 秒空转一块、最后报 P2「迁移停住」假警。
+        # 判停必须问迁移器自己「还能选几部」。
+        plans, _ = select_plans(10 ** 6)
+        print(len(plans))
+        return 0
     apply = bool(a.apply)
     genre = (a.genre or "").strip().strip("/")
     if a.limit <= 0:

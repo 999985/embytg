@@ -87,7 +87,7 @@ VIDEO = (".mp4", ".mkv", ".m4v", ".avi", ".ts", ".mov")
 # 改名（relabel）在 Emby/台账上会先删旧行再重建，中间有秒级~分钟级的旧路径条目；
 # 30 分钟窗口保证只清「真的清不掉的历史孤儿」，不抢在途改名。
 GHOST_MIN=os.environ.get("RECONCILE_GHOST_MIN")
-GHOST_MIN=float(GHOST_MIN) if GHOST_MIN else 30.0
+GHOST_MIN=float(GHOST_MIN) if GHOST_MIN else 10.0
 
 DB = "teldrive-postgres"
 DBU = "teldrive"
@@ -671,13 +671,15 @@ def repair(gaps, only=None, cooldown_h=12):
     # 那次 subprocess 半途崩掉留下的残渣，autofix 连报两轮「复核仍红」）。
     #
     # 判据（三证齐全才动手，宁可不修也不误删）：
-    #   ① gap 年龄 ≥ GHOST_MIN（默认 30 分钟）—— 改名在途的旧路径条目是秒级的；
+    #   ① 该路径首次被看见为幽灵 ≥ GHOST_MIN（默认 10 分钟）—— 改名+送扫是秒级，
+    #      10 分钟足够；relabel 一轮持续几小时，窗口太长会让库里一直挂着重复条目；
     #   ② teldrive 文件树里没有这个 key（gap 的定义）；
     #   ③ 挂载上也看不见这个文件（先给一次 VFS 缓存自愈的机会，
     #      看见就说明只是缓存滞后 → 改走 episode_missing_emby 的建条目路径）。
     # 动作只删 Emby 索引行（emby_scan.delete_items_by_path 按路径删条目），
     # 不碰任何媒体文件；文件早就不在了，不存在「API DELETE 级联删文件」的面。
-    # 有界：每轮最多 20 条、每路径 12h 冷却（与其它类共用 st）。
+    # 有界：每轮最多 60 条（relabel 存量期实测流入 ~100/h，20 条/轮追不上）、
+    # 每路径 12h 冷却。
     if not only or "ghost_emby" in only:
         # 年龄判据用**本函数自己的持久账**（ghost_first_seen），不用 gap.age_min：
         # annotate_ages 每轮把 gaps_seen 整体替换成「本轮还在的差异」，而 Emby 的
@@ -700,13 +702,13 @@ def repair(gaps, only=None, cooldown_h=12):
             _cand.append(g)
         st["ghost_first_seen"] = {k: v for k, v in _fbox.items() if v >= _cut7}
         if _cand:
-            _vis, _healed = heal_mount_cache([g["path"] for g in _cand], limit=20)
+            _vis, _healed = heal_mount_cache([g["path"] for g in _cand], limit=60)
             if _healed:
                 print("  ✓ 挂载目录缓存自愈 %d 条（幽灵候选其实还在）" % _healed)
                 done["mount_cache_heal"] += _healed
             _vis = set(_vis)
             _todo, _rescan = [], []
-            for g in _cand[:20]:
+            for g in _cand[:60]:
                 if g["path"] in _vis:
                     continue                     # 文件还在 → 不是幽灵，交给建条目路径
                 if not allow("ghost_emby:" + g["path"]):
@@ -917,7 +919,7 @@ def main():
     try:
         gaps, stats = reconcile(a.lib)
     except EmbyUnavailable as e:
-        # 2026-12-09（E435）：Emby 自重启窗口（插件自动更新，API 停 ~19 分钟）
+        # 2026-12-09（E437）：Emby 自重启窗口（插件自动更新，API 停 ~19 分钟）
         # 不该把 oneshot 单元打成 failed —— 与 E432 的 teldrive 重启窗口同类。
         n = _emby_skip_note(str(e))
         print("  ! Emby 不可达（%s）—— 重启窗口按设计让路，本轮跳过（连续第 %d 轮）"

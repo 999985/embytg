@@ -581,7 +581,7 @@ def fix_code_drift(apply):
 
 
 def fix_statekey(apply):
-    """state_key 画质档位与磁盘真身不一致 → 迁移（E435）。
+    """state_key 画质档位与磁盘真身不一致 → 迁移（E437）。
 
     改名（relabel/retitle）改了 teldrive + 台账，若 key 档位没跟上，dedupe 会
     用它判「本集已有」——幽灵 2160p 挡住真升 2160p，或同集重复上片。
