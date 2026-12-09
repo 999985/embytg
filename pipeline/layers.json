@@ -64,6 +64,7 @@
   "gha_orphan_finish.py",
   "gha_state.py",
   "gha_stock.sh",
+  "ghost_clean.py",
   "ghost_clean_cron.sh",
   "ingest_quota.py",
   "ingest_review.py",

@@ -161,6 +161,7 @@ def main():
 
     new_total = 0
     detail = []
+    sent_ok = True
     for k in sorted(bad):
         cur = bad[k]
         prev = old.get(k, set())
@@ -186,14 +187,26 @@ def main():
                                                 "classes": {k: len(v) for k, v in bad.items()},
                                                 "detail": detail[:20]})
         except Exception as e:                                 # noqa: BLE001
+            sent_ok = False
             out.append("  (告警发送失败: %s)" % str(e)[:80])
     else:
         out.append("  没有新增违例（存量在按计划清理）")
 
     if not a.no_write:
-        payload = {k: sorted(v) for k, v in bad.items()}
+        # 2026-12-09（B10）：告警**没送达**时不许把这批新增吸收进基线。
+        # 原来无条件 `payload = 当前集合` —— 05:08 那轮 alert 哑报后 140 条被并进基线，
+        # 之后每天算差集都是 0，永久静默。现在的语义：
+        #   送达成功 → 吸收（明天只报新出现的）
+        #   送达失败 → 只保留「上一轮已知且现在仍在」的键，新增留到下一轮继续报
+        payload: dict = {}
+        if new_total and not sent_ok:
+            payload = {k: sorted(old.get(k, set()) & v) for k, v in bad.items()}
+            out.append("  告警未送达 → 基线不吸收 %d 条新增，下一轮继续报" % new_total)
+        else:
+            payload = {k: sorted(v) for k, v in bad.items()}
         payload["_meta"] = {"at": datetime.datetime.now().isoformat(timespec="seconds"),
-                            "total": {k: len(v) for k, v in bad.items()}}
+                            "total": {k: len(v) for k, v in bad.items()},
+                            "alert_sent": bool(new_total == 0 or sent_ok)}
         os.makedirs(os.path.dirname(BASE), exist_ok=True)
         json.dump(payload, open(BASE, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
         out.append("  基线已更新 → %s" % BASE)

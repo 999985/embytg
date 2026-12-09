@@ -10,4 +10,4 @@ if [ "${N:-0}" -lt 20 ]; then
   exit 0
 fi
 echo "幽灵 ${N} 条 → 批量清理"
-/usr/bin/python3 clean_ghost_movies.py --apply 2>&1 | tail -3
+/usr/bin/python3 ghost_clean.py --apply 2>&1 | tail -6
