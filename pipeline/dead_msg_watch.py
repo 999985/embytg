@@ -107,6 +107,7 @@ MEDIA_SQL = "(" + " or ".join("name like '%%.%s'" % e for e in MEDIA) + ")"
 MIN_RECHECK = 1800          # 刚查过的 30 分钟内不重复查（防抖动）
 DEAD_RECHECK = 7 * 86400    # 判死的再复查间隔（换片/重传会把消息 id 换新，能救回）
 SEED_MIN = 200              # 台账落后真源多少条才补种（否则每轮白扫一遍 postgres）
+SEED_FULL_SEC = 6 * 3600    # 无论落后与否，每 6h 做一次全量对齐（清旧名，防 have 虚高）
 SEED_PAGE = 5000
 
 
@@ -230,12 +231,43 @@ def seed_missing(con, force=False):
 
     只在落后 > SEED_MIN 条时才扫一次真源（一次 ~2MB 行集，20 万集约 8MB），
     对齐后每轮只做两次 COUNT，不再动数据。--seed-all 可强制立即对齐。
+
+    2026-12-09（本轮实测踩到）：改名/换片会在 msg_alive 留下旧名字，`have`
+    只涨不跌 → 一旦 have > total，`total - have <= SEED_MIN` 永远成立，
+    **新文件再也进不了哨兵**（水星领航员 S01E05 改名后消息被平台删除，哨兵
+    从没查过它，直到用户点开转圈）。改成：每 6 小时做一次全量对齐（补新 +
+    删掉 teldrive 已不存在的旧名），`have` 因此保持诚实。
     """
     total = pg_total()
     have = con.execute("select count(*) from msg_alive where " + MEDIA_SQL).fetchone()[0]
-    if not force and total - have <= SEED_MIN:
+    try:
+        row = con.execute("select val from meta where k='msg_alive_seed_at'").fetchone()
+        last_full = float(row[0]) if row and row[0] else 0.0
+    except Exception:                                            # noqa: BLE001
+        last_full = 0.0
+    behind = total - have > SEED_MIN
+    due = (time.time() - last_full) >= SEED_FULL_SEC
+    if not force and not behind and not due:
         return 0
-    return _insert_fresh(con, _psql(_seed_sql()))
+    rows = _psql(_seed_sql())
+    inserted = _insert_fresh(con, rows)
+    # 全量对齐时顺手清掉真源已不存在的旧名（改名/换片/删除留下的僵尸行）。
+    # 只清视频行；msg_alive 本来就只登记视频（见文件头）。
+    cur = {r[0] for r in rows}
+    stale = [r[0] for r in con.execute(
+        "select name from msg_alive where " + MEDIA_SQL) if r[0] not in cur]
+    if stale:
+        _tx(con, lambda c: c.executemany(
+            "delete from msg_alive where name=?", [(n,) for n in stale]))
+    try:
+        _tx(con, lambda c: c.execute(
+            "insert into meta(k,val) values('msg_alive_seed_at',?) "
+            "on conflict(k) do update set val=excluded.val", (str(time.time()),)))
+    except Exception:                                            # noqa: BLE001
+        pass
+    if stale:
+        print("  台账清理 %d 条旧名（teldrive 已不存在）" % len(stale))
+    return inserted
 
 
 

@@ -864,6 +864,9 @@ def migrate_one(plan, dry=False):
                 return None
             year = it.get("ProductionYear")
             tmdb = (it.get("ProviderIds") or {}).get("Tmdb")
+            if not plan["tmdb"]:
+                # 无 TMDB 锚点的片（短剧/网大，TMDB 没有条目）：只能校验年份
+                return it if str(year) == str(plan["year"]) else None
             if str(year) == str(plan["year"]) and str(tmdb) == str(plan["tmdb"]):
                 return it
             return None
@@ -877,7 +880,12 @@ def migrate_one(plan, dry=False):
         verify_sidecars(plan)
         year = item.get("ProductionYear")
         tmdb = (item.get("ProviderIds") or {}).get("Tmdb")
-        if str(year) != str(plan["year"]) or str(tmdb) != str(plan["tmdb"]):
+        if not plan["tmdb"]:
+            # 无锚点片：只校年份；tmdb 只能记 None（不臆造 id）
+            if str(year) != str(plan["year"]):
+                raise RuntimeError("年份不符: %s（预期 %s，无 tmdb 锚点）" % (year, plan["year"]))
+            say("  ⚠ 无 tmdb 锚点：只校验了年份 %s，Emby Tmdb=%s" % (year, tmdb))
+        elif str(year) != str(plan["year"]) or str(tmdb) != str(plan["tmdb"]):
             raise RuntimeError("身份不符: year=%s tmdb=%s（预期 %s/%s）"
                                % (year, tmdb, plan["year"], plan["tmdb"]))
         code = wait_until(lambda: (stream_code(item["Id"]) == 206) and 206, 90, 4.0)

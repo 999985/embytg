@@ -39,7 +39,7 @@ DEDUPE = {"P0": 0, "P1": 6 * 3600, "P2": 24 * 3600}
 
 # 去重键必须带「出事的对象」：node/slot/host/acct/channel 是稳定标识，
 # 不是每次变化的数值，可以进键；path/msg 之类会变的不进。
-SCOPE_KEYS = ("node", "slot", "host", "acct", "channel", "lane")
+SCOPE_KEYS = ("node", "slot", "host", "acct", "channel", "lane", "job")
 
 
 def _dedupe_key(level, code, extra=None):

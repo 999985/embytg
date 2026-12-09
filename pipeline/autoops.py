@@ -340,6 +340,25 @@ def hermes_cron_last_exec(job_id):
     return {"status": row[0], "started_at": row[1], "finished_at": row[2], "error": row[3]}
 
 
+def cron_all_finding(bad):
+    """把「调度任务异常」聚合成一条告警，并把 job 集合带进去重作用域。
+
+    2026-12-09：provider 429 让 4 个 job 同一小时全失败。旧实现每 job 一条 finding，
+    但 act() 的冷却键是 action（"alert" 全局 1 小时），从第二条起全被「冷却中」吞掉；
+    alert.py 的 P1 去重键又只有 level|code，6 小时内换个 job 出事同样发不出去 ——
+    和 E371（去重必须带出事对象）是同一类错。现在：一条消息列全所有异常任务，
+    extra.job 让「不同任务集合」成为不同的去重键，既不刷屏也不漏。
+    """
+    if not bad:
+        return None
+    shown = "；".join("「%s」%s" % (b.get("name") or b.get("id"), b.get("why"))
+                     for b in bad[:3])
+    more = "" if len(bad) <= 3 else "；另 %d 个见 hermes cron list" % (len(bad) - 3)
+    return ("P1", "cron_job_stale",
+            "调度任务异常 %d 个：%s%s" % (len(bad), shown, more),
+            "alert", {"job": ",".join(sorted(str(b.get("id")) for b in bad))})
+
+
 def sense_cron_all():
     """全量调度任务体检（不只盯看护 job）：next_run 已过期 >180min 或最近执行 error。
     显式 enabled=false 视为人工决定，不告警（避免替人做决定的噪音）。"""
@@ -965,9 +984,9 @@ def analyze(f, st=None):
             out.append(("P1", "cron_stale",
                         "看护 job 已 %.0f 分钟没有执行（>%d = 周期 %s 分钟 + 120 缓冲）"
                         % (lra, _lim, c.get("period_min") or "未知"), "alert"))
-    for bad in (f.get("cron_all") or [])[:3]:
-        out.append(("P1", "cron_job_stale",
-                    "调度任务「%s」异常：%s" % (bad.get("name") or bad.get("id"), bad.get("why")), "alert"))
+    _cf = cron_all_finding(f.get("cron_all") or [])
+    if _cf:
+        out.append(_cf)
     # E020：原为 `if scan_state == Running and pct < 5 and scan_state == Running: pass`（死代码），
     # 扫描被挂死的 ffprobe 堵住时全静默 → 索引冻结无人知。改成真判据。
     if st is not None:
@@ -983,7 +1002,9 @@ def analyze(f, st=None):
 # ---------------- 决策/执行 ----------------
 def act(findings, f, st, dry):
     taken = 0
-    for sev, code, msg, action in findings:
+    for _f in findings:
+        sev, code, msg, action = _f[:4]
+        extra = _f[4] if len(_f) > 4 else None
         if taken >= MAX_ACTIONS_PER_CYCLE:
             audit("skip", code=code, why="每轮动作上限")
             break
@@ -1101,7 +1122,7 @@ def act(findings, f, st, dry):
                 audit("action", code=code, action=action, **fr)
                 print("  ✔ 清 teldrive 缓存：%s" % fr)
         elif action == "alert":
-            send_alert(sev, code, msg)
+            send_alert(sev, code, msg, extra)
             audit("alert", code=code, sev=sev, msg=msg)
         else:
             audit("noop", code=code, action=action)
@@ -1518,7 +1539,7 @@ def cycle(dry=False):
     # E017（2026-11-10 13:5x）：这里原为 st["last"] = {...}，把 cooled()/mark() 用的
     # 动作冷却时间戳整段覆盖 → 冷却全程失效，purge_trash/refresh_series 每轮空跑。
     # 摘要改存 st["summary"]，"last" 只留给动作时间戳。
-    st["summary"] = {"ts": time.strftime("%F %T"), "findings": [c for _, c, _, _ in findings],
+    st["summary"] = {"ts": time.strftime("%F %T"), "findings": [x[1] for x in findings],
                      "actions": n, "disk": f["disk_free_gb"]}
     save_state(st)
     audit("cycle", n=st["cycle"], dry=dry, findings=len(findings), actions=n,

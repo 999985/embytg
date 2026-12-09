@@ -211,6 +211,24 @@ def load_upgrade(limit):
                 "priority": (0 if _is_lowq else (2 if qmax < 4 else 1),
                              v["rank"], -season, -ep),
             })
+    # 2026-12-09：定点洗版名单 config/upgrade_pin.json（[{"tmdb":N,"series":"名"}]）。
+    # 背景：86-不存在的战区- 23 集全是真 1080p（2.35–5.12Mbps），过不了 <2.0 的
+    # low_bitrate 闸；而 resolution 路径每部剧只给 PER_SERIES=3 个名额，排序又在
+    # 所有 low_bitrate 之后，整部剧永远进不了 upgrade 队列，用户看到的就是
+    # 「同一部剧 4 集 8Mbps、19 集 2.5Mbps」。名单里的剧强制排最前、不占
+    # PER_SERIES 名额，并按 low_bitrate 处理（放行同档位 ≥1.3× 码率替换，
+    # 才能收 bangumi 的 1080p 8.11Mbps 版而不是只看 2160p）。
+    # 加一部剧只需往 JSON 里加一条，不用改代码。
+    _pins = load_json(os.path.join(os.path.dirname(HERE), "config", "upgrade_pin.json"), [])
+    _pin_tmdb = {int(x.get("tmdb") or 0) for x in _pins
+                 if isinstance(x, dict) and x.get("tmdb")}
+    _pin_names = {str(x.get("series")) for x in _pins if isinstance(x, dict) and x.get("series")}
+    _pinned = [x for x in candidates
+               if int(x.get("tmdb") or 0) in _pin_tmdb or x["series"] in _pin_names]
+    for x in _pinned:
+        x["_pinned"] = True
+        x["reason"] = "low_bitrate"
+        x["priority"] = (-1,) + tuple(x["priority"][1:])
     candidates.sort(key=lambda x: (x["priority"], x["tmdb"], x["season"], x["ep"]))
     # 2026-11-19：原来直接 candidates[:limit]，把「整部剧都没有 2160p」的剧（priority=2）
     # 整部挤掉 —— 航海王 1180 集一条都进不了 upgrade 队列。
@@ -220,7 +238,7 @@ def load_upgrade(limit):
     for x in candidates:
         k = (x["tmdb"], x["season"])
         n = seen.get(k, 0)
-        if n < PER_SERIES and len(picked) < limit:
+        if (x.get("_pinned") or n < PER_SERIES) and len(picked) < limit:
             picked.append(x)
             seen[k] = n + 1
         else:
@@ -231,6 +249,7 @@ def load_upgrade(limit):
         picked.append(x)
     for x in picked:
         x.pop("priority", None)
+        x.pop("_pinned", None)
     return picked
 
 
