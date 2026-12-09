@@ -254,6 +254,7 @@
   "provision_pending_bots.py",
   "prune_noise.sh",
   "pt_fetch.py",
+  "pt_fill.py",
   "pt_ingest.py",
   "pt_match.py",
   "pt_search.py",

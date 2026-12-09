@@ -34,6 +34,7 @@ RUNNER = "/opt/embytg-runner"
 sys.path.insert(0, HERE)
 
 import best_pick as BP                                          # noqa: E402
+import ingest_quota as Q                                        # noqa: E402
 import read_verify as RV                                        # noqa: E402
 import replace_movie_from_source as R                           # noqa: E402
 
@@ -113,6 +114,8 @@ def main():
     ap.add_argument("--slot", type=int, default=0)
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--skip-nfo", action="store_true")
+    ap.add_argument("--force", action="store_true",
+                    help="忽略出口预算（默认预算不够就拒绝）")
     a = ap.parse_args()
 
     if not os.path.exists(a.file):
@@ -125,6 +128,15 @@ def main():
         why, "过闸" if ok else "低于地板线"))
     if not ok:
         raise SystemExit("画质低于 FLOOR，不入库")
+    # 出口预算：PT 的下载是入口流量（不占额度），但**上传 TG 占本机出口**。
+    # 控制面 `ingest_enabled=false` 的语义是「HTTP 拉片交给 runner」；
+    # PT 是 runner 拿不到的源（BitTorrent），所以这里按**预算**放行，不看那个开关，
+    # 但预算不够必须停 —— 这是唯一能挡住「月底把额度烧穿」的闸。
+    need = info.get("size", 0) / 1024 ** 3
+    left = Q.left_gb()
+    if left < need and not a.force:
+        raise SystemExit("出口预算不足：剩 %.1fGB，本集 %.2fGB（--force 可强推）"
+                         % (left, need))
     if not a.apply:
         print("（dry）目标：%s/%s" % (a.folder.rstrip("/"), a.name))
         return 0

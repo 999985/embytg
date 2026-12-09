@@ -64,9 +64,12 @@ def _season_ok(name, season):
     return True                                                # 没写季号的不排除
 
 
+RANGE_RE = re.compile(r"S(\d{1,2})\s*E(\d{1,3})\s*[-~]\s*(?:S\d{1,2})?E?(\d{1,3})", re.I)
+
+
 def _multi_ep_ok(name, season, ep):
     """E01-E03 这种多集包，ep 落在区间里才算。"""
-    m = re.search(r"S(\d{1,2})\s*E(\d{1,3})\s*[-~]\s*E?(\d{1,3})", name, re.I)
+    m = RANGE_RE.search(name)
     if not m:
         return None
     if int(m.group(1)) != int(season):
@@ -123,7 +126,10 @@ def rank(rows, season, ep, max_gb=12.0, min_seeds=1, titles=()):
         if multi is False:
             why["季号不符"] += 1
             continue
-        single = any(p.search(r["name"]) for p in pats)
+        # 关键：`S01E21-S01E22` 里也能匹配到 `S01E22`，所以「有区间」一律不算单集。
+        # 2026-12-09 实测漏判：钢铁森林/毛骨悚然的恋爱/心间错 三集都是多集包被当成单集。
+        _rng = RANGE_RE.search(r["name"])
+        single = any(p.search(r["name"]) for p in pats) and not _rng
         if not single and multi is None:
             why["无集号"] += 1
             continue
