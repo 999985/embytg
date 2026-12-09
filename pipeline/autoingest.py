@@ -212,6 +212,15 @@ def state_key_exists(key):
       · 实测 21970 个 tv 键里 6362 个（267 部剧）是这种幽灵键，
         重启之极海听雷 24 集永远补不进来，每天还刷 20+ 条 duplicate 白烧日志。
     判据：val 里有 file_id（已登记到 teldrive）或 src（入库来源）才算真落地。
+
+    2026-12-10（E453 根因）：**锚点要看「文件还在不在」，不是「有没有记过 file_id」。**
+    实测 `蜘蛛侠：崭新之日 (2026) {tmdb=969681}` 的 720p 键在文件被洗版软删（trashed）
+    一个月后仍然判「已入库」→ 真片永远补不进来（state_key 命中即 duplicate 跳过）。
+    现在 file_id 必须能在 teldrive 的 `files where status='active'` 里查到；
+    查不到就按未落地处理。三条安全阀，缺一不可：
+      · 查不到 PG（异常）= 不知道 → 回落旧行为（判「有」），绝不因数据库抖动误判「没有」；
+      · 键刚写入（ts 在 10 分钟内）= 上传与缓存之间 → 判「有」，防止同一集被重下一遍；
+      · 只有 src 没有 file_id = 无法核验 → 保持旧行为（判「有」）。
     """
     con = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=30)
     try:
@@ -226,7 +235,35 @@ def state_key_exists(key):
         d = {}
     if not isinstance(d, dict):
         return False
-    return bool(d.get("file_id") or d.get("src"))
+    fid = d.get("file_id")
+    if not fid:
+        return bool(d.get("src"))
+    idx = _td_active_index()
+    if idx is None:                  # 查不到 = 不知道，宁可判「有」
+        return True
+    if fid in idx["ids"]:
+        return True
+    if (d.get("name") or "") in idx["names"]:
+        # file_id 过期但同名文件还在（11-08 批量导入换过 id，1489 条这种）
+        return True
+    try:                             # 刚写入的键：上传/登记与缓存之间
+        if time.time() - float(d.get("ts") or 0) < 600:
+            return True
+    except (TypeError, ValueError):
+        pass
+    # 最后一层：库里连这个 tmdb 都没有 → 键是幽灵（文件被洗版/删了，键没清）
+    nm = d.get("name") or ""
+    if nm:
+        ts_ = _rs_titles()
+        if ts_ is not None and _title_of(nm) in ts_:
+            # tmdb 对不上但同名片在库（换过 tmdb id / 改名）→ 判「有」，不重下
+            return True
+    m = re.match(r"^(?:movie|tv)\|id:(\d+)\|", key)
+    if m:
+        ids = _rs_tmdb_ids()
+        if ids is not None and int(m.group(1)) not in ids:
+            return False
+    return True                      # n: 键（无 tmdb）无法核验 → 保持旧行为
 
 
 def resource_has_episode(item, ep, qual):
@@ -343,6 +380,100 @@ def psql_rows(sql):
     if p.returncode != 0:
         raise RuntimeError(p.stderr.decode("utf-8", "replace")[:300])
     return p.stdout.decode("utf-8", "replace").strip()
+
+
+_TD_FIDS = {"ts": 0.0, "idx": None}
+
+
+def _td_active_index():
+    """teldrive 里 `status='active'` 的 (file_id 集合, 文件名集合)，300s 缓存。
+
+    2026-12-10（E453）：state_key 的落地锚点原来只看 val 里**有没有记过** file_id，
+    不看这个文件**现在还在不在**。洗版/软删把文件删了、键还留着 → 真片永远补不进来。
+    实测 `蜘蛛侠：崭新之日 (2026)` 的 720p 文件 11-08 就已 trashed，键活了一个月。
+
+    同时取 names：11-08 批量导入换过一轮 file_id，1489 条键的 id 已失效但同名文件还在，
+    只按 id 判会把它们当成「没入库」→ 重下一遍。
+
+    失败返回 None（= 不知道），调用方据此回落旧行为 —— **不能**把数据库抖动
+    变成「全库都没落地」，那会让每部剧重新下一遍。
+    67k 行实测 134ms，300s 一次可忽略。
+    """
+    if _TD_FIDS["idx"] is not None and time.time() - _TD_FIDS["ts"] < 300:
+        return _TD_FIDS["idx"]
+    try:
+        out = psql_rows("select id, name from files where status='active'")
+    except Exception:                                          # noqa: BLE001
+        return None
+    ids, names = set(), set()
+    for ln in out.splitlines():
+        parts = ln.split("|")
+        if not parts or not parts[0].strip():
+            continue
+        ids.add(parts[0].strip())
+        if len(parts) > 1 and parts[1].strip():
+            names.add(parts[1].strip())
+    if not ids:                      # 空集合只可能是查询出问题，别当真相
+        return None
+    idx = {"ids": ids, "names": names}
+    _TD_FIDS.update({"ts": time.time(), "idx": idx})
+    return idx
+
+
+_RS_TMDB = {"mtime": 0.0, "ids": None, "ts": 0.0}
+_RS_TITLE = {"mtime": 0.0, "set": None, "ts": 0.0}
+
+
+def _title_of(name):
+    """文件名 → 片名（去掉 ` (年) …` 之后的一切）。"""
+    return re.sub(r"\s*\(\d{4}\).*$", "", str(name or "")).strip()
+
+
+def _rs_meta_set(what):
+    """resource_state 的 tmdb 集合 / 片名集合，按 tg.db mtime 失效 + 30s 下限。
+
+    下限是为了扛「入库时 tg.db 每秒都在写」：只按 mtime 失效的话，热写期间
+    每次调用都会重跑 2.5 万行的聚合（实测单次 ~10ms），一轮领片几千次就卡住。
+    30s 内的陈旧是安全的：刚落库的键带新鲜 ts（10 分钟宽限），不会走到这一层。
+    """
+    key = _RS_TMDB if what == "tmdb" else _RS_TITLE
+    now = time.time()
+    if key.get("set" if what == "title" else "ids") is not None and now - key["ts"] < 30:
+        return key.get("set" if what == "title" else "ids")
+    try:
+        mt = os.path.getmtime(TGDB)
+    except OSError:
+        return None
+    if key.get("set" if what == "title" else "ids") is not None and key["mtime"] == mt:
+        key["ts"] = now
+        return key.get("set" if what == "title" else "ids")
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=30)
+        try:
+            if what == "tmdb":
+                s = set(r[0] for r in con.execute(
+                    "select distinct tmdb from resource_state where tmdb is not null"))
+            else:
+                s = set(_title_of(r[0]) for r in con.execute(
+                    "select distinct title from resource_state where title is not null"))
+                s.discard("")
+        finally:
+            con.close()
+    except Exception:                                          # noqa: BLE001
+        return None
+    if not s:
+        return None
+    key.update({"mtime": mt, "ts": now})
+    key["ids" if what == "tmdb" else "set"] = s
+    return s
+
+
+def _rs_tmdb_ids():
+    return _rs_meta_set("tmdb")
+
+
+def _rs_titles():
+    return _rs_meta_set("title")
 
 
 def wait_td_manifest(target, timeout=900):

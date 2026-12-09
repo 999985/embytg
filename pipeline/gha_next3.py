@@ -2393,6 +2393,20 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
         except Exception:                                  # noqa: BLE001
             pass
     _have_n = len(_have_keys)
+    # 2026-12-10：**否决名单在探测之前生效。**
+    # 这里先整集摘掉名单命中的集：它们不该进 `_miss` 的逐集探测（那是
+    # Emby/tg.db/teldrive 四连查，每集每次），也不该进主循环重新取候选。
+    # 只统计不探测；剩下的缺口若全是它们，尾部会判 quality_floor（24h）。
+    _veto_skipped = 0
+    _bad_quality = 0
+    _bad_size = 0
+    if by_ep:
+        _veto_keys = [k for k in by_ep if _VETO.denied(item2.get("tmdb"), k[0], k[1])]
+        if _veto_keys:
+            _veto_skipped = len(_veto_keys)
+            _bad_quality = _veto_skipped
+            for _k in _veto_keys:
+                by_ep.pop(_k, None)
     if by_ep:
         _miss = [k for k in by_ep if k not in _have_keys]
         if not _miss:
@@ -2438,9 +2452,14 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
     # 以前所有情况都落 no_candidate，3 小时后再去问一遍源站 ——
     # 但「源站只有不达标的版本」这件事 3 小时不会变，白烧请求；
     # 而「尺寸/时长异常」才是可能自愈的。两者必须分开。
-    _bad_quality = 0
-    _bad_size = 0
+    # 计数沿用上面预过滤的结果（_veto_skipped / _bad_quality / _bad_size 已初始化）
     for (season, ep) in sorted(by_ep):
+        # 兜底：预过滤之后另一个 lane 也可能刚写了否决（并发），这里再查一次，
+        # 命中同样整集跳过、不探测、不重复记 new_veto。
+        if _VETO.denied(item2.get("tmdb"), season, ep):
+            _veto_skipped += 1
+            _bad_quality += 1
+            continue
         hits, _ = episode_anywhere(item2, season, ep)
         if probe_failed(hits):
             # 判断没做成：不记 duplicate、不落冷却，整部本轮放弃，下一轮再来。
@@ -2497,6 +2516,12 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
         item2 = {**item2, "season": season}
         return item2, {"target": target, "candidate": c,
                        "season": season, "ep": ep, "key": key}, ""
+    # 2026-12-10：剩下的缺口全是「已否决」的集（_bad_quality 全部来自 veto 命中）
+    # → 与「源站只有低画质」同义，落 quality_floor 24h 冷却。
+    # 不加这一支会落到下面的 series_partial_done（12h）反复重扫；
+    # 而 by_ep 里没有任何 dup_hits 时又会落到 no_candidate（3h）。
+    if _veto_skipped and not _bad_size and _bad_quality == _veto_skipped:
+        return item2, None, "quality_floor"
     # 全部候选集都已存在：整部剧在源站能给的范围内已经收完。
     # 之前这里直接 return "series_complete"（无条件），却不落 new_done 冷却，
     # 导致每次游标轮转到它都重跑一遍源站探测 + N 次 dedupe（伪装者 134 次/2h）。
@@ -3246,6 +3271,19 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
             except Exception:                              # noqa: BLE001
                 _h = 24.0
             mark_new_done(item["video_id"], days=_h / 24.0, reason="quality_floor")
+        elif why == "probe_unavailable":
+            # 2026-12-10：探测没做成（Emby/tg.db 短暂不可用）原来**不落任何冷却**
+            # → 该条目每轮（约 5 分钟）重新解析源站、重新探测，work/*/next.err 里
+            # `new: 百家新说 probe_unavailable` / `new: 春闺梦里人 probe_unavailable`
+            # 反复出现。给 30 分钟短冷却（PROBE_UNAVAILABLE_COOLDOWN_H 可覆盖），
+            # 与 hint_fetch_failed 的 29 分钟同档：够跨过一次重启/锁竞争，
+            # 又不会把真·新集耽误超过半小时。
+            try:
+                _h = float(os.environ.get("PROBE_UNAVAILABLE_COOLDOWN_H", "0.5"))
+            except Exception:                              # noqa: BLE001
+                _h = 0.5
+            mark_new_done(item["video_id"], days=_h / 24.0,
+                          reason="probe_unavailable")
         elif why in ("no_tmdb", "bad_tmdb"):
             # 2026-11-14：3 天 → 30 天。源站没给 tmdb 的条目**不会自己变好**，
             # 而实测一轮 30 次尝试里有 16 次花在这类条目上（排序后它们被顶到最前）。
