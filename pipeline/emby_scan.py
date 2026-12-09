@@ -351,6 +351,11 @@ def delete_items_by_path(paths, dry=False):
             _ur.urlopen(req, timeout=60).read()
             n += 1
         except Exception:                                      # noqa: BLE001
+            # 2026-12-09（E441 / A13）：旧路径已不存在时 DELETE /Items 恒 404（它要先删
+            # 磁盘文件），这里的失败是**预期**的 —— 旧条目会留成幽灵。
+            # 绝不在改名路径里做库行删除：那要停/起 Emby 容器（~40s），relabel 一轮
+            # 50 次改名就是 50 次停启。旧条目统一交给 `clean_ghost_movies.py --apply`
+            # 批量清（embytg-ghostclean.timer，2h 一次、幽灵 ≥20 才动手）。
             pass
     return n
 

@@ -215,11 +215,62 @@ def db_has_key(key, rel):
         return True      # 读不到库就保守跳过
 
 
+def rollback_sql(fid):
+    """回滚用的 SQL（单独拿出来是为了能被回归测试锁住约束语义）。"""
+    return ("SET search_path TO teldrive,public; UPDATE files "
+            "SET status='trashed', deleted_at=now(), updated_at=now() "
+            "WHERE id=%s AND kind='file';" % qt(fid))
+
+
 def rollback_file_row(fid):
-    """探测失败时撤掉自己刚写的 teldrive 行（软删，字节不动）。"""
-    sql = ("SET search_path TO teldrive,public; UPDATE files "
-           "SET deleted_at=now() WHERE id=%s AND kind='file';" % qt(fid))
-    subprocess.run(PSQL, input=sql.encode(), capture_output=True, timeout=60)
+    """探测失败时撤掉自己刚写的 teldrive 行（软删，字节不动）。
+
+    2026-12-09（E448）：这里以前只 `SET deleted_at=now()`，而 teldrive 的
+    `files_deleted_at_check` 要求 **status 与 deleted_at 必须同生同死**
+    （active ⇔ deleted_at IS NULL）。UPDATE 每次都被约束拒绝，而
+    `subprocess.run` 的返回码没人看 —— 回滚静默失败，死文件一直挂在
+    teldrive 里当 active。实测：七九河开 S01E30 的尾部 part 读不出来，
+    收尾每轮 register→probe 超时→「回滚」→ 行还活着 → 下一轮再收尾，
+    30 分钟一圈，顺带每圈制造一次 A3/A6 脏数据告警。
+    现在按约束写成 trashed + deleted_at，并把失败打出来（不再吞）。
+    """
+    sql = rollback_sql(fid)
+    try:
+        r = subprocess.run(PSQL, input=sql.encode(), capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        log("  !! 回滚 %s 失败（psql 起不来）：%s" % (fid, str(e)[:120]))
+        return False
+    err = (r.stderr or b"").decode("utf-8", "replace").strip()
+    if r.returncode != 0 or err:
+        log("  !! 回滚 %s 失败：%s" % (fid, err[:200] or ("rc=%d" % r.returncode)))
+        return False
+    return True
+
+
+def _bump_dead(item, detail):
+    """探测失败计数：连续 3 次即标记 dead，停止每 30 分钟重复登记同一坏件。
+
+    2026-12-09 实测：七九河开 S01E30 的 6 个分片尾部读超时，16:06/18:07/18:36
+    三次「登记→探测失败→回滚」；质量巡检把坏件行硬删后，本脚本下一轮又会把它
+    重新登记（td_has_rel=False）→ 死循环。写进 manifest 的 dead 标记是唯一的
+    per-run 判据：同一 run 只死一次，重新上传会是新的 run_id，不受影响。
+    """
+    p = item["path"]
+    d = item["manifest"]
+    n = int(d.get("probe_fails") or 0) + 1
+    d["probe_fails"] = n
+    d["last_probe_error"] = str(detail)[:200]
+    d["last_probe_ts"] = time.strftime("%F %T")
+    if n >= 3:
+        d["dead"] = True
+        d["dead_reason"] = "probe_fail_x%d: %s" % (n, str(detail)[:120])
+    tmp = p + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+    except OSError:
+        pass
 
 
 def write_journal(run_id, obj):
@@ -277,6 +328,12 @@ def candidates(min_age_min, window_h=None, quiet=False):
     for p in paths:
         d = read_json(p)
         if not isinstance(d, dict) or not d.get("done"):
+            continue
+        if d.get("dead"):
+            item = {"run_id": os.path.basename(p)[:-5], "path": p,
+                    "manifest": d,
+                    "reason": "已标记 dead（probe_fails=%s）" % d.get("probe_fails")}
+            skipped.append(item)
             continue
         run_id = os.path.basename(p)[:-5]
         item = {"run_id": run_id, "path": p, "manifest": d}
@@ -367,6 +424,7 @@ def recover(item):
                         "action": "orphan_finish_rollback"}, ensure_ascii=False) + "\n")
             except OSError:
                 pass
+            _bump_dead(item, det)
             res.update(ok=False, stage="probe", detail=det)
             return res
         res["probe"] = det
