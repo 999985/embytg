@@ -23,6 +23,31 @@ PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive", "
 CH = 4413117262
 
 
+def parse_parts(text):
+    """psql 行（part_no/channel_id/message_id/plain_size/stored_size）→ 分片清单。
+
+    2026-12-09（E446）：channel_id 必须逐条保留。旧码 SELECT 不含 channel_id，
+    一律写主频道 CH —— 分片在 emby-2/emby-3 的文件改名后，teldrive 拿主频道号
+    去取消息，读请求永久挂死（水星领航员 S01E05 实测）。
+    """
+    parts = []
+    for line in (text or "").splitlines():
+        if not line.strip():
+            continue
+        no, ch, mid, plain, stored = line.split("\t")
+        parts.append({"part_no": int(no), "channel_id": int(ch),
+                      "message_id": int(mid),
+                      "plain_size": int(plain), "stored_size": int(stored)})
+    return parts
+
+
+def manifest_parts(parts):
+    """分片清单 → pc_register manifest 的 parts（channel_id 原样带走）。"""
+    return [{"part_no": p["part_no"], "channel_id": p["channel_id"],
+             "message_id": p["message_id"], "plain_size": p["plain_size"],
+             "stored_size": p["stored_size"]} for p in parts]
+
+
 def update_ledger(c, rel, new_rel, tmdb=0, drop_id=False):
     """台账 rel 迁移：**只改调用方明确指定的列**，没指定的一律原样保留。
 
@@ -199,15 +224,8 @@ def main():
     if not fid:
         print("  找不到文件 %s" % old_name)
         return 2
-    parts = []
-    for line in psql("select part_no, message_id, plain_size, stored_size from file_parts "
-                     "where file_id='%s' order by part_no" % fid).splitlines():
-        if not line.strip():
-            continue
-        no, mid, plain, stored = line.split("\t")
-        parts.append({"part_no": int(no), "message_id": int(mid),
-                      "plain_size": int(plain), "stored_size": int(stored),
-                      "channel_id": CH})
+    parts = parse_parts(psql("select part_no, channel_id, message_id, plain_size, stored_size "
+                             "from file_parts where file_id='%s' order by part_no" % fid))
     if not parts:
         print("  没有分片记录")
         return 3
@@ -248,9 +266,7 @@ def main():
         psql("delete from files where id='%s'" % fid)
         man = {"name": new_name, "src": "", "total_size": sum(p["plain_size"] for p in parts),
                "channel_id": CH, "chunk_bytes": 0, "mime_type": "video/mp4",
-               "parts": [{"part_no": p["part_no"], "message_id": p["message_id"],
-                          "plain_size": p["plain_size"], "stored_size": p["stored_size"]}
-                         for p in parts],
+               "parts": manifest_parts(parts),
                "done": True}
         r = subprocess.run([sys.executable, os.path.join(HERE, "pc_register.py"), "--folders", folder],
                            input=json.dumps(man, ensure_ascii=False), capture_output=True, text=True)

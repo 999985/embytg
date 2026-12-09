@@ -260,6 +260,38 @@ def series_path_index(series):
 
 
 # ---------------------------------------------------------------- 对账
+LIBDB = os.environ.get("EMBYTG_LIBDB",
+                       "/var/lib/docker/volumes/embytg_embydata/_data/data/library.db")
+
+
+def orphan_episodes():
+    """A23：SeriesPresentationUniqueKey 为空的 Episode 行（Show 视图看不见）。
+
+    2026-12-09：Series 重建（改名 / 年份修正 / 幽灵 Series 清理）后，旧 Episode 行的
+    SPUK 没回填 → Emby 的 `/Shows/{id}/Episodes` 不返回它们；实测 97 集 / 17 部
+    （偶像活动Stars 50 集只返回 3，用户侧就是「这剧缺集」）。五账按 Path 对账
+    完全看不见这种「行在、Path 对、但没挂到任何剧下」的状态，必须单独读
+    library.db 才抓得到。判据只读，不动任何数据。
+
+    返回 [{"id", "path", "key"}]；path 是相对挂载根的 rel（与 gap.path 同口径）。
+    """
+    if not os.path.exists(LIBDB):
+        return []
+    con = sqlite3.connect("file:%s?mode=ro" % LIBDB, uri=True, timeout=15)
+    try:
+        rows = con.execute(
+            "select Id, Path from MediaItems where type=8 "
+            "and (SeriesPresentationUniqueKey is null or SeriesPresentationUniqueKey='') "
+            "and Path is not null and (Path like '%.mp4' or Path like '%.mkv')").fetchall()
+    finally:
+        con.close()
+    out = []
+    for iid, path in rows:
+        rel = (path or "").replace(PREFIX + "/", "", 1)
+        out.append({"id": str(iid), "path": rel, "key": key_of(rel)})
+    return out
+
+
 def reconcile(lib_filter=None):
     td = ledger_teldrive()
     tg = ledger_tgdb()
@@ -309,6 +341,18 @@ def reconcile(lib_filter=None):
                          "season": k[2], "ep": k[3], "quality": k[4],
                          "detail": "同一集落了 %d 个不同文件，字节相同" % len(_its),
                          "path": ""})
+
+    # 0.5) A23 孤儿 Episode：SPUK 为空 → Show 视图看不见（type=8，读 library.db）
+    #      这一类差异在任何一本「按 Path」的账里都不存在，只能单独查。
+    for _o in orphan_episodes():
+        _k = _o["key"] or ("", "", None, None, "")
+        if lib_filter and _k[0] != lib_filter:
+            continue
+        gaps.append({"kind": "orphan_episode", "lib": _k[0], "series": _k[1],
+                     "season": _k[2], "ep": _k[3], "quality": _k[4],
+                     "detail": "SeriesPresentationUniqueKey 为空，Show 视图不可见（Id=%s）"
+                               % _o["id"],
+                     "path": _o["path"]})
 
     # 1) teldrive 有、tg.db 无 → 台账缺口
     for k in td:
@@ -612,6 +656,18 @@ def repair(gaps, only=None, cooldown_h=12):
                      r.get("Failed", 0)))
             done["episode_missing_emby"] += r.get("Created", 0) + r.get("Refreshed", 0)
             only = (only or []) + ["__skip_series_refresh__"]
+
+    if _scanpath_ok and (not only or "orphan_episode" in only):
+        # A23：SPUK 为空的孤儿集 —— TargetedScan 按 Path 命中已有行，会回填
+        # ParentId / SeriesPresentationUniqueKey（实测 97 集全部归零）。
+        # 绝不用 Series 级 Refresh：它重新枚举季目录，会造重复条目（M18）。
+        todo = [g for g in gaps if g["kind"] == "orphan_episode" and g.get("path")
+                and allow("scanpath:" + g["path"])]
+        if todo:
+            r = emby_scan.scan_paths([PREFIX + "/" + g["path"] for g in todo][:200])
+            print("  ✓ ScanPath 回填孤儿集 %d 条：Refreshed=%d Failed=%d"
+                  % (len(todo), r.get("Refreshed", 0), r.get("Failed", 0)))
+            done["orphan_episode"] += r.get("Refreshed", 0) + r.get("Created", 0)
 
     # E115（2026-11-22 夜，第四处漏口）：插件可用时**绝不**再用 Series 级 Recursive=true。
     # 这条兜底原来写成 `if not only or (...)`：--repair 全量模式（systemd 每 15 分钟跑）

@@ -27,6 +27,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -96,6 +97,39 @@ def tier_of(w, h):
     return "SD"
 
 
+def parts_anomalies():
+    """A23：`file_parts` 里「同频道消息号跨度异常」或「part_no 重复」的文件。
+
+    2026-12-09 实测：manifest 续传会复用早已被删的分片（`pc_upload.py` 命中
+    total_size+chunk 相同就直接 `mani=old`），旧消息号写回去 → 读该文件恒超时。
+    签名很硬：同一文件同一频道内 message_id 跨度 >5000（全库正常值 p100 只有 2827），
+    或同一个 (file_id, part_no) 出现多行。
+    跨频道比是假象（消息号按频道各自编号），所以必须先按 (file_id, channel_id) 分组。
+    """
+    sql = """
+with s as (
+  select file_id, channel_id, max(message_id)-min(message_id) as sp
+  from file_parts group by file_id, channel_id
+), d as (
+  select file_id from file_parts group by file_id, part_no having count(*)>1
+)
+select f.name from s join files f on f.id=s.file_id
+ where s.sp > 5000 and f.status='active'
+union
+select f.name from d join files f on f.id=d.file_id where f.status='active'
+"""
+    try:
+        p = subprocess.run(
+            ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
+             "-d", "teldrive", "-At", "-f", "-"],
+            input=sql, capture_output=True, text=True, timeout=180)
+        if p.returncode != 0:
+            return set(), "psql rc=%s" % p.returncode
+        return set(x.strip() for x in p.stdout.splitlines() if x.strip()), ""
+    except Exception as e:                                   # noqa: BLE001
+        return set(), str(e)[:80]
+
+
 def collect():
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
     rows = con.execute(
@@ -156,6 +190,9 @@ def main():
     a = ap.parse_args()
 
     bad, landed = collect()
+    anom, aerr = parts_anomalies()
+    if anom:
+        bad["A8_parts_span"] = anom
     old, meta = load_base()
     out = ["=== 不变量日检 %s ===" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M")]
 
@@ -191,6 +228,8 @@ def main():
             out.append("  (告警发送失败: %s)" % str(e)[:80])
     else:
         out.append("  没有新增违例（存量在按计划清理）")
+    if aerr:
+        out.append("  ⚠ A8_parts_span 没查成（%s）—— 不是「没有」，是没查" % aerr)
 
     if not a.no_write:
         # 2026-12-09（B10）：告警**没送达**时不许把这批新增吸收进基线。

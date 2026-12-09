@@ -124,6 +124,28 @@ def msg_gone(rel):
     return "消息已删（%s 核对）" % time.strftime("%m-%d %H:%M", time.localtime(row[0]))
 
 
+def fresh_ok(rel, window=900):
+    """最近 window 秒内刚被验成「能读」的，不许当死片退回。
+
+    2026-12-09（E447）：水星领航员 S01E05 的 channel_id 修复刚落地，20:09:42
+    read_verify 复验 OK（ok_at 更新），但 requeue_dead 的候选清单是**起跑时**
+    取的快照（fail_at>ok_at），45s 探针又撞上 teldrive 换映射的过渡窗口 →
+    20:10:42 把一条健康文件连台账一起删了。选单到动手之间必须再看一眼
+    read_verify：只要有人在这之后验过 OK，就跳过（下轮仍坏会再入选）。
+    """
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % _db(), uri=True, timeout=20)
+        row = con.execute("select ok_at, fail_at from read_verify where path=?",
+                          (rel,)).fetchone()
+        con.close()
+    except Exception:                                            # noqa: BLE001
+        return False
+    if not row:
+        return False
+    ok_at, fail_at = int(row[0] or 0), int(row[1] or 0)
+    return ok_at > fail_at and (time.time() - ok_at) < window
+
+
 def mount_healthy(timeout=45):
     """拿一条**已知能读**的片子做正向对照，判断挂载/整盘是否正常。
 
@@ -384,6 +406,10 @@ def main():
             # 消息级已确认字节没了：不必再去 FUSE 上读一个注定读不出来的文件。
             print("    ✗ 确认读不出（%s）：%s" % (ev, name[:40]))
             todo.append((rel, collect(rel)))
+            continue
+        if fresh_ok(rel):
+            # E447：选单快照之后刚被复验 OK 的，探针一次失败不足以判死。
+            print("    ✓ 刚复验 OK，跳过：%s" % name[:40])
             continue
         ok, err, ms = readable(rel)
         if ok:
