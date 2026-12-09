@@ -15,6 +15,8 @@ cd /opt/embytg/pipeline || exit 1
 OWNER="relabel-drain"
 LOG=logs/relabel_drain.log
 LIMIT="${RELABEL_DRAIN_LIMIT:-50}"
+YIELD_IDLE="${RELABEL_DRAIN_YIELD_IDLE:-2}"   # A22：批次边界无条件让锁的秒数
+YIELD_BUSY="${RELABEL_DRAIN_YIELD_BUSY:-90}"  # A22：有人在 wait 排队时让锁的秒数
 say() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
 
 # 1) 作业锁：TTL 3600，每轮续约（同 owner 重复 acquire 只刷新 since）。
@@ -69,4 +71,20 @@ PY
     no_progress=0
   fi
   sleep 2
+
+  # A22（2026-12-09）：批次边界**显式让出作业锁**。
+  # 实测 08:35–14:05 autofix_watch 12/12 轮 lock_busy：一个跑 4 小时的 drain 如果一直
+  # 攥着锁，30 分钟一轮的白名单自愈/其它 agent 全被饿死。有人在 ops_lock wait 排队就
+  # 让 90s（够走完一轮处置）；没人排队让 2s（保持节奏、给定时任务一个真实窗口）。
+  # 让出期间锁被别人拿走时本脚本退场，embytg-relabel-drain.timer 10 分钟后再拉起
+  # ——drain 是最低优先级，永远不该压住自愈。
+  /usr/bin/python3 ops_lock.py release --owner "$OWNER" >/dev/null 2>&1
+  w="$(/usr/bin/python3 ops_lock.py waiters --count 2>/dev/null || echo 0)"
+  case "${w:-0}" in ''|*[!0-9]*) w=0;; esac
+  if [ "$w" -gt 0 ]; then
+    say "让锁 ${YIELD_BUSY}s 给排队者：$(/usr/bin/python3 ops_lock.py waiters 2>/dev/null)"
+    sleep "$YIELD_BUSY"
+  else
+    sleep "$YIELD_IDLE"
+  fi
 done

@@ -26,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "tg.db")
 RETITLE = os.path.join(HERE, "retitle_tmdb.py")
 LOG = os.path.join(HERE, "logs", "relabel_quality.log")
-RANK = {"2160p": 4, "1080p": 3, "720p": 2, "SD": 1}
+RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "SD": 0}
 NAME_RE = re.compile(r"-\s*(2160p|1080p|720p|SD)(?=[.\s]|$)")
 
 
@@ -41,13 +41,16 @@ def log(msg):
 
 
 def tier_of(w, h):
-    if w >= 3000 or h >= 1800:
-        return "2160p"
-    if w >= 1700 or h >= 1000:
-        return "1080p"
-    if w >= 1200 or h >= 700:
-        return "720p"
-    return "SD"
+    """画质档位 —— 与入库命名唯一口径 gha_finish.quality_from_dims 一致。
+
+    2026-12-09（E444）：原来是三档宽度优先（w>=1700→1080p），与入库命名
+    （五档、高度也参与）不一致：1720x720 在这里被当成 1080p，relabel 永远
+    不修它；而 output_quality 用入库口径判「名实不符」→ daily_ops 恒红一条。
+    改名脚本和判据必须同一把尺子，否则「该修的永远不修、判据天天报警」。
+    """
+    import rename_by_measure as _RMB
+    t = _RMB.tier(w, h)
+    return "SD" if str(t).lower() == "sd" else t
 
 
 def _vfs_refresh(reldir):
@@ -72,6 +75,65 @@ def _vfs_refresh(reldir):
             print("  ⚠ vfs refresh 未确认: %s" % ((r.stdout or r.stderr or "")[:120],))
     except Exception as e:                                      # noqa: BLE001
         print("  ⚠ vfs refresh 异常: %s" % str(e)[:100])
+
+
+FLOOR_BY_TIER = {"2160p": 2.0, "1080p": 0.8, "720p": 0.4, "SD": 0.4}
+
+
+def low_after_relabel(size, dur, real):
+    """高报改成真实档位后，是否掉到该档位的兜底线以下。
+
+    返回 mbps（低于线）或 None（达标/无数据）。纯函数，便于回归测试。
+
+    2026-12-09（E444）：高报 2160p 的文件改成真实的 1080p 名字后，daily_ops 的
+    「新入库质量」按**文件名档位**取兜底线（1080p→0.8Mbps）。实测圆桌派 S08
+    的 0.68–0.77Mbps 文件改名后立刻变成「低于兜底·漏网」——它既不是新下载，
+    也没人记兜底账（准入时按 2160p 档 2.0 线拒了，是改档后才掉下来的）。
+    漏网判据本意是抓「闸门被绕过」，改名造成的掉档必须在这里记账。
+    """
+    try:
+        size, dur = int(size or 0), float(dur or 0)
+    except (TypeError, ValueError):
+        return None
+    if size <= 0 or dur <= 0:
+        return None
+    mbps = size * 8 / dur / 1e6
+    floor = FLOOR_BY_TIER.get(real)
+    if floor is None or mbps >= floor:
+        return None
+    return round(mbps, 2)
+
+
+def _account_if_low(new_rel, real):
+    """改名成功后，若掉到新档位兜底线以下 → 写 quality_fallback 兜底账。
+
+    账键与 daily_ops/output_quality 一致（series, season, ep），走 quality_gate
+    唯一出口；写账失败只记日志，不影响改名结果。
+    """
+    try:
+        import quality_gate as QG
+        import daily_ops as D
+        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+        try:
+            row = con.execute(
+                "select size, dur_sec from resource_state where rel=?",
+                (new_rel,)).fetchone()
+        finally:
+            con.close()
+        if not row:
+            return
+        mbps = low_after_relabel(row[0], row[1], real)
+        if mbps is None:
+            return
+        series, season, ep = D.episode_key_of(new_rel)
+        QG.log_fallback("relabel", {
+            "series": series, "season": season, "ep": ep,
+            "rel": new_rel, "label": real, "mbps": mbps,
+            "reason": "below_admit_line_after_relabel"})
+        log("   ↳ 掉档记账：%s %s %.2fMbps < %.1f（兜底账已写）"
+            % (series, real, mbps, FLOOR_BY_TIER[real]))
+    except Exception as e:                                     # noqa: BLE001
+        log("   ! 掉档记账失败（不影响改名）：%s" % str(e)[:80])
 
 
 def _err_tail(text, width=200):
@@ -166,6 +228,7 @@ def main():
         elif r.returncode == 0 and "登记" in (r.stdout or ""):
             ok += 1
             log("   ✓ %s" % " / ".join(t.strip() for t in tail)[:100])
+            _account_if_low(x["new_rel"], x["real"])
         else:
             fail += 1
             log("   ✗ rc=%s %s" % (r.returncode, _err_tail(r.stderr or r.stdout or "")))

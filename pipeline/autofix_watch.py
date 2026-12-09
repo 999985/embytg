@@ -10,7 +10,11 @@
 
 本脚本的契约：
   · 只在**真的动了手**（fixed > 0）或**有 blocker** 时输出；否则 stdout 为空 = 静默。
-  · 任何写动作前抢 ops_lock（CRON_COMMON §十，单写者）；抢不到就一行说明并退出 0。
+  · 任何写动作前抢 ops_lock（CRON_COMMON §十，单写者）。
+  · A22（2026-12-09）：抢不到**不再立刻放弃**，而是登记成等待者（ops_lock.py wait）最多
+    --wait 秒。实测 08:35–14:05 因为 relabel-drain 连跑 4 小时不让锁，本任务 12/12 轮
+    全部 lock_busy 空转——白名单自愈等于停摆 5.5 小时。现在 drain 会在批次边界看
+    waiters 并让锁，所以「等」是有意义的；等满仍拿不到才跳过。
   · 全部结果写 logs/autofix_watch.log（每次一行 JSON），autofix.py 自己写 logs/autofix.jsonl。
   · 退出码恒为 0：定时任务不该因为「没活可干」记失败。
 
@@ -64,11 +68,14 @@ def log(rec):
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def lock(action, why=None):
+def lock(action, why=None, extra=()):
     cmd = [sys.executable, LOCK, action, "--owner", OWNER]
     if why:
         cmd += ["--why", why]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    cmd += list(extra)
+    # timeout 要大于 --wait（排队上限），否则 subprocess 先被砍掉，等待者文件靠 wait
+    # 自己的 deadline 兜底（也会删，但日志会缺一行 waited_s）。
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
     return r.returncode, (r.stdout or r.stderr or "").strip()
 
 
@@ -76,18 +83,31 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true", help="只检查，不动手")
     ap.add_argument("--items", default=",".join(ITEMS), help="覆盖白名单（逗号分隔）")
+    ap.add_argument("--wait", type=int, default=900,
+                    help="锁被占用时最多排队等多少秒（A22；0=旧行为，立刻跳过）")
+    ap.add_argument("--interval", type=float, default=5.0, help="排队重试间隔秒")
     a = ap.parse_args()
 
     items = [x.strip() for x in a.items.split(",") if x.strip()]
     if a.dry:
         cmd = [sys.executable, AUTOFIX, "--only", ",".join(items)]
     else:
-        rc, out = lock("acquire", "autofix_watch 白名单自动处置")
+        if a.wait > 0:
+            rc, out = lock("wait", "autofix_watch 白名单自动处置",
+                           ["--timeout", str(a.wait), "--interval", str(a.interval)])
+        else:
+            rc, out = lock("acquire", "autofix_watch 白名单自动处置")
         if rc != 0:
-            # 别人正在改生产：本轮不动手，说一句就退（不重试、不绕过，CRON_COMMON §十）
-            log({"skipped": "lock_busy", "detail": out[:200]})
-            print("自动处置跳过：ops_lock 被占用（%s）" % (out[:120] or "unknown"))
+            # 等满仍被占：别人正在改生产，本轮不动手，说一句就退（不绕过，CRON_COMMON §十）
+            log({"skipped": "lock_busy", "detail": out[:200], "wait_max_s": a.wait})
+            print("自动处置跳过：等锁 %ds 未取得（%s）" % (a.wait, out[:120] or "unknown"))
             return 0
+        try:
+            _waited = json.loads(out).get("waited_s") if out.startswith("{") else None
+        except (ValueError, AttributeError):
+            _waited = None
+        if _waited and _waited >= 5:
+            log({"lock": "waited", "waited_s": _waited})
         cmd = [sys.executable, AUTOFIX, "--apply", "--only", ",".join(items)]
 
     cmd += ["--json"]
