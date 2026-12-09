@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -115,6 +116,50 @@ def _budget_ok(need_gb):
         print("  %s" % (line[-1] if line else "本机出口额度不足"))
         return False
     return True
+
+
+# 换片下载的磁盘闸（2026-12-10 磁盘事故：02:50 盘只剩 9G、03:00 剩 4.3G）
+# 为什么额度闸不够：E425 只管出口流量，不管盘。实测一次「逆鳞 720p→2160p」
+# 候选台账 24GB，与五路 lane 的 media.slotN 并发下载，把 99G 的盘压到 4G ——
+# 再低一点 teldrive/PG/Emby 就写不进去，属于会伤库的红线。
+DISK_MARGIN_GB = 8.0        # 片体积之外给系统/其它 lane 留的余量
+DISK_MIN_FREE_GB = 6.0      # 下载过程中低于这个值立刻中止（保护整机）
+
+
+def _disk_ok(need_gb, path="/opt"):
+    """下载前判盘：need×1.2 + 8GB 余量。返回 (ok, free_gb)。"""
+    free_gb = shutil.disk_usage(path).free / 1e9
+    return free_gb >= max(float(need_gb), 0.1) * 1.2 + DISK_MARGIN_GB, free_gb
+
+
+def _run_download(cmd, dst, cap_bytes, min_free_gb=DISK_MIN_FREE_GB, poll_sec=2.0):
+    """跑 curl 并在下载过程中盯体积与磁盘余量。
+
+    两个必须在下行中拦、不能等下载完再核的东西：
+      ① 体积：源谎报体积时（台账 2GB、实际推 22GB），curl `--max-filesize`
+         只在响应带 Content-Length 时生效，流式源能一路写到盘满；
+      ② 余量：与 lane 并发时 free 掉到 6GB 以下必须立刻停，宁可这一条失败。
+
+    返回 (CompletedProcess, 中止原因 or None)。
+    """
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    limit = int(cap_bytes * 1.2) if cap_bytes and cap_bytes > 0 else 0
+    reason = None
+    while p.poll() is None:
+        time.sleep(poll_sec)
+        try:
+            size = os.path.getsize(dst)
+        except OSError:
+            size = 0
+        if limit and size > limit:
+            reason = "下载体积 %d > 台账×1.2（%d）" % (size, limit)
+        elif shutil.disk_usage("/opt").free / 1e9 < min_free_gb:
+            reason = "磁盘余量 < %.0fGB" % min_free_gb
+        if reason:
+            p.kill()
+            break
+    out, err = p.communicate()
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err), reason
 
 def _wait_mount(rel, size, timeout=180):
     p = os.path.join(MNT, rel)
@@ -514,6 +559,14 @@ def main():
         if not a.dry and not _budget_ok(max(need_gb, 0.5)):
             print("  ⛔ 本机出口额度不足（需 %.1f GB），本次不下载；额度 00:00 重置" % max(need_gb, 0.5))
             return 7
+        # 2026-12-10：额度够了不代表盘放得下。换片单片 2–24GB，与五路 lane 并发时
+        # 必须留出 8GB 系统余量，否则 free 会掉到 4G（teldrive/PG/Emby 同盘）。
+        _dok, _free_gb = _disk_ok(need_gb)
+        if not a.dry and not _dok:
+            print("  ⛔ 磁盘余量 %.1fGB < 需要 %.1fGB（片 %.1fGB×1.2 + %.0fGB 余量），本次不下载；"
+                  "等 lane 腾出空间再来" % (_free_gb, max(need_gb, 0.1) * 1.2 + DISK_MARGIN_GB,
+                                          max(need_gb, 0.1), DISK_MARGIN_GB))
+            return 9
         url = "%s/Videos/%s/stream?Static=true&api_key=%s" % (base, a.src_id, token)
         print("  下载 → %s" % dst)
         if a.dry:
@@ -537,7 +590,14 @@ def main():
         if a.limit_rate:
             cmd += ["--limit-rate", a.limit_rate]
         cmd.append(url)
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r, _abort = _run_download(cmd, dst, _cap)
+        if _abort:
+            print("  [x] 下载中止：%s（已删除半片，保护磁盘）" % _abort)
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+            return 8
         if _cap > 0 and os.path.exists(dst) and os.path.getsize(dst) > _cap * 1.2:
             _got = os.path.getsize(dst)
             print("  [x] 下载体积异常 %d > 台账 %d（×1.2），删除并放弃这一条" % (_got, _cap))
@@ -559,6 +619,11 @@ def main():
                         except ValueError:
                             size = 0
             if r.returncode in (22, 56) and size > 0:
+                _dok2, _free2 = _disk_ok(size / 1e9)
+                if not _dok2:
+                    print("  ⛔ 分段拉取前磁盘余量 %.1fGB 不足（需 %.1fGB），放弃这一条"
+                          % (_free2, size / 1e9 * 1.2 + DISK_MARGIN_GB))
+                    return 9
                 print("  整档 GET 被拒（rc=%d），改分段拉取 size=%.2f GB" % (r.returncode, size / 1e9))
                 import chunked_fetch
                 if chunked_fetch.fetch(url, dst, size, a.chunk_mib * 1024 * 1024) != 0:

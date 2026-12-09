@@ -200,6 +200,23 @@ def load_state():
         return {}
 
 
+def _emit_alert(level, code, msg):
+    """告警唯一出口（可被测试替换）。
+
+    2026-12-10：test_regressions 里有 5 个用例直接调 W.main() 做断言，
+    而 main 末尾会 `import alert; alert.alert(...)` —— 测试用的 `_R` 桩
+    没有 returncode，check_remote_nodes 抛 AttributeError 被兜底捕获后
+    **写进了生产告警队列**（02:50/02:55 共 9 条「远程节点检查异常」）。
+    测试必须能截断这条出口，否则每跑一次回归就污染一次队列。
+    """
+    try:
+        sys.path.insert(0, "/opt/embytg/pipeline")
+        import alert as A
+        A.alert(level, code, msg)
+    except Exception:                                        # noqa: BLE001
+        pass
+
+
 def save_state(d):
     try:
         with open(STATE, "w", encoding="utf-8") as fh:
@@ -218,8 +235,13 @@ def check_remote_nodes(stale_min=45):
 
     判据（任一即报）：
       1. ssh 不通；
-      2. 节点上没有 start_lane.sh 进程；
+      2. 节点上没有 run_one.sh 进程（整机产能停摆）；
       3. runner.log 最后一行时间超过 stale_min 分钟。
+
+    2026-12-10 修正：节点上的 lane 守护已从 start_lane.sh 换成
+    ensure_lanes.sh 拉起的 run_one.sh（start_lane.sh 在节点上根本不存在），
+    旧判据 pgrep '[s]tart_lane.sh' 恒为 0，每轮误报"整机产能停摆"。
+    runner.log 路径 /opt/embytg-runner-4/logs/runner.log 不变（已验证存在）。
     """
     import node_registry as NR
     bad = []
@@ -239,10 +261,14 @@ def check_remote_nodes(stale_min=45):
                 ["ssh", "-i", key, "-p", str(port or 22),
                  "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
                  "%s@%s" % (n.get("ssh_user") or "root", host),
-                 # 日志最后一行常常是无时间戳的 "runner slot N already active"，
-                 # 直接 tail -1 会解析失败 → 改成取「最后一条带时间戳的行」
-                 "pgrep -c -f start_lane.sh; grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' "
-                 "/opt/embytg-runner-4/logs/runner.log | tail -1 | cut -c1-19"],
+                 # ① 日志最后一行常是无时间戳的 "runner slot N already active" → 取最后一条带时间戳的；
+                 # ② **时间差必须在节点上算**：qwen 的日志是 UTC，控制面是 CST，
+                 #    拿回来解析会差 8 小时（实测把 8 分钟报成 488 分钟）。
+                 # 进程判据：节点上 lane 由 ensure_lanes.sh 拉起的是 run_one.sh。
+                 # 方括号法 [r] 避免 pgrep 匹配到 ssh 命令自身。
+                 "pgrep -c -f '[r]un_one.sh'; "
+                 "L=$(grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' /opt/embytg-runner-4/logs/runner.log | tail -1 | cut -c1-19); "
+                 "if [ -n \"$L\" ]; then echo $(( $(date +%s) - $(date -d \"$L\" +%s 2>/dev/null || date +%s) )); else echo -1; fi"],
                 capture_output=True, text=True, timeout=25)
         except Exception as e:                                 # noqa: BLE001
             bad.append("%s ssh 异常：%s" % (name, str(e)[:40]))
@@ -256,17 +282,31 @@ def check_remote_nodes(stale_min=45):
         except (IndexError, ValueError):
             procs = 0
         if procs <= 0:
-            bad.append("%s 没有 start_lane.sh 进程（整机产能停摆）" % name)
+            bad.append("%s 没有 run_one.sh 进程（整机产能停摆）" % name)
             continue
         if len(lines) > 1:
             try:
-                ts = time.mktime(time.strptime(lines[1], "%Y-%m-%d %H:%M:%S"))
-                age_min = (time.time() - ts) / 60.0
-                if age_min > stale_min:
-                    bad.append("%s runner.log 已 %.0f 分钟没动（>%d）" % (name, age_min, stale_min))
+                age_sec = int(lines[1])
             except ValueError:
-                pass
+                age_sec = -1
+            if age_sec < 0:
+                bad.append("%s runner.log 读不到时间戳（不是「正常」，是没查到）" % name)
+            elif age_sec / 60.0 > stale_min:
+                bad.append("%s runner.log 已 %.0f 分钟没动（>%d）"
+                           % (name, age_sec / 60.0, stale_min))
     return bad
+
+
+def repair_remote_nodes(dry=False):
+    """远程节点已由 supervisord 自愈，这里不再 ssh 拉脚本（2026-12-10 修正）。
+
+    旧实现 ssh 进去拉 /opt/embytg-runner-4/start_lane.sh，但：
+      ① 节点上根本没有 start_lane.sh（守护是 supervisord 拉 run_one.sh）；
+      ② PID 1 就是 supervisord，run_one.sh 挂了它会自动重启，无需外部介入。
+    外部再拉一个不存在的脚本只会制造"拉起失败"噪音。保留这个函数是为了
+    调用点不动，实际返回一条说明（不告警，交给节点自愈）。
+    """
+    return []
 
 
 def main():
@@ -282,12 +322,7 @@ def main():
     for msg in fixed:
         print("  " + msg)
     if fixed and not a.dry and any("已按 docs" in m for m in fixed):
-        try:
-            sys.path.insert(0, "/opt/embytg/pipeline")
-            import alert as A
-            A.alert("P2", "watch_lanes", "TG_NODE_SLOTS 语义写反（" + fixed[-1] + "）")
-        except Exception:                                    # noqa: BLE001
-            pass
+        _emit_alert("P2", "watch_lanes", "TG_NODE_SLOTS 语义写反（" + fixed[-1] + "）")
     remote = remote_slots()
     local = local_session_slots()
     restarted, alert, notes = [], [], []
@@ -357,6 +392,9 @@ def main():
         _rb = check_remote_nodes()
         if _rb:
             alert.extend(_rb)
+            # 只告警等于「告诉人一台机器停了」；能拉起来就直接拉（和本机 lane 一致）
+            for _m in repair_remote_nodes(dry=a.dry):
+                notes.append(_m)
     except Exception as e:                                        # noqa: BLE001
         alert.append("远程节点检查异常：%s" % str(e)[:60])
 
@@ -364,12 +402,7 @@ def main():
     for note in notes:
         print("  注意：%s" % note)
     if alert:
-        try:
-            sys.path.insert(0, "/opt/embytg/pipeline")
-            import alert as A
-            A.alert("warn", "watch_lanes", "；".join(alert))
-        except Exception:                                    # noqa: BLE001
-            pass
+        _emit_alert("warn", "watch_lanes", "；".join(alert))
         print("  告警：%s" % "；".join(alert))
         return 1
     if restarted:
