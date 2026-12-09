@@ -253,6 +253,8 @@
   "promote_admins.py",
   "provision_pending_bots.py",
   "prune_noise.sh",
+  "pt_fetch.py",
+  "pt_match.py",
   "pt_search.py",
   "purge_dups.py",
   "quality_gate.py",
