@@ -2784,9 +2784,12 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
         _st_stats = {}
         try:
             with contextlib.redirect_stdout(sys.stderr):
+                # 2026-12-09（用户「资源多看几个，别第一个满足就不看其他源」）：2 → 6。
+                # max_hosts 数的是「拿到候选的源数」，2 等于只比两家；同档位里码率更高的
+                # 那份根本轮不到。洗版已关闭，补集这一次就是定稿。
                 cands = SP.resolve_candidates(
                     g, item["series"], int(item["season"]), ep,
-                    exclude=HARD_EXCLUDE, max_hosts=2, year=item.get("year", 0),
+                    exclude=HARD_EXCLUDE, max_hosts=6, year=item.get("year", 0),
                     order_labels=allowed, stats=_st_stats,
                     skip_pairs=parked_pairs_cached(), tmdb=item.get("tmdb") or 0)
         finally:
@@ -3005,7 +3008,7 @@ def try_upgrade(item, available_labels, leased, min_bytes, max_bytes, run_id,
         with contextlib.redirect_stdout(sys.stderr):
             cands = SP.resolve_candidates(
                 g, item["series"], int(item["season"]), int(item["ep"]),
-                exclude=HARD_EXCLUDE, max_hosts=3, year=item.get("year", 0),
+                exclude=HARD_EXCLUDE, max_hosts=5, year=item.get("year", 0),
                 order_labels=allowed, stats=_st_stats,
                 skip_pairs=parked_pairs_cached(), tmdb=item.get("tmdb") or 0)
     finally:
@@ -3087,8 +3090,11 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
             # 当晚又被 upgrade 成 2160p」（今天 19/19 次升级都是 3 天内新入库的）。
             # 多比两个源的代价是每集多几次搜索，省下的是一整集 3-5GB 的重下。
             _sstat = {}
+            # 2026-12-09（用户「资源多看几个，别第一个满足就不看其他源」）：5 → 8。
+            # 洗版车道已关闭（入库一次到位），选源就是最后一次机会；
+            # 多问 3 个源的成本是几次 Episodes 请求，省下的是一整集 3-5GB 的重下。
             sources = SP.resolve_series_all(
-                g, item["series"], exclude=HARD_EXCLUDE, max_hosts=5,
+                g, item["series"], exclude=HARD_EXCLUDE, max_hosts=8,
                 year=item.get("year", 0), order_labels=allowed,
                 hint=(item.get("source_label"), item.get("source_series_id")),
                 stats=_sstat, tmdb=item.get("tmdb") or 0)

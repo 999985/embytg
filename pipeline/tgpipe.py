@@ -971,6 +971,30 @@ def _gen_episode_nfo(it, nfo_path):
         f.write("\n".join(lines) + "\n")
 
 
+def _gen_movie_nfo(it, media_path):
+    """电影侧车：根元素必须是 `<movie>`。
+
+    2026-12-09：电影分支原来复用 `_gen_episode_nfo`，写出的是 `<episodedetails>`。
+    Emby 的电影解析器不认这个根元素里的 year/releasedate —— 实测《重返心动圣诞》
+    (item 200253) 落地后 Name 对、**ProductionYear 与 PremiereDate 全空**。
+    电影没有年份就没法按年份排序、重拍片也难分辨。
+
+    有 tmdb id 走 nfo_gen.fetch_movie（唯一出口：NFO + 同名海报 + 演员）；
+    id 缺失时写最小 `<movie>`（title/year），绝不退回 episodedetails。
+    """
+    try:
+        import nfo_gen
+    except Exception:                                      # noqa: BLE001
+        return None
+    mid = it.get("mid")
+    if it.get("src") == "tmdb" and mid:
+        _it, res = nfo_gen.fetch_movie({"id": int(mid), "media": media_path})
+        if res and res.get("nfo"):
+            return res["nfo"]
+    return nfo_gen.write_minimal_nfo(media_path, it.get("title") or "",
+                                     it.get("year") or "")
+
+
 def _file_qual(n):
     """从库内文件名解析画质；无法判定时返回 '*'（通配，宁可不上也不重复）。"""
     m = re.search(r"(2160p|1080p|720p)", n, re.I)
@@ -1477,7 +1501,11 @@ async def apply(items, state, dry=False, c=None, dst=None):
                 continue
             if it["kind"] == "movie":
                 base_dir = ensure_folder(lib, MOVIES_DIR)
-                parent = base_dir if len(parts) == 1 else ensure_folder(folder, base_dir)
+                # 2026-12-09：电影一律落 per-title 目录（官方命名 + pertitle 迁移的目标形态）。
+                # 原来单文件电影直接落分类目录，naming_audit 每部都报 M_no_title_folder，
+                # 只能靠 pertitle 迁移事后追着搬（实测 21:19「重返心动圣诞」又平落一条）。
+                # 多段电影在上面已按「非秒转」跳过，这里 len(parts) 恒为 1。
+                parent = ensure_folder(folder, base_dir)
             else:
                 lib_dir = ensure_folder(lib, TV_DIR)
                 show = ensure_folder(folder, lib_dir)
@@ -1530,11 +1558,8 @@ async def apply(items, state, dry=False, c=None, dst=None):
             print(f'  + {lib}/{fname}  {total/1e9:.2f}GB  parts={len(got)}  {it["src"]}={it.get("mid")}')
             # E008/P0-2: 记录精确落地路径（容器内口径 /mnt/embytg/...），供增量通知
             if it["kind"] == "movie":
-                if len(parts) == 1:
-                    it["_landed"] = [f"/mnt/embytg/Movies/{lib}/{fname}"]
-                else:
-                    it["_landed"] = [f"/mnt/embytg/Movies/{lib}/{folder}/{nm}"
-                                     for nm in sent_names]
+                # 与上面 parent 的 per-title 目录保持一致，否则 NFO/送扫路径指到不存在的平铺路径
+                it["_landed"] = [f"/mnt/embytg/Movies/{lib}/{folder}/{nm}" for nm in sent_names]
             else:
                 it["_landed"] = [f"/mnt/embytg/TV/{lib}/{folder}/Season {it['season']:02d}/{fname}"]
             # 2026-11-14（E084）：转存必须**同步写 NFO**，否则 Emby 拿文件名当分集标题。
@@ -1553,7 +1578,10 @@ async def apply(items, state, dry=False, c=None, dst=None):
                 _stem = os.path.splitext(os.path.basename(_lp))[0]
                 _nfo = os.path.join(_p, _stem + ".nfo")
                 if not os.path.exists(_nfo):
-                    _gen_episode_nfo(it, _nfo)
+                    if it["kind"] == "movie":
+                        _gen_movie_nfo(it, _lp)
+                    else:
+                        _gen_episode_nfo(it, _nfo)
             except Exception as _e:                        # noqa: BLE001
                 print(f"  ! NFO 生成失败 {it.get('title')}: {type(_e).__name__}",
                       file=sys.stderr, flush=True)

@@ -120,26 +120,66 @@ def stuck_sessions(ips, _run=None):
 
 
 def load():
+    """读回「节点名 -> 状态」表。
+
+    E449（2026-12-09 21:2x）：旧实现 `return d` 返回的是整份 `{"nodes": {...}}`，
+    而 main() 又 `save({"nodes": st})` —— 每跑一轮就多套一层 "nodes"，14 轮后
+    json.dump 递归爆栈，状态文件变成 120KB 的 `{"nodes":{"nodes":...}}` 垃圾，
+    save() 的 `except: pass` 把 RecursionError 吞了，只剩每 2 分钟一个 9964 字节
+    的 .tmp 残骸（实测 566 个）。更致命的是 `st[name]` 一直写在**外层**，节点状态
+    从来没被读回来 → fails 永远从 1 开始 → FAILS_TO_KILL=3 的杀会话分支一次都没
+    执行过，隧道半死时自愈等于没有。
+
+    现在只认 nodes 下一层、值是 dict 的条目；历史坏格式一律当空（不继承垃圾）。
+    """
     try:
-        d = json.load(open(STATE, encoding="utf-8"))
+        with open(STATE, encoding="utf-8") as fh:
+            d = json.load(fh)
     except Exception:                                          # noqa: BLE001
         return {}
-    # 旧格式（AWS 单节点 {"fails": N}）：迁移成空的多节点状态，不再延续
-    # 已退役节点的失败计数。
-    if "nodes" not in d:
+    nodes = d.get("nodes") if isinstance(d, dict) else None
+    if not isinstance(nodes, dict):
         return {}
-    return d
+    return {k: v for k, v in nodes.items()
+            if isinstance(v, dict) and k not in ("nodes", "ts")}
 
 
-def save(d):
+def save(nodes, ts=None):
+    """原子写回。失败必须出声（stderr 进 tunnel_heal.log），并清掉自己的 tmp。"""
+    tmp = None
     try:
         os.makedirs(os.path.dirname(STATE), exist_ok=True)
         tmp = STATE + ".tmp.%d" % os.getpid()
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(d, fh)
+            json.dump({"nodes": nodes, "ts": ts or time.time()}, fh)
         os.replace(tmp, STATE)
-    except Exception:                                          # noqa: BLE001
-        pass
+        tmp = None
+    except Exception as e:                                     # noqa: BLE001
+        print("[warn] 状态写回失败：%s: %s" % (type(e).__name__, e),
+              file=sys.stderr)
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def sweep_stale_tmps(max_age=3600):
+    """清掉被杀进程留下的 .tmp 残骸（systemd TimeoutStartSec 是 SIGKILL，
+    finally 不会跑）。只碰本脚本前缀且超过 max_age 的文件。"""
+    d = os.path.dirname(STATE)
+    base = os.path.basename(STATE) + ".tmp."
+    now = time.time()
+    for name in os.listdir(d) if os.path.isdir(d) else []:
+        if not name.startswith(base):
+            continue
+        p = os.path.join(d, name)
+        try:
+            if now - os.path.getmtime(p) > max_age:
+                os.unlink(p)
+        except OSError:
+            pass
 
 
 def heal_node(n, st, now):
@@ -208,11 +248,12 @@ def main():
     if not targets:
         print("注册表里没有带 tunnel_port 的远程节点，跳过")
         return 0
+    sweep_stale_tmps()
     st = load()
     now = time.time()
     for n in targets:
         st[n["name"]], _ = heal_node(n, st, now)
-    save({"nodes": st, "ts": now})
+    save(st, now)
     return 0
 
 

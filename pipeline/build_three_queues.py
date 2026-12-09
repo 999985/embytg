@@ -325,8 +325,20 @@ def main():
         result["fill"] = len(fill)
         result["fill_path"] = OUT_FILL
     if a.lane in ("all", "upgrade"):
-        upgrade = load_upgrade(a.upgrade_limit)
-        write_json(OUT_UPGRADE, {**meta, "lane": "upgrade", "items": upgrade})
+        # 2026-12-09 用户政策：**入库一次到位，不再跑后期洗版**。
+        # 原话：「我希望的入库是一次就拿到满意的就行，不能太低不需要强行最高，
+        #         不要后面还得 upgrade」。
+        # 依据：入库侧已经有 FLOOR 闸（best_pick.FLOOR：2160p≥3.0 / 1080p≥1.5 / 720p≥0.6，
+        # 低于它的候选在 pick 阶段就被丢弃并记 quality_floor），所以"进来的都是达标的"；
+        # 存量里低于标准的按既定红线「低画质不删」留着，不再花产能去换。
+        # 临时恢复洗版：UPGRADE_LANE=1。
+        if os.environ.get("UPGRADE_LANE", "0") == "1":
+            upgrade = load_upgrade(a.upgrade_limit)
+        else:
+            upgrade = []
+        write_json(OUT_UPGRADE, {**meta, "lane": "upgrade", "items": upgrade,
+                                 "note": "政策关闭（2026-12-09）：入库一次到位，不做后期洗版；"
+                                         "UPGRADE_LANE=1 可临时恢复"})
         result["upgrade"] = len(upgrade)
         result["upgrade_path"] = OUT_UPGRADE
     print(json.dumps(result, ensure_ascii=False))

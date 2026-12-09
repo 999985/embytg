@@ -1487,13 +1487,21 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
         _hosts_with_hit += 1
         if max_hosts and _hosts_with_hit >= int(max_hosts):
             break
-        # 2026-11-14：已拿到 2160p 就不再比后面的源。
-        # 这个函数的目的是"比画质挑最好"，而 rank=4 已经是不可能被超越的档位，
-        # 继续列集只是烧配额（实测列集 214 次/小时 vs 每小时出 4 集）。
-        # 代价：同为 2160p 时不再比较码率/HDR —— 对"有没有更好的版本"这个判断无影响，
-        # upgrade lane 也只在现有是 1080p/720p 时才会来扫，4K 出现即是确定要换。
-        if int(quality.get("rank") or 0) >= 4:
-            break
+        # 2026-12-09（用户：「资源多看几个，别第一个满足就不看其他源」）
+        # 原来：拿到 rank>=4（**任何** 2160p）就 break —— 3.0Mbps 的 4K 会挡住后面
+        # 11Mbps 的 4K，同为 4K 时码率/HDR 完全不比。以前还有 upgrade 车道兜第二次，
+        # 现在洗版已关闭（入库一次到位），一次选差就是永久。
+        # 现在：只有「达到标准档」才提前收工（2160p 11.6 / 1080p 4.5 / 720p 2.0 Mbps），
+        # 没到标准档就继续问后面的源；源数量上限仍由 max_hosts 兜（配额护栏）。
+        try:
+            import best_pick as _BP
+            _mb = float(quality.get("bitrate") or 0) / 1e6 or _BP.estimate_mbps(
+                quality.get("size") or 0, quality.get("runtime") or 0)
+            if _mb >= float(_BP.STD.get(_BP.tier_of(quality.get("label") or ""), 1e9)):
+                break
+        except Exception:                                      # noqa: BLE001
+            if int(quality.get("rank") or 0) >= 4:             # 兜底：老行为
+                break
     if stats is not None:
         try:
             stats["sources"] = len(order)
