@@ -204,6 +204,121 @@ def _bk_path():
     raise RuntimeError("retitle_backup 文件名 64 次抢占失败：%s" % stem)
 
 
+def migrate_sidecars(old_rel, new_rel, tmdb, no_nfo=False, mnt="/opt/embytg/mnt/embytg",
+                     fetch_movie=None, vfs_refresh=None, row_active=None, log=print):
+    """改名后的侧车迁移（唯一实现，顺序是铁律）。
+
+    2026-12-10（A6 新增 · 祖宗十九代）：原实现先 `os.replace(old.nfo, new.nfo)`，
+    teldrive 把旧行置 trashed、新行不落地；紧接着 nfo_gen 的写入落在 VFS 还没看见的
+    新名字上，静默失败 —— 盘上整晚没有 .nfo，A6 次日才报。正确顺序：
+
+      1) **先按新名写出**（新建行最可靠，实测 03:28 一次成功）
+      2) 回查「盘上存在 + teldrive 行 active」都成立
+      3) 只有 2 成立才删旧名侧车（任何时刻至少一份 NFO 在）
+
+    剧集侧车按字节复制，不能调 fetch_movie（电影解析器，M19）。
+    """
+    old_p = os.path.join(mnt, old_rel)
+    new_p = os.path.join(mnt, new_rel)
+    old_n = os.path.splitext(old_p)[0] + ".nfo"
+    new_n = os.path.splitext(new_p)[0] + ".nfo"
+    old_side = [p for p in (old_n, os.path.splitext(old_p)[0] + "-poster.jpg")
+                if os.path.exists(p)]
+    res = {"nfo": None, "ok": False}
+    if no_nfo:
+        return res
+    is_ep = bool(re.search(r"S\d{1,2}E\d{1,3}", os.path.basename(new_rel)))
+
+    if vfs_refresh is None:
+        def _vfs(d):
+            try:
+                subprocess.run(["curl", "-sS", "-X", "POST", "http://127.0.0.1:5572/vfs/forget",
+                                "-H", "Content-Type: application/json",
+                                "-d", json.dumps({"dir": d})], capture_output=True, timeout=60)
+                subprocess.run(["curl", "-sS", "-X", "POST", "http://127.0.0.1:5572/vfs/refresh",
+                                "-H", "Content-Type: application/json",
+                                "-d", json.dumps({"dir": d, "recursive": "true"})],
+                               capture_output=True, timeout=120)
+            except Exception:                                    # noqa: BLE001
+                pass
+        vfs_refresh = _vfs
+
+    if row_active is None:
+        def _row_active(name):
+            """等行出现并激活（teldrive 经挂载登记是异步的）。"""
+            for _try in range(6):
+                time.sleep(1)
+                try:
+                    cur = psql("SET search_path TO teldrive,public; "
+                               "SELECT status FROM files WHERE name='%s' ORDER BY created_at DESC LIMIT 1;"
+                               % name.replace("'", "''")).strip()
+                    if cur == "active":
+                        return True
+                    r = psql("SET search_path TO teldrive,public; "
+                             "UPDATE files SET status='active', deleted_at=NULL, updated_at=now() "
+                             "WHERE name='%s' AND status='trashed' RETURNING id;"
+                             % name.replace("'", "''"))
+                    if r.strip():
+                        return True
+                except Exception:                                # noqa: BLE001
+                    pass
+            return False
+        row_active = _row_active
+
+    def _write():
+        if os.path.exists(new_n):
+            return
+        if is_ep:
+            if os.path.exists(old_n):
+                with open(old_n, "rb") as fi, open(new_n, "wb") as fo:
+                    fo.write(fi.read())
+                log("  侧车按新名复制 → %s" % os.path.basename(new_n))
+        else:
+            if fetch_movie is None:
+                if HERE not in sys.path:
+                    sys.path.insert(0, HERE)
+                import nfo_gen as NG
+                NG.fetch_movie({"id": tmdb, "media": new_p})
+            else:
+                fetch_movie(new_p)
+            log("  侧车已重写")
+
+    _write()
+    ok = row_active(os.path.splitext(os.path.basename(new_rel))[0] + ".nfo")
+    log("  侧车 status 已激活" if ok else "  ⚠ 侧车激活未成功（NFO 可能 trashed，需 clean_ghost 或手工）")
+
+    for _try in range(3):
+        if os.path.exists(new_n):
+            break
+        vfs_refresh(os.path.dirname(new_rel))
+        time.sleep(2)
+        try:
+            _write()
+        except Exception:                                        # noqa: BLE001
+            pass
+
+    if not os.path.exists(new_n):
+        try:
+            miss = os.path.join(HERE, "logs", "nfo_missing.jsonl")
+            os.makedirs(os.path.dirname(miss), exist_ok=True)
+            with open(miss, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": int(time.time()), "rel": new_rel,
+                                    "src": "retitle_tmdb"}, ensure_ascii=False) + "\n")
+        except Exception:                                        # noqa: BLE001
+            pass
+        log("  ⚠ 新名 NFO 没落地（已记 logs/nfo_missing.jsonl）：%s" % os.path.basename(new_n))
+        return res
+
+    for p in old_side:
+        try:
+            os.remove(p)
+            log("  旧侧车已删：%s" % os.path.basename(p))
+        except Exception:                                        # noqa: BLE001
+            pass
+    res["nfo"], res["ok"] = new_n, True
+    return res
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rel", required=True)
@@ -313,59 +428,11 @@ def main():
 
     # 实测分辨率已在上面的锁内随行迁移（必须先读写旧 rel，见 E437 注释）。
 
-    # 2026-12-08：改名后必须**跟着改侧车名**。
-    # 实测：非凡家庭 S01E01 2160p.mp4 → SD.mp4，.nfo 仍叫 2160p.nfo，
-    # Emby 找不到同名侧车（契约 C4 立刻掉 2 条），而且旧 nfo 成了孤儿。
+    # 侧车迁移：顺序铁律与回查见 migrate_sidecars 的 docstring（先写新名 → 回查 → 删旧名）
     try:
-        MNT = "/opt/embytg/mnt/embytg"
-        _old_p = os.path.join(MNT, a.rel)
-        _new_p = os.path.join(MNT, new_rel)
-        _old_n = os.path.splitext(_old_p)[0] + ".nfo"
-        _new_n = os.path.splitext(_new_p)[0] + ".nfo"
-        if os.path.exists(_old_n) and not os.path.exists(_new_n):
-            os.replace(_old_n, _new_n)
-            print("  侧车改名 → %s" % os.path.basename(_new_n))
-    except Exception as e:                                       # noqa: BLE001
-        print("  侧车改名失败：%s" % str(e)[:60])
-
-    sys.path.insert(0, HERE)
-    import nfo_gen as NG
-    if not a.no_nfo:
-        try:
-            NG.fetch_movie({"id": a.tmdb, "media": os.path.join("/opt/embytg/mnt/embytg", new_rel)})
-            print("  侧车已重写")
-            # 2026-12-10：nfo_gen 经 teldrive API 重写侧车时，新 files 行默认
-            # status='trashed'（正常上传由 finalize 激活，这里绕过了），导致
-            # 挂载/Emby 看不到新 NFO、契约 C4 掉。改名后主动把新 NFO 行激活。
-            _nf = os.path.basename(new_rel)
-            _nf = os.path.splitext(_nf)[0] + ".nfo"
-            # teldrive 经挂载登记 NFO 是异步的（fetch_movie 返回时行可能还没建，
-            # 或刚建仍是 trashed，晚 1-2s 才落）。重试几次直到 active，
-            # 否则立即 UPDATE 命中 0 行、等行出现时已是 trashed。
-            import time as _t
-            _ok = False
-            for _try in range(6):
-                _t.sleep(1)
-                try:
-                    # 已 active 就算成功（行可能早被别的流程激活）
-                    _cur = psql("SET search_path TO teldrive,public; "
-                                "SELECT status FROM files WHERE name='%s' ORDER BY created_at DESC LIMIT 1;"
-                                % _nf.replace("'", "''")).strip()
-                    if _cur == "active":
-                        _ok = True
-                        break
-                    _r = psql("SET search_path TO teldrive,public; "
-                              "UPDATE files SET status='active', deleted_at=NULL, updated_at=now() "
-                              "WHERE name='%s' AND status='trashed' RETURNING id;"
-                              % _nf.replace("'", "''"))
-                    if _r.strip():
-                        _ok = True
-                        break
-                except Exception:
-                    pass
-            print("  侧车 status 已激活" if _ok else "  ⚠ 侧车激活未成功（NFO 可能 trashed，需 clean_ghost 或手工）")
-        except Exception as e:                                        # noqa: BLE001
-            print("  侧车失败：%s" % str(e)[:60])
+        migrate_sidecars(a.rel, new_rel, a.tmdb, no_nfo=a.no_nfo, log=print)
+    except Exception as e:                                        # noqa: BLE001
+        print("  侧车失败：%s" % str(e)[:60])
     # 2026-12-09（E437）：改名后旧路径的 Emby 条目必须删掉 —— 文件已不存在，
     # 留着就是 ghost_emby（用户点开转圈），C1 每轮报一次。新路径立刻 TargetedScan
     # 建条目（唯一出口），别等 embygap 30 分钟。

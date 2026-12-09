@@ -122,7 +122,7 @@ def _budget_ok(need_gb):
 # 为什么额度闸不够：E425 只管出口流量，不管盘。实测一次「逆鳞 720p→2160p」
 # 候选台账 24GB，与五路 lane 的 media.slotN 并发下载，把 99G 的盘压到 4G ——
 # 再低一点 teldrive/PG/Emby 就写不进去，属于会伤库的红线。
-DISK_MARGIN_GB = 8.0        # 片体积之外给系统/其它 lane 留的余量
+DISK_MARGIN_GB = 12.0       # 片体积之外给系统/其它 lane 留的余量（告警线 15G、autofix 16G）
 DISK_MIN_FREE_GB = 6.0      # 下载过程中低于这个值立刻中止（保护整机）
 
 

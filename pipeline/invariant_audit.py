@@ -131,6 +131,25 @@ select f.name from d join files f on f.id=d.file_id where f.status='active'
 
 
 PROBE_GRACE = 7200          # 落地 2 小时内没探到宽高属正常（探针是异步的）
+NFO_GRACE = 7200            # 落地 2 小时内没 NFO 属正常（nfo_gen 在落盘后异步跑）
+                            # 2026-12-10 03:26 实例：祖宗十九代 03:15 落盘、03:26 被判 A6
+                            # 报警，03:28 nfo_gen 才写出 NFO —— 纯竞态，不是脏数据。
+                            # 与 A3 同一口径：只报「落地够久还缺」的，避免每部新片都报 P1。
+
+
+def a6_missing_nfo(exists, nfo_exists, landed, now, mtime=0.0):
+    """A6 判据：文件在、NFO 不在，且已过 NFO 宽限期（或老件无落地时间）。
+
+    老件 landed=0 必须照报；新落地件给 nfo_gen 留 NFO_GRACE 秒。
+
+    2026-12-10：台账行刚插入时 `landed_at` 可能还是 0（异步补写），于是
+    「刚落地 13 分钟、NFO 正在生成」的片被当成老件报了 P1（祖宗十九代 03:15）。
+    落地时间缺失时**回落到文件 mtime**——文件自己的时间不会骗人。
+    """
+    if not exists or nfo_exists:
+        return False
+    ref = landed or mtime
+    return (not ref) or (now - ref) > NFO_GRACE
 
 
 def collect():
@@ -174,7 +193,16 @@ def collect():
             if mm and mt:
                 keys.setdefault((mt.group(1), int(mm.group(1)), int(mm.group(2))), []).append(k)
         p = os.path.join(MNT, rel)
-        if os.path.exists(p) and not os.path.exists(os.path.splitext(p)[0] + ".nfo"):
+        _exists = os.path.exists(p)
+        _mt = 0.0
+        if _exists:
+            try:
+                _mt = os.path.getmtime(p)
+            except OSError:
+                _mt = 0.0
+        if a6_missing_nfo(_exists,
+                          os.path.exists(os.path.splitext(p)[0] + ".nfo"),
+                          landed, now, _mt):
             bad.setdefault("A6_no_nfo", set()).add(k)
     for k, v in keys.items():
         if len(set(v)) > 1:

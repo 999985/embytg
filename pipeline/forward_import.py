@@ -95,7 +95,19 @@ def main():
     ap.add_argument("--title", default="")
     ap.add_argument("--year", default="")
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--force", action="store_true",
+                    help="无 tmdb 也强行入库（会在台账留 identity_unknown，等于埋一条噪音）")
     a = ap.parse_args()
+
+    # 用户口径（2026-12-10）：「查不到 tmdb 的转存就算了」。
+    # 没有 tmdb 就转发，等于往库里塞一条**无法判重、无法认片**的条目：
+    # teldrive 有行、Emby 有条目，台账却因为 `if a.tmdb:` 根本没登记
+    # → 三方对不上，最后只能靠人肉认片或整条删掉（16 部就是这么来的）。
+    # 所以在唯一的转发入口直接挡住。
+    if not a.tmdb.strip() and not a.force:
+        print("✘ 没有 --tmdb：查不到 tmdb 的转存不入库（用户 2026-12-10 口径）。\n"
+              "  先认片拿到 tmdb id；确要强行入库加 --force。", flush=True)
+        return 2
 
     env = load_env()
     slot, rid = pick_slot()
@@ -114,13 +126,23 @@ def main():
         fid, total = TP.register(parent, a.name, [(r["message_id"], r["size"])])
         print("  teldrive 已登记: %s  %.2f GB" % (fid[:8], total / 1e9))
 
-        if a.tmdb:
-            ok = EI.register_tgdb(a.dir, fid, a.name,
-                                  [{"part_no": 1, "message_id": r["message_id"],
-                                    "plain_size": r["size"], "stored_size": r["size"],
-                                    "channel_id": STORE_CH}],
-                                  int(a.tmdb), a.lib)
-            print("  tg.db 登记:", "OK" if ok else "失败")
+        # 台账必须登记，**跟有没有 tmdb 无关**：不登记就会出现
+        # 「teldrive 有行 / Emby 有条目 / 台账没有」——三方对不上，判重和巡检都看不见它。
+        ok = EI.register_tgdb(a.dir, fid, a.name,
+                              [{"part_no": 1, "message_id": r["message_id"],
+                                "plain_size": r["size"], "stored_size": r["size"],
+                                "channel_id": STORE_CH}],
+                              int(a.tmdb or 0), a.lib)
+        print("  tg.db 登记:", "OK" if ok else "失败")
+        if not a.tmdb:
+            # --force 强行入库的：明确标成 identity_unknown，巡检会跳过而不是天天报
+            import sqlite3 as _s
+            _rel = "%s/%s" % (a.dir.strip("/"), a.name)
+            _c = _s.connect("/opt/embytg/pipeline/tg.db", timeout=30)
+            _c.execute("update resource_state set note='identity_unknown' where rel=?", (_rel,))
+            _c.commit()
+            _c.close()
+            print("  已标记 identity_unknown（无 tmdb）")
 
         dest_dir = os.path.join(MNT, a.dir)
         os.makedirs(dest_dir, exist_ok=True)

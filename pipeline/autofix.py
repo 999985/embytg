@@ -297,9 +297,64 @@ def fix_trashed_parent(apply):
     return out
 
 
-# ── 3. 磁盘偏低 → 回收 teldrive 冷缓存 ───────────────────────────
+# ── 3. 磁盘偏低 → 回收死临时片 + teldrive 冷缓存 ──────────────────
+REPLACE_TMP_DIR = "/opt/embytg-runner/work/replace"
+
+
+def _open_realpaths():
+    """全系统当前被打开的文件（realpath 集合）。用来判定临时片是不是还有人在写。"""
+    out = set()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        d = "/proc/%s/fd" % pid
+        try:
+            fds = os.listdir(d)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                t = os.readlink(os.path.join(d, fd))
+            except OSError:
+                continue
+            if t.startswith("/"):
+                out.add(t)
+    return out
+
+
+def _dead_replace_temps(min_age_s=7200):
+    """work/replace 里「没人打开 + mtime 够老」的换片临时片 = 死文件。
+
+    2026-12-10：换片上传失败（pc_upload rc≠0）时 replace_movie_from_source 直接
+    SystemExit，本地下载的片不删；lowq_replace_batch 也没有任何清理。实测留下
+    一个 24.1GB 的 `逆鳞 (2024) - 720p.mp4`（上传只到 2.2%，worker 已退出），
+    把 99G 的盘压到 3.1G —— 而 fix_disk 原来只清 rclone 冷缓存（40MB），
+    对这类 20GB 级泄漏完全无能为力。
+    判据只看两件可证伪的事：mtime 老（还在下的文件 mtime 每秒都在动）+ 无进程打开。
+    """
+    if not os.path.isdir(REPLACE_TMP_DIR):
+        return []
+    opened = _open_realpaths()
+    now = time.time()
+    dead = []
+    for f in os.listdir(REPLACE_TMP_DIR):
+        p = os.path.join(REPLACE_TMP_DIR, f)
+        try:
+            if not os.path.isfile(p):
+                continue
+            st = os.stat(p)
+        except OSError:
+            continue
+        if p in opened or os.path.realpath(p) in opened:
+            continue
+        if now - st.st_mtime < min_age_s:
+            continue
+        dead.append((p, st.st_size))
+    return dead
+
+
 def fix_disk(apply, floor_gb=16):
-    """磁盘低于 floor_gb 就清冷缓存。
+    """磁盘低于 floor_gb 就清死临时片与冷缓存。
 
     2026-12-10：原来 floor_gb=12，而 daily_ops 的告警线是 free>15 —— 触发点
     比告警线还低，等于「先报警、后自愈」，夜里五路上传把 free 压到 9G 时
@@ -310,10 +365,28 @@ def fix_disk(apply, floor_gb=16):
     st = shutil.disk_usage("/")
     free = st.free / 1e9
     out["free_gb"] = round(free, 1)
-    if free >= floor_gb:
+    # 死临时片：磁盘吃紧时 2 小时就算死；平时留 24 小时给「暂停可续传」的片
+    dead = _dead_replace_temps(7200 if free < floor_gb else 86400)
+    if free >= floor_gb and not dead:
         return out
-    out["found"].append({"dir": "/opt/embytg/cache/varc", "why": "磁盘仅 %.1fG" % free})
+    if free < floor_gb:
+        out["found"].append({"dir": "/opt/embytg/cache/varc", "why": "磁盘仅 %.1fG" % free})
+    for p, sz in dead:
+        out["found"].append({"file": os.path.basename(p)[:48], "gb": round(sz / 1e9, 1),
+                             "why": "换片临时片无人打开且 mtime 已老"})
     if not apply:
+        return out
+    freed = 0
+    for p, sz in dead:
+        try:
+            os.unlink(p)
+            freed += sz
+        except OSError:
+            pass
+    if freed:
+        out["fixed"].append({"dead_temps_gb": round(freed / 1e9, 1),
+                             "after_free_gb": round(shutil.disk_usage("/").free / 1e9, 1)})
+    if free >= floor_gb:
         return out
     # 只删没被打开的冷文件
     open_fds = set()
@@ -324,7 +397,6 @@ def fix_disk(apply, floor_gb=16):
         open_fds = {os.path.realpath(x) for x in (r.stdout or "").splitlines() if x.strip()}
     except Exception:                                          # noqa: BLE001
         pass
-    freed = 0
     for dp, _, fs in os.walk("/opt/embytg/cache/varc/data"):
         for f in fs:
             p = os.path.join(dp, f)
