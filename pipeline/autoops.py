@@ -45,7 +45,7 @@ LOCK = "/tmp/autoops.lock"
 MAX_ACTIONS_PER_CYCLE = 5
 COOLDOWN = {"autoingest_run": 3600, "mount_restart": 1800, "refresh_lib": 600, "purge_trash": 21600,
             "nfo_fill": 1800, "refresh_series": 1800, "restart_container": 1800, "alert": 3600,
-            "gha_watch": 1800}
+            "gha_watch": 1800, "restart_emby": 1800}
 DISK_WARN_GB, DISK_CRIT_GB = 20.0, 12.0
 # 2026-12-07：systemd 单元「重启风暴」的判据窗口。旧判据直接拿 NRestarts
 # （**开机以来累计值**）>=3 报 P1，既不区分退出原因也没有时间窗——embytg-finalize
@@ -731,6 +731,18 @@ def sense():
         f["sessions"] = -1
         audit("sense_error", where="emby", err=str(e)[:120])
 
+    # 2026-12-09（E445）：**容器 running ≠ 服务活着。** 18:09 实测 emby 容器 Up 43 分钟、
+    # RestartCount=0、health=unhealthy 列表为空，但容器内 s6 已停掉 emby-server（PID1 卡在
+    # legacy-cont-init 停止失败），8096 连接被重置、docker exec 报 setns 失败 —— 只看
+    # 「容器在不在」的判据（docker ps / unhealthy / restartCount）全都看不见这种半死状态。
+    # 判据必须打到 HTTP 层；恢复动作见 emby_watchdog.recover（restart → kill+start 兜底）。
+    try:
+        import emby_watchdog as _EW
+        f["emby_http"] = _EW.probe(EMBY)
+    except Exception as e:                                          # noqa: BLE001
+        f["emby_http"] = "000"
+        audit("sense_error", where="emby_probe", err=str(e)[:120])
+
     # 磁盘侧 vs Emby（按库）
     try:
         import lib_reconcile as LR
@@ -874,6 +886,19 @@ def analyze(f, st=None):
         out.append(("P0", "db_bad", "tg.db quick_check 失败", "alert"))
     if f.get("unhealthy"):
         out.append(("P1", "container_bad", "unhealthy: %s" % ",".join(f["unhealthy"]), "restart_container"))
+    # 2026-12-09（E445）：HTTP 层判死，连续 2 轮才动手（避开正常重启窗口；
+    # 2 分钟级的快速自愈由 embytg-embywatch.timer 负责，这里只做兜底）。
+    _http = f.get("emby_http")
+    if _http is not None and _http != "200":
+        _streak = int((st or {}).get("emby_down_streak") or 0) + 1
+        if st is not None:
+            st["emby_down_streak"] = _streak
+        if _streak >= 2:
+            out.append(("P0", "emby_down",
+                        "Emby HTTP %s（容器在跑但服务不应答，连续 %d 轮）" % (_http, _streak),
+                        "restart_emby"))
+    elif st is not None and st.get("emby_down_streak"):
+        st["emby_down_streak"] = 0
     if f.get("lib_diff"):
         out.append(("P1", "index_diff", "库索引差: %s" % json.dumps(f["lib_diff"], ensure_ascii=False),
                     "refresh_series"))
@@ -1042,6 +1067,15 @@ def act(findings, f, st, dry):
                 rc, out = run("docker restart %s" % name, timeout=180)
                 audit("action", code=code, action=action, container=name, rc=rc)
                 print("  ✔ 重启容器 %s rc=%d" % (name, rc))
+        elif action == "restart_emby":
+            import emby_watchdog as _EW
+            r = _EW.recover(EMBY, TOKEN)
+            audit("action", code=code, action=action, **r)
+            print("  ✔ 重启 Emby：%s http=%s 集=%s %.1fs"
+                  % (r["steps"], r["http"], r["episodes"], r["waited_s"]))
+            if not r["ok"]:
+                send_alert("P0", "emby_down", "Emby 半死且自愈失败：http=%s 集=%s"
+                           % (r["http"], r["episodes"]), r)
         elif action == "deep_clean":
             fr = deep_clean()
             audit("action", code=code, action=action, **fr)

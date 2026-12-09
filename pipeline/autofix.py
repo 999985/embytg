@@ -603,6 +603,39 @@ GAP_LOG = os.path.join(HERE, "logs", "emby_probe_gap.jsonl")
 GAP_GRACE_SEC = 1800      # 新条目先空后满是常态（批量迁移/库扫描还在跑），半小时内不判死
 
 
+def _gap_ledger_paths(ids):
+    """Emby 里查不到的条目：回台账找路径。台账行在 = 这条片应该还在库里。
+
+    2026-12-09 E446：18:07 的 P0 里 Emby 索引一度读到 0 条（25207→0）。同一个
+    「空/半死」如果发生在 /Items?Ids= 上，旧代码把「查不到」一律当「条目已删」，
+    于是账本被重写清空、这些条目再也没人重建 —— 静默丢片，比报警更糟。
+    判据用库存真源 tg.db（stage 只有 emby / emby_nofprobe 两种，有行就是该在）：
+    台账行还在 → 保留并重扫重建。故意**不 stat 文件**：Emby 半死时挂载常常一起
+    卡住，逐条 stat 会把 autofix 拖到超时；重扫一个不存在的路径是无害的 no-op。
+    """
+    out = {}
+    if not ids:
+        return out
+    try:
+        con = sqlite3.connect(DB, timeout=10)
+    except Exception:                                          # noqa: BLE001
+        return out
+    try:
+        q = ("select emby_item, path from resource_state where emby_item in (%s)"
+             % ",".join("?" * len(ids)))
+        for ei, p in con.execute(q, list(ids)):
+            if ei and p:
+                out[str(ei)] = p
+    except Exception:                                          # noqa: BLE001
+        return {}
+    finally:
+        try:
+            con.close()
+        except Exception:                                      # noqa: BLE001
+            pass
+    return out
+
+
 def fix_probe_gap(apply):
     """emby_probe_gap 的处置手：已修复/容器条目/已删除的清掉，仍空的再扫一次。
 
@@ -638,13 +671,35 @@ def fix_probe_gap(apply):
     ids = [i for i, _ts in due][:300]
     q = _up.urlencode({"Ids": ",".join(ids), "Fields": "MediaSources,Type,Path"})
     items = (ES._req("/Items?" + q) or {}).get("Items") or []
+    # 问 N 个 Id 一条都不回 = Emby 索引空/半死，不是「这 N 条同时被删了」。
+    # 此时重写账本等于把待修清单清零（18:07 同类：契约读到 emby=0，25207→0）。
+    # 用一条**年轻的**账目条目当哨兵：它都查不到，就是 Ids/索引坏了；它答得出，
+    # 才允许按「这批真没了」出账。没有哨兵可用时按坏库处理（宁可留着）。
+    if not items:
+        sent = [i for i, ts in rows if now - ts < GAP_GRACE_SEC][:2]
+        ok = False
+        for sid in sent:
+            sq = _up.urlencode({"Ids": sid, "Fields": "Type"})
+            if ((ES._req("/Items?" + sq) or {}).get("Items") or []):
+                ok = True
+                break
+        if not ok:
+            out["blocked"].append("Emby 回 0 条且哨兵也查不到（索引空/不可用），"
+                                  "账本原样保留 %d 条" % len(rows))
+            return out
     by = {str(x.get("Id")): x for x in items}
     keep = [(i, ts) for i, ts in rows if now - ts < GAP_GRACE_SEC]
     still = []
+    # 查不到 ≠ 已删：台账行在、文件在盘上 → 条目被弄丢了，必须保留并重扫重建。
+    lost = _gap_ledger_paths([i for i, _ts in due if i not in by])
     for i, ts in due:
         it = by.get(i)
         if not it:
-            continue                                        # 条目已不存在
+            p = lost.get(i)
+            if p:
+                keep.append((i, ts))
+                still.append(p)
+            continue                                        # 条目已不存在（无台账证据）
         t = (it.get("Type") or "").strip()
         if t and t not in ("Movie", "Episode", "Video"):
             continue                                        # 容器条目误报
@@ -661,6 +716,8 @@ def fix_probe_gap(apply):
     os.replace(tmp, GAP_LOG)
     out["fixed"].append("清理 %d 条（已修复/容器/不存在），仍空 %d 条"
                         % (len(rows) - len(set(keep)), len(still)))
+    if lost:
+        out["fixed"].append("台账在但 Emby 查不到 %d 条 → 已保留并重扫重建" % len(lost))
     if still:
         try:
             ES.scan_paths(still[:40])

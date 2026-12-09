@@ -155,18 +155,36 @@ def build_paths(nodes):
     return cache
 
 
+class EmbyUnavailable(RuntimeError):
+    """Emby 索引取不到 ≠ 库里没有条目。
+
+    2026-12-09 18:09 P0（EmbyServer 在容器内退出约 1 分钟）后实测：
+    旧 emby_index() 把 api() 的 None 当成「没有条目」返回 {}，scan() 随即
+    用空索引重建台账 —— 副本上 emby_at>0 **25207 → 0**（5.5s 清空全表收录状态）。
+    索引失败必须显式失败并保留旧列，绝不能写成「Emby 里没有」。
+    """
+
+
 def emby_index():
     """Emby 全量 Movie/Episode：宿主路径 → ItemId / MediaStreams / DateCreated。
     Emby 返回的是容器内路径 /mnt/embytg/...，必须转成宿主 /opt/embytg/mnt/embytg/..."""
     out, start = {}, 0
+    fetched = 0
+    total = None
     while True:
         q = ("/Items?Recursive=true&IncludeItemTypes=Movie,Episode"
              "&Fields=Path,MediaStreams,DateCreated,RunTimeTicks"
-             "&EnableImages=false&EnableTotalRecordCount=false"
+             "&EnableImages=false&EnableTotalRecordCount=true"
              "&Limit=2000&StartIndex=%d" % start)
         d = api(q)
         if not isinstance(d, dict):
-            break
+            raise EmbyUnavailable("Emby /Items 不可达（start=%d）" % start)
+        if total is None:
+            _v = d.get("TotalRecordCount")
+            try:
+                total = int(_v) if _v is not None else None
+            except (TypeError, ValueError):
+                total = None
         items = d.get("Items") or []
         if not items:
             break
@@ -179,9 +197,12 @@ def emby_index():
             out[hp] = {"item": it.get("Id"), "created": it.get("DateCreated"),
                        "rt": int(it.get("RunTimeTicks") or 0),
                        "streams": streams}
+        fetched += len(items)
         start += len(items)
         if len(items) < 2000:
             break
+    if total is not None and fetched < total:
+        raise EmbyUnavailable("Emby 索引不完整：拿到 %d / 应 %d 条" % (fetched, total))
     return out
 
 
@@ -442,7 +463,25 @@ def scan(c):
 
     print("=== 3/3 Emby 索引（MediaStreams）===")
     t0 = time.time()
-    em = emby_index()
+    old_emby = {}
+    emby_ok = True
+    try:
+        em = emby_index()
+        if not em:
+            old_n = c.execute("SELECT count(*) FROM resource_state "
+                              "WHERE emby_at>0").fetchone()[0]
+            if old_n > 0:
+                raise EmbyUnavailable("Emby 返回 0 条，但台账已有 %d 条收录" % old_n)
+    except EmbyUnavailable as e:
+        # 探测失败 ≠ 条目消失（E197 同一形状）：本次不重建收录状态，
+        # 用台账旧列兜底，其余（落盘/NFO/poster）照常刷新。
+        emby_ok = False
+        em = {}
+        old_emby = {r[0]: r[1:] for r in c.execute(
+            "SELECT path, emby_at, emby_item, probed_at, width, height, dur_sec, "
+            "vcodec, acodec, subs FROM resource_state "
+            "WHERE emby_at>0 OR probed_at>0")}
+        print("  ! %s；本次保留台账旧 emby/探测列（不把故障写成空库）" % e)
     print("  Emby 收录 %d 条 %.1fs" % (len(em), time.time() - t0))
 
     print("=== 落库 ===")
@@ -488,6 +527,11 @@ def scan(c):
                 w, h, vcodec, acodec, subs = pick_streams(e["streams"])
                 if w and h:
                     probed = emby_at
+        elif not emby_ok:
+            # Emby 本次取不到：沿用台账上一份收录/探测值（不让故障把条目降级）
+            oe = old_emby.get(full)
+            if oe:
+                emby_at, item, probed, w, h, dur, vcodec, acodec, subs = oe
         tmdb = _tmdb_of(full)
         title = os.path.basename(d)
         if kind == "episode":

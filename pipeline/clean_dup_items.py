@@ -18,6 +18,7 @@
 """
 import argparse
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -94,6 +95,12 @@ def _reparent(con, old_id, keep_id):
     return n_child, n_anc
 
 
+def _tmdb_of(path):
+    """从 {tmdb=NNN} 目录标记取 tmdb id；没有返回 None。"""
+    m = re.search(r"\{tmdb=(\d+)\}", path or "")
+    return m.group(1) if m else None
+
+
 def orphan_items(con):
     """父项已不存在的 Episode(8)/Season(7) 行。"""
     return con.execute(
@@ -117,6 +124,21 @@ def repair_orphans(con):
         ptype = 7 if ctype == 8 else 6
         row = con.execute("select Id from MediaItems where type=? and Path=? order by Id limit 1",
                           (ptype, want)).fetchone()
+        if not row and ctype == 7:
+            # 2026-12-09：剧目录改名（繁→简 / 补 {tmdb=}）后，旧 Season 行的
+            # dirname 已不存在，Path 精确匹配永远失败（实测水星領航員→水星领航员）。
+            # tmdb id 是项目的唯一身份（判重键一律用 tmdb，不用文件名），
+            # 同 tmdb 的 Series 恰好一个时挂回去不算猜；多个 = 歧义，仍留给人工。
+            tm = _tmdb_of(path)
+            if tm:
+                cand = con.execute(
+                    "select Id from MediaItems where type=6 and Path like ? order by Id",
+                    ("%%{tmdb=%s}%%" % tm,)).fetchall()
+                if len(cand) == 1:
+                    row = cand[0]
+                else:
+                    unresolved.append((cid, "tmdb_ambiguous:%s(%d)" % (tm, len(cand))))
+                    continue
         # 集只挂 Season：挂到 Series 不解决问题（下一次扫描仍按季找不到它，照样重建
         # 同 Path 新条目），还会让层级错位 —— 所以宁可报 unresolved 也不猜。
         if not row:
@@ -264,6 +286,27 @@ def apply_repair_orphans(settle=15):
             lk.close()
 
 
+def _wait_api(settle=15, timeout=120):
+    """等 Emby API 真的应答（200/401 都算活着）。返回 True/False。"""
+    import urllib.error
+    import urllib.request
+    url = "http://127.0.0.1:8096/System/Info"
+    deadline = time.time() + timeout
+    time.sleep(min(settle, 15))
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=8) as f:
+                if f.status in (200, 401):
+                    return True
+        except urllib.error.HTTPError as e:
+            if e.code in (200, 401, 403):
+                return True
+        except Exception:                                    # noqa: BLE001
+            pass
+        time.sleep(5)
+    return False
+
+
 def delete_items_by_id(ids, settle=15):
     """按 ItemId 删 library.db 行（幽灵电影用）。**绝不走 API DELETE**。
 
@@ -318,7 +361,14 @@ def delete_items_by_id(ids, settle=15):
         finally:
             con.close()
         subprocess.run(["docker", "start", "emby"], capture_output=True, timeout=180)
-        time.sleep(settle)
+        # 2026-12-09 实战：`docker start` 返回 0 ≠ Emby 起来了。s6 监督进程偶尔卡在
+        # `s6-ipcclient: unable to connect to s6rc-oneshot-runner`，容器 Up、服务死着，
+        # 而这里原来只 sleep(settle) 就返回 → 清理任务报成功，全站却打不开（当晚实测
+        # http=000，重启容器才恢复）。所以必须探到 API 真的应答才算完成。
+        if not _wait_api(settle):
+            subprocess.run(["docker", "restart", "emby"], capture_output=True, timeout=180)
+            if not _wait_api(settle, timeout=180):
+                raise RuntimeError("Emby 重启后 API 仍不可达（已再重启一次，需人工）")
         return {"items_deleted": n_items, "ref_rows": n_ref, "backup": "library.db." + stamp}
     finally:
         try:

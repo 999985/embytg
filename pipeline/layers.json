@@ -26,7 +26,7 @@
   "teldrive_session_guard.py",
   "verify_improvements.py"
  ],
- "generated": "2026-12-08",
+ "generated": "2026-12-09",
  "legacy": [
   "_db_state.py",
   "_inspect_td.py",
@@ -51,6 +51,7 @@
   "claim_reap.py",
   "emby_reconcile.py",
   "emby_scan.py",
+  "emby_watchdog.py",
   "embytg_conf.py",
   "emos_direct.py",
   "fix_nfo_se.py",
