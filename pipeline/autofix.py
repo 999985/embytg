@@ -729,6 +729,81 @@ def fix_probe_gap(apply):
     return out
 
 
+LIBDB = os.environ.get("EMBYTG_LIBDB",
+                       "/var/lib/docker/volumes/embytg_embydata/_data/data/library.db")
+MNT_HOST = os.environ.get("EMBYTG_MNT", "/opt/embytg/mnt/embytg")
+EMBY_CONTAINER_PREFIX = "/mnt/embytg/"
+
+
+def _ghost_series():
+    """路径已不存在、且子树里 0 集的 Series —— 剧目录改名留下的空壳容器。
+
+    2026-12-09 实测：retitle/series_yearfix 把剧目录从 `(未知)` 改成 `(年份)` 后，
+    新 Series 建出来了，旧 Series + 旧 Season（0 集、Path 指向已不存在的目录）
+    原样留着。用户侧表现为**同一部剧在库里出现两次**；现有 reconcile 只清
+    item 级幽灵（集/电影），Series/Season 这类容器节点不在台账里，永远轮不到，
+    于是 88 部剧各留一个空壳（女子落语/编舟记/…）。
+    判据只认「Path 不存在 + 子树 0 集」，不碰任何有集的容器，也不碰磁盘文件。
+    """
+    if not os.path.exists(LIBDB):
+        return []
+    c = sqlite3.connect("file:%s?mode=ro" % LIBDB, uri=True)
+    try:
+        out = []
+        for sid, name, path in c.execute(
+                "select Id,Name,Path from MediaItems where type=6"):
+            if not path or not path.startswith(EMBY_CONTAINER_PREFIX):
+                continue
+            if os.path.exists(os.path.join(MNT_HOST, path[len(EMBY_CONTAINER_PREFIX):])):
+                continue
+            seasons = [r[0] for r in c.execute(
+                "select Id from MediaItems where ParentId=? and type=7", (sid,))]
+            if not seasons:
+                continue
+            eps = sum(c.execute("select count(*) from MediaItems where ParentId=? and type=8",
+                                (se,)).fetchone()[0] for se in seasons)
+            if eps:
+                continue
+            out.append((int(sid), str(name or ""), str(path)))
+        return out
+    finally:
+        c.close()
+
+
+def fix_ghost_series(apply):
+    out = {"name": "ghost_series", "found": [], "fixed": [], "blocked": []}
+    ghosts = _ghost_series()
+    if not ghosts:
+        return out
+    out["found"] = ["%s(%s)" % (n[:18], i) for i, n, _p in ghosts[:8]]
+    if not apply:
+        return out
+    sys.path.insert(0, HERE)
+    import emby_scan as ES                                     # noqa: E402
+    gone = 0
+    for sid, name, path in ghosts:
+        try:
+            c = sqlite3.connect("file:%s?mode=ro" % LIBDB, uri=True)
+            seasons = [r[0] for r in c.execute(
+                "select Id from MediaItems where ParentId=? and type=7", (sid,))]
+            c.close()
+            for se in seasons:
+                try:
+                    ES._req("/Items/%s" % se, method="DELETE")
+                except Exception:                              # noqa: BLE001
+                    pass
+            ES._req("/Items/%s" % sid, method="DELETE")
+            gone += 1
+        except Exception as e:                                 # noqa: BLE001
+            out["blocked"].append("%s:%s" % (sid, str(e)[:60]))
+    left = _ghost_series()
+    out["fixed"].append("删除空壳 Series %d 部（%d→%d）" % (gone, len(ghosts), len(left)))
+    if left:
+        out["blocked"].append("仍剩 %d 部：%s" % (len(left), ",".join(n[:14] for _i, n, _p in left[:3])))
+    return out
+
+
+
 CHECKS = {
     "stale_lock": fix_stale_lock,
     "trashed_newer": fix_trashed_newer,
@@ -740,6 +815,7 @@ CHECKS = {
     "code_drift": fix_code_drift,
     "statekey": fix_statekey,
     "probe_gap": fix_probe_gap,
+    "ghost_series": fix_ghost_series,
 }
 
 

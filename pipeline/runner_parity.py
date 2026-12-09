@@ -28,6 +28,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 LOCAL_DIR = os.environ.get("EMBYTG_RUNNER_DIR", "/opt/embytg-runner")
 
@@ -105,10 +106,25 @@ def remote_codes(cmd, d=LOCAL_DIR, timeout=25):
     return (out or None), ("" if out else "远端没有 .py")
 
 
-def compare(base=None, nodes=None):
-    """返回 {node: {"missing": [...], "stale": [...], "extra": [...], "error": str}}"""
+def compare(base=None, nodes=None, retry_secs=0):
+    """返回 {node: {"missing": [...], "stale": [...], "extra": [...], "error": str}}
+
+    retry_secs>0：发现漂移时等几秒**再比一次**，只报第二次仍然不一致的。
+    为什么需要（2026-12-09）：`autofix.fix_code_drift` 会用 runner_deploy.sh
+    逐节点推送，推完 oracle 还没推 node2 的那几秒里，本检查会报「node2 旧
+    pc_upload.py」——实际两边 md5 完全一致（事后人工核过）。假 FAIL 比不检查更坏，
+    所以这里宁可多花 5 秒。
+    """
     base = base if base is not None else local_codes()
     nodes = nodes or NODES
+    rep = _compare_once(base, nodes)
+    if retry_secs and drift(rep):
+        time.sleep(retry_secs)
+        rep = _compare_once(base, nodes)
+    return rep
+
+
+def _compare_once(base, nodes):
     rep = {}
     for name, cmd in nodes:
         if cmd is None:
@@ -149,7 +165,7 @@ def main():
                     help="有漂移时写一条 P2 告警（同一文件集 24h 去重由 alert.py 负责）")
     a = ap.parse_args()
 
-    rep = compare()
+    rep = compare(retry_secs=0 if os.environ.get("PARITY_NO_RETRY") else 5)
     bad = drift(rep)
 
     if a.json:

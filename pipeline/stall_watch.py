@@ -87,6 +87,29 @@ def _log(msg):
 
 
 def last_landing():
+    """A24（2026-12-09）：最后一次**真实上传**的时间。
+
+    旧实现取 `max(resource_state.landed_at)`，但 landed_at= teldrive created_at，
+    改名/relabel 走「删行+register」会把它刷成 now —— 真停摆被改名掩盖。
+    `.landings/<date>.jsonl` 只在真实入库时写，不受改名影响，改用它。
+    """
+    # 1) 真源：.landings 事件（近 2 天文件）
+    try:
+        latest = 0.0
+        for fp in sorted(glob.glob(os.path.join(HERE, ".landings", "*.jsonl")))[-2:]:
+            with open(fp, encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        ts = float(json.loads(line).get("ts") or 0)
+                    except Exception:                          # noqa: BLE001
+                        continue
+                    if ts > latest:
+                        latest = ts
+        if latest > 0:
+            return latest
+    except Exception:                                          # noqa: BLE001
+        pass
+    # 2) 回退：旧台账口径（可能在改名日失真，但总比 0 好）
     try:
         c = sqlite3.connect("file:%s?mode=ro" % DB, uri=True)
         r = c.execute("select max(landed_at) from resource_state").fetchone()

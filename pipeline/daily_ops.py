@@ -192,6 +192,32 @@ def load_fallback_index(path, keys=None):
     return idx
 
 
+def real_landing_rels(hours=24, now=None):
+    """A24（2026-12-09）：近 N 小时的**真实入库** rel 集合。
+
+    resource_state.landed_at = teldrive created_at，改名/relabel 走「删行+register」
+    会把它刷成 now（实测近24h 报 2737 集，真实只有 227）——一切「近24h入库」
+    统计/告警都必须改用 `.landings` 事件（只在真实上传时写），不能用 landed_at。
+    """
+    now = now or time.time()
+    cut = now - hours * 3600
+    out = {}
+    try:
+        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".landings")
+        for fp in sorted(glob.glob(os.path.join(base, "*.jsonl")))[-2:]:
+            with open(fp, encoding="utf-8") as fh:
+                for ln in fh:
+                    try:
+                        d = json.loads(ln)
+                    except Exception:                          # noqa: BLE001
+                        continue
+                    if float(d.get("ts") or 0) >= cut and d.get("rel"):
+                        out[d["rel"]] = float(d["ts"])
+    except Exception:                                          # noqa: BLE001
+        pass
+    return out
+
+
 def classify_bitrate(rows, fb_index, tol=0.12):
     """把低于码率线的条目分成「兜底已记账」「容器时长异常」与「漏网」。
 
@@ -671,8 +697,13 @@ def main():
         try:
             _c2 = sqlite3.connect("file:%s?mode=ro" % os.path.join(
                 os.path.dirname(os.path.abspath(__file__)), "tg.db"), uri=True, timeout=10)
-            _rows = _c2.execute("select rel, width, height from resource_state "
-                                "where landed_at>=? and width is not null", (int(time.time()) - 86400,)).fetchall()
+            # A24：landed_at 被改名刷成 now（近24h 假报 2737 vs 真实 227），
+            # 用 .landings 的真实 rel 集合过滤，保证"近24h入库质量"数字是真的。
+            _real_rels = real_landing_rels(24)
+            _cand = _c2.execute("select rel, width, height from resource_state "
+                                "where landed_at>=? and width is not null",
+                                (int(time.time()) - 86400,)).fetchall()
+            _rows = [r for r in _cand if r[0] in _real_rels] if _real_rels else _cand
             _c2.close()
         except Exception:                                            # noqa: BLE001
             _rows = []
@@ -757,10 +788,14 @@ def main():
         _r3 = []
         _c3 = sqlite3.connect("file:%s?mode=ro" % _db3, uri=True, timeout=10)
         try:
-            _r3 = [dict(rel=r, size=s, dur=d, w=w or 0, h=h or 0) for r, s, d, w, h in
-                   _c3.execute("select rel, size, dur_sec, width, height from resource_state "
-                               "where kind='episode' and landed_at>=? and dur_sec>0 and size>0",
-                               (int(_now3) - 86400,)).fetchall()]
+            # A24：真实 rel 集合过滤，避免改名刷新的假入库混进码率统计
+            _real_rels3 = real_landing_rels(24)
+            _cand3 = _c3.execute("select rel, size, dur_sec, width, height from resource_state "
+                                 "where kind='episode' and landed_at>=? and dur_sec>0 and size>0",
+                                 (int(_now3) - 86400,)).fetchall()
+            _r3 = [dict(rel=r, size=s, dur=d, w=w or 0, h=h or 0)
+                   for r, s, d, w, h in _cand3
+                   if not _real_rels3 or r in _real_rels3]
         finally:
             _c3.close()
         if not _r3:
@@ -898,12 +933,9 @@ def main():
         import tgpipe as _T
         _q = _T.load_json(_T.PENDING, {"items": [], "cursor": 0})
         _remain = max(0, len(_q.get("items") or []) - int(_q.get("cursor") or 0))
-        _con = sqlite3.connect("file:%s?mode=ro" % os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "tg.db"), uri=True, timeout=10)
-        _cut = int(time.time()) - 6 * 3600
-        _recent = _con.execute("select count(*) from resource_state where landed_at>=?",
-                               (_cut,)).fetchone()[0]
-        _con.close()
+        # A24（2026-12-09）：近6h入库数改用 .landings 真源。原用 landed_at>=?，
+        # 改名/relabel 会把它刷成 now → 假入库掩盖「补扫闸真卡住」。
+        _recent = len(real_landing_rels(6))
         if _remain == 0 and _recent == 0:
             line(False, "转存队列", "队列未消费=0 且近6h零入库：补扫闸可能又卡住了")
         else:

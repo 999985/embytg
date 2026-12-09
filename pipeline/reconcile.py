@@ -216,24 +216,46 @@ def ledger_emby():
         tm = (i.get("ProviderIds") or {}).get("Tmdb")
         series[i["Id"]] = {"tmdb": str(tm) if tm else "", "name": i.get("Name"),
                            "path": i.get("Path") or ""}
-    start = 0
-    while True:
-        d = emby("/Items?Recursive=true&IncludeItemTypes=Episode&StartIndex=%d"
-                 "&Limit=5000&Fields=Path,SeriesId,ParentIndexNumber,IndexNumber,Size"
-                 % start) or {}
-        its = d.get("Items") or []
-        if not its:
+    # 2026-12-09（A21）：扫描期分页两种病，都会把「五账差异」判错：
+    #   ① 重复页 —— 同一个 Id 出现在两页里（reconcile.log 实测 166801,166801、
+    #      195561,195561 等 15 组），dup_path 报「同 Path 有 2 个条目」其实是 1 条；
+    #   ② 漏页 —— 扫描增删条目把 offset 顶掉，某集整轮消失 → 假 episode_missing_emby
+    #      → 有界修补再送扫 → Emby 新建瞬时重复条目 → 下一轮又 dup_path（自激）。
+    # 修法：固定排序（新条目 DateCreated 更大，只往尾部追加，offset 不再被顶动）
+    #      + 按 Id 去重；一遍不齐再补一遍并集（全库 ≈5 次 HTTP，代价可忽略）。
+    seen = set()
+    total = 0
+    extra = 0
+    for _p in range(2):
+        start = 0
+        while True:
+            d = emby("/Items?Recursive=true&IncludeItemTypes=Episode&StartIndex=%d"
+                     "&Limit=5000&SortBy=DateCreated&SortOrder=Ascending"
+                     "&Fields=Path,SeriesId,ParentIndexNumber,IndexNumber,Size"
+                     % start) or {}
+            its = d.get("Items") or []
+            if not its:
+                break
+            total = max(total, int(d.get("TotalRecordCount") or 0))
+            for i in its:
+                if i["Id"] in seen:
+                    continue                 # 重复页：同一 Id 只算一次
+                seen.add(i["Id"])
+                raw = i.get("Path") or ""
+                k = key_of(raw.replace("/mnt/embytg/TV/", "TV/", 1))
+                if k:
+                    eps[k] = {"id": i["Id"], "series_id": i.get("SeriesId")}
+                    eps_all.append({"Id": i["Id"], "Path": raw, "key": k,
+                                    "Size": i.get("Size")})
+                    if _p:
+                        extra += 1               # 第二遍才补到的（第一遍漏页）
+            start += len(its)
+            if start >= (d.get("TotalRecordCount") or 0):
+                break
+        if len(seen) >= total:               # 一遍就齐 → 不做第二遍
             break
-        for i in its:
-            raw = i.get("Path") or ""
-            k = key_of(raw.replace("/mnt/embytg/TV/", "TV/", 1))
-            if k:
-                eps[k] = {"id": i["Id"], "series_id": i.get("SeriesId")}
-                eps_all.append({"Id": i["Id"], "Path": raw, "key": k,
-                                "Size": i.get("Size")})
-        start += len(its)
-        if start >= (d.get("TotalRecordCount") or 0):
-            break
+    if extra:
+        print("  · 集枚举补漏 %d 条（扫描期分页漏页，第二遍补齐）" % extra)
     return series, eps, eps_all
 
 

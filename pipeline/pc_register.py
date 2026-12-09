@@ -148,6 +148,24 @@ def register(manifest, segments, dry=False):
     parts = sorted(manifest["parts"], key=lambda x: int(x["part_no"]))
     size = sum(int(p["plain_size"]) for p in parts)
     default_ch = _norm_ch(int(manifest.get("channel_id") or CHANNEL_ID or 0))
+
+    # A23（2026-12-09）：控制面守卫。runner 的 manifest 按文件名复用，
+    # 死消息被 drop_old/requeue_dead 删掉后重传会原样写回旧号 —— 成品读不出。
+    # 判据必须**按频道分组**算跨度（msg_id 各频道独立编号，跨频道累加会误伤）：
+    # 实测按 (file,channel) 分组后，全库仅 1 组跨度>12000（正是坏文件 29764），
+    # 其余最大 2827。超限直接拒绝，退出码 4。
+    _by_ch = {}
+    for p in parts:
+        _ch = int(p.get("channel_id") or default_ch)
+        _by_ch.setdefault(_ch, []).append(int(p["message_id"]))
+    for _ch, _mids in _by_ch.items():
+        if len(_mids) >= 2 and (max(_mids) - min(_mids)) > 12000:
+            print("A23_REJECT span: 频道 %d 内 message_id 跨度 %d > 12000"
+                  "（min=%d max=%d，%s）"
+                  % (_ch, max(_mids) - min(_mids), min(_mids), max(_mids), name),
+                  file=sys.stderr, flush=True)
+            raise SystemExit(4)
+
     rows = ",".join("(%d,%d,%d,%d,%d)" % (
         int(p["part_no"]), int(p.get("channel_id") or default_ch), int(p["message_id"]),
         int(p["plain_size"]), int(p.get("stored_size", p["plain_size"]))) for p in parts)

@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""pt_ingest.py —— 把 pt_fetch 下好的本地文件装进库（上传 → 登记 → NFO → 送扫）。
+
+为什么要单独一个脚本
+-------------------
+PT 取回来的文件在**本机**，不是 HTTP 直链，走不了 gha_next3 那套「给 runner 一个 URL」
+的路径。本机就是控制面，自己跑 slot1/2/3/5 的上传会话，所以整条链可以本地闭环：
+
+    pt_fetch → pt_ingest(upload→register) → nfo → scan
+
+纪律（都来自项目既有铁律）
+--------------------------
+1. 上传会话**只用本机 slot**；远程节点的 session 从子进程环境里摘掉（双 IP = 废号）。
+2. 登记只走 `pc_register.py`（唯一出口），不自己 INSERT。
+3. 送扫只打**集条目（叶子）**，不刷 Series（会枚举季目录造重复条目）。
+4. 装完必须读回（206）才算成功，不能只看登记返回。
+
+用法
+----
+    python3 pt_ingest.py --file /opt/pt/x.mkv \
+        --folder "TV/国漫/遮天 (2023) {tmdb=224839}/Season 01" \
+        --name "遮天 S01E193 - 2160p.mp4" --apply
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RUNNER = "/opt/embytg-runner"
+sys.path.insert(0, HERE)
+
+import best_pick as BP                                          # noqa: E402
+import read_verify as RV                                        # noqa: E402
+import replace_movie_from_source as R                           # noqa: E402
+
+STORE_CH = 4413117262        # 存储频道（字节仓）；pc_upload 的 --store-ch
+MOUNT = "/opt/embytg/mnt/embytg"   # 注意：不是 /mnt/embytg（rclone 挂在这里）
+
+
+def probe(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                        "format=duration,size,bit_rate",
+                        "-show_entries", "stream=width,height",
+                        "-of", "json", path], capture_output=True, text=True)
+    try:
+        d = json.loads(r.stdout)
+    except Exception:                                          # noqa: BLE001
+        return {}
+    st = (d.get("streams") or [{}])[0]
+    fm = d.get("format") or {}
+    dur = float(fm.get("duration") or 0)
+    size = float(fm.get("size") or 0)
+    br = float(fm.get("bit_rate") or 0) or (size * 8 / dur if dur else 0)
+    return {"dur": dur, "size": size, "mbps": br / 1e6,
+            "width": int(st.get("width") or 0), "height": int(st.get("height") or 0)}
+
+
+def quality_gate(info):
+    """按 best_pick.FLOOR 判：低于地板线不入库（与 HTTP 源同一口径）。"""
+    h = info.get("height") or 0
+    w = info.get("width") or 0
+    # 宽优先：3840x1636（宽银幕 4K）按高度会被误判成 1080p
+    tier = ("2160p" if (w >= 3000 or h >= 2000) else
+            "1080p" if (w >= 1800 or h >= 1000) else
+            "720p" if (w >= 1200 or h >= 700) else "sd")
+    floor = float(BP.FLOOR.get(tier, 0) or 0)
+    ok = info["mbps"] >= floor
+    return ok, "%s %.2f Mbps（地板 %.1f）" % (tier, info["mbps"], floor)
+
+
+def upload(path, name, slot=None):
+    import tg_common as Y
+    env = os.environ.copy()
+    for k, v in Y.load_env().items():
+        env.setdefault(k, v)
+    if slot is None:
+        slot = R._pick_upload_slot()
+    _local, remote = R._upload_slot_for_this_machine()
+    for n in remote:
+        env.pop("TG_SESSION_STRING_%d" % n, None)
+    cmd = [sys.executable, os.path.join(RUNNER, "pc_upload.py"), path,
+           "--name", name, "--session-slot", str(slot),
+           "--store-ch", str(STORE_CH)]
+    print("  上传 slot=%d → %s" % (slot, name), flush=True)
+    r = subprocess.run(cmd, cwd=RUNNER, capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        print((r.stdout or "")[-500:], (r.stderr or "")[-300:], flush=True)
+        raise SystemExit("上传失败 rc=%d" % r.returncode)
+    man = None
+    for line in (r.stdout or "").splitlines():
+        if line.startswith("MANIFEST="):
+            man = line.split("=", 1)[1].strip()
+    if not man or not os.path.exists(man):
+        raise SystemExit("没拿到 manifest")
+    with open(man, encoding="utf-8") as f:
+        mf = json.load(f)
+    parts = [{"part_no": int(p["part_no"]),
+              "channel_id": int(p.get("channel_id") or STORE_CH),
+              "message_id": int(p["message_id"]),
+              "plain_size": int(p["plain_size"])} for p in mf["parts"]]
+    return parts
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--file", required=True)
+    ap.add_argument("--folder", required=True, help="库内目录（相对 TV/ 或 Movies/）")
+    ap.add_argument("--name", required=True, help="库内文件名")
+    ap.add_argument("--slot", type=int, default=0)
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--skip-nfo", action="store_true")
+    a = ap.parse_args()
+
+    if not os.path.exists(a.file):
+        raise SystemExit("文件不存在：%s" % a.file)
+    info = probe(a.file)
+    ok, why = quality_gate(info)
+    print("  源：%s  %.2fGB  %.0fs  %dx%d  %s → %s" % (
+        os.path.basename(a.file)[:60], info.get("size", 0) / 1024 ** 3,
+        info.get("dur", 0), info.get("width", 0), info.get("height", 0),
+        why, "过闸" if ok else "低于地板线"))
+    if not ok:
+        raise SystemExit("画质低于 FLOOR，不入库")
+    if not a.apply:
+        print("（dry）目标：%s/%s" % (a.folder.rstrip("/"), a.name))
+        return 0
+
+    parts = upload(a.file, a.name, a.slot or None)
+    total = sum(p["plain_size"] for p in parts)
+    print("  分片 %d 段 合计 %.2fGB" % (len(parts), total / 1024 ** 3))
+
+    rg = R._register(a.folder, a.name, parts, "video/mp4")
+    if rg.returncode not in (0, 3):
+        print((rg.stdout or "")[-300:], (rg.stderr or "")[-300:], flush=True)
+        raise SystemExit("登记失败 rc=%d" % rg.returncode)
+    print("  登记 OK（rc=%d）" % rg.returncode)
+    R._vfs(a.folder)
+    rel = os.path.join(a.folder.strip("/"), a.name)
+    if not R._wait_mount(rel, total):
+        raise SystemExit("挂载不可见：%s" % rel)
+    okv, err, ms = RV.verify(rel)
+    print("  读回：%s %s（%d ms）" % ("OK" if okv else "FAIL", err, ms))
+    if not okv:
+        raise SystemExit("读回失败")
+
+    if not a.skip_nfo:
+        # ① 台账：resource_state 是 tg.db 的唯一写入口，NFO/巡检都读它
+        subprocess.run([sys.executable, os.path.join(HERE, "resource_state.py"), "--scan"],
+                       capture_output=True, text=True)
+        # ② NFO：--series 认 TMDB id，不认中文名（传名字会「剧=0」空跑）
+        m = re.search(r"\{tmdb=(\d+)\}", a.folder)
+        ser = m.group(1) if m else os.path.basename(a.folder.rstrip("/").rsplit("/Season", 1)[0])
+        subprocess.run([sys.executable, os.path.join(HERE, "nfo_episodes_tmdb.py"),
+                        "--apply", "--series", str(ser), "--allow-placeholder"],
+                       capture_output=True, text=True)
+        # ③ 送扫：只打集条目（叶子），别刷 Series
+        import emby_scan as ES
+        ES.scan_paths([os.path.join(MOUNT, rel)])
+        print("  台账 + NFO + 送扫完成")
+    print("OK %s" % rel)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -428,6 +428,106 @@ CAP_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 CAP_TTL = int(os.getenv("TG_CHAN_CAP_TTL", "1800"))
 
 
+# ─────────────────────────────────────────────────────────────────────
+# A23（2026-12-09）：断点续传的分片有效性判据。
+# 事故：manifest 按文件名复用（MANI_DIR/<basename>.json），total_size+chunk
+# 相同就直接跳过已完成分片。旧消息被 drop_old/requeue_dead 删掉后，重传
+# 原样把死 message_id 写回 → HTTP Range 读 part2+ 恒超时，成品读不出。
+# 实测坏文件同片 message_id 跨度 29764，全库其余最大 2827（p100）。
+# 这里做静态判据（跨频道 / 跨度异常 / 验活名单），纯函数便于离线回归。
+# ─────────────────────────────────────────────────────────────────────
+RESUME_SPAN_LIMIT = int(os.getenv("TG_RESUME_SPAN_LIMIT", "12000"))
+
+
+def classify_resume_parts(parts, target_channel, live_ids=None,
+                          span_limit=None):
+    """筛掉失效的续传分片，返回 (keep, drop_reason)。
+
+    parts: {part_no: {message_id, channel_id, ...}}
+    target_channel: 本轮目标存储频道；分片频道不符即作废（跨频道旧消息）。
+    live_ids: 该频道里确实还活着的 message_id 集合；None=跳过验活只做静态判据。
+    span_limit: message_id 跨度上限，默认 RESUME_SPAN_LIMIT。
+    """
+    limit = int(span_limit or RESUME_SPAN_LIMIT)
+    keep, drop = {}, {}
+    # A23 判据：message_id 各频道独立编号，**必须按频道分组算跨度**，
+    # 否则多频道轮转的正常大文件（实测 26 个）会被误判作废。
+    groups = {}
+    for no in sorted(parts):
+        p = parts[no]
+        mid = int(p.get("message_id") or 0)
+        ch = int(p.get("channel_id") or target_channel or 0)
+        if mid <= 0:
+            drop[no] = "bad_message_id:%s" % mid
+            continue
+        if live_ids is not None and mid not in live_ids:
+            drop[no] = "dead:%d" % mid
+            continue
+        groups.setdefault(ch, []).append((no, mid))
+        keep[no] = p
+    # 频道内跨度异常：混进旧号说明这份 manifest 已被污染 → 整批作废重传。
+    # 实测坏文件频道内跨度 29764，全库其余最大 2827（按频道分组）。
+    bad_groups = set()
+    for ch, items in groups.items():
+        ids = [m for _, m in items]
+        if len(ids) >= 2 and max(ids) - min(ids) > limit:
+            bad_groups.add(ch)
+    if bad_groups:
+        for no, p in list(keep.items()):
+            ch = int(p.get("channel_id") or target_channel or 0)
+            if ch in bad_groups:
+                drop[no] = "span>%d@ch%d" % (limit, ch)
+                keep.pop(no, None)
+    return keep, drop
+
+
+def verify_resume_parts_live(parts, target_channel, sessions, api_id, api_hash,
+                             proxy=None, span_limit=None):
+    """连网验活版：用任一可用 session 对分片 GetMessages，丢掉读到空的。
+
+    返回 (keep, drop_reason)。连网失败（无 session / 全部异常）时降级为
+    纯静态判据，绝不因为验活本身不可用就把好分片全删。
+    """
+    static_keep, static_drop = classify_resume_parts(
+        parts, target_channel, None, span_limit)
+    if not static_keep or not sessions:
+        return static_keep, static_drop
+    mids = sorted({int(p["message_id"]) for p in static_keep.values()})
+    try:
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+
+        async def _probe():
+            for s in sessions:
+                c = None
+                try:
+                    c = TelegramClient(StringSession(s), api_id, api_hash,
+                                       proxy=proxy)
+                    await c.connect()
+                    if not await c.is_user_authorized():
+                        continue
+                    found = await c.get_messages(int(target_channel), ids=mids)
+                    live = {m.id for m in found if m is not None and not getattr(m, "deleted", False)}
+                    return live
+                except Exception:
+                    continue
+                finally:
+                    if c is not None:
+                        try:
+                            await c.disconnect()
+                        except Exception:
+                            pass
+            return None
+        import asyncio
+        live = asyncio.run(_probe())
+    except Exception:
+        live = None
+    if live is None:
+        # 验活不可用 → 保守：保留静态判据结果，不大面积删片。
+        return static_keep, static_drop
+    return classify_resume_parts(static_keep, target_channel, live, span_limit)
+
+
 def _sess_sig(s):
     return hashlib.md5((s or "").encode("utf-8")).hexdigest()[:12]
 
@@ -1258,6 +1358,30 @@ def main():
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(mani, f, ensure_ascii=False, indent=1)
         os.replace(tmp, mani_path)
+
+    # A23（2026-12-09）：续传分片验活。旧代码只要 total_size+chunk 相同就
+    # 复用整份 manifest 并「已存在跳过」，从不校验消息还在不在/是不是本频道；
+    # 死消息被写回 → Range 读超时 → 成品读不出。这里对每个缓存分片做静态判据
+    # (跨频道/跨度异常) + 连网 GetMessages 验活，作废的重传。
+    if parts:
+        _api_id = int(os.getenv("TG_API_ID", "0") or 0)
+        _api_hash = os.getenv("TG_API_HASH", "").strip()
+        _proxy = None
+        try:
+            _proxy = _proxy_for_probe()
+        except Exception:
+            pass
+        _alive_sessions = list(active_sessions) if active_sessions else list(SESSIONS)
+        keep_parts, drop_parts = verify_resume_parts_live(
+            parts, store_ch, _alive_sessions, _api_id, _api_hash, _proxy)
+        if drop_parts:
+            print("  A23 续传验活：作废 %d 个失效分片（%s）→ 重传"
+                  % (len(drop_parts),
+                     ", ".join("#%s:%s" % (k, v) for k, v in
+                               sorted(drop_parts.items())[:8])), flush=True)
+            parts = keep_parts
+            mani["resume_sparse"] = True   # 标记本轮是残缺续传，便于排查
+            save()
 
     print("== %s  %s  区段 %d (每段 %dMiB, 并发 %d 进程)  已完成 %d ==" % (
         display, human(total), nreg, a.chunk_mib, a.jobs, len(parts)), flush=True)
