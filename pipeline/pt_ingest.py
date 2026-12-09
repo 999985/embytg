@@ -38,7 +38,13 @@ import ingest_quota as Q                                        # noqa: E402
 import read_verify as RV                                        # noqa: E402
 import replace_movie_from_source as R                           # noqa: E402
 
-STORE_CH = 4413117262        # 存储频道（字节仓）；pc_upload 的 --store-ch
+# 存储频道**不写死**：走 embytg_conf.store_channel()（env → scale.json → config 三级回退）。
+# 写死一个 id 就是「加频道要改三个文件」的老毛病（E106）。
+try:
+    import embytg_conf as _C
+    STORE_CH = _C.store_channel() or 4413117262
+except Exception:                                              # noqa: BLE001
+    STORE_CH = 4413117262
 MOUNT = "/opt/embytg/mnt/embytg"   # 注意：不是 /mnt/embytg（rclone 挂在这里）
 
 

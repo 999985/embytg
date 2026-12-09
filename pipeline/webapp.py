@@ -287,6 +287,21 @@ def coverage_data(ttl=120):
     return data
 
 
+def api_idcheck(qs):
+    """认片核验数据（idcheck_page.py 生成时落盘，避免每次拉 TMDB）。"""
+    fp = os.path.join(ROOT, "idcheck.json")
+    try:
+        d = json.load(open(fp, encoding="utf-8"))
+    except Exception as e:                                      # noqa: BLE001
+        return {"err": "核验数据未生成，请先跑 idcheck_page.py: %s" % str(e)[:80]}
+    q = (qs.get("q") or [""])[0].strip().lower()
+    items = d.get("items") or []
+    if q:
+        items = [x for x in items if q in (x.get("title") or "").lower()
+                 or q in str(x.get("year", "")) or q in (x.get("rel") or "").lower()]
+    return {"gen": d.get("gen"), "items": items, "total": len(items)}
+
+
 def api_coverage(qs):
     d = coverage_data()
     if d.get("err"):
@@ -458,6 +473,8 @@ class H(http.server.SimpleHTTPRequestHandler):
                 self._json(api_title(qs))
             elif path == "/api/coverage":
                     self._json(api_coverage(qs))
+            elif path == "/api/idcheck":
+                self._json(api_idcheck(qs))
             elif path == "/api/favlist":
                 self._json(api_favlist(qs))
             elif path == "/api/deleted":
@@ -491,7 +508,7 @@ class H(http.server.SimpleHTTPRequestHandler):
                 return
             self.send_error(404)
             return
-        fname = {"catalog": "app2.html"}.get(path.strip("/"))
+        fname = {"catalog": "app2.html", "idcheck": "idcheck.html"}.get(path.strip("/"))
         if fname:
             fp = os.path.join(ROOT, fname)
             if not os.path.exists(fp):

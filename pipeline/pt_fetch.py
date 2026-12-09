@@ -31,6 +31,7 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import pt_providers as PP                                       # noqa: E402
 import pt_search as PS                                          # noqa: E402
 
 CK = "/opt/embytg/config/.cspt_cookies.txt"
@@ -115,43 +116,8 @@ def pick(rows, want_ep="", max_gb=12.0, min_seeds=2, acct=None):
 
 
 def _torrent_bytes(tid):
-    """拿 .torrent 字节。首次下载会被 302 到 downloadnotice，需 POST 表单。"""
-    ck = cookie()
-    url = BASE + "download.php?id=%s" % tid
-    r = subprocess.run(["curl", "-s", "-L", "-c", "/tmp/ptjar.txt", "-b", ck,
-                        "-A", UA, "--max-time", "40", "-D", "/tmp/pthdr.txt",
-                        "-o", "/tmp/ptbody.bin", url], capture_output=True, text=True)
-    hdr = ""
-    try:
-        hdr = open("/tmp/pthdr.txt", encoding="utf-8", errors="ignore").read()
-    except Exception:                                          # noqa: BLE001
-        pass
-    data = b""
-    try:
-        data = open("/tmp/ptbody.bin", "rb").read()
-    except Exception:                                          # noqa: BLE001
-        pass
-    # 正常 .torrent 是 bencode，以 d 开头
-    if data[:1] == b"d":
-        return data, ""
-    # 需要确认首次下载通知
-    if "downloadnotice" in hdr or b"downloadnotice" in data[:4000] or b"firsttime" in data[:4000]:
-        r2 = subprocess.run(["curl", "-s", "-L", "-c", "/tmp/ptjar.txt", "-b", ck,
-                             "-A", UA, "--max-time", "40",
-                             "-d", "id=%s&type=firsttime&hidenotice=1&submit=提交" % tid,
-                             BASE + "downloadnotice.php"],
-                            capture_output=True, text=True)
-        r3 = subprocess.run(["curl", "-s", "-L", "-c", "/tmp/ptjar.txt", "-b", ck,
-                             "-A", UA, "--max-time", "60", "-o", "/tmp/ptbody.bin",
-                             "-w", "%{http_code}", url], capture_output=True, text=True)
-        try:
-            data = open("/tmp/ptbody.bin", "rb").read()
-        except Exception:                                      # noqa: BLE001
-            data = b""
-        if data[:1] != b"d":
-            return b"", "确认后仍拿不到 .torrent（http=%s, %d bytes）" % (r3.stdout.strip(), len(data))
-        return data, ""
-    return b"", "download.php 返回的不是种子（%d bytes）" % len(data)
+    """拿 .torrent —— 站点差异（首次下载确认页等）在 pt_providers 里。"""
+    return PP.get().torrent_bytes(tid)
 
 
 def _rpc(payload, timeout=25):

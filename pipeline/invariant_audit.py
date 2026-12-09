@@ -130,6 +130,9 @@ select f.name from d join files f on f.id=d.file_id where f.status='active'
         return set(), str(e)[:80]
 
 
+PROBE_GRACE = 7200          # 落地 2 小时内没探到宽高属正常（探针是异步的）
+
+
 def collect():
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
     rows = con.execute(
@@ -142,13 +145,17 @@ def collect():
     bad = {}
     keys = {}
     landed_of = {}
+    now = time.time()
     for rel, w, h, size, dur, landed, kind, note in rows:
         k = norm_key(rel)
         landed_of[k] = landed
         m = re.search(r"-\s*(2160p|1080p|720p|SD)(?=[.\s]|$)", rel)
         if size == 0:
             bad.setdefault("A4_zero_size", set()).add(k)
-        if w == 0:
+        # A3：只报「落地够久还是 0」的。刚落地的文件本来就没探过——
+        # 实测每天 ~2700 条落地，旧逻辑每轮都会把在飞的几条报成 P1 脏数据新增，
+        # 告警变成噪音（用户口径：不要从海里找错误）。
+        if w == 0 and (not landed or (now - landed) > PROBE_GRACE):
             bad.setdefault("A3_unprobed", set()).add(k)
         if m and w:
             named, real = m.group(1), tier_of(w, h)

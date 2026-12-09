@@ -26,93 +26,22 @@ CK = "/opt/embytg/config/.cspt_cookies.txt"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 
 
+import pt_providers as PP                                        # noqa: E402
+
+
 def fetch(url):
-    try:
-        ck = open(CK, encoding="utf-8").read().strip()
-    except Exception:                                          # noqa: BLE001
-        return ""
-    r = subprocess.run(["curl", "-sL", "-H", "Cookie: " + ck, "-A", UA,
-                        "--max-time", "30", url], capture_output=True, text=True)
-    return r.stdout or ""
-
-
-def _txt(s):
-    return re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", s or ""))).strip()
-
-
-def _size_gb(s):
-    m = re.search(r"([\d.]+)\s*(TB|GB|MB|KB)", s or "")
-    if not m:
-        return 0.0
-    v, u = float(m.group(1)), m.group(2)
-    return {"TB": v * 1024, "GB": v, "MB": v / 1024.0, "KB": v / 1048576.0}[u]
-
-
-def _num(s):
-    m = re.search(r"(\d+)", _txt(s))
-    return int(m.group(1)) if m else 0
-
-
-PROMO_ICON = {"pro_free": "免费", "pro_2up": "2x", "pro_50pct": "50%",
-              "pro_30pct": "30%", "pro_2xfree": "2x免费", "pro_2x50pct": "2x50%"}
+    """按 URL 取页面（走默认站点，带它的凭据/UA）。"""
+    return PP.get().get(url)
 
 
 def parse(html):
-    """从列表页抽种子行。
-
-    按行容器 `torrent-table-sub-info` 切块——不能按 `details.php?id=` 切：
-    同一行里 name/seeders/snatches 各有一个 details 链接，按 id 切会把一行切碎，
-    结果 seeders 落在下一块里（表现为「种 0/下载 0」）。
-    """
-    out, seen = [], set()
-    blocks = re.split(r'(?=<div class="[^"]*torrent-table-sub-info)', html)
-    for block in blocks:
-        m = re.search(r'details\.php\?id=(\d+)', block)
-        if not m:
-            continue
-        tid = m.group(1)
-        if tid in seen:
-            continue
-        seen.add(tid)
-
-        def grab(cls):
-            # class 可能用单引号也可能双引号（站点两种都用）
-            mm = re.search(r'class=["\'][^"\']*\b%s\b[^"\']*["\'][^>]*>(.*?)</div>'
-                           % re.escape(cls), block, re.S)
-            return _txt(mm.group(1)) if mm else ""
-
-        name = grab("torrent-info-text-name")
-        if name:
-            mb = re.search(r'<b[^>]*>(.*?)</b>', block, re.S)
-            if mb and _txt(mb.group(1)):
-                name = _txt(mb.group(1))
-        if not name:
-            mm = re.search(r'title="([^"]{8,220})"', block)
-            name = _html.unescape(mm.group(1)) if mm else ""
-        if not name:
-            continue
-        size = _size_gb(grab("torrent-info-text-size"))
-        seeds = _num(grab("torrent-info-text-seeders"))
-        leech = _num(grab("torrent-info-text-leechers"))
-        snaps = _num(grab("torrent-info-text-finished"))
-        added = grab("torrent-info-text-added")
-        small = grab("torrent-info-text-small_name")
-        promo = [v for k, v in PROMO_ICON.items()
-                 if re.search(r'class="[^"]*\b%s\b' % re.escape(k), block)]
-        mc = re.search(r'\?cat=(\d+)', block)
-        cat = mc.group(1) if mc else ""
-        me = re.search(r"(S\d{1,2}(?:E\d{1,4})?|第\s*\d{1,3}\s*集)", name, re.I)
-        ep = me.group(1).upper().replace(" ", "") if me else ""
-        out.append({"id": tid, "name": name, "gb": round(size, 2),
-                    "seeds": seeds, "leech": leech, "snatches": snaps,
-                    "promo": promo, "free": ("免费" in promo or "2x免费" in promo),
-                    "added": added, "cn": small[:120], "cat": cat, "ep": ep})
-    return out
+    """解析列表页。实现搬到 pt_providers.Cspt.search_parse —— 加站点不再改这里。"""
+    return PP.get().search_parse(html)
 
 
 def search(title, incldead=0):
-    q = urllib.parse.quote(title)
-    return parse(fetch("https://cspt.cc/torrents.php?search=%s&incldead=%d" % (q, incldead)))
+    """按片名搜。站点差异（域名/凭据/DOM）全在 pt_providers 里。"""
+    return PP.get().search(title)
 
 
 def main():

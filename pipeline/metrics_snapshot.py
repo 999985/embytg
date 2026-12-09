@@ -81,7 +81,20 @@ def c1_problem(d, now=None):
         stale = True
     if stale:
         return False, text
-    return (not bool((d.get("verdict") or {}).get("C1_三方集合", True))), text
+    bad = not bool((d.get("verdict") or {}).get("C1_三方集合", True))
+    # 小偏差降级：台账 30 分钟一轮、Emby 扫描有延迟，三方差 ≤3 基本都是在飞状态，
+    # 下一次复核就自愈（2026-12-09：一天 3 次 P1 全是这种）。
+    # 只降级别不丢信息 —— 仍然发出去，但不再当 P1 叫人起床。
+    try:
+        t, l, e = (int(c.get("teldrive", 0)), int(c.get("ledger", 0)),
+                   int(c.get("emby", 0)))
+        _d = max(abs(t - l), abs(e - l))
+        # 注意：计数**完全相等**但契约红 = 集合层面不一致（改名/错位），不是在飞差，
+        # 那种必须保持 P1。只有「有小差值」才降级。
+        small = 0 < _d <= 3
+    except Exception:                                          # noqa: BLE001
+        small = False
+    return bad, text, ("P2" if bad and small else "P1")
 
 
 def main():
@@ -91,12 +104,13 @@ def main():
     disk = sh("df --output=avail -BG / | tail -1 | tr -dc '0-9'") or "0"
     emby = sh("curl -s -o /dev/null -w '%{http_code}' --max-time 10 " + EMBY + "/System/Info/Public")
     svc = sh("systemctl is-active embytg-pertitle embytg-pertitle-parallel 2>/dev/null | tr '\\n' ','")
-    c1, c1_ok = "取不到", True
+    c1, c1_ok, c1_level = "取不到", True, "P1"
     try:
         _d = json.load(open(os.path.join(HERE, "logs", "integrity_contract.json"),
                             encoding="utf-8"))
-        _bad, c1 = c1_problem(_d)
+        _bad, c1, _lv = c1_problem(_d)
         c1_ok = not _bad
+        c1_level = _lv
     except Exception:                                          # noqa: BLE001
         pass
     row = {"ts": now, "flat": flat, "total": total, "remain": remain, "disk_gb": int(disk or 0),
@@ -129,7 +143,7 @@ def main():
         try:
             sys.path.insert(0, HERE)
             import alert
-            alert.alert("P1", "commander_watch", "；".join(problems))
+            alert.alert(c1_level, "commander_watch", "；".join(problems))
         except Exception:                                      # noqa: BLE001
             pass
     return 0
