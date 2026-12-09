@@ -358,14 +358,24 @@ def delete_items_by_path(paths, dry=False):
 PROBE_GAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "emby_probe_gap.jsonl")
 
 
+PLAYABLE_TYPES = ("Movie", "Episode", "Video")
+
+
 def _media_ready(items):
     """把条目分成「有媒体信息」和「空壳」两组。
 
     空壳 = MediaSources[0].Size==0 或 MediaStreams 为空。Emby 会给它一个 ItemId、
     库里也看得见，但播不了、没有宽高/时长 —— 下游 A1/A2/片长校验全部跳过它。
+
+    只判可播放条目（Movie/Episode/Video）。Series/Season/BoxSet 这类容器条目
+    本来就没有 MediaSources —— 2026-12-09 实测 4 个 Series 被误判成空壳写进
+    gap 账，Refresh 也不可能让它们长出 Size/streams，不排除就会天天报假缺口。
     """
     ready, empty = [], []
     for it in items or []:
+        itype = (it.get("Type") or "").strip()
+        if itype and itype not in PLAYABLE_TYPES:
+            continue
         ms = (it.get("MediaSources") or [{}])[0]
         if int(ms.get("Size") or 0) > 0 and (ms.get("MediaStreams") or []):
             ready.append(it.get("Id"))
@@ -389,7 +399,7 @@ def _verify_media(ids, wait_s=4.0):
         return out
     try:
         wait_s = float(os.getenv("EMBYTG_SCAN_VERIFY_WAIT", wait_s))
-        q = urllib.parse.urlencode({"Ids": ",".join(ids), "Fields": "MediaSources"})
+        q = urllib.parse.urlencode({"Ids": ",".join(ids), "Fields": "MediaSources,Type"})
         items = (_req("/Items?" + q) or {}).get("Items") or []
     except Exception:                                       # noqa: BLE001
         return out
@@ -406,7 +416,7 @@ def _verify_media(ids, wait_s=4.0):
             time.sleep(wait_s)
         try:
             q = urllib.parse.urlencode({"Ids": ",".join(str(i) for i in empty),
-                                        "Fields": "MediaSources"})
+                                        "Fields": "MediaSources,Type"})
             ready2, still = _media_ready((_req("/Items?" + q) or {}).get("Items") or [])
             out["ok"] += len(ready2)
             empty = still

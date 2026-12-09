@@ -599,6 +599,79 @@ def fix_statekey(apply):
             "fixed": ["迁移 %d 条" % n], "blocked": []}
 
 
+GAP_LOG = os.path.join(HERE, "logs", "emby_probe_gap.jsonl")
+GAP_GRACE_SEC = 1800      # 新条目先空后满是常态（批量迁移/库扫描还在跑），半小时内不判死
+
+
+def fix_probe_gap(apply):
+    """emby_probe_gap 的处置手：已修复/容器条目/已删除的清掉，仍空的再扫一次。
+
+    M14 让空壳落账，但没人消费这份账 —— 实测 759 行里绝大多数是
+    「刚建条目、库扫描还没轮到」的瞬态，留在账上只会淹掉真正的坏条目。
+    这里做两件事：① 过期(≥30min)的条目逐条回查媒体信息，好了就删行；
+    ② 仍空的取前 40 条按精确路径重扫一次（Media/ScanPaths，E008 的 O(1) 路径）。
+    绝不 DELETE 条目、绝不改文件。
+    """
+    import urllib.parse as _up
+    out = {"name": "probe_gap", "found": [], "fixed": [], "blocked": []}
+    if not os.path.exists(GAP_LOG):
+        return out
+    now = time.time()
+    seen = {}
+    for line in open(GAP_LOG, encoding="utf-8"):
+        try:
+            r = json.loads(line)
+            iid = str(r["item"])
+            ts = float(r.get("ts") or 0)
+            seen[iid] = min(seen.get(iid, ts), ts) if iid in seen else ts
+        except Exception:                                     # noqa: BLE001
+            continue
+    rows = sorted(seen.items())
+    due = [(i, ts) for i, ts in rows if now - ts >= GAP_GRACE_SEC]
+    if not due:
+        return out
+    out["found"] = ["%s(%.0fmin)" % (i, (now - ts) / 60) for i, ts in due[:8]]
+    if not apply:
+        return out
+    sys.path.insert(0, HERE)
+    import emby_scan as ES                                  # noqa: E402
+    ids = [i for i, _ts in due][:300]
+    q = _up.urlencode({"Ids": ",".join(ids), "Fields": "MediaSources,Type,Path"})
+    items = (ES._req("/Items?" + q) or {}).get("Items") or []
+    by = {str(x.get("Id")): x for x in items}
+    keep = [(i, ts) for i, ts in rows if now - ts < GAP_GRACE_SEC]
+    still = []
+    for i, ts in due:
+        it = by.get(i)
+        if not it:
+            continue                                        # 条目已不存在
+        t = (it.get("Type") or "").strip()
+        if t and t not in ("Movie", "Episode", "Video"):
+            continue                                        # 容器条目误报
+        ms = (it.get("MediaSources") or [{}])[0]
+        if int(ms.get("Size") or 0) > 0 and (ms.get("MediaStreams") or []):
+            continue                                        # 已修复
+        keep.append((i, ts))
+        if it.get("Path"):
+            still.append(it["Path"])
+    tmp = GAP_LOG + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for i, ts in sorted(set(keep)):
+            f.write(json.dumps({"item": i, "ts": int(ts)}) + "\n")
+    os.replace(tmp, GAP_LOG)
+    out["fixed"].append("清理 %d 条（已修复/容器/不存在），仍空 %d 条"
+                        % (len(rows) - len(set(keep)), len(still)))
+    if still:
+        try:
+            ES.scan_paths(still[:40])
+            out["fixed"].append("重扫 %d 条" % min(len(still), 40))
+        except Exception as e:                              # noqa: BLE001
+            out["blocked"].append("重扫失败：%s" % str(e)[:80])
+        out["blocked"].append("仍空 %d 条待下一轮：%s"
+                              % (len(still), ",".join(x.rsplit("/", 1)[-1][:16] for x in still[:3])))
+    return out
+
+
 CHECKS = {
     "stale_lock": fix_stale_lock,
     "trashed_newer": fix_trashed_newer,
@@ -609,6 +682,7 @@ CHECKS = {
     "contract": fix_contract,
     "code_drift": fix_code_drift,
     "statekey": fix_statekey,
+    "probe_gap": fix_probe_gap,
 }
 
 
