@@ -577,6 +577,57 @@ def filter_cooling(order, cooling):
     return warm, cool
 
 
+def _no_slot_diag(order, run_id):
+    """全槽都租不到时，把每个候选槽的现场压成一行打到 stderr（E439 遗留项）。
+
+    为什么要有：`no_session` 只告诉调用方「没号」，不告诉人「为什么没号」。
+    2026-12-09 slot5 连续 15 轮 no_session（约 30 分钟零产量）时，事后只能
+    翻 `.gha_slots` 猜是 TTL 没到、心跳过期但 claim 还在、还是预约旗挡着。
+    诊断只读：不回收、不改判据（改判据前必须先有这个现场数据）。
+    """
+    try:
+        now = time.time()
+        segs = []
+        for s in order:
+            pth = GS._slot_path(s)
+            try:
+                with open(pth, encoding="utf-8") as fh:
+                    cur = json.load(fh) or {}
+            except FileNotFoundError:
+                segs.append("slot%d=空(抢锁竞争失败)" % s)
+                continue
+            except Exception as e:                          # noqa: BLE001
+                segs.append("slot%d=读不动(%s)" % (s, str(e)[:24]))
+                continue
+            rid = str(cur.get("run_id") or "")
+            ts = float(cur.get("ts") or 0)
+            ttl = float(cur.get("ttl") or 0)
+            age = int(now - ts) if ts else -1
+            if ts and now >= ts + ttl:
+                verdict = "TTL过期(应可回收)"
+            elif GS._orphan_evidence(rid):
+                verdict = "孤儿证据成立(应可回收)"
+            else:
+                verdict = "持有者活"
+            flags = "hb=%s" % GS.hb_state(rid)
+            try:
+                if GS.find_claim(rid)[0]:
+                    flags += ",claim在"
+            except Exception:                               # noqa: BLE001
+                pass
+            try:
+                if GS._reserve_active(s):
+                    flags += ",预约旗"
+            except Exception:                               # noqa: BLE001
+                pass
+            segs.append("slot%d run=%s age=%ds ttl=%ds %s %s"
+                        % (s, rid[:40] or "-", age, int(ttl), verdict, flags))
+        print("session_slot: 无空闲槽（%s）— %s"
+              % (run_id or "-", " | ".join(segs)), file=sys.stderr)
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
 def session_slot(active, run_id=None):
     """挑一个**真正空闲**的 TG session 并独占它，返回 slot 号（1 起）。
 
@@ -650,6 +701,7 @@ def session_slot(active, run_id=None):
     for slot in order:
         if GS.slot_lease(slot, run_id or ("next3-%d" % os.getpid())):
             return slot
+    _no_slot_diag(order, run_id)
     return 0
 
 
