@@ -44,7 +44,14 @@ def main():
     a = ap.parse_args()
 
     import integrity_contract as I
-    eb = I.emby_paths()
+    try:
+        eb = I.emby_paths()
+    except I.EmbyUnavailable as e:
+        # 2026-12-09（E435）：Emby 自重启窗口（插件自动更新 / 启动中 503）
+        # 不是「Entry 全丢」，更不是本单元的故障 —— 跳过，等下一轮（每 15 分钟）。
+        log({"ts": int(time.time()), "skip": "emby_unavailable", "err": str(e)[:200]})
+        print("  ! Emby 不可达（%s）—— 重启窗口按设计让路，本轮跳过" % str(e)[:120])
+        return 0
     if not eb:
         print("  Emby 接口没返回条目，跳过（不误判成全部缺失）")
         return 2

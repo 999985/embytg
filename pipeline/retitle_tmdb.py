@@ -67,6 +67,28 @@ def psql(sql):
     return subprocess.run(PSQL + ["-c", sql], capture_output=True, text=True).stdout.strip()
 
 
+def _lock_scan():
+    """拿 `.resource_state.lock`（与 `resource_state.py --scan` 同一把）。
+
+    E435（2026-12-09 08:57）：改名与整表重建并发时，改名的台账 UPDATE
+    落在即将被 `_stage_swap` drop 掉的旧表上 → 改名成功、台账没跟上，
+    reconcile 立刻报 ghost_ledger + unregistered。两边必须互斥。
+    扫描通常 3~20 秒，阻塞等待是划算的。
+    """
+    import fcntl
+    fd = os.open(os.path.join(HERE, ".resource_state.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def _unlock_scan(fd):
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rel", required=True)
@@ -121,38 +143,63 @@ def main():
               open(bf, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print("  备份 → %s" % bf)
 
-    psql("delete from file_parts where file_id='%s'" % fid)
-    psql("delete from files where id='%s'" % fid)
-    man = {"name": new_name, "src": "", "total_size": sum(p["plain_size"] for p in parts),
-           "channel_id": CH, "chunk_bytes": 0, "mime_type": "video/mp4",
-           "parts": [{"part_no": p["part_no"], "message_id": p["message_id"],
-                      "plain_size": p["plain_size"], "stored_size": p["stored_size"]}
-                     for p in parts],
-           "done": True}
-    r = subprocess.run([sys.executable, os.path.join(HERE, "pc_register.py"), "--folders", folder],
-                       input=json.dumps(man, ensure_ascii=False), capture_output=True, text=True)
-    print("  登记：%s" % ("OK" if r.returncode == 0 else "rc=%d %s" % (r.returncode, (r.stdout or "")[-120:])))
-
-    new_rel = folder + "/" + new_name
-    _n = _tg_write(lambda c: update_ledger(c, a.rel, new_rel, a.tmdb, a.drop_id))
-    print("  台账：rel 更新 %d 行" % _n)
-
-    # 2026-12-08：改名会把台账里的 width/height 丢成 0（重新登记时没有实测值）。
-    # 实测：非凡家庭 E01-E05 保住了 1024x576，E06-E08 变 0x0 → 契约里的
-    # 「未探测」检查立刻多 3 条。改名不改内容，实测值必须原样带过去。
+    # 2026-12-09（E435）：改名与台账重建（resource_state.py --scan）互斥。
+    # 现场：08:57 三更雪 S01E23 改名成功，同时另一个 --scan 正在整表替换
+    # （_stage_swap：旧表 DROP + 影子表 RENAME）。改名的台账 UPDATE 落在
+    # 即将被 drop 的表上 → 台账仍是 2160p、teldrive 已是 1080p →
+    # reconcile 立刻报 ghost_ledger + unregistered 各 1 条。
+    # 锁是 scan 自己在用的那把（.resource_state.lock），谁先拿谁先做；
+    # 扫描通常 3~20 秒，等一下远好过一次「改名成功台账没跟上」。
+    lk = _lock_scan()
     try:
-        _c = sqlite3.connect("file:%s?mode=ro" % os.path.join(HERE, "tg.db"), uri=True, timeout=30)
-        _row = _c.execute("select width,height,dur_sec from resource_state where rel=?",
-                          (a.rel,)).fetchone()
-        _c.close()
-        if _row and (_row[0] or _row[1]):
-            _w, _h, _d = int(_row[0] or 0), int(_row[1] or 0), float(_row[2] or 0)
+        psql("delete from file_parts where file_id='%s'" % fid)
+        psql("delete from files where id='%s'" % fid)
+        man = {"name": new_name, "src": "", "total_size": sum(p["plain_size"] for p in parts),
+               "channel_id": CH, "chunk_bytes": 0, "mime_type": "video/mp4",
+               "parts": [{"part_no": p["part_no"], "message_id": p["message_id"],
+                          "plain_size": p["plain_size"], "stored_size": p["stored_size"]}
+                         for p in parts],
+               "done": True}
+        r = subprocess.run([sys.executable, os.path.join(HERE, "pc_register.py"), "--folders", folder],
+                           input=json.dumps(man, ensure_ascii=False), capture_output=True, text=True)
+        print("  登记：%s" % ("OK" if r.returncode == 0 else "rc=%d %s" % (r.returncode, (r.stdout or "")[-120:])))
+
+        new_rel = folder + "/" + new_name
+        # 实测值要在改名**之前**读（改完旧 rel 就没了）；改名不改内容，值必须随行迁移。
+        # 2026-12-08：改名会把台账 width/height 丢成 0（非凡家庭 E06-E08 变 0x0）。
+        # 2026-12-09（E435）：原实现是改完再按旧 rel 读 —— 读不到，等于从没生效过。
+        _wh = None
+        try:
+            _c = sqlite3.connect("file:%s?mode=ro" % os.path.join(HERE, "tg.db"),
+                                 uri=True, timeout=30)
+            _wh = _c.execute("select width,height,dur_sec from resource_state where rel=?",
+                             (a.rel,)).fetchone()
+            _c.close()
+        except Exception:                                    # noqa: BLE001
+            _wh = None
+        _n = _tg_write(lambda c: update_ledger(c, a.rel, new_rel, a.tmdb, a.drop_id))
+        print("  台账：rel 更新 %d 行" % _n)
+        if _wh and (_wh[0] or _wh[1]):
+            _w, _h, _d = int(_wh[0] or 0), int(_wh[1] or 0), float(_wh[2] or 0)
             _tg_write(lambda c: c.execute(
                 "update resource_state set width=?, height=?, dur_sec=? where rel=?",
                 (_w, _h, _d, new_rel)))
             print("  实测分辨率随行迁移：%dx%d" % (_w, _h))
-    except Exception as e:                                       # noqa: BLE001
-        print("  分辨率迁移失败：%s" % str(e)[:60])
+        if _n != 1:
+            # 0 行：要么 rel 没命中（改名没落台账），要么重建已经把新 rel 写好
+            # （扫描恰好先完成——这不算失败）。两种都要说清楚，不许静默。
+            _c = sqlite3.connect("file:%s?mode=ro" % os.path.join(HERE, "tg.db"),
+                                 uri=True, timeout=30)
+            _has_new = _c.execute("select 1 from resource_state where rel=?", (new_rel,)).fetchone()
+            _c.close()
+            if _has_new:
+                print("  台账：新 rel 已存在（扫描先落），本步无需再改")
+            else:
+                raise RuntimeError("台账没命中且新 rel 不存在：改名已落 teldrive 但台账没跟上")
+    finally:
+        _unlock_scan(lk)
+
+    # 实测分辨率已在上面的锁内随行迁移（必须先读写旧 rel，见 E435 注释）。
 
     # 2026-12-08：改名后必须**跟着改侧车名**。
     # 实测：非凡家庭 S01E01 2160p.mp4 → SD.mp4，.nfo 仍叫 2160p.nfo，

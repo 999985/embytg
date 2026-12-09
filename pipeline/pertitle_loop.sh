@@ -36,9 +36,28 @@ PY
 
 say "=== 启动，剩余 $(remaining) 部 ==="
 round=0
+prev_left=-1
+stall=0
 while :; do
   left=$(remaining)
   if [ "$left" -le 0 ]; then say "=== 完成：全部迁完 ==="; break; fi
+  # 2026-12-09：**无进展即收工**。实测剩 26 部时 migrate 每块都「选中 0 部」
+  # （头部候选 `荒岛惊魂 (2005)` 因「目标目录已存在」被 skip），而 remaining()
+  # 仍数得到 26 → 循环永不退出：每 7 秒空转一块，并且把「per-title 还在跑」
+  # 这个状态永远挂着，等它收工的下游任务（relabel_drain）会一直等下去。
+  if [ "$left" -eq "$prev_left" ]; then stall=$((stall + 1)); else stall=0; fi
+  prev_left=$left
+  if [ "$stall" -ge 2 ]; then
+    say "=== 收工：剩 $left 部连续 2 块零进展（迁移已选不到可动片），退出循环等处置 ==="
+    /usr/bin/python3 - <<PY
+import sys
+sys.path.insert(0, "/opt/embytg/pipeline")
+import alert
+alert.alert("P2", "pertitle_stalled",
+            "per-title 迁移停住：剩 %d 部连续 2 块 0 迁移（多为「目标目录已存在」），已退出循环" % $left)
+PY
+    break
+  fi
   round=$((round+1))
   say "--- 第 $round 块：剩 $left 部，本块 $CHUNK 部 ---"
   /usr/bin/python3 pertitle_migrate.py --apply --limit "$CHUNK" --batch "$BATCH" >>"$LOG" 2>&1

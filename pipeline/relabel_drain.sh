@@ -17,13 +17,10 @@ LOG=logs/relabel_drain.log
 LIMIT="${RELABEL_DRAIN_LIMIT:-50}"
 say() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
 
-# 1) 作业锁：TTL 3600，每轮续约（同 owner 重复 acquire 只刷新 since）
-if ! /usr/bin/python3 ops_lock.py acquire --owner "$OWNER" --ttl 3600 \
-      --why "连续清空画质高报存量(relabel)" >/dev/null; then
-  say "放弃：作业锁被别的任务持有（$(/usr/bin/python3 ops_lock.py status)）"
-  exit 3
-fi
-trap '/usr/bin/python3 /opt/embytg/pipeline/ops_lock.py release --owner "$OWNER" >/dev/null 2>&1' EXIT
+# 1) 作业锁：TTL 3600，每轮续约（同 owner 重复 acquire 只刷新 since）。
+#    **等 per-title 的时候不持锁**（A10，2026-12-09）：等待上限 6h，持锁会让这期间
+#    所有 agent 的写操作全被堵死，而且 TTL 一过别人取锁、我们醒来续约失败就半途而废。
+trap '/usr/bin/python3 /opt/embytg/pipeline/ops_lock.py release --owner "$OWNER" >/dev/null 2>&1' EXIT INT TERM HUP
 
 # 2) 等 per-title 迁移退出（最多 6 小时）
 waited=0
@@ -32,6 +29,12 @@ while systemctl is-active -q embytg-pertitle; do
   if [ "$waited" -ge 21600 ]; then say "放弃：等 per-title 超 6h 仍在跑"; exit 2; fi
 done
 say "per-title 已退出（等待 ${waited}s），开始连续清零"
+
+if ! /usr/bin/python3 ops_lock.py acquire --owner "$OWNER" --ttl 3600 \
+      --why "连续清空画质高报存量(relabel)" >/dev/null; then
+  say "放弃：作业锁被别的任务持有（$(/usr/bin/python3 ops_lock.py status)）"
+  exit 3
+fi
 
 # 3) 连续跑到清零；连续 3 轮零进展就停（同一坏条目反复失败不能无限转）
 no_progress=0

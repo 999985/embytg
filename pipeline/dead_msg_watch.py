@@ -287,19 +287,22 @@ async def main():
                     print("  ! 批次失败 %s" % str(e)[:50])
                     continue
                 alive = {m.id for m in res.messages if not isinstance(m, types.MessageEmpty)}
-                for name, mid in chunk:
-                    if mid in alive:
-                        con.execute("INSERT INTO msg_alive(name,channel,msg_id,ok_at,checked_at) "
-                                    "VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
-                                    "ok_at=excluded.ok_at, checked_at=excluded.checked_at, dead_at=0",
-                                    (name, ch, mid, now, now))
-                    else:
-                        dead.append((name, ch, mid))
-                        con.execute("INSERT INTO msg_alive(name,channel,msg_id,dead_at,checked_at) "
-                                    "VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
-                                    "dead_at=excluded.dead_at, checked_at=excluded.checked_at",
-                                    (name, ch, mid, now, now))
-                con.commit()
+                dead.extend((n, ch, mid) for n, mid in chunk if mid not in alive)
+
+                def _write_batch(c, chunk=tuple(chunk), alive=alive, ch=ch, now=now):
+                    for name, mid in chunk:
+                        if mid in alive:
+                            c.execute("INSERT INTO msg_alive(name,channel,msg_id,ok_at,checked_at) "
+                                      "VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
+                                      "ok_at=excluded.ok_at, checked_at=excluded.checked_at, dead_at=0",
+                                      (name, ch, mid, now, now))
+                        else:
+                            c.execute("INSERT INTO msg_alive(name,channel,msg_id,dead_at,checked_at) "
+                                      "VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
+                                      "dead_at=excluded.dead_at, checked_at=excluded.checked_at",
+                                      (name, ch, mid, now, now))
+
+                _tx(con, _write_batch)
     print("  查了 %d 个文件，消息不存在 %d 个" % (len(rows), len(dead)))
     con.close()
     if dead:

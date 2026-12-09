@@ -29,8 +29,49 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+class EmbyUnavailable(RuntimeError):
+    """Emby 连不上（重启窗口 / 正在启动）：依赖侧让路，不是数据故障。
+
+    2026-12-09（E435）：03:47 Emby 因插件自动更新自重启（日志里的
+    `-restartexitcode 3`），API 端口约 19 分钟没起来。`embytg-embygap`（03:47）与
+    `embytg-reconcile`（03:50）各撞一次 `ConnectionRefusedError` → 单元 failed，
+    被 timer_audit 记成新事故。与 E432 的 teldrive 重启窗口同类。
+    """
+
+
+def urlopen_retry(req, timeout=60, tries=6, delay=5.0):
+    """打开 Emby 请求：**只有连不上**才退避重试，HTTP 4xx/5xx 立刻抛。
+
+    重试是为了盖住 Emby 自重启的那一两分钟；重启窗口远长于重试预算时，
+    调用方应捕获 EmbyUnavailable 并按「本轮跳过」处理（见 reconcile/emby_gap_fix）。
+    """
+    import socket
+    last = None
+    n = max(1, int(tries))
+    for i in range(n):
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            # Emby 启动中会先回 503「正在加载 Emby Server」——与连不上同属重启窗口。
+            # 其余 4xx/5xx 是 Emby 在明确回答，立刻抛，不掩盖真错误。
+            if e.code not in (502, 503, 504):
+                raise
+            last = e
+            if i == n - 1:
+                break
+            time.sleep(delay)
+        except (urllib.error.URLError, socket.timeout, OSError) as e:
+            last = e
+            if i == n - 1:
+                break
+            time.sleep(delay)
+    raise EmbyUnavailable(str(last))
 sys.path.insert(0, HERE)
 DB = os.path.join(HERE, "tg.db")
 OUT = os.path.join(HERE, "logs", "integrity_contract.json")
@@ -239,7 +280,7 @@ def emby_paths():
         q = urllib.parse.urlencode({"Recursive": "true", "IncludeItemTypes": "Movie,Episode",
                                     "Fields": "Path", "Limit": "5000", "StartIndex": str(start)})
         r = urllib.request.Request(host + "/Items?" + q, headers={"X-Emby-Token": tok})
-        d = json.loads(urllib.request.urlopen(r, timeout=60).read().decode())
+        d = json.loads(urlopen_retry(r, timeout=60).read().decode())
         items = d.get("Items") or []
         for i in items:
             p = (i.get("Path") or "").replace(os.path.join(os.path.dirname(HERE), "mnt", "embytg") + "/", "")

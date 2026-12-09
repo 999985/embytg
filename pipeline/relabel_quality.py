@@ -150,9 +150,13 @@ def main():
             except Exception as e:                           # noqa: BLE001
                 log("   ! 改名后删旧/送扫失败：%s" % str(e)[:80])
         tail = (r.stdout or "").strip().splitlines()[-3:]
-        if r.returncode == 0 and "rel 更新 0 行" in (r.stdout or ""):
-            log("     ! 台账没命中（rel 更新 0 行）：磁盘已改名而台账没跟上，C1 会报差异")
-        if r.returncode == 0 and "登记" in (r.stdout or ""):
+        ledger_miss = r.returncode == 0 and "rel 更新 0 行" in (r.stdout or "")
+        if ledger_miss:
+            # 2026-12-09（E435）：改名成功但台账没跟上 = 磁盘与台账分裂，
+            # 必须算失败（以前只留一行 ! 日志，仍计成功 → 永远清零不掉）。
+            log("   ✗ 台账没命中（rel 更新 0 行）：磁盘已改名而台账没跟上，C1 会报差异")
+            fail += 1
+        elif r.returncode == 0 and "登记" in (r.stdout or ""):
             ok += 1
             log("   ✓ %s" % " / ".join(t.strip() for t in tail)[:100])
         else:

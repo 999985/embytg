@@ -70,6 +70,7 @@ import urllib.request
 from collections import Counter, defaultdict
 
 import embytg_conf as C
+from integrity_contract import EmbyUnavailable, urlopen_retry
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TGDB = os.path.join(HERE, "tg.db")
@@ -91,7 +92,7 @@ DBNAME = "teldrive"
 def emby(path, method="GET", body=None, timeout=120):
     data = json.dumps(body).encode() if body is not None else None
     r = urllib.request.Request(E + path, method=method, headers=HDR, data=data)
-    with urllib.request.urlopen(r, timeout=timeout) as f:
+    with urlopen_retry(r, timeout=timeout) as f:
         raw = f.read()
     return json.loads(raw) if raw.strip() else None
 
@@ -762,6 +763,54 @@ def write_gaps(gaps):
             lk.close()
 
 
+EMBY_SKIP_STATE = os.path.join(HERE, "logs", ".reconcile_emby_skip.json")
+
+
+def _emby_skip_note(err):
+    """记「本轮因 Emby 不可达跳过」，只在第 2 轮及之后每 8 轮告警。
+
+    15 分钟一轮 → 第 2 轮 = 30 分钟、第 8 轮 = 2 小时、第 16 轮 = 4 小时。
+    重启窗口（1~2 分钟）根本不触发；真挂了才有人知道。恢复后清零并留一行。
+    """
+    now = int(time.time())
+    st = {}
+    try:
+        with open(EMBY_SKIP_STATE, encoding="utf-8") as f:
+            st = json.load(f)
+    except Exception:                                        # noqa: BLE001
+        st = {}
+    n = int(st.get("n") or 0) + 1
+    first = int(st.get("first") or now)
+    st.update({"n": n, "first": first, "last": now, "err": str(err)[:200]})
+    try:
+        with open(EMBY_SKIP_STATE, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+    except Exception:                                        # noqa: BLE001
+        pass
+    if n == 2 or n % 8 == 0:
+        mins = max(1, (now - first) // 60)
+        try:
+            import alert as A
+            A.alert("warn", "reconcile_emby_down",
+                    "Emby 连续 %d 轮不可达（约 %d 分钟），五账对账暂停：%s"
+                    % (n, mins, str(err)[:120]),
+                    {"consecutive": n, "minutes": mins})
+        except Exception:                                    # noqa: BLE001
+            pass
+    return n
+
+
+def _emby_skip_clear():
+    try:
+        with open(EMBY_SKIP_STATE, encoding="utf-8") as f:
+            st = json.load(f)
+        if int(st.get("n") or 0) > 0:
+            print("  Emby 已恢复（上一段连续跳过 %d 轮）" % int(st["n"]))
+        os.remove(EMBY_SKIP_STATE)
+    except Exception:                                        # noqa: BLE001
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
@@ -772,7 +821,16 @@ def main():
     a = ap.parse_args()
 
     t0 = time.time()
-    gaps, stats = reconcile(a.lib)
+    try:
+        gaps, stats = reconcile(a.lib)
+    except EmbyUnavailable as e:
+        # 2026-12-09（E435）：Emby 自重启窗口（插件自动更新，API 停 ~19 分钟）
+        # 不该把 oneshot 单元打成 failed —— 与 E432 的 teldrive 重启窗口同类。
+        n = _emby_skip_note(str(e))
+        print("  ! Emby 不可达（%s）—— 重启窗口按设计让路，本轮跳过（连续第 %d 轮）"
+              % (str(e)[:120], n))
+        return 0
+    _emby_skip_clear()
     # 差异要带年龄：先标注首次发现时间，再落库。顺序不能反 —— write_gaps 会把
     # age_min 写进 reconcile_gaps，下游（status_now）就靠它区分「在途」与「孤儿」。
     annotate_ages(gaps)
