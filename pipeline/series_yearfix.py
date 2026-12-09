@@ -351,6 +351,17 @@ def scan_plan(plan):
     bad = {k: r.get(k) for k in ("Failed", "PathNotFound", "ParentNotFound") if r.get(k)}
     if bad:
         raise RuntimeError("送扫失败: %s" % bad)
+    # 2026-12-09（E443/E444 同族）：`Created` 只代表 Emby 插了行，不代表**能播**。
+    # 新条目要 probe 完才有字节，紧接着 verify 会读到空 → 判 206 失败；
+    # 批末 C1 也会因「Emby 少几集」假红（实测 9 != 13、16 != 18 都是这一件事）。
+    # 这里等 media.gap 收敛再交棒；重复 ScanPath 是幂等的。
+    for _ in range(8):
+        gap = (r.get("media") or {}).get("gap") or []
+        if not gap:
+            break
+        time.sleep(15)
+        r = _EMBY_ES.scan_paths(paths)
+        say("  [scan] 等 probe 收敛：gap %d" % len(gap))
     return r
 
 

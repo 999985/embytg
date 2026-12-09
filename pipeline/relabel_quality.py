@@ -111,8 +111,6 @@ def _account_if_low(new_rel, real):
     唯一出口；写账失败只记日志，不影响改名结果。
     """
     try:
-        import quality_gate as QG
-        import daily_ops as D
         con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
         try:
             row = con.execute(
@@ -125,6 +123,9 @@ def _account_if_low(new_rel, real):
         mbps = low_after_relabel(row[0], row[1], real)
         if mbps is None:
             return
+        # 只有真的掉档才付 import 代价（daily_ops 很重，50 次/批不加这条会拖慢 drain）
+        import quality_gate as QG
+        import daily_ops as D
         series, season, ep = D.episode_key_of(new_rel)
         QG.log_fallback("relabel", {
             "series": series, "season": season, "ep": ep,
