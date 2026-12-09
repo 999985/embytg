@@ -47,6 +47,20 @@ def flat_count():
         return -1, -1
 
 
+def migrate_count():
+    """问迁移器自己还剩几部可迁（0 = 只剩 skip 名单，属设计内静止）。
+
+    2026-12-09 10:12 假 P1：旧实现拿 flat_count()（SQL 数扁平电影）当「剩余」，
+    但 A1 收尾后那 12 部全在 pertitle_skip.txt 里按设计不迁，flat 永远是 12；
+    再叠加 `"active" in "inactive"` 的子串误判，服务明明没跑也报「迁移 30 分钟无进展」。
+    """
+    out = sh("/usr/bin/python3 %s/pertitle_migrate.py --count" % HERE, timeout=120)
+    try:
+        return int((out or "").strip().splitlines()[-1])
+    except Exception:                                          # noqa: BLE001
+        return -1
+
+
 def c1_problem(d, now=None):
     """从契约 JSON 判 C1，返回 (是否需要告警, 展示文本)。
 
@@ -73,6 +87,7 @@ def c1_problem(d, now=None):
 def main():
     now = time.time()
     flat, total = flat_count()
+    remain = migrate_count()
     disk = sh("df --output=avail -BG / | tail -1 | tr -dc '0-9'") or "0"
     emby = sh("curl -s -o /dev/null -w '%{http_code}' --max-time 10 " + EMBY + "/System/Info/Public")
     svc = sh("systemctl is-active embytg-pertitle embytg-pertitle-parallel 2>/dev/null | tr '\\n' ','")
@@ -84,7 +99,7 @@ def main():
         c1_ok = not _bad
     except Exception:                                          # noqa: BLE001
         pass
-    row = {"ts": now, "flat": flat, "total": total, "disk_gb": int(disk or 0),
+    row = {"ts": now, "flat": flat, "total": total, "remain": remain, "disk_gb": int(disk or 0),
            "emby": emby, "svc": svc, "c1": c1}
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "a", encoding="utf-8") as f:
@@ -98,14 +113,15 @@ def main():
         problems.append("磁盘剩余 %sG < 8G" % disk)
     if not c1_ok:
         problems.append("C1 不相等：%s" % c1.strip()[:60])
-    # 迁移是否卡住：服务 active 但 30 分钟 flat 数没降
-    running = "active" in svc
-    if running and flat > 0:
+    # 迁移是否卡住：服务确实 active + 迁移器自己说还有可迁的 + 30 分钟没降。
+    # running 必须按逗号分段精确比对：`"active" in "inactive,inactive,"` 恒为真（10:12 假 P1）。
+    running = any(p.strip() == "active" for p in svc.split(","))
+    if running and remain > 0:
         try:
             lines = [json.loads(x) for x in open(OUT, encoding="utf-8").read().splitlines()[-12:]]
             old = [x for x in lines if now - x["ts"] > 1800]
-            if old and old[-1]["flat"] == flat:
-                problems.append("迁移 30 分钟无进展（flat 停在 %d）" % flat)
+            if old and old[-1].get("remain", old[-1].get("flat")) == remain:
+                problems.append("迁移 30 分钟无进展（可迁剩 %d 部）" % remain)
         except Exception:                                      # noqa: BLE001
             pass
     if problems:

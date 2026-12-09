@@ -128,11 +128,11 @@ def td_folder_row(folder_id):
 
 
 def td_rename(plan):
-    """建新 folder + 全部直接子项改 parent + 迁移 upload_sessions + 删旧 folder。
+    """原地改 folder 行 name（不建/不删行，避免 teldrive 后台递归回收误伤子项）。
 
-    不把旧 folder 标记 trashed：teldrive 的回收/后台任务会按旧 parent 递归扫，
-    可能把已经搬到新目录的子项一起标 trashed（2026-12-09 实测）。直接删旧行，
-    先把 upload_sessions 指到新行，避免 FK RESTRICT。
+    2026-12-09 实测：对 folder 行 status/删除 会触发后台任务按旧 parent 递归
+    标 trashed，已搬到新目录的 Season 也被连带回收。folder 改名只是一行 UPDATE，
+    VFS forget/refresh 后新名即可见；Emby 侧仍按配方删旧树/送扫。
     """
     old = td_folder_row(plan["folder_id"])
     if old["status"] != "active" or old["deleted_at"]:
@@ -141,101 +141,27 @@ def td_rename(plan):
         raise RuntimeError("旧 folder 名不符: %r != %r" % (old["name"], plan["old_name"]))
     if old["parent_id"] != plan["parent_id"]:
         raise RuntimeError("旧 folder 父目录不符")
-    sql = """
-BEGIN;
-WITH ins AS (
-  INSERT INTO files (user_id, parent_id, name, kind, mime_type, size,
-                     status, mod_time, generation)
-  VALUES (%(uid)s, %(pid)s, %(name)s, 'folder', NULL, %(size)s,
-          'active', now(), 1)
-  RETURNING id
-), mv AS (
-  UPDATE files SET parent_id = (SELECT id FROM ins), updated_at = now(),
-                   generation = generation + 1
-   WHERE parent_id = %(oid)s
-   RETURNING id, name, kind, status
-), us AS (
-  UPDATE upload_sessions SET parent_id = (SELECT id FROM ins), updated_at = now()
-   WHERE parent_id = %(oid)s
-   RETURNING id
-)
-SELECT (SELECT id FROM ins),
-       (SELECT count(*) FROM mv WHERE status = 'active'),
-       coalesce((SELECT string_agg(name, '|') FROM mv WHERE status = 'active'), ''),
-       (SELECT count(*) FROM us);
-DO $$
-BEGIN
-  IF EXISTS (SELECT 1 FROM files WHERE parent_id = %(oid_lit)s) THEN
-    RAISE EXCEPTION 'old folder still has children';
-  END IF;
-END $$;
-DELETE FROM files WHERE id = %(oid_lit)s AND kind = 'folder';
-COMMIT;
-""" % {"uid": qs(old["user_id"]), "pid": qs(old["parent_id"]),
-       "name": qs(plan["new_name"]), "size": int(old["size"]),
-       "oid": qs(plan["folder_id"]), "oid_lit": qs(plan["folder_id"])}
-    rows = psql(sql, timeout=180)
-    if not rows or len(rows[0]) < 4:
-        raise RuntimeError("td_rename 无返回")
-    nid, n, names, nus = rows[0][0], int(rows[0][1]), rows[0][2], int(rows[0][3])
-    if n != len(plan["children"]):
-        raise RuntimeError("搬家行数不符：预期 %d 实际 %d" % (len(plan["children"]), n))
-    moved_names = [x for x in names.split("|") if x]
-    if sorted(moved_names) != sorted(x["name"] for x in plan["children"]):
-        raise RuntimeError("搬运行名不符")
-    return nid
+    rows = psql("UPDATE files SET name=%s, updated_at=now(), "
+                "generation=generation+1 WHERE id=%s AND name=%s AND status='active' "
+                "RETURNING id" % (qs(plan["new_name"]), qs(plan["folder_id"]),
+                                  qs(plan["old_name"])), timeout=120)
+    if len(rows) != 1:
+        raise RuntimeError("folder 改名 %d 行（预期 1）" % len(rows))
+    return plan["folder_id"]
 
 
 def td_restore(plan, new_folder_id):
-    """把子项搬回一个新建的旧名 folder、upload_sessions 指回去、删新 folder。
-
-    新 folder 行已不存在/已非 active 时返回 None：说明上一次回滚已经做过了，
-    这里只负责确认旧路径在。
-    """
-    try:
-        new = td_folder_row(new_folder_id)
-    except RuntimeError:
-        return None
-    if new["status"] != "active":
-        return None
-    sql = """
-BEGIN;
-WITH ins AS (
-  INSERT INTO files (user_id, parent_id, name, kind, mime_type, size,
-                     status, mod_time, generation)
-  VALUES (%(uid)s, %(pid)s, %(name)s, 'folder', NULL, %(size)s,
-          'active', now(), 1)
-  RETURNING id
-), mv AS (
-  UPDATE files SET parent_id = (SELECT id FROM ins), updated_at = now(),
-                   generation = generation + 1
-   WHERE parent_id = %(nid)s
-   RETURNING id, status
-), us AS (
-  UPDATE upload_sessions SET parent_id = (SELECT id FROM ins), updated_at = now()
-   WHERE parent_id = %(nid)s
-   RETURNING id
-)
-SELECT (SELECT id FROM ins), (SELECT count(*) FROM mv WHERE status = 'active'),
-       (SELECT count(*) FROM us);
-DO $$
-BEGIN
-  IF EXISTS (SELECT 1 FROM files WHERE parent_id = %(nid_lit)s) THEN
-    RAISE EXCEPTION 'new folder still has children';
-  END IF;
-END $$;
-DELETE FROM files WHERE id = %(nid_lit)s AND kind = 'folder';
-COMMIT;
-""" % {"uid": qs(new["user_id"]), "pid": qs(new["parent_id"]),
-       "name": qs(plan["old_name"]), "size": int(new["size"]),
-       "nid": qs(new_folder_id), "nid_lit": qs(new_folder_id)}
-    rows = psql(sql, timeout=180)
-    if not rows or len(rows[0]) < 3:
-        raise RuntimeError("td_restore 无返回")
-    if int(rows[0][1]) != len(plan["children"]):
-        raise RuntimeError("回滚搬家行数不符：预期 %d 实际 %s"
-                           % (len(plan["children"]), rows[0][1]))
-    # 旧 folder 名重新出现；调用方按名字重新取 id
+    """原地把 folder 行 name 改回旧名。"""
+    rows = psql("UPDATE files SET name=%s, updated_at=now(), "
+                "generation=generation+1 WHERE id=%s AND name=%s AND status='active' "
+                "RETURNING id" % (qs(plan["old_name"]), qs(new_folder_id),
+                                  qs(plan["new_name"])), timeout=120)
+    if len(rows) != 1:
+        # 可能已经改回（重复回滚）：名字等于旧名也算成功
+        cur = td_folder_row(new_folder_id)
+        if cur["name"] == plan["old_name"]:
+            return new_folder_id
+        raise RuntimeError("folder 回滚改名 %d 行（预期 1）" % len(rows))
     return rows[0][0]
 
 
@@ -366,11 +292,11 @@ def emby_delete_tree(plan):
     bad = []
     for ep in eps:
         p = (ep.get("Path") or "").rstrip("/")
-        if not (p.startswith(plan["old_container"] + "/")
-                or p.startswith(plan["new_container"] + "/")):
+        # 只允许旧路径：新路径是真实文件，删 Emby 条目可能连带删文件
+        if not p.startswith(plan["old_container"] + "/"):
             bad.append((ep.get("Id"), p))
     if bad:
-        raise RuntimeError("Episode 的 Path 不在旧/新目录，拒绝删除: %s" % bad[:3])
+        raise RuntimeError("Episode 的 Path 不在旧目录，拒绝删除: %s" % bad[:3])
     for ep in eps:
         emby_delete_tolerant(ep["Id"])
     for se in seasons:
@@ -859,9 +785,6 @@ def migrate_one(plan):
         say("  [del] 旧 Emby 集 %d 条 + 季/剧" % n_del)
 
         st["phase"] = "scan"
-        n_auto = emby_clean_path(plan)
-        if n_auto:
-            say("  [clean] 新路径自动条目 %d 条" % n_auto)
         r = scan_plan(plan)
         say("  [scan] %s" % {k: v for k, v in r.items() if k != "ids"})
 
@@ -1135,15 +1058,8 @@ def migrate_batch(plans):
             alive.remove(it)
     say("  [del] 旧树 %d 部（%.1fs）" % (len(alive), time.time() - a))
 
-    # 清掉 Emby 自动扫描可能在新路径下建出的条目（后面统一重建）
-    for it in list(alive):
-        try:
-            n = emby_clean_path(it["p"])
-            if n:
-                say("  [clean] %s 新路径自动条目 %d 条" % (it["p"]["old_name"], n))
-        except Exception as e:                                 # noqa: BLE001
-            _item_drop(it, "清新路径自动条目: %s" % e)
-            alive.remove(it)
+    # 不清理新路径下自动扫描建出的 Emby 条目：删 Series 会连带删真实文件。
+    # 若 Emby 已自动建好新树，find_new_series 会直接复用并验播。
 
     # 一次送扫
     if alive:
@@ -1339,6 +1255,84 @@ def gate(check_global=True):
     return True
 
 
+def recover_move_journal(plan, st, snap):
+    """恢复“只改了 teldrive 名字、台账/Emby 还没动”的残留 journal。
+
+    这类 journal 是批量进程被 kill 留下的：folder 行被旧版 td_rename 删过，
+    子项已经搬到新名 folder；旧版 td_restore 可能又建了一个旧名 folder，
+    但 teldrive 后台回收把 Season 连带标了 trashed。这里按名字找回 folder、
+    原地改名、复活最近被回收的子树，再从 journal 快照恢复台账并重扫旧路径。
+    """
+    say("  [recover-move] %s" % plan["old_name"])
+    ensure_episode_paths(plan)
+    old_fid = None
+    try:
+        old_fid = PM.pg_tree_id(plan["old_rel"])
+    except Exception:                                          # noqa: BLE001
+        old_fid = None
+    fid = old_fid
+    if not fid:
+        try:
+            cur = td_folder_row(st.get("folder_id"))
+        except Exception:                                      # noqa: BLE001
+            cur = None
+        if cur and cur["name"] == plan["new_name"]:
+            psql("UPDATE files SET name=%s, updated_at=now(), generation=generation+1 "
+                 "WHERE id=%s RETURNING id" % (qs(plan["old_name"]), qs(cur["id"])))
+            fid = cur["id"]
+        else:
+            try:
+                fid = PM.pg_tree_id(plan["new_rel"])
+                psql("UPDATE files SET name=%s, updated_at=now(), generation=generation+1 "
+                     "WHERE id=%s RETURNING id" % (qs(plan["old_name"]), qs(fid)))
+            except Exception as e:                             # noqa: BLE001
+                raise RuntimeError("找不到旧名/新名 folder: %s" % str(e)[:120])
+    # 复活 2026-12-09 09:00 以后被后台回收的子树（只动这棵剧目录）
+    psql("""
+WITH RECURSIVE d AS (
+  SELECT id FROM files WHERE id = %(fid)s
+  UNION ALL
+  SELECT f.id FROM files f JOIN d ON f.parent_id = d.id
+)
+UPDATE files SET status='active', deleted_at=NULL, updated_at=now(),
+                 generation=generation+1
+ WHERE id IN (SELECT id FROM d)
+   AND (status <> 'active' OR deleted_at IS NOT NULL)
+   AND (deleted_at IS NULL OR deleted_at >= timestamp '2026-12-09 09:00:00')
+""" % {"fid": qs(fid)}, timeout=120)
+    vfs_refresh_plans([plan])
+    if not wait_until(lambda: (PM.pexists(plan["old_path"]) is True
+                                and PM.pexists(plan["new_dir_host"]) is False), 120, 2.0):
+        raise RuntimeError("恢复后旧路径不可见")
+    # 台账：不管 db1 标记，按快照恢复（并发 scan 可能已经把旧行改/删）
+    db_restore(plan, snap)
+    # 重扫旧路径 + 按 Path 回查
+    paths = [plan["old_container"]] + [PREFIX + "/" + e["old_rel"] for e in plan["episodes"]]
+    _EMBY_ES.scan_paths(paths)
+    it = wait_until(lambda: emby_series(plan["old_container"]), 180, 3.0)
+    if not it:
+        raise RuntimeError("旧 Series 未重建")
+    want = {PREFIX + "/" + e["old_rel"] for e in plan["episodes"]}
+    def _got():
+        out = {}
+        for e in plan["episodes"]:
+            hits = PM.emby_find_items(PREFIX + "/" + e["old_rel"], "Episode")
+            if len(hits) == 1:
+                out[PREFIX + "/" + e["old_rel"]] = hits[0]
+        return out if want <= set(out) else None
+    epmap = wait_until(_got, 180, 3.0)
+    if not epmap:
+        raise RuntimeError("旧集未齐")
+    db_fix_ids_after_old_rescan(plan, epmap)
+    bad = [e["old_rel"] for e in plan["episodes"]
+           if PM.stream_code(epmap[PREFIX + "/" + e["old_rel"]]["Id"]) != 206]
+    if bad:
+        raise RuntimeError("旧集不能播 206: %s" % bad[:3])
+    journal_remove(plan)
+    say("  [recover-move] 完成 %d 集" % len(epmap))
+    return "ok"
+
+
 # ---------------------------------------------------------------- 恢复
 def recover():
     if not os.path.isdir(JOURNAL_DIR):
@@ -1362,11 +1356,18 @@ def recover():
         if not st.get("folder_id"):
             os.remove(p)
             continue
-        rb = rollback_plan(plan, st, snap)
+        if st.get("phase") == "move" and not st.get("db1"):
+            try:
+                rb = recover_move_journal(plan, st, snap)
+            except Exception as e:                                 # noqa: BLE001
+                rb = "partial(%s)" % str(e)[:180]
+        else:
+            rb = rollback_plan(plan, st, snap)
         if rb != "ok":
             say("✗ %s 回滚不干净: %s" % (f, rb))
             return 6
-        os.remove(p)
+        if os.path.exists(p):
+            os.remove(p)
     say("journal 恢复完成")
     return 0
 
@@ -1395,7 +1396,13 @@ def main():
     if a.gate:
         return 0 if gate() else 1
     if a.recover:
-        return recover()
+        rfd = os.open(PM.RS_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(rfd, fcntl.LOCK_EX)
+        try:
+            return recover()
+        finally:
+            fcntl.flock(rfd, fcntl.LOCK_UN)
+            os.close(rfd)
     if a.dry_run and a.apply:
         say("--dry-run/--apply 只能选一个")
         return 2

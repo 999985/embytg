@@ -88,6 +88,29 @@ def _err_tail(text, width=200):
     return (lines[-1].strip()[:width] if lines else "")
 
 
+def _collapse_quality(rel, real, ms):
+    """把「连着排的一串画质标记」压成一个正确的 ` - <real>`。
+
+    2026-12-09（10:20 巡检）：`心动的信号 S00E365 - 1080p - 2160p.mp4` 这类
+    双重后缀是历次改名的残留，旧代码只看 `NAME_RE.search`（**第一个**标记=1080p），
+    于是 named==real 被当成「没有高报」永远跳过，文件名里的 2160p 一直说谎，
+    daily_ops 的「落地画质与实测一致 / 新入库质量」因此长期假红（6 条）。
+    判据改成**最后一个标记才算标签**，并把与它首尾相连的整串标记收成一个，
+    避免改成 `… - 1080p - 1080p.mp4` 这种新的脏名字。
+    """
+    i = len(ms) - 1
+    start = ms[i].start()
+    while i > 0:
+        # 两个标记之间只允许空白（`… - 1080p - 2160p` 里第二段的 "-" 属于它自己的
+        # match.start()，此处的 between 只有一个空格），否则那是标题里的字，不能吞。
+        between = rel[ms[i - 1].end(1):ms[i].start()]
+        if not re.fullmatch(r"\s*-?\s*", between):
+            break
+        i -= 1
+        start = ms[i].start()
+    return rel[:start].rstrip() + " - " + real + rel[ms[-1].end(1):]
+
+
 def targets(limit):
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
     rows = con.execute(
@@ -97,13 +120,14 @@ def targets(limit):
     con.close()
     out = []
     for rel, w, h in rows:
-        m = NAME_RE.search(rel)
-        if not m:
+        ms = list(NAME_RE.finditer(rel))
+        if not ms:
             continue
-        named, real = m.group(1), tier_of(w, h)
+        # 标签 = 文件名里**最后**一个画质标记（文件名约定 `<标题> - <画质>.ext`）
+        named, real = ms[-1].group(1), tier_of(w, h)
         if RANK[named] <= RANK[real]:
             continue                       # 只修高报，低报不动（改名不改内容）
-        new_rel = rel[:m.start(1)] + real + rel[m.end(1):]
+        new_rel = _collapse_quality(rel, real, ms)
         out.append({"rel": rel, "new_rel": new_rel, "named": named, "real": real})
     out.sort(key=lambda x: RANK[x["named"]] - RANK[x["real"]], reverse=True)
     return out[:limit], len(out)

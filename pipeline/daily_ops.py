@@ -1088,14 +1088,31 @@ def main():
         # series 级缺剧单独算 1。
         import glob as _g
         _ncl = len(_g.glob(os.path.join(HERE, ".gha_claims", "*.json")))
-        _objs = gap_objects(rc.get("gaps") or [])
+        _gaps = rc.get("gaps") or []
+        _objs = gap_objects(_gaps)
         _in_flight = _objs > 0 and _objs <= max(2, _ncl)
-        line(total == 0 or _in_flight,
-             "对账差异",
+        # 2026-12-09 巡检：活动 claim 数只是「逐集落地」这一种在途的代理量。
+        # 批量改名（relabel_quality 画质重标 / retitle_tmdb 年份与标题 / series_yearfix）
+        # 一轮同时把上百集挪到新路径，会产出 unregistered+ghost_ledger+ghost_emby+
+        # episode_missing_emby 四类行，但 age 都很新、15min 内自愈 —— 拿 claim 数去比
+        # 必然假 FAIL（实测 10:12 208 个对象、超 30min 未愈 0、最大 age 26min）。
+        # 判据与 status_now / improve_guard 统一：只有 age ≥ EMBYTG_GAP_GRACE_MIN 才算裂缝。
+        _grace = float(os.environ.get("EMBYTG_GAP_GRACE_MIN", "30"))
+        _has_age = bool(_gaps) and all(g.get("age_min") is not None for g in _gaps)
+        _aged = [g for g in _gaps if float(g.get("age_min") or 0) >= _grace]
+        _fresh_all = _has_age and not _aged
+        _ok = total == 0 or _in_flight or _fresh_all
+        if _fresh_all and total and not _in_flight:
+            _note = "（在途：%d 个对象全部 <%.0fmin，批量改名/落地窗口，最大 %.0fmin）" % (
+                _objs, _grace, max(float(g.get("age_min") or 0) for g in _gaps))
+        elif _in_flight and total:
+            _note = "（≤活动 claim %d，属在途）" % _ncl
+        else:
+            _note = ""
+        line(_ok, "对账差异",
              "teldrive=%s tgdb=%s emby=%s | 差异 %s 条 / %d 个对象%s"
-             % (st.get("teldrive"), st.get("tgdb"), st.get("emby_eps"), total, _objs,
-                "（≤活动 claim %d，属在途）" % _ncl if _in_flight and total else ""))
-        if not _in_flight:
+             % (st.get("teldrive"), st.get("tgdb"), st.get("emby_eps"), total, _objs, _note))
+        if not _ok:
             for k, n in sorted(cnt.items(), key=lambda x: -x[1])[:4]:
                 line(False, "对账差异", "%s: %d" % (k, n))
     except Exception as e:                                          # noqa: BLE001

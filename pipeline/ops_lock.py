@@ -56,7 +56,12 @@ def acquire(owner, why, ttl):
     try:
         st = _read_state()
         now = time.time()
-        if st and (now - float(st.get("since", 0))) < ttl and st.get("owner") != owner:
+        # 2026-12-09 修：过期判据必须用**持有者**写入时声明的 ttl。
+        # 旧实现用本次调用方传入的 ttl 判「还没过期」，于是持锁 3600s 的
+        # relabel-drain 在 30 分钟后被默认 1800s 的任务合法抢走（10:12 实测
+        # hermes-ops-cron1000 抢走 drain 的锁）→ 两个 agent 同时写生产。
+        hold_ttl = float(st.get("ttl") or ttl) if st else ttl
+        if st and (now - float(st.get("since", 0))) < hold_ttl and st.get("owner") != owner:
             print(json.dumps({"ok": False, "holder": st}, ensure_ascii=False))
             return 1
         _write_state({"owner": owner, "why": why[:120], "since": now,
