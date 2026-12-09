@@ -122,10 +122,17 @@ def recover(url=None, token=None):
 
 
 def _lock_wait(timeout=120):
-    rc, out = run("cd /opt/embytg && python3 pipeline/ops_lock.py wait --owner %s "
-                  "--why 'E445 emby 半死自愈（容器 running 但 HTTP 不应答）' --timeout %d"
-                  % (LOCK_OWNER, timeout), timeout=timeout + 60)
-    return rc == 0, out[-300:]
+    # A17：必须**直接** exec ops_lock.py（不经 shell）——helper 记的持有者是 ppid，
+    # 走 shell=True 时 ppid 是 `/bin/sh -c`，ops_lock 一返回就没了，恢复还没做完就被判死。
+    cmd = [sys.executable, os.path.join(HERE, "ops_lock.py"), "wait",
+           "--owner", LOCK_OWNER, "--hold", "proc",
+           "--why", "E445 emby 半死自愈（容器 running 但 HTTP 不应答）",
+           "--timeout", str(timeout)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 60)
+        return r.returncode == 0, ((r.stdout or "") + (r.stderr or "")).strip()[-300:]
+    except Exception as e:                                          # noqa: BLE001
+        return False, str(e)
 
 
 def _lock_release():

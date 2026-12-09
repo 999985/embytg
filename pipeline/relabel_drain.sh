@@ -39,7 +39,7 @@ while systemctl is-active -q embytg-pertitle; do
 done
 say "per-title 已退出（等待 ${waited}s），开始连续清零"
 
-if ! /usr/bin/python3 ops_lock.py acquire --owner "$OWNER" --ttl 3600 \
+if ! /usr/bin/python3 ops_lock.py acquire --owner "$OWNER" --ttl 3600 --hold proc \
       --why "连续清空画质高报存量(relabel)" >/dev/null; then
   say "放弃：作业锁被别的任务持有（$(/usr/bin/python3 ops_lock.py status)）"
   exit 3
@@ -48,7 +48,7 @@ fi
 # 3) 连续跑到清零；连续 3 轮零进展就停（同一坏条目反复失败不能无限转）
 no_progress=0
 while :; do
-  /usr/bin/python3 ops_lock.py acquire --owner "$OWNER" --ttl 3600 --why "连续清空画质高报存量" >/dev/null || {
+  /usr/bin/python3 ops_lock.py acquire --owner "$OWNER" --ttl 3600 --hold proc --why "连续清空画质高报存量" >/dev/null || {
       say "放弃：续约失败，锁已被别人取得"; exit 3; }
   out=$(/usr/bin/python3 relabel_quality.py --limit "$LIMIT" --apply 2>&1 | tail -1)
   echo "$out" | tee -a "$LOG"

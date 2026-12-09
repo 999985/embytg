@@ -71,6 +71,10 @@ def log(rec):
 
 def lock(action, why=None, extra=()):
     cmd = [sys.executable, LOCK, action, "--owner", OWNER]
+    if action in ("wait", "acquire"):
+        # A17：本进程自己就是干活的进程（崩了活就停），声明 proc 让死持有者能被即时回收。
+        # release 不认这个参数，只给取锁动作加。
+        cmd += ["--hold", "proc"]
     if why:
         cmd += ["--why", why]
     cmd += list(extra)

@@ -339,13 +339,31 @@ def main():
             # 挂载/Emby 看不到新 NFO、契约 C4 掉。改名后主动把新 NFO 行激活。
             _nf = os.path.basename(new_rel)
             _nf = os.path.splitext(_nf)[0] + ".nfo"
-            try:
-                psql("SET search_path TO teldrive,public; "
-                     "UPDATE files SET status='active', deleted_at=NULL, updated_at=now() "
-                     "WHERE name='%s' AND status='trashed';" % _nf.replace("'", "''"))
-                print("  侧车 status 已激活")
-            except Exception as e:                                    # noqa: BLE001
-                print("  侧车激活跳过：%s" % str(e)[:60])
+            # teldrive 经挂载登记 NFO 是异步的（fetch_movie 返回时行可能还没建，
+            # 或刚建仍是 trashed，晚 1-2s 才落）。重试几次直到 active，
+            # 否则立即 UPDATE 命中 0 行、等行出现时已是 trashed。
+            import time as _t
+            _ok = False
+            for _try in range(6):
+                _t.sleep(1)
+                try:
+                    # 已 active 就算成功（行可能早被别的流程激活）
+                    _cur = psql("SET search_path TO teldrive,public; "
+                                "SELECT status FROM files WHERE name='%s' ORDER BY created_at DESC LIMIT 1;"
+                                % _nf.replace("'", "''")).strip()
+                    if _cur == "active":
+                        _ok = True
+                        break
+                    _r = psql("SET search_path TO teldrive,public; "
+                              "UPDATE files SET status='active', deleted_at=NULL, updated_at=now() "
+                              "WHERE name='%s' AND status='trashed' RETURNING id;"
+                              % _nf.replace("'", "''"))
+                    if _r.strip():
+                        _ok = True
+                        break
+                except Exception:
+                    pass
+            print("  侧车 status 已激活" if _ok else "  ⚠ 侧车激活未成功（NFO 可能 trashed，需 clean_ghost 或手工）")
         except Exception as e:                                        # noqa: BLE001
             print("  侧车失败：%s" % str(e)[:60])
     # 2026-12-09（E437）：改名后旧路径的 Emby 条目必须删掉 —— 文件已不存在，

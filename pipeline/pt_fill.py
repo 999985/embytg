@@ -162,8 +162,7 @@ def main():
             print("   没拿到文件")
             continue
         src = max(files, key=lambda f: f["gb"])["path"]
-        folder = os.path.dirname(src)
-        name = os.path.basename(src)
+        name = _lib_name(p, os.path.basename(src))
         # 目标目录：从台账里找该剧的 Season 目录（不猜路径）
         rel = _series_folder(p["tmdb"], p["season"])
         if not rel:
@@ -177,6 +176,19 @@ def main():
             done += 1
     print("== 完成 %d 集 ==" % done)
     return 0
+
+
+def _lib_name(p, src_name):
+    """源站文件名 → 库内文件名：`剧名 SxxExx - 画质.ext`。
+
+    不能直接拿场景名入库：`[玫瑰丛生].About.Love.2026.S01E17...mkv` 不以剧名开头，
+    naming_audit 的 T_name_mismatch 会把每补一集都记成一条新增违例（脏数据从入口进）。
+    画质词取自种子名，pt_ingest 会按 ffprobe 实测分辨率再校正一次。
+    """
+    import tgpipe as TG
+    q = TG.parse_quality(0, 0, src_name) or "SD"
+    ext = os.path.splitext(src_name)[1].lower() or ".mp4"
+    return "%s S%02dE%02d - %s%s" % (p["series"], int(p["season"]), int(p["ep"]), q, ext)
 
 
 def _series_folder(tmdb, season):

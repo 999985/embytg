@@ -112,6 +112,107 @@ def upload(path, name, slot=None):
     return parts
 
 
+def lib_quality_name(name, width, height):
+    """库内文件名的画质词按 ffprobe 实测分辨率校正。
+
+    源站/种子名会写错或漏写画质（写库的字符串只能来自真实数据，M8）；只替换
+    已有的 ` - 2160p.` 这类 token，不动名字的其它部分。
+    """
+    import tgpipe as TG
+    q = TG.parse_quality(width or 0, height or 0, "")
+    return re.sub(r" - (2160p|1080p|720p|SD)(?=\.)", lambda m: " - " + q, name, flags=re.I)
+
+
+def _nfo_present(media):
+    """盘上有没有同名非空 .nfo（判据只看文件，不看任何返回值）。"""
+    nfo = os.path.splitext(media)[0] + ".nfo"
+    try:
+        return os.path.exists(nfo) and os.path.getsize(nfo) > 0
+    except OSError:
+        return False
+
+
+def _tmdb_runtime(tid):
+    """(秒, 标题)。取不到返回 (0, "")。"""
+    import nfo_gen
+    md = nfo_gen.http_json("%s/movie/%s?language=zh-CN"
+                           % (nfo_gen.TMDB_API, int(tid))) or {}
+    return float(md.get("runtime") or 0) * 60, (md.get("title") or "")
+
+
+def _note_resource(rel, note):
+    """把认片疑点写进台账 note（巡检/告警的读入口，不是新表）。"""
+    import sqlite3
+    try:
+        c = sqlite3.connect(os.path.join(HERE, "tg.db"))
+        c.execute("UPDATE resource_state SET note=? WHERE rel=?", (note, rel))
+        c.commit()
+        c.close()
+    except Exception as e:                                     # noqa: BLE001
+        print("  台账 note 写入失败：%s" % str(e)[:80], flush=True)
+
+
+def is_movie(folder, rel=""):
+    """库内电影 vs 剧集：只认库根目录名（Movies/TV），不猜文件名。"""
+    head = (folder or "").strip("/").split("/")[0]
+    if head == "Movies":
+        return True
+    if head == "TV":
+        return False
+    return (rel or "").startswith("Movies/")
+
+
+def finish_nfo(folder, rel, dur=0.0):
+    """② NFO：电影与剧集是两条不同出口。返回 (ok, note)。
+
+    2026-12-10 事故 1：这一步原来无条件调 `nfo_episodes_tmdb.py --series <tmdb>`，
+    而它是**剧集**工具。电影传 tmdb id 会 `剧=0` 空跑、rc=0，子进程输出又被
+    capture 掉 → 每部 PT 电影都无 NFO 入库（`怪物猎人们 (2020)` 00:07 落地、
+    00:25 才被 invariant_audit 的 A6 抓到）。
+    判据改成「盘上有没有非空 .nfo」，没有就返回 False 让调用方失败。
+
+    2026-12-10 事故 2（同一部片）：tmdb=736485 是 The Asylum《怪物狩猎者》90min，
+    实际内容是《怪物猎人》103min（片头 Screen Gems/Tencent、片尾 CAPCOM 已核）。
+    标题能撞名，**片长不会**——所以写 NFO 前先用 ffprobe 时长核 tmdb runtime，
+    差 >10% 只写最小 NFO（标题+年份）并把疑点写进台账，宁缺勿错。
+    """
+    media = os.path.join(MOUNT, rel)
+    # tmdb id 可能在目录名（剧集）也可能在文件名（电影：`xxx {tmdb=N} - 1080p.mkv`），
+    # 只在目录里找会让电影整段跳过认片校验（2026-12-10 实测踩到）。
+    m = re.search(r"\{tmdb=(\d+)\}", "%s %s" % (folder or "", rel or ""))
+    tid = m.group(1) if m else ""
+    if is_movie(folder, rel):
+        import nfo_gen
+        title = re.sub(r"\s*\{tmdb=\d+\}", "",
+                       os.path.basename((folder or "").rstrip("/"))).strip()
+        ym = re.search(r"\((\d{4})\)", title)
+        year = ym.group(1) if ym else ""
+        note = ""
+        if tid:
+            rt, t_title = _tmdb_runtime(tid)
+            if rt and dur and abs(float(dur) - rt) / rt > 0.10:
+                note = ("identity_mismatch:tmdb=%s《%s》%.0fmin vs 本地 %.1fmin"
+                        % (tid, t_title, rt / 60, float(dur) / 60))
+                print("  NFO: 片长不符 %s → 只写最小 NFO" % note, flush=True)
+            else:
+                try:
+                    _it, res = nfo_gen.fetch_movie({"kind": "movie", "id": int(tid),
+                                                    "media": media})
+                except Exception as e:                         # noqa: BLE001
+                    print("  NFO: TMDB 拉取失败 %s" % str(e)[:80], flush=True)
+                    res = None
+                if (res or {}).get("nfo") and _nfo_present(media):
+                    return True, note
+        # 查无此片 / 认片可疑 都要有侧车（C4）：最小 NFO 比「没有 NFO」好
+        nfo_gen.write_minimal_nfo(media, title, year)
+        return _nfo_present(media), note
+    ser = tid or os.path.basename((folder or "").rstrip("/").rsplit("/Season", 1)[0])
+    subprocess.run([sys.executable, os.path.join(HERE, "nfo_episodes_tmdb.py"),
+                    "--apply", "--series", str(ser), "--allow-placeholder"],
+                   capture_output=True, text=True)
+    return _nfo_present(media), ""
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--file", required=True)
@@ -134,6 +235,9 @@ def main():
         why, "过闸" if ok else "低于地板线"))
     if not ok:
         raise SystemExit("画质低于 FLOOR，不入库")
+    name = lib_quality_name(a.name, info.get("width"), info.get("height"))
+    if name != a.name:
+        print("  文件名画质词校正：%s → %s" % (a.name, name))
     # 出口预算：PT 的下载是入口流量（不占额度），但**上传 TG 占本机出口**。
     # 控制面 `ingest_enabled=false` 的语义是「HTTP 拉片交给 runner」；
     # PT 是 runner 拿不到的源（BitTorrent），所以这里按**预算**放行，不看那个开关，
@@ -144,20 +248,21 @@ def main():
         raise SystemExit("出口预算不足：剩 %.1fGB，本集 %.2fGB（--force 可强推）"
                          % (left, need))
     if not a.apply:
-        print("（dry）目标：%s/%s" % (a.folder.rstrip("/"), a.name))
+        print("（dry）目标：%s/%s" % (a.folder.rstrip("/"), name))
         return 0
 
-    parts = upload(a.file, a.name, a.slot or None)
+    parts = upload(a.file, name, a.slot or None)
     total = sum(p["plain_size"] for p in parts)
     print("  分片 %d 段 合计 %.2fGB" % (len(parts), total / 1024 ** 3))
 
-    rg = R._register(a.folder, a.name, parts, "video/mp4")
+    mime = R.MIME.get(os.path.splitext(name)[1].lower(), "video/mp4")
+    rg = R._register(a.folder, name, parts, mime)
     if rg.returncode not in (0, 3):
         print((rg.stdout or "")[-300:], (rg.stderr or "")[-300:], flush=True)
         raise SystemExit("登记失败 rc=%d" % rg.returncode)
     print("  登记 OK（rc=%d）" % rg.returncode)
     R._vfs(a.folder)
-    rel = os.path.join(a.folder.strip("/"), a.name)
+    rel = os.path.join(a.folder.strip("/"), name)
     if not R._wait_mount(rel, total):
         raise SystemExit("挂载不可见：%s" % rel)
     okv, err, ms = RV.verify(rel)
@@ -169,12 +274,13 @@ def main():
         # ① 台账：resource_state 是 tg.db 的唯一写入口，NFO/巡检都读它
         subprocess.run([sys.executable, os.path.join(HERE, "resource_state.py"), "--scan"],
                        capture_output=True, text=True)
-        # ② NFO：--series 认 TMDB id，不认中文名（传名字会「剧=0」空跑）
-        m = re.search(r"\{tmdb=(\d+)\}", a.folder)
-        ser = m.group(1) if m else os.path.basename(a.folder.rstrip("/").rsplit("/Season", 1)[0])
-        subprocess.run([sys.executable, os.path.join(HERE, "nfo_episodes_tmdb.py"),
-                        "--apply", "--series", str(ser), "--allow-placeholder"],
-                       capture_output=True, text=True)
+        # ② NFO：电影/剧集分流（见 finish_nfo 的事故注释）
+        ok_nfo, note = finish_nfo(a.folder, rel, info.get("dur") or 0)
+        if not ok_nfo:
+            raise SystemExit("NFO 未生成：%s（盘上没有非空 .nfo）" % rel)
+        if note:
+            print("  ⚠ 认片可疑：%s" % note, flush=True)
+            _note_resource(rel, note)
         # ③ 送扫：只打集条目（叶子），别刷 Series
         import emby_scan as ES
         ES.scan_paths([os.path.join(MOUNT, rel)])

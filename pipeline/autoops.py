@@ -45,8 +45,13 @@ LOCK = "/tmp/autoops.lock"
 MAX_ACTIONS_PER_CYCLE = 5
 COOLDOWN = {"autoingest_run": 3600, "mount_restart": 1800, "refresh_lib": 600, "purge_trash": 21600,
             "nfo_fill": 1800, "refresh_series": 1800, "restart_container": 1800, "alert": 3600,
-            "gha_watch": 1800, "restart_emby": 1800}
+            "gha_watch": 1800, "restart_emby": 1800, "pt_disk_guard": 21600}
 DISK_WARN_GB, DISK_CRIT_GB = 20.0, 12.0
+# PT 下载盘：/opt/pt 里的种下完就一直在做种（H&R 未开启，删种不违约），
+# 不清理会一路吃盘（实测 9.8G 躺着 4 个老种）。低于这个值就清最老的，保留最新 KEEP 个。
+PT_DIR = "/opt/pt"
+PT_DISK_FLOOR_GB = 25.0
+PT_KEEP_NEWEST = 3
 # 2026-12-07：systemd 单元「重启风暴」的判据窗口。旧判据直接拿 NRestarts
 # （**开机以来累计值**）>=3 报 P1，既不区分退出原因也没有时间窗——embytg-finalize
 # 的 --loop 检测到源码更新时会主动 exit 0 交给 systemd 重启加载新代码
@@ -1487,6 +1492,82 @@ def gha_watch(st, f, dry):
         audit("gha_ok", ep=ep)
 
 
+def _rpc_torrents():
+    """读 transmission 全部种子（id/名字/完成度/体积/加入时间）。"""
+    import urllib.error
+    import urllib.request
+    url = "http://127.0.0.1:9091/transmission/rpc"
+    body = json.dumps({"method": "torrent-get",
+                       "arguments": {"fields": ["id", "name", "percentDone",
+                                                "totalSize", "addedDate"]}}).encode()
+    req = urllib.request.Request(url, data=body)
+    try:
+        r = json.load(urllib.request.urlopen(req, timeout=20))
+    except urllib.error.HTTPError as e:
+        req.add_header("X-Transmission-Session-Id",
+                       e.headers.get("X-Transmission-Session-Id") or "")
+        r = json.load(urllib.request.urlopen(req, timeout=20))
+    return (r.get("arguments") or {}).get("torrents") or []
+
+
+def _rpc_remove(tid):
+    import urllib.error
+    import urllib.request
+    url = "http://127.0.0.1:9091/transmission/rpc"
+    body = json.dumps({"method": "torrent-remove",
+                       "arguments": {"ids": [tid], "delete-local-data": True}}).encode()
+    req = urllib.request.Request(url, data=body)
+    try:
+        urllib.request.urlopen(req, timeout=20).read()
+    except urllib.error.HTTPError as e:
+        req.add_header("X-Transmission-Session-Id",
+                       e.headers.get("X-Transmission-Session-Id") or "")
+        urllib.request.urlopen(req, timeout=20).read()
+
+
+def pt_disk_guard(st, dry):
+    """PT 下载盘水位保护：/opt/pt 低于 PT_DISK_FLOOR_GB 就清最老的已完成种。
+
+    为什么归 autoops 而不是人工：盘是慢慢被吃掉的，等发现时已经写不进去，
+    而写不进去的表现是「下载卡 0%」—— 和「没有 peer」长得一模一样（skill 里记过）。
+    规则：只删**已完成**的，保留最新 PT_KEEP_NEWEST 个；未完成的绝不碰。
+    """
+    try:
+        free = shutil.disk_usage(PT_DIR).free / 1024 ** 3
+    except Exception as e:                                     # noqa: BLE001
+        audit("pt_disk_err", err=str(e)[:120])
+        return
+    if free >= PT_DISK_FLOOR_GB:
+        return
+    try:
+        ts = _rpc_torrents()
+    except Exception as e:                                     # noqa: BLE001
+        audit("pt_disk_err", err="rpc %s" % str(e)[:100])
+        return
+    done = sorted([t for t in ts if (t.get("percentDone") or 0) >= 1.0],
+                  key=lambda t: t.get("addedDate") or 0, reverse=True)
+    victims = done[PT_KEEP_NEWEST:]
+    if not victims:
+        print("  PT 盘 %.1fGB 偏低，但没有可清的已完成种（保留最新 %d 个）"
+              % (free, PT_KEEP_NEWEST))
+        return
+    gb = sum((t.get("totalSize") or 0) for t in victims) / 1024 ** 3
+    if dry:
+        print("  [dry] PT 盘 %.1fGB < %.0fGB → 将清 %d 个老种（%.1fGB），保留最新 %d 个"
+              % (free, PT_DISK_FLOOR_GB, len(victims), gb, PT_KEEP_NEWEST))
+        return
+    for t in victims:
+        try:
+            _rpc_remove(t["id"])
+        except Exception as e:                                 # noqa: BLE001
+            audit("pt_disk_err", err="remove %s %s" % (t.get("id"), str(e)[:80]))
+    audit("pt_disk_purge", free_gb=round(free, 1), removed=len(victims),
+          freed_gb=round(gb, 2), kept=PT_KEEP_NEWEST,
+          names=[(t.get("name") or "")[:40] for t in victims])
+    print("  PT 盘 %.1fGB 偏低 → 清掉 %d 个老种（%.1fGB），保留最新 %d 个"
+          % (free, len(victims), gb, PT_KEEP_NEWEST))
+
+
 def daily_tasks(st, dry):
     """每天只做一次的活：自审（self_audit）+ 重排补片队列（autoingest --plan）"""
     today = time.strftime("%Y-%m-%d")
@@ -1566,6 +1647,12 @@ def cycle(dry=False):
         auto_ingest(st, f, dry)
     except Exception as e:                                          # noqa: BLE001
         audit("ingest_error", err=str(e)[:160])
+    try:
+        if cooled(st, "pt_disk_guard"):
+            pt_disk_guard(st, dry)
+            mark(st, "pt_disk_guard")
+    except Exception as e:                                          # noqa: BLE001
+        audit("pt_disk_error", err=str(e)[:160])
     try:
         daily_tasks(st, dry)
     except Exception as e:                                          # noqa: BLE001

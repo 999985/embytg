@@ -178,8 +178,10 @@ def main():
               % (mg["ok"], mg["fail"], mg["fail_rate"], mg["median_sec"],
                  mg["mean_sec"], mg["p90_sec"], mg["cost_n"], mg["cost_src"],
                  "，累计 %.2f 小时" % mg["total_h"] if mg.get("total_h") else ""))
-        if mg["cost_src"] != "elapsed":
+        if mg["cost_src"] == "wallclock":
             print("  单部成本  日志里没有 elapsed=，已回落到墙钟差 —— 批量同秒写会失真，先查生产方")
+        elif mg["cost_src"] == "none":
+            print("  单部成本  日志里没有可用的成本样本（无数据 ≠ 0 秒）")
         if mg["top_reasons"]:
             print("  失败原因  " + "; ".join("%s×%d" % (k[:28], v) for k, v in mg["top_reasons"]))
     if ct:

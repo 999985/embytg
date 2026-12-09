@@ -47,12 +47,39 @@ def session_guard():
     return r.returncode, out[-1].strip()
 
 
+API_SH = os.environ.get("EMBYTG_API_SH", "/opt/embytg/api.sh")
+TOKEN_RETRIES = int(os.environ.get("EMBYTG_TOKEN_RETRIES", "5"))
+TOKEN_RETRY_DELAY = float(os.environ.get("EMBYTG_TOKEN_RETRY_DELAY", "8"))
+
+
 def api_token():
-    try:
-        out = os.popen("bash /opt/embytg/api.sh 2>/dev/null").read().strip().splitlines()
-        return out[-1] if out else ""
-    except Exception:                                       # noqa: BLE001
-        return ""
+    """取 accessToken；api.sh 失败（teldrive 重启窗口/刷新瞬时错）时退避重试。
+
+    2026-12-10 E448：00:07:56 teldrive 维护重启（46s），botprovision 恰在窗口内
+    （00:08:40）跑，api.sh 连接被拒 -> 整个 job 记 FAILED；近 7 天 5 次全是这类
+    1–60s 的容器自愈窗口。旧实现 `2>/dev/null` 把 api.sh 的 stderr 丢掉，失败只剩
+    一句「拿不到 API token」，无法定位是连接被拒还是 refresh 失败。
+    现在：最多 EMBYTG_TOKEN_RETRIES 次、间隔 EMBYTG_TOKEN_RETRY_DELAY 秒
+    （默认 5×8s，可跨 ~32s 重启），并把最后一条 stderr 带进失败信息。
+    """
+    last = ""
+    for i in range(TOKEN_RETRIES):
+        try:
+            r = subprocess.run(["bash", API_SH], capture_output=True, text=True, timeout=120)
+            lines = (r.stdout or "").strip().splitlines()
+            tok = lines[-1].strip() if lines else ""
+            if r.returncode == 0 and tok and not tok.startswith("REFRESH_FAILED"):
+                return tok
+            err = (r.stderr or "").strip().splitlines()
+            last = (err[-1] if err else ("rc=%s 无输出" % r.returncode))[:200]
+        except Exception as e:                              # noqa: BLE001
+            last = str(e)[:200]
+        if i + 1 < TOKEN_RETRIES:
+            print("api.sh 失败（第 %d/%d 次）：%s；%ss 后重试"
+                  % (i + 1, TOKEN_RETRIES, last, TOKEN_RETRY_DELAY))
+            time.sleep(TOKEN_RETRY_DELAY)
+    print("拿不到 API token（重试 %d 次）：%s" % (TOKEN_RETRIES, last))
+    return ""
 
 
 def call(tok, method, path, body=None):
@@ -73,7 +100,6 @@ def main(a):
         return 1
     tok = api_token()
     if not tok:
-        print("拿不到 API token")
         return 1
     try:
         _, body = call(tok, "GET", "/v1/bots?limit=200")
