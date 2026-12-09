@@ -79,13 +79,65 @@ def quality_gate(info):
     return ok, "%s %.2f Mbps（地板 %.1f）" % (tier, info["mbps"], floor)
 
 
+def _leased_slots():
+    """本机当前被**任何**在途上传/车道持有的 slot（读 cred_leases，只读）。
+
+    2026-12-10 01:0x 事故：`_pick_upload_slot()` 只按实测吞吐挑最快的号，不看租约，
+    结果挑了 lane 正在用的 slot2 → pc_upload 的凭据闸门放行（同机同号），
+    300 秒后续约时发现 acct 租约已归另一个进程 → `SESSION_LEASE_LOST` 自杀，
+    2.84GB 的 PT 上传白跑 5 分钟、manifest 只落了 1 片。
+    号只有 4 个（1/2/3/5），lane 优先，PT 补集必须自己避开在途租约。
+    """
+    import slot_lease as SL
+    now = time.time()
+    busy = {}
+    try:
+        c = SL.conn()
+        try:
+            for key, slot, owner, exp in c.execute(
+                    "select key, slot, owner, expires from cred_leases"):
+                if float(exp or 0) > now:
+                    busy.setdefault(int(slot or 0), []).append(str(owner or ""))
+        finally:
+            c.close()
+    except Exception as e:                                      # noqa: BLE001
+        print("  读租约失败（按全忙处理）：%s" % e, flush=True)
+        return None
+    return busy
+
+
+def _pick_free_slot(cands, busy):
+    """按优先级返回第一个没被租用的 slot；全忙返回 0（纯函数，便于回归）。"""
+    if busy is None:
+        return 0
+    for s in cands:
+        if int(s) not in busy:
+            return int(s)
+    return 0
+
+
+def _slot_candidates():
+    """本机 slot 的尝试顺序：首选仍是实测最快的那个，其余按编号补齐。"""
+    first = int(R._pick_upload_slot() or 0)
+    local, _remote = R._upload_slot_for_this_machine()
+    order = [first] if first else []
+    for s in sorted(int(x) for x in local):
+        if s not in order:
+            order.append(s)
+    return order
+
+
 def upload(path, name, slot=None):
     import tg_common as Y
     env = os.environ.copy()
     for k, v in Y.load_env().items():
         env.setdefault(k, v)
     if slot is None:
-        slot = R._pick_upload_slot()
+        busy = _leased_slots()
+        slot = _pick_free_slot(_slot_candidates(), busy)
+        if not slot:
+            raise SystemExit("NO_FREE_SLOT：本机 slot %s 都在在途租约里（lane 优先），等下一轮"
+                             % sorted((busy or {}).keys()))
     _local, remote = R._upload_slot_for_this_machine()
     for n in remote:
         env.pop("TG_SESSION_STRING_%d" % n, None)
@@ -281,10 +333,23 @@ def main():
         if note:
             print("  ⚠ 认片可疑：%s" % note, flush=True)
             _note_resource(rel, note)
-        # ③ 送扫：只打集条目（叶子），别刷 Series
+        # ③ 等 NFO 真的落盘（rclone VFS 有缓存，刚写完常看不到；
+        #    2026-12-10 实测：立刻检查报「未生成」，几秒后文件其实在）
+        nfo = os.path.join(MOUNT, os.path.splitext(rel)[0] + ".nfo")
+        for _ in range(12):
+            try:
+                if os.path.getsize(nfo) > 0:
+                    break
+            except OSError:
+                pass
+            time.sleep(5)
+        # ④ 送扫：只打集条目（叶子），别刷 Series
         import emby_scan as ES
         ES.scan_paths([os.path.join(MOUNT, rel)])
-        print("  台账 + NFO + 送扫完成")
+        if os.path.exists(nfo):
+            print("  台账 + NFO + 送扫完成")
+        else:
+            print("  ⚠ 台账 + 送扫完成，但 NFO 仍未落盘：%s" % nfo)
     print("OK %s" % rel)
     return 0
 

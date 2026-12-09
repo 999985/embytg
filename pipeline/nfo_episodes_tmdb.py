@@ -446,13 +446,22 @@ def _nfo_old_title(path):
     return title
 
 
-def _already_written(nfo_path, title):
-    """缓存里记的就是这个标题 → 不用再写（E123）。
+def _already_written(nfo_path, title, exists=None):
+    """缓存里记的就是这个标题 **且文件真在** → 不用再写（E123）。
 
-    替代原来的「读旧 NFO 判占位」：读在 rclone 上会卡死，
-    而对「是否已经写过」的判断，我们自己的写入记账比读磁盘更可靠。
+    替代原来的「读旧 NFO 判占位」：读在 rclone 上会卡死，所以用写入记账。
+
+    但记账不等于文件在（2026-12-10 实测：冰湖重生 S01E37 的 nfo_title 缓存有
+    「楚乔决定假意投诚」，磁盘上却没有 .nfo —— 写入那一步失败/被打断后，缓存
+    永远说「写过」，plan 永远跳过 → C4 缺 NFO 永久修不掉）。所以缓存命中后
+    必须再看文件在不在：`exists` 由调用方用季目录清单传入（免一次 FUSE stat），
+    None 时才回退到一次 stat。
     """
     if not title:
+        return False
+    if exists is None:
+        exists = TT._safe_exists(nfo_path)
+    if not exists:
         return False
     hit, cached = _nfo_title_cached(nfo_path)
     return bool(hit and cached == title)
@@ -519,7 +528,7 @@ def plan(lib=None, tid=None, allow_ph=False):
                     p = os.path.join(sd, f)
                     _nfo_p = os.path.splitext(p)[0] + ".nfo"
                     _t = "%s 第%d集" % (_sn_name, e)
-                    if _already_written(_nfo_p, _t):
+                    if _already_written(_nfo_p, _t, os.path.basename(_nfo_p) in set(_sd_all)):
                         continue
                     jobs.append((p, sn, e, {"t": _t, "air": "", "d": ""}))
                     got.append((sn, e, f, "占位(季不存在)"))
@@ -548,7 +557,7 @@ def plan(lib=None, tid=None, allow_ph=False):
                         if PLACEHOLDER.match(info["t"]) and not allow_ph:
                             notes["placeholder"] += 1
                             continue
-                        if _already_written(_nfo_p, info["t"]):
+                        if _already_written(_nfo_p, info["t"], os.path.basename(_nfo_p) in _sd_set):
                             continue
                         jobs.append((p, sn, e, info))
                         got.append((sn, e, f, info["t"] + " [%s块]" % yr))
@@ -573,7 +582,7 @@ def plan(lib=None, tid=None, allow_ph=False):
                 if PLACEHOLDER.match(info["t"]) and not allow_ph:
                     notes["placeholder"] += 1
                     continue
-                if _already_written(_nfo_p, info["t"]):
+                if _already_written(_nfo_p, info["t"], os.path.basename(_nfo_p) in _sd_set):
                     continue
                 jobs.append((p, sn, e, info))
                 got.append((sn, e, f, info["t"]))

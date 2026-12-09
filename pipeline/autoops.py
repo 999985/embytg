@@ -50,8 +50,8 @@ DISK_WARN_GB, DISK_CRIT_GB = 20.0, 12.0
 # PT 下载盘：/opt/pt 里的种下完就一直在做种（H&R 未开启，删种不违约），
 # 不清理会一路吃盘（实测 9.8G 躺着 4 个老种）。低于这个值就清最老的，保留最新 KEEP 个。
 PT_DIR = "/opt/pt"
-PT_DISK_FLOOR_GB = 25.0
-PT_KEEP_NEWEST = 3
+PT_DISK_FLOOR_GB = 28.0
+PT_KEEP_NEWEST = 2
 # 2026-12-07：systemd 单元「重启风暴」的判据窗口。旧判据直接拿 NRestarts
 # （**开机以来累计值**）>=3 报 P1，既不区分退出原因也没有时间窗——embytg-finalize
 # 的 --loop 检测到源码更新时会主动 exit 0 交给 systemd 重启加载新代码
