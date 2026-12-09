@@ -40,6 +40,30 @@ def sh(cmd, timeout=15):
 MISS = []
 
 
+def classify_landings(rows, event_rels, day0):
+    """把 resource_state 当日 `landed_at` 的行分成三类（A24 口径）。
+
+    rows: [(rel, landed_at, scraped_at), ...]；event_rels: `.landings` 里真实
+    上传事件的 rel 集合；day0: 当日 00:00 epoch。
+
+    返回 (event, new_no_event, rereg)：
+      - event       有上传事件（runner/gha_finish 真落盘）
+      - new_no_event 无事件但 scraped_at 也在当日 —— 转发/远程/PC 新件
+      - rereg       两者都不是 —— 旧件被改名/relabel 重登记，landed_at 被刷成 now
+
+    为什么必须分：2026-12-09 实测 2725 行里 2215 行是重登记，直接 count(*)
+    会把产能报成 5 倍（真新增 510）。改名链路走「删行+register」，没有事件可查，
+    所以用 scraped_at 当第二判据：新件的 NFO 一定在落地当天写，旧件不会。
+    """
+    ev = new = 0
+    for rel, _la, sc in rows:
+        if rel in event_rels:
+            ev += 1
+        elif (sc or 0) >= day0:
+            new += 1
+    return ev, new, len(rows) - ev - new
+
+
 def node_last_seen(node_dir):
     """节点最后落盘时间：取「文件 mtime」与「目录 mtime」的最大值。
 
@@ -142,16 +166,32 @@ def main():
     # 2026-12-08：上面那个数**只是本机 runner 经 gha_finish 落的那部分**。
     # tgpipe 频道转发（零出口）、PC 与 node2-qwen 的上传都不写 .landings，
     # 实测今天 117 条 vs 全库 236 集 —— 只报一个数会把产能看少一半。
+    #
+    # 2026-12-09（A24 口径）：resource_state.landed_at 会被**改名/relabel 重登记**
+    # 刷成 now（今日实测 2725 行里 2215 行是旧件重登记，真新增只有 510）。
+    # 直接 count(*) 会把产能报成 5 倍。判据：有 .landings 事件 = 真上传；
+    # 无事件但 scraped_at 也在当日 = 转发/远程/PC 新件；两者都不是 = 重登记，不计。
     try:
-        _d0 = time.mktime(time.strptime(TODAY, "%Y-%m-%d"))
+        _d0 = int(time.mktime(time.strptime(TODAY, "%Y-%m-%d")))
         _c = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=10)
-        _n, _n3 = _c.execute(
-            "select count(*), coalesce(sum(case when landed_at>=? then 1 else 0 end),0) "
-            "from resource_state where landed_at>=? and landed_at<?",
-            (int(time.time() - 10800), int(_d0), int(_d0 + 86400))).fetchone()
+        _rows = _c.execute(
+            "select rel, landed_at, scraped_at from resource_state "
+            "where landed_at>=? and landed_at<?", (_d0, _d0 + 86400)).fetchall()
         _c.close()
-        print("  全来源 %d 集 / 近 3 小时 %d 集（resource_state.landed_at，含转发与远程节点）"
-              % (int(_n), int(_n3)))
+        _ev = set()
+        if os.path.exists(lp):
+            for line in open(lp, encoding="utf-8"):
+                try:
+                    _ev.add(json.loads(line).get("rel"))
+                except Exception:                              # noqa: BLE001
+                    continue
+        _ev_n, _new_n, _re_n = classify_landings(_rows, _ev, _d0)
+        _t3 = time.time() - 10800
+        _n3 = sum(1 for rel, la, sc in _rows
+                  if la >= _t3 and (rel in _ev or (sc or 0) >= _d0))
+        print("  真新增 %d 集（全来源：上传事件 %d + 无事件新件 %d；旧件重登记 %d 不计）"
+              " / 近 3 小时 %d 集"
+              % (_ev_n + _new_n, _ev_n, _new_n, _re_n, _n3))
     except Exception as e:                                     # noqa: BLE001
         miss("全来源落盘未取到（resource_state 读失败：%s）" % str(e)[:60])
 

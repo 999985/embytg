@@ -4,7 +4,7 @@
 没有数据就没有改进，只有感想。这个脚本把系统自己的运行痕迹算成指标：
 
   1  吞吐趋势       logs/metrics.jsonl 里 flat 数的斜率（部/分）
-  2  单部成本       迁移日志里每条 OK 的时间差中位数
+  2  单部成本       迁移日志里每条 OK 自报的 elapsed= 中位数（没有才回落到相邻行时间差）
   3  失败率         迁移日志 OK / FAIL 比，以及最近 20 条失败原因归类
   4  契约健康       contract_history.jsonl 里 C1 相等的比例
   5  告警密度       alerts.jsonl 最近 24 小时按 kind 计数
@@ -58,13 +58,30 @@ def throughput():
             "from": f0, "to": f1}
 
 
+_ELAPSED_RE = re.compile(r"\belapsed=([0-9.]+)s")
+
+
 def migrate_stats():
+    """迁移吞吐与「单部成本」。
+
+    单部成本**优先取生产方每行自报的 `elapsed=`**（pertitle_migrate.log_result 必写），
+    只有整份日志都没有 elapsed= 时才回落到「相邻 OK 行的墙钟差」。
+
+    为什么（2026-12-10 00:00 实测）：批量模式同一秒内写多行 OK，墙钟差中位恒为
+    0.0 秒，报告连续多轮显示「单部中位 0.0 秒」—— 一个看起来完美的假数字；
+    同一份日志里 elapsed= 的中位是 39.0 秒（n=3995，均值 41.8，p90 56.0，
+    累计 46.4 小时）。指标读成 0 而不是 39，会让「单部成本 → 1.5 秒」这条改进线
+    永远被判为已达标，这是「假 PASS」里最贵的一种（SELF_IMPROVE §1 第 3 问）。
+    """
     path = os.path.join(LOGS, "pertitle_migrate.log")
     ok = fail = 0
-    times = []
+    cost_elapsed = []
+    fail_elapsed = []
+    wall = []
     reasons = Counter()
     try:
-        lines = open(path, encoding="utf-8", errors="ignore").read().splitlines()
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            lines = f.read().splitlines()
     except FileNotFoundError:
         return None
     prev = None
@@ -73,19 +90,31 @@ def migrate_stats():
         if not m:
             continue
         ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S"))
+        e = _ELAPSED_RE.search(ln)
         if " OK " in ln:
             ok += 1
+            if e:
+                cost_elapsed.append(float(e.group(1)))
             if prev:
-                times.append(ts - prev)
+                wall.append(ts - prev)
             prev = ts
         elif " FAIL " in ln:
             fail += 1
+            if e:
+                fail_elapsed.append(float(e.group(1)))
             mm = re.search(r'err="([^"]{0,60})', ln)
             reasons[mm.group(1) if mm else "unknown"] += 1
             prev = ts
+    cost = cost_elapsed or wall
+    src = "elapsed" if cost_elapsed else ("wallclock" if wall else "none")
     return {"ok": ok, "fail": fail,
             "fail_rate": round(100.0 * fail / max(ok + fail, 1), 1),
-            "median_sec": round(statistics.median(times), 1) if times else None,
+            "median_sec": round(statistics.median(cost), 1) if cost else None,
+            "mean_sec": round(statistics.mean(cost), 1) if cost else None,
+            "p90_sec": round(sorted(cost)[min(len(cost) - 1, int(0.9 * len(cost)))], 1) if cost else None,
+            "cost_n": len(cost), "cost_src": src,
+            "fail_median_sec": round(statistics.median(fail_elapsed), 1) if fail_elapsed else None,
+            "total_h": round(sum(cost_elapsed) / 3600.0, 2) if cost_elapsed else None,
             "top_reasons": reasons.most_common(5)}
 
 
@@ -145,7 +174,12 @@ def main():
         print("  吞吐      %.2f 部/分（%.0f 分钟，flat %d → %d）" % (tp["per_min"], tp["span_min"], tp["from"], tp["to"]))
     if mg:
         print("  迁移      OK %d / FAIL %d（失败率 %.1f%%），单部中位 %s 秒"
-              % (mg["ok"], mg["fail"], mg["fail_rate"], mg["median_sec"]))
+              "（均值 %s / p90 %s，n=%d，来源 %s%s）"
+              % (mg["ok"], mg["fail"], mg["fail_rate"], mg["median_sec"],
+                 mg["mean_sec"], mg["p90_sec"], mg["cost_n"], mg["cost_src"],
+                 "，累计 %.2f 小时" % mg["total_h"] if mg.get("total_h") else ""))
+        if mg["cost_src"] != "elapsed":
+            print("  单部成本  日志里没有 elapsed=，已回落到墙钟差 —— 批量同秒写会失真，先查生产方")
         if mg["top_reasons"]:
             print("  失败原因  " + "; ".join("%s×%d" % (k[:28], v) for k, v in mg["top_reasons"]))
     if ct:

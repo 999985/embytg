@@ -334,6 +334,18 @@ def main():
         try:
             NG.fetch_movie({"id": a.tmdb, "media": os.path.join("/opt/embytg/mnt/embytg", new_rel)})
             print("  侧车已重写")
+            # 2026-12-10：nfo_gen 经 teldrive API 重写侧车时，新 files 行默认
+            # status='trashed'（正常上传由 finalize 激活，这里绕过了），导致
+            # 挂载/Emby 看不到新 NFO、契约 C4 掉。改名后主动把新 NFO 行激活。
+            _nf = os.path.basename(new_rel)
+            _nf = os.path.splitext(_nf)[0] + ".nfo"
+            try:
+                psql("SET search_path TO teldrive,public; "
+                     "UPDATE files SET status='active', deleted_at=NULL, updated_at=now() "
+                     "WHERE name='%s' AND status='trashed';" % _nf.replace("'", "''"))
+                print("  侧车 status 已激活")
+            except Exception as e:                                    # noqa: BLE001
+                print("  侧车激活跳过：%s" % str(e)[:60])
         except Exception as e:                                        # noqa: BLE001
             print("  侧车失败：%s" % str(e)[:60])
     # 2026-12-09（E437）：改名后旧路径的 Emby 条目必须删掉 —— 文件已不存在，
