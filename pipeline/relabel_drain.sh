@@ -20,6 +20,13 @@ say() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
 # 1) 作业锁：TTL 3600，每轮续约（同 owner 重复 acquire 只刷新 since）。
 #    **等 per-title 的时候不持锁**（A10，2026-12-09）：等待上限 6h，持锁会让这期间
 #    所有 agent 的写操作全被堵死，而且 TTL 一过别人取锁、我们醒来续约失败就半途而废。
+# 0) 快查：没有待修就不抢锁、不写日志（timer 每 10 分钟触发一次，空转必须零成本）。
+#    2026-12-09 12:36 这个 drain 在被外部信号整组杀掉后永久停摆（856 条没清完、无 timer
+#    无人重启）；embytg-relabel-drain.timer 现在负责第 10 分钟把它拉起来，本快查防止
+#    「已清零」后每分钟级空转占锁。
+_pre=$(/usr/bin/python3 relabel_quality.py --limit 1 --dry-run 2>&1 | sed -n 's/.*高报待修 \([0-9]*\) 条.*/\1/p')
+[ "${_pre:-x}" = "0" ] && exit 0
+
 trap '/usr/bin/python3 /opt/embytg/pipeline/ops_lock.py release --owner "$OWNER" >/dev/null 2>&1' EXIT INT TERM HUP
 
 # 2) 等 per-title 迁移退出（最多 6 小时）

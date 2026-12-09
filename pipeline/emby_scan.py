@@ -54,6 +54,7 @@ import sqlite3
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import embytg_conf as C
@@ -354,6 +355,84 @@ def delete_items_by_path(paths, dry=False):
     return n
 
 
+PROBE_GAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "emby_probe_gap.jsonl")
+
+
+def _media_ready(items):
+    """把条目分成「有媒体信息」和「空壳」两组。
+
+    空壳 = MediaSources[0].Size==0 或 MediaStreams 为空。Emby 会给它一个 ItemId、
+    库里也看得见，但播不了、没有宽高/时长 —— 下游 A1/A2/片长校验全部跳过它。
+    """
+    ready, empty = [], []
+    for it in items or []:
+        ms = (it.get("MediaSources") or [{}])[0]
+        if int(ms.get("Size") or 0) > 0 and (ms.get("MediaStreams") or []):
+            ready.append(it.get("Id"))
+        else:
+            empty.append(it.get("Id"))
+    return ready, empty
+
+
+def _verify_media(ids, wait_s=4.0):
+    """建完条目必须核实「带媒体信息」，空壳 Refresh 一次，仍空就落账。
+
+    2026-12-09（实测）：12 条电影/集 TargetedScan 返回 Created 且给了 ItemId，
+    但条目是 Size=0/无 stream 的空壳 —— 在 Emby 里看得到、点开没信息也没法播，
+    resource_state 拿不到宽高，A3「未探测」把它们剔出 A1/A2 判据，片长校验也跳过；
+    直到人工发现时已盲了 2 天（毒液3 装着毒液2 的字节就是这么漏过去的）。
+    根因是「Created 只证明条目建出来了，不证明 Emby 探到了文件」。
+    """
+    ids = [str(i) for i in (ids or []) if i]
+    out = {"ok": 0, "refreshed": 0, "gap": []}
+    if not ids:
+        return out
+    try:
+        wait_s = float(os.getenv("EMBYTG_SCAN_VERIFY_WAIT", wait_s))
+        q = urllib.parse.urlencode({"Ids": ",".join(ids), "Fields": "MediaSources"})
+        items = (_req("/Items?" + q) or {}).get("Items") or []
+    except Exception:                                       # noqa: BLE001
+        return out
+    ready, empty = _media_ready(items)
+    out["ok"] = len(ready)
+    for iid in empty:
+        try:
+            _req("/Items/%s/Refresh?MetadataRefreshMode=FullRefresh" % iid, "POST")
+            out["refreshed"] += 1
+        except Exception:                                   # noqa: BLE001
+            pass
+    if empty:
+        if wait_s:
+            time.sleep(wait_s)
+        try:
+            q = urllib.parse.urlencode({"Ids": ",".join(str(i) for i in empty),
+                                        "Fields": "MediaSources"})
+            ready2, still = _media_ready((_req("/Items?" + q) or {}).get("Items") or [])
+            out["ok"] += len(ready2)
+            empty = still
+        except Exception:                                   # noqa: BLE001
+            pass
+    out["gap"] = [i for i in empty if i]
+    for iid in out["gap"]:
+        try:
+            with open(PROBE_GAP, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": int(time.time()), "item": iid},
+                                   ensure_ascii=False) + "\n")
+        except Exception:                                   # noqa: BLE001
+            pass
+    return out
+
+
+def _fill_media(out):
+    """扫描之后核实新条目真的带媒体信息（只对本次建/刷的条目，1-2 次 HTTP）。"""
+    if out.get("ids") and (out.get("Created") or out.get("Refreshed")):
+        try:
+            out["media"] = _verify_media(out["ids"])
+        except Exception:                                   # noqa: BLE001
+            pass
+    return out
+
+
 def scan_paths(paths, timeout=180):
     """把路径交给 TargetedScan，返回状态计数。
 
@@ -399,7 +478,7 @@ def scan_paths(paths, timeout=180):
                     _bad.append(it["Path"])
             if _bad:
                 _scan_unmark(_bad)          # 没建成的路径不占用去重窗（E217）
-            return out
+            return _fill_media(out) if os.getenv("EMBYTG_SCAN_VERIFY_MEDIA", "1") != "0" else out
         except Exception:                                   # noqa: BLE001
             pass
         for p in paths:
@@ -414,7 +493,7 @@ def scan_paths(paths, timeout=180):
             except Exception:                               # noqa: BLE001
                 out["Failed"] += 1
                 _scan_unmark([p])
-        return out
+        return _fill_media(out) if os.getenv("EMBYTG_SCAN_VERIFY_MEDIA", "1") != "0" else out
 
     # 插件不在：退回 Media/Updated（只刷新，不建新）
     out["mode"] = "media"

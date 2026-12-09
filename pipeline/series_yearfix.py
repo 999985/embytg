@@ -1324,8 +1324,18 @@ UPDATE files SET status='active', deleted_at=NULL, updated_at=now(),
     if not epmap:
         raise RuntimeError("旧集未齐")
     db_fix_ids_after_old_rescan(plan, epmap)
-    bad = [e["old_rel"] for e in plan["episodes"]
-           if PM.stream_code(epmap[PREFIX + "/" + e["old_rel"]]["Id"]) != 206]
+    # 2026-12-09（实战）：206 是「文件真能播」的硬判据，但**刚重扫完的条目第一次读
+    # 经常是冷的**（Emby 还没 probe 完 + FUSE 冷读），单次判定会把「已经恢复好的」
+    # 误判成坏 → recover 抛错、journal 不删 → 下一轮又回滚同一部剧，永远卡在开头。
+    # 实测 15 个残留 journal 全卡在这里（旧集明明在盘上、台账一致、C1 相等）。
+    # 改成 3 次 × 20s 重试，仍不过才算坏。
+    bad = []
+    for _try in range(3):
+        bad = [e["old_rel"] for e in plan["episodes"]
+               if PM.stream_code(epmap[PREFIX + "/" + e["old_rel"]]["Id"]) != 206]
+        if not bad:
+            break
+        time.sleep(20)
     if bad:
         raise RuntimeError("旧集不能播 206: %s" % bad[:3])
     journal_remove(plan)
