@@ -83,6 +83,12 @@ HOST_MNT = "/opt/embytg/mnt/embytg"   # 同一挂载在宿主机的路径
 RC_ADDR = "127.0.0.1:5572"      # rclone mount 的 rc 端点（--rc --rc-addr）
 SE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,4})")
 VIDEO = (".mp4", ".mkv", ".m4v", ".avi", ".ts", ".mov")
+# 2026-12-09：ghost_emby（Emby 有条目、teldrive 无文件）允许自动清索引行的最小年龄。
+# 改名（relabel）在 Emby/台账上会先删旧行再重建，中间有秒级~分钟级的旧路径条目；
+# 30 分钟窗口保证只清「真的清不掉的历史孤儿」，不抢在途改名。
+GHOST_MIN=os.environ.get("RECONCILE_GHOST_MIN")
+GHOST_MIN=float(GHOST_MIN) if GHOST_MIN else 30.0
+
 DB = "teldrive-postgres"
 DBU = "teldrive"
 DBNAME = "teldrive"
@@ -262,16 +268,19 @@ def reconcile(lib_filter=None):
 
     gaps = []
 
-    def add(kind, key, detail, path=""):
+    def add(kind, key, detail, path="", extra=None):
         if lib_filter and key and key[0] != lib_filter:
             return
-        gaps.append({"kind": kind,
-                     "lib": key[0] if key else "",
-                     "series": key[1] if key else "",
-                     "season": key[2] if key else None,
-                     "ep": key[3] if key else None,
-                     "quality": key[4] if key else "",
-                     "detail": detail, "path": path})
+        g = {"kind": kind,
+             "lib": key[0] if key else "",
+             "series": key[1] if key else "",
+             "season": key[2] if key else None,
+             "ep": key[3] if key else None,
+             "quality": key[4] if key else "",
+             "detail": detail, "path": path}
+        if extra:
+            g.update(extra)          # 只在本进程内用（如 ghost 的 td_rel），不落库
+        gaps.append(g)
 
     # 0) 重复体检：同 Path 多条目 / 同集多文件（E115、E128 的护栏）
     #    只记 gaps，不影响五账计数；出现即说明扫描并发或重传又发生了。
@@ -317,9 +326,27 @@ def reconcile(lib_filter=None):
                 % ("存在" if _series_of(k) else "缺失"),
                 PREFIX + "/" + (td[k][0] if td[k] else ""))
     # 4) Emby 有 Episode、teldrive 无 → 幽灵条目
-    for k in eps:
-        if k not in td:
-            add("ghost_emby", k, "Emby 有条目但 teldrive 无文件")
+    #    2026-12-09：必须带 path —— 幽灵条目唯一的修法是「按路径删索引行」，
+    #    没有 path 就永远只能报不能修（C1 三方集合因此恒红）。用 eps_all 逐行取 Path，
+    #    按路径去重（同 Path 多条目本来就是另一个 gap：dup_path）。
+    _ghost_seen = set()
+    # 同一集（忽略画质）现在真实在 teldrive 的 rel：删掉旧画质条目后要立刻送扫它，
+    # 否则用户会从「点开播不了」变成「这一集没了」，得等下一轮 episode_missing_emby
+    # 才补回来（2026-12-09 实测：清 20 条幽灵后 n_missing_emby 0 → 17）。
+    _td_by_ep = {}
+    for _k, _v in td.items():
+        _td_by_ep.setdefault((_k[0], _k[1], _k[2], _k[3]), _v[0] if _v else "")
+    for _it in eps_all:
+        k = _it.get("key")
+        if not k or k in td:
+            continue
+        _pth = _it.get("Path") or ""
+        if _pth in _ghost_seen:
+            continue                  # 同 Path 多条目由 dup_path 单独报，这里只报一次
+        _ghost_seen.add(_pth)
+        _real = _td_by_ep.get((k[0], k[1], k[2], k[3])) or ""
+        add("ghost_emby", k, "Emby 有条目但 teldrive 无文件", _pth,
+            {"td_rel": PREFIX + "/" + _real if _real else ""})
     # 5) 缺 NFO
     for k, v in tg.items():
         if not v["has_nfo"]:
@@ -637,6 +664,72 @@ def repair(gaps, only=None, cooldown_h=12):
                          "（%s）" % r.get("skipped", "")))
             except Exception as e:                          # noqa: BLE001
                 print("  ✗ 同 Path 重复清理失败：%s" % str(e)[:120])
+
+    # ghost_emby 自愈（2026-12-09）：Emby 有条目、teldrive 无文件 —— 这种条目在库里
+    # 点开播不了、搜索结果里还占位，而且以前**只报不修**：C1「三方集合」因此可以
+    # 永久是红的（实测 2026-12-09 三更雪 S01E02 的 2160p 旧路径，就是 relabel 改名
+    # 那次 subprocess 半途崩掉留下的残渣，autofix 连报两轮「复核仍红」）。
+    #
+    # 判据（三证齐全才动手，宁可不修也不误删）：
+    #   ① gap 年龄 ≥ GHOST_MIN（默认 30 分钟）—— 改名在途的旧路径条目是秒级的；
+    #   ② teldrive 文件树里没有这个 key（gap 的定义）；
+    #   ③ 挂载上也看不见这个文件（先给一次 VFS 缓存自愈的机会，
+    #      看见就说明只是缓存滞后 → 改走 episode_missing_emby 的建条目路径）。
+    # 动作只删 Emby 索引行（emby_scan.delete_items_by_path 按路径删条目），
+    # 不碰任何媒体文件；文件早就不在了，不存在「API DELETE 级联删文件」的面。
+    # 有界：每轮最多 20 条、每路径 12h 冷却（与其它类共用 st）。
+    if not only or "ghost_emby" in only:
+        # 年龄判据用**本函数自己的持久账**（ghost_first_seen），不用 gap.age_min：
+        # annotate_ages 每轮把 gaps_seen 整体替换成「本轮还在的差异」，而 Emby 的
+        # /Items 分页在扫描中会漏页 → 幽灵条目会消失一轮又出现，age 永远归 0，
+        # 30 分钟窗口就永远等不到（实测 09:32 的 63 条幽灵全是 age 0.1min）。
+        # 这张账只按「见过的最早时间」累加，不随消失清空，7 天剪枝；
+        # save_state 是合并写，与 gaps_seen/repair 冷却互不覆盖。
+        _now = time.time()
+        _fbox = dict(st.get("ghost_first_seen") or {})
+        _cut7 = _now - 7 * 86400
+        _cand = []
+        for g in gaps:
+            if g.get("kind") != "ghost_emby" or not g.get("path"):
+                continue
+            _pth = g["path"]
+            _first = min(float(_fbox.get(_pth) or _now), _now)
+            _fbox[_pth] = _first
+            if _now - _first < GHOST_MIN * 60:
+                continue
+            _cand.append(g)
+        st["ghost_first_seen"] = {k: v for k, v in _fbox.items() if v >= _cut7}
+        if _cand:
+            _vis, _healed = heal_mount_cache([g["path"] for g in _cand], limit=20)
+            if _healed:
+                print("  ✓ 挂载目录缓存自愈 %d 条（幽灵候选其实还在）" % _healed)
+                done["mount_cache_heal"] += _healed
+            _vis = set(_vis)
+            _todo, _rescan = [], []
+            for g in _cand[:20]:
+                if g["path"] in _vis:
+                    continue                     # 文件还在 → 不是幽灵，交给建条目路径
+                if not allow("ghost_emby:" + g["path"]):
+                    continue
+                _todo.append(g["path"])
+                # 这一集现在真实在 teldrive 的路径：删旧条目后同一轮就送扫，
+                # 让「播不了的旧条目」直接换成「能播的新条目」，不留缺集窗口。
+                if g.get("td_rel"):
+                    _rescan.append(g["td_rel"])
+            if _todo:
+                try:
+                    _hits = emby_scan.delete_items_by_path(_todo, dry=True)
+                    _n = emby_scan.delete_items_by_path(_todo) if _hits else 0
+                    _c = 0
+                    if _rescan:
+                        _r = emby_scan.scan_paths(_rescan)
+                        _c = int(_r.get("Created", 0)) + int(_r.get("Refreshed", 0))
+                        done["ghost_emby_created"] += _c
+                    print("  ✓ 清幽灵 Emby 条目 %d 条（Emby 有、teldrive+挂载都无）"
+                          "；同轮补扫真实文件建条目 %d 条" % (_n, _c))
+                    done["ghost_emby"] += _n
+                except Exception as e:                      # noqa: BLE001
+                    print("  ✗ 清幽灵条目失败：%s" % str(e)[:120])
 
     # no_nfo 自愈（2026-11-24）：侧车 .nfo 不在 teldrive 树上时按剧补一次，
     # 再把 NFO 标题同步成 Emby Name（否则 post_ingest 抽样会报 name_mismatch）。

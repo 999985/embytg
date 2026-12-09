@@ -67,6 +67,65 @@ def psql(sql):
     return subprocess.run(PSQL + ["-c", sql], capture_output=True, text=True).stdout.strip()
 
 
+def _migrate_state_key(old_name, new_name, tmdb=0, season=0, ep=0,
+                       to_quality="", from_quality=""):
+    """改名必须同步 dedupe 的 state_key。
+
+    E435（2026-12-09）：relabel 批量改画质名只改了 teldrive + 台账，state_key 仍是
+    `…|2160p`。判重键是 tmdb id + 画质（MISTAKES：判重不用文件名），于是
+    `…|1080p` 查不到 → 下一轮 fill/upgrade 认为这集还没有 1080p，白下一份。
+
+    **只能按 (tmdb, 季, 集) 定位**：分片 message_id 只在频道内唯一，不同剧会撞
+    同一批 id（实测 14845 同时属于 耀眼 S01E15 / 1883 S01E05），按 id 匹配会改错
+    别人的 key。tmdb + SxxExx 是全集内唯一的。
+    """
+    import autoingest
+    old_q = from_quality or autoingest.qual_of(old_name)
+    new_q = to_quality or autoingest.qual_of(new_name)
+    if not old_q or not new_q or old_q == new_q:
+        return []
+    st = tgstore.load_state()
+    if tmdb and season and ep:
+        cands = ["tv|id:%d|(%d, %d)|%s" % (int(tmdb), int(season), int(ep), old_q)]
+    else:
+        cands = [k for k, v in st["keys"].items()
+                 if isinstance(v, dict) and v.get("name") == old_name and k.endswith("|" + old_q)]
+    moved = []
+    for k in cands:
+        v = st["keys"].get(k)
+        head, _, key_q = k.rpartition("|")
+        if not isinstance(v, dict) or key_q != old_q:
+            # 键尾档位必须与"算出来的旧档位"一致才动。不一致说明这条 key 的
+            # 名字与键本身已经脱节（历史遗留），按名推算会写出畸形键 —— 跳过并报出来。
+            continue
+        if tmdb and int(v.get("mid") or 0) not in (0, int(tmdb)):
+            continue
+        nk = head + "|" + new_q
+        if nk in st["keys"]:
+            continue                      # 目标键已存在（多档位并存），不覆盖别人
+        nv = dict(v, name=new_name)
+        del st["keys"][k]
+        st["keys"][nk] = nv
+        moved.append((k, nk))
+    if not moved:
+        return []
+    tgstore.save_state(st)
+    c = tgstore._get_conn()
+    for k, _nk in moved:
+        tgstore._write_tx(c, lambda cc, k=k: cc.execute("delete from state_key where k=?", (k,)))
+    return moved
+
+
+def _tmdb_se(folder, name, tmdb_arg=0):
+    """从目录 {tmdb=} + 文件名 SxxExx 里取定位键（state_key 迁移用）。"""
+    t = int(tmdb_arg or 0)
+    if not t:
+        m = re.search(r"\{tmdb=(\d+)\}", folder or name or "")
+        t = int(m.group(1)) if m else 0
+    m = re.search(r"[Ss](\d{1,2})[Ee](\d{1,4})", name or "")
+    return t, (int(m.group(1)) if m else 0), (int(m.group(2)) if m else 0)
+
+
 def _lock_scan():
     """拿 `.resource_state.lock`（与 `resource_state.py --scan` 同一把）。
 
@@ -196,6 +255,10 @@ def main():
                 print("  台账：新 rel 已存在（扫描先落），本步无需再改")
             else:
                 raise RuntimeError("台账没命中且新 rel 不存在：改名已落 teldrive 但台账没跟上")
+        _mv = _migrate_state_key(old_name, new_name,
+                                 *_tmdb_se(folder, old_name, a.tmdb))
+        if _mv:
+            print("  state_key：%s → %s" % (_mv[0][0], _mv[0][1]))
     finally:
         _unlock_scan(lk)
 
@@ -223,6 +286,19 @@ def main():
         print("  侧车已重写")
     except Exception as e:                                        # noqa: BLE001
         print("  侧车失败：%s" % str(e)[:60])
+    # 2026-12-09（E435）：改名后旧路径的 Emby 条目必须删掉 —— 文件已不存在，
+    # 留着就是 ghost_emby（用户点开转圈），C1 每轮报一次。新路径立刻 TargetedScan
+    # 建条目（唯一出口），别等 embygap 30 分钟。
+    try:
+        import emby_scan as ES
+        if os.path.exists(os.path.join("/opt/embytg/mnt/embytg", new_rel)):
+            ES.delete_items_by_path([a.rel])
+            _r = ES.scan_paths([new_rel])
+            print("  送扫 %s：Created %s / Refreshed %s"
+                  % (os.path.basename(new_rel)[:40], _r.get("Created"), _r.get("Refreshed")))
+    except Exception as e:                                       # noqa: BLE001
+        print("  改名后 Emby 同步失败：%s" % str(e)[:80])
+
     # 批量改名时不重启 teldrive（每条 30s 睡不起），由调用方统一刷 VFS
     if os.environ.get("RETITLE_KEEP_RUNNING") != "1":
         subprocess.run(["docker", "restart", "teldrive"], capture_output=True)

@@ -230,6 +230,7 @@
   "part_size_alert.sh",
   "part_size_audit.py",
   "path_drift.py",
+  "pertitle_normalize.py",
   "pc_register.py",
   "plan_broken_replace.py",
   "playback_probe.py",

@@ -215,22 +215,144 @@ def pair_moves(a, b):
     return a_left, b_left, n
 
 
-def nfo_gaps(led, td, nfo, fresh):
-    """C4：台账 rel 缺同名 .nfo 的清单（排除刚落地与在途搬家）。
+# 画质重标改名（relabel）窗口：retitle_tmdb 删旧行 + 重建（created_at=now），
+# 台账/Emby 要几秒~几分钟才跟上。旧路径已不在树上、新路径在 1h newcomer 内、
+# 且新名字的 .nfo 已就位时，这是改名在途，不是缺口（2026-12-09 实测：
+# 09:15 纸牌屋 S06E04/E05、09:18 遮云 S01E07 都被假报成 C4 缺口）。
+_QUALITY_TAIL = re.compile(
+    r"\s*[-_ ]\s*(?:2160p|1440p|1080p|720p|576p|480p|4k|uhd|sd)\s*$", re.I)
+
+
+def rename_key(path):
+    """(目录, 去掉末尾画质标记的文件名主干, 扩展名) —— 画质重标前后同一文件的键。
+
+    只用于「改名在途」判定；不同集号/不同标题不会同键。
+    """
+    if "/" not in path:
+        return None
+    d, base = path.rsplit("/", 1)
+    stem, ext = os.path.splitext(base)
+    return (d, _QUALITY_TAIL.sub("", stem), ext.lower())
+
+
+def pair_quality_renames(a, b):
+    """把同一目录、去掉画质标记后同名的两条配对（a/b 各消耗一条）。
+
+    返回 (a 剩余, b 剩余, 配对数)。与 pair_moves 同语义，只是允许画质标记不同：
+    relabel 改的正是文件名里的画质标签，basename 必然变化，同 basename 配对盖不住。
+    """
+    idx = {}
+    for x in a:
+        k = rename_key(x)
+        if k:
+            idx.setdefault(k, []).append(x)
+    a_left, b_left, n = set(a), set(), 0
+    for y in sorted(b):
+        k = rename_key(y)
+        lst = idx.get(k) or [] if k else []
+        if not lst:
+            b_left.add(y)
+            continue
+        a_left.discard(lst.pop(0))
+        n += 1
+    return a_left, b_left, n
+
+
+def _qkey(path):
+    """rename_key 去掉扩展名后的（目录, 主干）键；无路径分隔符返回 None。"""
+    k = rename_key(path)
+    return (k[0], k[1]) if k else None
+
+
+RETITLE_BK = os.path.join(HERE, "logs", "retitle_backup")
+
+
+def retitle_inflight(window=1800, now=None):
+    """最近 window 秒内 retitle_tmdb 改过名的（目录, 去画质名主干）集合。
+
+    retitle_tmdb --apply 在动任何东西之前先写 logs/retitle_backup/<YYYYMMDD-HHMMSS>.json
+    （old + folder）。改名=删旧行+重建，台账/Emby/侧车要几秒~几分钟才跟上；
+    这段窗口里 C1/C4 会把同一集的新旧名当成缺口。日志是改名的权威记录，
+    比猜「新行在 1h 内」更准，且天然带时间界（超窗即不再豁免）。
+    文件名前缀就是时间 → 只 stat 当天的文件，O(当天改名数)。
+    """
+    now = time.time() if now is None else now
+    cutoff = now - window
+    keys = set()
+    try:
+        names = os.listdir(RETITLE_BK)
+    except OSError:
+        return keys
+    days = {time.strftime("%Y%m%d", time.localtime(cutoff)),
+            time.strftime("%Y%m%d", time.localtime(now))}
+    for fn in names:
+        if not fn.endswith(".json") or fn.startswith("series_"):
+            continue
+        if fn[:8] not in days:
+            continue
+        try:
+            ts = time.mktime(time.strptime(fn[:15], "%Y%m%d-%H%M%S"))
+        except ValueError:
+            continue
+        if ts < cutoff:
+            continue
+        try:
+            d = json.load(open(os.path.join(RETITLE_BK, fn), encoding="utf-8"))
+        except Exception:                                    # noqa: BLE001
+            continue
+        old, folder = d.get("old"), d.get("folder")
+        if not old or not folder:
+            continue
+        k = _qkey(folder + "/" + old)
+        if k:
+            keys.add(k)
+    return keys
+
+
+def nfo_gaps(led, td, nfo, fresh, renamed=None):
+    """C4：台账 rel 缺同名 .nfo 的清单（排除刚落地与在途搬家/画质重标）。
 
     在途搬家时台账还指旧扁平路径，旧路径的同名 .nfo 已经跟着视频搬到新目录；
     若另一目录里存在同 basename 的 .nfo，说明是搬家窗口，不是缺口。
+
+    画质重标改名同理，但 basename 会变：旧 rel 已不在树上，且
+      ① 新名字的视频 + 新名字的 .nfo 都在树上（改名已完成，只是台账没跟上），或
+      ② 同键的旧名在 retitle_backup 改名日志的窗口内（renamed，覆盖删旧+重建的几秒空窗）
+    → 不算缺口。台账漂移另有兜底（剧集 reconcile ghost_ledger / 电影 C1 仅台账项），
+    所以这里以「树上有没有完整的一套」为准，不拿台账滞后当缺 NFO。
     """
     nfo_bases = {p.rsplit("/", 1)[-1] for p in nfo}
+    nfo_ren = set()
+    for p in nfo:
+        if "/" not in p:
+            continue
+        d, base = p.rsplit("/", 1)
+        nfo_ren.add((d, _QUALITY_TAIL.sub("", os.path.splitext(base)[0])))
+    td_ren = set()
+    for p in td:
+        k = rename_key(p)
+        if k:
+            td_ren.add((k[0], k[1]))
     out = []
     for rel in led:
         if rel in fresh:
             continue
         if os.path.splitext(rel)[0] + ".nfo" in nfo:
             continue
+        k = _qkey(rel)
+        # 改名日志窗口内一律按在途：契约一轮几十秒，td/led/nfo 三个快照
+        # 拍在不同瞬间，台账旧名与新侧车会混在一起（09:33 不幸的幸会 E03 就是这样）。
+        if k and renamed and k in renamed:
+            continue
         base = os.path.basename(os.path.splitext(rel)[0]) + ".nfo"
         if rel not in td and base in nfo_bases:      # 旧侧 + 新目录有同名侧车 = 在途
             continue
+        if rel not in td:
+            # 新名字的视频 + 侧车都在树上 = 改名已完成，只是台账还没跟上（不是缺口）。
+            # 台账漂移另有兜底：剧集由 reconcile ghost_ledger 15min 一轮抓，
+            # 电影由本契约 C1 的仅台账项在豁免窗口外抓。
+            if k and k in td_ren and k in nfo_ren:
+                continue
         out.append(rel)
     return out
 
@@ -372,6 +494,29 @@ def main():
     only_td, only_led = only_td - _inflight, only_led - _inflight
     missing_emby, only_emby, _np2 = pair_moves(missing_emby, only_emby)
     missing_emby, only_emby = missing_emby - _inflight, only_emby - _inflight
+    # 画质重标改名（relabel）窗口：retitle_tmdb 删旧行+重建（created_at=now），
+    # 台账/Emby 几秒~几分钟后才跟。旧名与新名只差画质标记，pair_moves 配不上。
+    # 证据两路：① 新行 1h 内（newcomer）；② retitle_backup 改名日志窗口内（权威记录，
+    # 覆盖「新行还没建出来/侧车还没改名」的几秒空窗）。超窗不再豁免。
+    _renamed = retitle_inflight()
+    only_led, _, _nq1 = pair_quality_renames(only_led, newcomer)
+    _miss_new = {r for r in missing_emby if r in newcomer}
+    _miss_left, only_emby, _nq2 = pair_quality_renames(_miss_new, only_emby)
+    missing_emby = (missing_emby - _miss_new) | _miss_left
+    _led_j = {r for r in only_led if _qkey(r) in _renamed} if _renamed else set()
+    only_led = only_led - _led_j
+    _miss_j = {r for r in missing_emby if _qkey(r) in _renamed} if _renamed else set()
+    _miss_jl, only_emby, _nq3 = pair_quality_renames(_miss_j, only_emby)
+    missing_emby = (missing_emby - _miss_j) | _miss_jl
+    # 改名后 Emby 条目是「删旧 → 送扫建新」，中间有一段两侧都没有的窗口
+    # （本轮实测 25 条 only_emby / 17 条 missing_emby）。日志窗口内一律按在途；
+    # 超 30min 还没建出来才报。
+    if _renamed:
+        _mb_j = {r for r in missing_emby if _qkey(r) in _renamed}
+        missing_emby = missing_emby - _mb_j
+    else:
+        _mb_j = set()
+    _nj = len(_led_j) + sum(1 for r in _miss_j if r not in _miss_jl) + len(_mb_j)
     # 覆盖分工（2026-12-01 量化）：五账 reconcile 的 key_of 只认 SxxExx，
     # 剧集 18,524 条参与，电影 4,192 条完全不参与 —— 电影只靠本契约的
     # C1/C2/C3/C4/C7 兜。这个数字放进结论，防止把「五账差异 0」当成全库结论。
@@ -387,6 +532,8 @@ def main():
           "宽限claim": len(((eb - led) - td) & _claiming),
           "宽限缺Emby": len(led - eb) - len(missing_emby),
           "宽限搬家": _np1 + _np2,
+          "宽限画质重标": _nq1 + _nq2 + _nq3,
+          "宽限改名日志": _nj,
           "宽限pertitle": len(_inflight),
           "n_only_td": len(only_td), "n_only_led": len(only_led),
           "n_only_emby": len(only_emby), "n_missing_emby": len(missing_emby)}
@@ -406,7 +553,11 @@ def main():
     nfo = set()
     for r in psql(TREE + " select path from down where lower(path) like '%.nfo'"):
         nfo.add(r[0])
-    missing_nfo = [r for r in nfo_gaps(led, td, nfo, fresh) if r not in _inflight]
+    # 改名日志在 C1 时读过一次；这里必须重读——契约一轮要几十秒，
+    # relabel 期间改名的条目可能正好落在这几秒里（09:30 宇宙嫁给我 E08 就是这样假报的）。
+    _renamed = retitle_inflight()
+    missing_nfo = [r for r in nfo_gaps(led, td, nfo, fresh, renamed=_renamed)
+                   if r not in _inflight]
     res["C4"] = {"n_missing": len(missing_nfo), "sample": sorted(missing_nfo)[:10]}
 
     # C5 读回

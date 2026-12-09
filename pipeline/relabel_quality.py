@@ -130,25 +130,8 @@ def main():
              "--new-name", x["new_rel"].split("/")[-1], "--apply"],
             capture_output=True, text=True, timeout=900, env=env)
         _vfs_refresh(os.path.dirname(x["new_rel"]))
-        # 改名后 Emby 会留着**旧路径**的条目（文件已不存在）→ 每次都多 1 条幽灵条目。
-        # 实测 5 条改名 → C1 立刻 24987 vs 台账 24982。这里删掉旧条目；
-        # 只在「新文件确实在挂载上」时才删，避免误删。
-        if os.path.exists(os.path.join("/opt/embytg/mnt/embytg", x["new_rel"])):
-            try:
-                import emby_scan as ES
-                ES.delete_items_by_path([x["rel"]])
-                # 2026-12-09（E435）：删了旧条目却从不送扫新路径 —— 改名后整晚
-                # 都「缺 Emby」，要等 embygap（30 分钟）才补齐；contract C1 每轮红。
-                # 改名后立刻 TargetedScan 新路径建条目（唯一出口）。
-                _r = ES.scan_paths([x["new_rel"]])
-                if _r.get("Created") or _r.get("Refreshed"):
-                    log("     送扫 %s：Created %d / Refreshed %d"
-                        % (os.path.basename(x["new_rel"])[:40],
-                           _r.get("Created", 0), _r.get("Refreshed", 0)))
-                else:
-                    log("     ! 送扫未建条目：%s" % json.dumps(_r, ensure_ascii=False)[:120])
-            except Exception as e:                           # noqa: BLE001
-                log("   ! 改名后删旧/送扫失败：%s" % str(e)[:80])
+        # 旧路径 Emby 条目删除 + 新路径送扫已由唯一出口 retitle_tmdb 负责（E435）：
+        # 以前在这里再写一遍，等于两个入口；retitle 失败时它会自己报错。
         tail = (r.stdout or "").strip().splitlines()[-3:]
         ledger_miss = r.returncode == 0 and "rel 更新 0 行" in (r.stdout or "")
         if ledger_miss:

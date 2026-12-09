@@ -580,6 +580,25 @@ def fix_code_drift(apply):
     return out
 
 
+def fix_statekey(apply):
+    """state_key 画质档位与磁盘真身不一致 → 迁移（E435）。
+
+    改名（relabel/retitle）改了 teldrive + 台账，若 key 档位没跟上，dedupe 会
+    用它判「本集已有」——幽灵 2160p 挡住真升 2160p，或同集重复上片。
+    迁移逻辑只有一处（retitle_tmdb._migrate_state_key），这里只负责发现+调度。
+    """
+    import state_key_drift as D
+    todo = D.plan(D.disk_map())
+    if not todo:
+        return {"name": "statekey", "found": [], "fixed": [], "blocked": []}
+    found = ["%s → %s" % (k, nk) for k, nk, _r, _n in todo[:5]]
+    if not apply:
+        return {"name": "statekey", "found": found, "fixed": [], "blocked": []}
+    n = D.apply(todo)
+    return {"name": "statekey", "found": found,
+            "fixed": ["迁移 %d 条" % n], "blocked": []}
+
+
 CHECKS = {
     "stale_lock": fix_stale_lock,
     "trashed_newer": fix_trashed_newer,
@@ -589,6 +608,7 @@ CHECKS = {
     "cache_cap": fix_cache_cap,
     "contract": fix_contract,
     "code_drift": fix_code_drift,
+    "statekey": fix_statekey,
 }
 
 
