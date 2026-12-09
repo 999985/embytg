@@ -99,6 +99,8 @@ A_FILES = [
     (".bot_tokens.json", "config/.bot_tokens.json"),
     ("config/rclone.conf", "config/rclone.conf"),
     ("config/config.toml", "config/config.toml"),
+    # 五个号的 session 备份（2026-12-10 用户要求）—— 全失时不用重新登录
+    ("config/sessions_backup.env", "config/sessions_backup.env"),
     ("pipeline/config/nodes.json", "config/nodes.json"),   # E407 节点注册表
     ("compose.yaml", "config/compose.yaml"),
     ("rebind-emby.sh", "config/rebind-emby.sh"),

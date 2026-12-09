@@ -191,6 +191,68 @@ def load_base():
         return {}, {}
 
 
+# ── A9：Episode 的 Name 就是文件名 ────────────────────────────────────
+# 2026-12-10 实测：全库 82 集 Name 停在文件名（46 集 NFO 里已有真标题，
+# 只是 NFO 晚于扫描写入 / 迁移后没人回写）。客户端看到的是
+# 「某剧 S01E28 - 1080p」这种串。修法在 nfo_name_to_emby（唯一出口）；
+# 这里只负责点名，和 A1/A2 同一套基线：存量修完自然消失，只报新增。
+# 判据放在**产物**上（Emby 里用户看到的 Name），不读 NFO —— 21k 个 NFO
+# 在 FUSE 上要读 2 小时，而一次 Emby 枚举只要 5 秒。
+_NAME_SE_RE = re.compile(r"\sS\d{1,2}E\d{1,3}\b", re.I)
+_NAME_QUAL_RE = re.compile(r"\s-\s(2160p|1080p|720p|SD)\b", re.I)
+
+
+def _name_looks_like_file(name, path):
+    """Name 与文件名同形：等于 stem，或带 SxxExx / ` - 1080p` 尾巴。"""
+    name = (name or "").strip()
+    if not name or not path:
+        return False
+    stem = os.path.splitext(path.rsplit("/", 1)[-1])[0]
+    return (name == stem or bool(_NAME_SE_RE.search(name))
+            or bool(_NAME_QUAL_RE.search(name)))
+
+
+def name_is_filename():
+    """返回 (违例 rel 集合, 错误串)。rel 口径与其它检查一致（去掉 /mnt/embytg/）。"""
+    try:
+        import nfo_name_to_emby as N       # 复用它的 libs()/episodes() 分页实现
+        bad = set()
+        for lib in N.libs():
+            for e in N.episodes(lib["Id"]):
+                if _name_looks_like_file(e.get("Name"), e.get("Path")):
+                    bad.add((e.get("Path") or "").replace("/mnt/embytg/", "", 1))
+        return bad, ""
+    except Exception as e:                                     # noqa: BLE001
+        return set(), "%s: %s" % (type(e).__name__, str(e)[:70])
+
+
+def orphan_parent_files():
+    """A10：active 文件挂在**非 active** 目录下 → 整条路径在树里解析不出来。
+
+    2026-12-10（P1 复盘）：`pc_register.ensure_folder_chain` 只按 name+parent 找
+    目录、不看 status，同名目录只剩一条 trashed 行时被复用 → 新上传的文件挂进
+    「已删除目录」：挂载看不到、Emby 建不出条目、台账 rel 退化成裸文件名。
+    实测 `无名人生 (2025)` 换片后新 1080p 就这样从库里消失（已修，见 ops-log）。
+    根因已在 pc_register 堵住（只复用 active），这条负责兜底点名：
+    任何工具再写出这种行，第二天日检就会报出来，而不是等用户点开发现片没了。
+    """
+    sql = """
+select coalesce(p.name,'?') || '/' || f.name
+  from files f join files p on p.id = f.parent_id
+ where f.kind='file' and f.status='active' and p.status <> 'active'
+"""
+    try:
+        p = subprocess.run(
+            ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
+             "-d", "teldrive", "-At", "-f", "-"],
+            input=sql, capture_output=True, text=True, timeout=180)
+        if p.returncode != 0:
+            return set(), "psql rc=%s" % p.returncode
+        return set(x.strip() for x in p.stdout.splitlines() if x.strip()), ""
+    except Exception as e:                                     # noqa: BLE001
+        return set(), str(e)[:80]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-write", action="store_true")
@@ -200,6 +262,12 @@ def main():
     anom, aerr = parts_anomalies()
     if anom:
         bad["A8_parts_span"] = anom
+    a9, a9err = name_is_filename()
+    if a9:
+        bad["A9_name_is_filename"] = a9
+    a10, a10err = orphan_parent_files()
+    if a10:
+        bad["A10_orphan_parent"] = a10
     old, meta = load_base()
     out = ["=== 不变量日检 %s ===" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M")]
 
@@ -237,6 +305,10 @@ def main():
         out.append("  没有新增违例（存量在按计划清理）")
     if aerr:
         out.append("  ⚠ A8_parts_span 没查成（%s）—— 不是「没有」，是没查" % aerr)
+    if a9err:
+        out.append("  ⚠ A9_name_is_filename 没查成（%s）—— 不是「没有」，是没查" % a9err)
+    if a10err:
+        out.append("  ⚠ A10_orphan_parent 没查成（%s）—— 不是「没有」，是没查" % a10err)
 
     if not a.no_write:
         # 2026-12-09（B10）：告警**没送达**时不许把这批新增吸收进基线。

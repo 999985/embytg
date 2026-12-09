@@ -73,13 +73,21 @@ def q(s):
 
 
 def ensure_folder_chain(segments):
-    """从根开始逐级建目录，返回最深一级的 folder id。"""
+    """从根开始逐级建目录，返回最深一级的 folder id。
+
+    2026-12-10（P1）：原来只按 name+parent 找目录、**不看 status** —— 同名目录
+    只剩一条 trashed 行时会被复用，新文件就挂进「已删除目录」：树里整条路径
+    解析不出来（挂载看不到、Emby 建不出条目、台账 rel 退化成裸文件名）。
+    实测 `无名人生 (2025)` 换片后新 1080p 落进 trashed 目录 = 片子从库里消失。
+    现在只复用 active 目录；没有就新建一条（旧 trashed 行是墓碑，不能复活）。
+    """
     parent = None
     fid = None
     for seg in segments:
         cond = ("parent_id=%s" % q(parent)) if parent else "parent_id IS NULL"
         out = run_sql("SET search_path TO teldrive,public; "
-                      "SELECT id FROM files WHERE kind='folder' AND name=%s AND %s LIMIT 1;" % (q(seg), cond))
+                      "SELECT id FROM files WHERE kind='folder' AND name=%s AND %s "
+                      "AND status='active' LIMIT 1;" % (q(seg), cond))
         if out:
             fid = out.strip()
         else:

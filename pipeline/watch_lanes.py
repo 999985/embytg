@@ -208,6 +208,67 @@ def save_state(d):
         pass
 
 
+def check_remote_nodes(stale_min=45):
+    """远程节点活性检查（2026-12-10 新增）。
+
+    为什么必须有：qwen 是容器，**没有 systemd 也没有 cron**，整台机器的产能
+    全靠 `start_lane.sh` 一个进程撑着。它一死就静默停摆——实测那次停了 1 小时
+    才被人肉发现，期间 0 产量、0 告警。而 watch_lanes 原来对远程槽直接 `continue`，
+    等于完全不看。
+
+    判据（任一即报）：
+      1. ssh 不通；
+      2. 节点上没有 start_lane.sh 进程；
+      3. runner.log 最后一行时间超过 stale_min 分钟。
+    """
+    import node_registry as NR
+    bad = []
+    try:
+        nodes = NR.load().get("nodes") or []
+    except Exception as e:                                     # noqa: BLE001
+        return ["读不到节点注册表：%s" % str(e)[:60]]
+    for n in nodes:
+        if not isinstance(n, dict) or n.get("local"):
+            continue
+        host, port, key = n.get("ssh_host"), n.get("ssh_port"), n.get("ssh_key")
+        if not host or not key:
+            continue
+        name = n.get("name") or host
+        try:
+            r = subprocess.run(
+                ["ssh", "-i", key, "-p", str(port or 22),
+                 "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
+                 "%s@%s" % (n.get("ssh_user") or "root", host),
+                 # 日志最后一行常常是无时间戳的 "runner slot N already active"，
+                 # 直接 tail -1 会解析失败 → 改成取「最后一条带时间戳的行」
+                 "pgrep -c -f start_lane.sh; grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' "
+                 "/opt/embytg-runner-4/logs/runner.log | tail -1 | cut -c1-19"],
+                capture_output=True, text=True, timeout=25)
+        except Exception as e:                                 # noqa: BLE001
+            bad.append("%s ssh 异常：%s" % (name, str(e)[:40]))
+            continue
+        if r.returncode != 0:
+            bad.append("%s ssh 失败 rc=%d" % (name, r.returncode))
+            continue
+        lines = [x.strip() for x in (r.stdout or "").splitlines() if x.strip()]
+        try:
+            procs = int(lines[0])
+        except (IndexError, ValueError):
+            procs = 0
+        if procs <= 0:
+            bad.append("%s 没有 start_lane.sh 进程（整机产能停摆）" % name)
+            continue
+        if len(lines) > 1:
+            try:
+                ts = time.mktime(time.strptime(lines[1], "%Y-%m-%d %H:%M:%S"))
+                age_min = (time.time() - ts) / 60.0
+                if age_min > stale_min:
+                    bad.append("%s runner.log 已 %.0f 分钟没动（>%d）" % (name, age_min, stale_min))
+            except ValueError:
+                pass
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true")
@@ -276,6 +337,28 @@ def main():
         restarted.append(slot)
         if n >= 3:
             alert.append("slot%d 连续 %d 次重启仍不出活" % (slot, n))
+
+    # E450：热改正在运行的 bash 脚本 → 语法错误 → 上传完不登记（静默吃字节）。
+    # 这类事故日志里只有一行 syntax error，没有任何指向「你改了文件」的线索，
+    # 所以必须显式盯：最近 2 小时日志里出现 bash 语法错误就报 P1。
+    try:
+        _tail = ""
+        import subprocess as _sp
+        _r = _sp.run(["tail", "-n", "400", "/opt/embytg-runner/logs/runner.log"],
+                     capture_output=True, text=True, timeout=10)
+        _tail = _r.stdout or ""
+        if "syntax error near unexpected token" in _tail or "syntax error: unexpected end of file" in _tail:
+            alert.append("runner.log 出现 bash 语法错误（多半是热改运行中的脚本，E450）——"
+                         "正在跑的 lane 可能上传完不登记")
+    except Exception:                                        # noqa: BLE001
+        pass
+
+    try:
+        _rb = check_remote_nodes()
+        if _rb:
+            alert.extend(_rb)
+    except Exception as e:                                        # noqa: BLE001
+        alert.append("远程节点检查异常：%s" % str(e)[:60])
 
     save_state(st)
     for note in notes:

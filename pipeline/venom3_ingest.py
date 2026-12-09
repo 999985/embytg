@@ -29,7 +29,7 @@ FOLDER = "Movies/动作片/毒液：最后一舞 (2024) {tmdb=912649}"
 REL = FOLDER + "/" + NAME
 TMDB = 912649
 TORRENT_ID = 12
-WAIT_SEC = 7200          # 最多等 2h
+WAIT_SEC = 18000         # 最多等 5h（PT 种子慢，2h 会在下载完成前超时）
 MNT = "/opt/embytg/mnt/embytg"
 WORK = os.path.join(RUNNER, "work", "venom3")
 SID = [""]
