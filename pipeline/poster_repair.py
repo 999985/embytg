@@ -31,13 +31,10 @@ LOG = os.path.join(HERE, "logs", "poster_repair.log")
 
 
 def log(msg):
-    line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
-    print(line)
-    try:
-        with open(LOG, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except Exception:                                          # noqa: BLE001
-        pass
+    # 只打 stdout：systemd 单元已把 stdout/stderr append 到同一个 LOG 文件。
+    # 旧代码同时写文件 → 每行落两遍（05:45 日志里「结束」同秒出现 2 次），
+    # 排障时要先分辨重复，纯噪声。
+    print("%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
 
 
 def tmdb_key():
@@ -68,6 +65,55 @@ def media_stem(reldir, tid):
     return ""
 
 
+def tv_series_dirs(tid):
+    """按 tmdb 找磁盘上真实存在的剧集目录。
+
+    2026-12-10：旧实现只扫 MNT/<lib>/<dir> 两层，而真实布局是
+    MNT/TV/<分类>/<剧目录>（三层）—— 实测 火花 (2016) {tmdb=66660} 明明在盘上，
+    函数却返回 []，E452 的「不造幽灵目录」兜底因此永远走「0 个目录」分支。
+    改为优先读台账（episode rel 往上两级就是剧目录，O(1)），台账没有才扫三层。
+    """
+    out = set()
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
+        rows = con.execute("select rel from resource_state where tmdb=? and kind='episode'"
+                           " limit 20", (tid,)).fetchall()
+        con.close()
+        for (rel,) in rows:
+            if not rel:
+                continue
+            d = os.path.dirname(os.path.dirname(os.path.join(MNT, rel)))
+            if "{tmdb=%d}" % tid in os.path.basename(d) and os.path.isdir(d):
+                out.add(d)
+    except Exception:                                          # noqa: BLE001
+        pass
+    if out:
+        return sorted(out)
+    try:
+        libs = os.listdir(MNT)
+    except OSError:
+        return []
+    for lib in libs:
+        lp = os.path.join(MNT, lib)
+        if not os.path.isdir(lp):
+            continue
+        try:
+            cats = os.listdir(lp)
+        except OSError:
+            continue
+        for cat in cats:
+            cp = os.path.join(lp, cat)
+            if not os.path.isdir(cp):
+                continue
+            try:
+                for n in os.listdir(cp):
+                    if "{tmdb=%d}" % tid in n and os.path.isdir(os.path.join(cp, n)):
+                        out.add(os.path.join(cp, n))
+            except OSError:
+                continue
+    return sorted(out)
+
+
 def media_base(tid):
     """从台账取这部片的**媒体文件路径**（去掉扩展名），返回绝对路径。
 
@@ -87,6 +133,19 @@ def media_base(tid):
     if not r or not r[0]:
         return ""
     return os.path.join(MNT, os.path.splitext(r[0])[0])
+
+
+def in_library(tid, kind, poster_fp, base=""):
+    """这条片子是不是**真的在库里**（有媒体文件/剧目录），而不是 catalog 预热条目。
+
+    catalog 不只存库内条目：filltargets/prewarm 会先把候选片写进 catalog（poster
+    是 TMDB 相对路径）。这些条目没有台账行、磁盘上没有媒体文件，poster_repair
+    对它们无从修起。旧代码把「定位不到媒体文件」记成 fail → 单元 exit 1 →
+    systemd failed（实测 59120 连续两晚，timer 每轮报「单元新失败」，真失败被淹）。
+    """
+    if kind == "movie":
+        return bool(base) or bool(media_stem(os.path.dirname(poster_fp), tid))
+    return bool(tv_series_dirs(tid))
 
 
 def missing_rows():
@@ -111,6 +170,10 @@ def missing_rows():
                             "fix": "repath" if os.path.exists(want) else "download"})
                 continue
         if os.path.exists(fp):
+            continue
+        # 只修「库里已有、海报丢了」的条目；未入库的 catalog 预热条目直接跳过。
+        # 这不是失败，也不该让整轮 exit 1（2026-12-10 实测 59120）。
+        if not in_library(tid, kind, fp, base):
             continue
         d = os.path.dirname(fp)
         hit = ""
@@ -166,6 +229,19 @@ def main():
             noart += 1
             continue
         d = os.path.dirname(fp)
+        if kind == "tv" and not os.path.isdir(d):
+            # 2026-12-10：catalog.poster 的目录可能因剧目录改名而过期（series_yearfix）。
+            # 绝不能按过期路径 makedirs —— 实测 紧急救命 (未知) 被重建成第二个同 tmdb
+            # 的幽灵目录，post_ingest ⑥ 搜索必然 FAIL，把数据完全正常的 run 判失败。
+            # 只在磁盘上真实存在的剧目录里写；找不到唯一目录就跳过。
+            real = tv_series_dirs(tid)
+            if len(real) == 1:
+                d = real[0]
+            else:
+                log("  %s tv 目录不存在且同 tmdb 目录 %d 个，跳过（不造幽灵目录）"
+                    % (tid, len(real)))
+                fail += 1
+                continue
         stem = media_stem(d, tid)
         if not stem and kind == "movie":
             _b = media_base(tid)

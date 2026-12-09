@@ -220,6 +220,21 @@ def affected_series(since, day=None):
     return out
 
 
+def _has_video(d):
+    """目录里是否有正片。
+
+    2026-12-10：`poster_repair` 按过期的 catalog.poster 路径 makedirs，造出过
+    「只有 poster.jpg + tvshow.nfo、同 tmdb 的幽灵目录」（紧急救命 (未知)）。
+    `--tmdb` 选剧会把这种目录也选进来，⑥ 用户搜索必然 FAIL → 整个 run 收尾失败，
+    而真实数据完全正常。没有正片的目录不是剧，验收时必须跳过。
+    """
+    for root, _dirs, files in os.walk(d):
+        for f in files:
+            if f.lower().endswith((".mp4", ".mkv", ".m4v", ".mov", ".avi", ".ts")):
+                return True
+    return False
+
+
 def _series_dir(lib, sdir):
     return os.path.join(MNT, lib, sdir)
 
@@ -949,7 +964,8 @@ def main():
             if not os.path.isdir(lp):
                 continue
             for d in os.listdir(lp):
-                if os.path.isdir(os.path.join(lp, d)) and needle in d:
+                p = os.path.join(lp, d)
+                if os.path.isdir(p) and needle in d and _has_video(p):
                     series.append((lib, d))
         series = sorted(set(series))
     elif a.series:
@@ -958,7 +974,8 @@ def main():
             for d in dirs:
                 if any(k in d for k in a.series):
                     lib = os.path.basename(os.path.dirname(os.path.join(root, d)))
-                    series.append((lib, d))
+                    if _has_video(os.path.join(root, d)):
+                        series.append((lib, d))
         series = sorted(set(series))
     else:
         series = sorted(affected_series(a.since, a.date))

@@ -92,6 +92,48 @@ def psql(sql):
     return subprocess.run(PSQL + ["-c", sql], capture_output=True, text=True).stdout.strip()
 
 
+def _active_folder_exists(name):
+    """同名 active 目录是否已存在。查不到就当「存在」——宁可不动目录。"""
+    try:
+        return bool(psql("select id from files where status='active' and kind='folder' "
+                         "and name='%s' limit 1" % name.replace("'", "''")))
+    except Exception:                                            # noqa: BLE001
+        return True
+
+
+def _anchor_folder(rel, new_name, tmdb, drop_id, exists=None):
+    """per-title 目录缺 `{tmdb=}` 时，把目录名补成与文件名同形。
+
+    M_file_not_matching_folder 的根因（2026-12-10 实测 7 部）：retitle_tmdb 只给
+    **文件**改名/换目录，父目录若是 `片名 (年)`（没有 tmdb 锚点），就永远差一个
+    锚点 —— 每做一次认片改名就多一条命名违例。返回新目录 rel；不该动时返回 ""
+    （调用方回落到原目录，行为不变）。
+
+    只在 `Movies/` 下、父目录形如 `片名 (年)` 且无 `{tmdb=` 时动手：
+      · TV 的 `Season 01` / 题材库根目录（扁平片）都不匹配，不碰；
+      · `--drop-id`（内容与 TMDB 不符）不锚；
+      · 目标目录已存在 active 行时不锚（绝不把两部片并进同一个 per-title 目录）。
+    """
+    if drop_id:
+        return ""
+    d, _, _ = rel.rpartition("/")
+    if not d.startswith("Movies/"):
+        return ""
+    up, _, parent = d.rpartition("/")
+    if "{tmdb=" in parent or not re.match(r"^.+ \(\d{4}\)$", parent):
+        return ""
+    m = re.search(r"\{tmdb=(\d+)\}", new_name)
+    tid = int(tmdb or 0) or (int(m.group(1)) if m else 0)
+    if not tid:
+        return ""
+    base = re.sub(r" - .+$", "", os.path.splitext(new_name)[0])
+    if base == parent:
+        return ""
+    if (exists or _active_folder_exists)(base):
+        return ""
+    return up + "/" + base
+
+
 def _migrate_state_key(old_name, new_name, tmdb=0, season=0, ep=0,
                        to_quality="", from_quality=""):
     """改名必须同步 dedupe 的 state_key。
@@ -334,7 +376,6 @@ def main():
     a = ap.parse_args()
 
     old_name = a.rel.rsplit("/", 1)[-1]
-    folder = a.folder or a.rel.rsplit("/", 1)[0]
     fid = psql("select id from files where status='active' and name='%s'" % old_name.replace("'", "''"))
     if not fid:
         print("  找不到文件 %s" % old_name)
@@ -353,6 +394,11 @@ def main():
         new_name = re.sub(r"\{tmdb=\d+\}", "{tmdb=%d}" % a.tmdb, old_name)
     if a.year:
         new_name = re.sub(r"\(\d{4}\)", "(%d)" % a.year, new_name, count=1)
+    # 目录：显式 --folder 优先；否则 per-title 目录缺锚点时随文件名补齐（根因见 _anchor_folder）
+    folder = a.folder or _anchor_folder(a.rel, new_name, a.tmdb, a.drop_id) \
+        or a.rel.rsplit("/", 1)[0]
+    if folder != a.rel.rsplit("/", 1)[0]:
+        print("  目录：%s → %s" % (a.rel.rsplit("/", 1)[0], folder))
     if new_name == old_name and folder == a.rel.rsplit("/", 1)[0]:
         print("  名字和目录都没变化")
         return 0
