@@ -34,8 +34,37 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "tg.db")
 MNT = "/opt/embytg/mnt/embytg"
 BASE = os.path.join(HERE, "logs", "invariant_baseline.json")
+LOG_REL = "logs/invariant_audit.log"
+LOG = os.path.join(HERE, LOG_REL)
 RANK = {"2160p": 4, "1080p": 3, "720p": 2, "SD": 1}
 FLOOR4K = 2.0
+
+
+def _stdout_is(path):
+    """stdout 是否已经被重定向到 path（systemd 的 append: 就是这种）。
+
+    2026-12-09：告警文案写「明细见 logs/invariant_audit.log」，但只有 05:05 的
+    systemd 日检把 stdout 追到这个文件；质量官/值班长临时跑的那几次，明细只留在
+    进程 stdout 里，告警一到手就查无此文件（实测 18:41 那条，log 还停在 05:08）。
+    现在脚本自己保证这个文件有内容：stdout 不是它，就自己追加一份。
+    """
+    try:
+        return os.path.realpath("/proc/self/fd/1") == os.path.realpath(path)
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
+def emit(lines):
+    """打印报告；stdout 没指向 LOG 时再追加到 LOG，保证告警里的指针永远有效。"""
+    text = "\n".join(lines)
+    print(text)
+    if not _stdout_is(LOG):
+        try:
+            os.makedirs(os.path.dirname(LOG), exist_ok=True)
+            with open(LOG, "a", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+        except Exception as e:                                 # noqa: BLE001
+            print("  (写 %s 失败: %s)" % (LOG, str(e)[:80]))
 
 
 def norm_key(rel):
@@ -128,33 +157,38 @@ def main():
 
     bad, landed = collect()
     old, meta = load_base()
-    print("=== 不变量日检 %s ===" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
+    out = ["=== 不变量日检 %s ===" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M")]
 
     new_total = 0
+    detail = []
     for k in sorted(bad):
         cur = bad[k]
         prev = old.get(k, set())
         new = cur - prev
         gone = prev - cur
-        print("  %-14s 现有 %5d  新增 %4d  已修 %4d" % (k, len(cur), len(new), len(gone)))
+        out.append("  %-14s 现有 %5d  新增 %4d  已修 %4d" % (k, len(cur), len(new), len(gone)))
         if new:
             new_total += len(new)
             for rel in sorted(new, key=lambda r: -landed.get(r, 0))[:5]:
                 ts = landed.get(rel, 0)
                 when = datetime.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M") if ts else "未知"
-                print("      ↑ %s  %s" % (when, rel[-96:]))
+                line = "      ↑ %s  %s" % (when, rel[-96:])
+                out.append(line)
+                detail.append("%s %s" % (k, line.strip()))
 
     if new_total:
-        msg = "脏数据新增 %d 条，明细见 logs/invariant_audit.log（各检查项已列出落地时间）" % new_total
-        print("  !! %s" % msg)
+        msg = ("脏数据新增 %d 条，明细见 %s（各检查项已列出落地时间）"
+               % (new_total, LOG_REL))
+        out.append("  !! %s" % msg)
         try:
             import alert
             alert.alert("P1", "入库不变量", msg, {"new": new_total,
-                                                "classes": {k: len(v) for k, v in bad.items()}})
+                                                "classes": {k: len(v) for k, v in bad.items()},
+                                                "detail": detail[:20]})
         except Exception as e:                                 # noqa: BLE001
-            print("  (告警发送失败: %s)" % str(e)[:80])
+            out.append("  (告警发送失败: %s)" % str(e)[:80])
     else:
-        print("  没有新增违例（存量在按计划清理）")
+        out.append("  没有新增违例（存量在按计划清理）")
 
     if not a.no_write:
         payload = {k: sorted(v) for k, v in bad.items()}
@@ -162,7 +196,8 @@ def main():
                             "total": {k: len(v) for k, v in bad.items()}}
         os.makedirs(os.path.dirname(BASE), exist_ok=True)
         json.dump(payload, open(BASE, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-        print("  基线已更新 → %s" % BASE)
+        out.append("  基线已更新 → %s" % BASE)
+    emit(out)
     return 0
 
 

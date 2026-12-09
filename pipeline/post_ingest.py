@@ -879,6 +879,53 @@ def series_identity(series_list):
     return bad, unread
 
 
+_SE_NAME = re.compile(r"S(\d{1,2})E(\d{1,3})", re.I)
+
+
+def fix_nfo_se_tags(series_list):
+    """把 NFO 的 <season>/<episode> 校正成文件名 SxxEyy（2026-12-09，E364 同类）。
+
+    为什么要在入库口做：源站随片带来的 .nfo 常按 TODB 的「合并季」编号
+    （实测 数风流人物 12 集全写 <season>1</season>，文件却是 S05E01-06 + S06E01-06）。
+    Emby 以 NFO 为准 → 集跑进 Season 1，post_ingest 按文件名找 → 假 emby_missing，
+    用户看到的季结构也是错的。路径是台账/队列/去重/文件名共同的身份，
+    所以 NFO 的季集只能等于路径；TODB/TMDB 只提供标题/简介/日期。
+    只改这两行，其他标签原样保留。
+    """
+    fixed = 0
+    for lib, sdir in series_list:
+        base = os.path.join(MNT, lib, sdir)
+        for root, _dirs, files in os.walk(base):
+            for fn in files:
+                if not fn.lower().endswith(".nfo") or fn.lower() == "tvshow.nfo":
+                    continue
+                m = _SE_NAME.search(fn)
+                if not m:
+                    continue
+                s, e = int(m.group(1)), int(m.group(2))
+                p = os.path.join(root, fn)
+                try:
+                    txt = open(p, encoding="utf-8", errors="ignore").read()
+                except OSError:
+                    continue
+                ms = re.search(r"<season>\s*(\d+)\s*</season>", txt)
+                me = re.search(r"<episode>\s*(\d+)\s*</episode>", txt)
+                if not (ms and me):
+                    continue
+                if int(ms.group(1)) == s and int(me.group(1)) == e:
+                    continue
+                txt = txt[:ms.start()] + "<season>%d</season>" % s + txt[ms.end():]
+                me = re.search(r"<episode>\s*(\d+)\s*</episode>", txt)
+                txt = txt[:me.start()] + "<episode>%d</episode>" % e + txt[me.end():]
+                try:
+                    with open(p, "w", encoding="utf-8") as f:
+                        f.write(txt)
+                    fixed += 1
+                except OSError:
+                    pass
+    return fixed
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--since", default="today")
@@ -956,6 +1003,12 @@ def main():
                             % (sys.executable, HERE, tid), timeout=900)
             print("  ① NFO(TMDB兜底) %-16s rc=%d %s" % (
                 name[:16], rc2, (out2.splitlines() or [""])[-1][:70]))
+
+        # 2026-12-09：源站 NFO 可能按 TODB 合并季写错季集 → Emby 以 NFO 为准会放错季。
+        # 入库口统一校正成文件名季集（只改 <season>/<episode>），再通知 Emby。
+        _se_fix = fix_nfo_se_tags(series)
+        if _se_fix:
+            print("  ① NFO 季集校正：%d 条（以文件名 SxxEyy 为准）" % _se_fix)
 
         # E008：通知精确的新媒体文件，不能拿 Series 目录去触发整库刷新。
         # E036：改走 TargetedScan 的 /Library/ScanPath。

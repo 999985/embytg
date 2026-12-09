@@ -1934,14 +1934,20 @@ select count(*) from tree
         _ldb = "/var/lib/docker/volumes/embytg_embydata/_data/data/library.db"
         _c = sqlite3.connect("file:%s?mode=ro" % _ldb, uri=True, timeout=15)
         try:
-            _dup = _c.execute(
-                "select json_extract(ProviderIds,'$.Tmdb') t, count(*) n, group_concat(Id) "
-                "from MediaItems where type=6 and ProviderIds is not null "
-                "and json_valid(ProviderIds) "
-                "and json_extract(ProviderIds,'$.Tmdb') is not null "
-                "group by t having count(*)>1").fetchall()
+            # 2026-12-09：Emby 4.10 的 ProviderIds 是 "Tmdb=106480" 这种文本，
+            # 不是 JSON —— json_valid/json_extract 对它恒为 NULL，旧查询永远报 0 组。
+            # 实测漏掉 海贼王女 178877/197862（同 tmdb=106480），用户搜索只命中空壳。
+            _rows = _c.execute(
+                "select Id, ProviderIds from MediaItems where type=6 "
+                "and ProviderIds like '%Tmdb=%'").fetchall()
         finally:
             _c.close()
+        _by = {}
+        for _i, _pv in _rows:
+            _m = re.search(r"Tmdb=(\d+)", _pv or "")
+            if _m:
+                _by.setdefault(_m.group(1), []).append(str(_i))
+        _dup = [(t, len(v), ",".join(v)) for t, v in _by.items() if len(v) > 1]
         line(not _dup, "重复剧(tmdb)",
              ("同 tmdb 多 Series %d 组：%s → 处理见 ERRORS E433"
               % (len(_dup), ";".join("tmdb=%s[%s]" % (r[0], r[2]) for r in _dup[:4])))
