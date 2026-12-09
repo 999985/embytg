@@ -85,7 +85,13 @@ def _migrate_state_key(old_name, new_name, tmdb=0, season=0, ep=0,
     if not old_q or not new_q or old_q == new_q:
         return []
     st = tgstore.load_state()
-    if tmdb and season and ep:
+    # E440（2026-12-09）：season=0 是合法的 Season 00（总台/综艺特别篇），
+    # 不能当「没解析到季」。旧判据 `tmdb and season and ep` 让 S00 走按文件名
+    # 兜底，而 state_key 里登记的是不带标题的短名（全库 22303 条如此），
+    # 与磁盘文件名不同 → 兜底永远匹配不上，每修一集特别篇就留一条幽灵档位键
+    # （实测 心动的信号 S00E244/S00E251 两条 2160p 幽灵）。判重键是
+    # tmdb + 季 + 集，只要 ep 解析到就走精确键。
+    if tmdb and ep:
         cands = ["tv|id:%d|(%d, %d)|%s" % (int(tmdb), int(season), int(ep), old_q)]
     else:
         cands = [k for k, v in st["keys"].items()
