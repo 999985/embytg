@@ -313,6 +313,16 @@ def emby_delete_tree(plan):
     if PM.emby_item_by_id(plan["series_id"]) is not None:
         left.append(plan["series_id"])
     if left:
+        # 2026-12-09（E441/E443）：Emby 4.10 的 DELETE /Items 要先删磁盘文件，
+        # 而改名后旧路径已不存在 → 恒回 404，删旧树在这里必然留残余。
+        # 唯一出口是库行删除（clean_dup_items.delete_items_by_id：flock → 停容器 →
+        # 含 WAL 备份 → 只删行 → 起容器），与 clean_ghost_movies 同一把锁。
+        import clean_dup_items as CD
+        res = CD.delete_items_by_id(left)
+        if res.get("skipped"):
+            raise RuntimeError("库行删除被锁占用，稍后重试: %s" % res)
+        left = [i for i in left if PM.emby_item_by_id(i) is not None]
+    if left:
         raise RuntimeError("旧 Emby 条目未删净: %s" % left[:5])
     return len(eps)
 
