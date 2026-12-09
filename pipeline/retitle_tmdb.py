@@ -154,6 +154,31 @@ def _unlock_scan(fd):
         os.close(fd)
 
 
+def _bk_path():
+    """改名备份的唯一文件路径（A14）。
+
+    原来只到秒：`<YYYYMMDD-HHMMSS>.json`。同秒第二次改名直接覆盖第一份备份，
+    改名日志就消失 —— integrity_contract 的「改名在途」判据正是拿这份日志
+    覆盖「删旧行+重建」的空窗，少了日志就偶发假 FAIL。实测 2026-12-09 04 点
+    一小时 392 次改名只剩 200 份备份（丢 192 条）。
+    现在在秒级前缀后追加毫秒+pid，并用 O_EXCL 抢占文件名（同毫秒同进程再退避
+    计数器），**前缀 15 字符仍是 `YYYYMMDD-HHMMSS`**，integrity_contract 的
+    `fn[:15]` 解析不用改。
+    """
+    os.makedirs(BK, exist_ok=True)
+    base = time.strftime("%Y%m%d-%H%M%S")
+    stem = "%s-%03d-%d" % (base, int(time.time() * 1000) % 1000, os.getpid())
+    for i in range(64):
+        p = os.path.join(BK, stem + ("" if i == 0 else "-%d" % i) + ".json")
+        try:
+            fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return p
+    raise RuntimeError("retitle_backup 文件名 64 次抢占失败：%s" % stem)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rel", required=True)
@@ -205,7 +230,7 @@ def main():
         return 0
 
     os.makedirs(BK, exist_ok=True)
-    bf = os.path.join(BK, time.strftime("%Y%m%d-%H%M%S") + ".json")
+    bf = _bk_path()
     json.dump({"old": old_name, "folder": folder, "parts": parts},
               open(bf, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print("  备份 → %s" % bf)
