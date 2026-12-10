@@ -3426,6 +3426,17 @@ def series_has_active_claim(tmdb, active):
     return False
 
 
+def apply_budget_cap(max_gb, budget_cap_gb):
+    """E472：本机出口余量也只做「上限的上限」。
+
+    run_one.sh 领单前问 budget_gate，拿了 `claim_cap_gb`（= 日上限 − 已落地 −
+    本机在飞 claim）传进来。语义与 apply_disk_cap 完全同形（只压小、非法/null
+    原样返回），绝不塞进 --max-size-gb —— 那会把 _size_explicit 置真，跳过
+    E174 的吞吐限流。
+    """
+    return apply_disk_cap(max_gb, budget_cap_gb)
+
+
 def apply_disk_cap(max_gb, disk_cap_gb):
     """E457：磁盘可用只做「上限的上限」，绝不参与「是否显式指定」的判定。
 
@@ -3572,6 +3583,9 @@ def main():
     ap.add_argument("--disk-cap-gb", type=float, default=None,
                     help="本机磁盘可用上限(GB)：只做上限的上限（与吞吐/时段上限取小），"
                          "不改变 --max-size-gb 的「显式指定」语义")
+    ap.add_argument("--budget-cap-gb", type=float, default=None,
+                    help="本机出口今日余量（已扣在飞 claim，GB）：同样只做上限的上限，"
+                         "不改变 --max-size-gb 的「显式指定」语义（E472）")
     ap.add_argument("--min-size-mb", type=float, default=20.0)
     ap.add_argument("--max-attempts", type=int, default=10)
     ap.add_argument("--max-eps-scan", type=int, default=2)
@@ -3974,6 +3988,18 @@ def main():
               % (_before_cap, _new_cap), file=sys.stderr, flush=True)
         a.max_size_gb = _new_cap
         max_bytes = int(_new_cap * 1e9)
+
+    # 2026-12-11（E472）：**今日出口余量也是上限的上限。**
+    # run_one 把 budget_gate 的 claim_cap_gb（已扣本机在飞 claim）传进来；
+    # 闸门只在两次任务之间问一次，不在这里压一下的话，这一单的出口字节
+    # 会直接顶穿余量（12-10 20:24 之后越过日上限的就是这一类）。
+    _before_b = a.max_size_gb
+    _new_b = apply_budget_cap(a.max_size_gb, getattr(a, "budget_cap_gb", None))
+    if _new_b is not None and _new_b != _before_b:
+        print("  单集上限 %.2fGB → %.2fGB（本机出口今日余量扣在飞，E472）"
+              % (_before_b, _new_b), file=sys.stderr, flush=True)
+        a.max_size_gb = _new_b
+        max_bytes = int(_new_b * 1e9)
 
     # 2026-11-14（E075 修正）：拿到租约后，**任何非成功领片的出口都必须归还**，
     # 否则一次 NOJOB 就把唯一的 session 锁死 3 小时，整条链路停摆。

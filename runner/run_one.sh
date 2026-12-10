@@ -853,6 +853,7 @@ for L in $LANES_ORDER; do
   [ "$L" = "fill" ] && MAX_ATTEMPTS=12
   [ "$L" = "upgrade2" ] && MAX_ATTEMPTS=300
   SOURCE_ARG=""
+  BUDGET_ARG=""
   [ -n "$SOURCE_ALLOW" ] && SOURCE_ARG="--source-allow '$SOURCE_ALLOW'"
   # 2026-11-16（E148/E151）：**日字节预算 + 匀速闸门**。
   # 必须在领 claim 之前问：超速就等、预算见底就停 —— 不要「先领再挂着」，
@@ -870,12 +871,24 @@ for L in $LANES_ORDER; do
       log "BUDGET_WAIT lane=$L rc=$GATE_RC reason=${BUDGET_REASON:-unknown} wait=${BUDGET_WAIT}s $GATE_OUT"
       break
     fi
+    # 2026-12-11（E472）：**余量扣在飞之后还剩多少，就只准领多大。**
+    # 闸门只在两次任务之间被问一次，领到一单不做上限校验的话，这一单的
+    # 出口字节早就超出余量（12-10 20:24 就是这样越过 320GB 的）。
+    # claim_cap_gb = 日上限 − 已落地 − 本机在飞 claim；交给 gha_next3 的
+    # --budget-cap-gb 只做「上限的上限」（min），不置 _size_explicit，
+    # 慢号的吞吐限流仍然生效（同 --disk-cap-gb 的形状，E457）。
+    BUDGET_CAP=$(printf '%s' "$GATE_OUT" | sed -n 's/.*"claim_cap_gb": *\([0-9.]*\).*/\1/p' | head -1)
+    case "$BUDGET_CAP" in
+      ''|*[!0-9.]*) ;;
+      *) BUDGET_ARG="--budget-cap-gb $BUDGET_CAP"
+         log "BUDGET_CLAIM_CAP lane=$L cap=${BUDGET_CAP}GB $GATE_OUT" ;;
+    esac
   fi
   # 2026-11-23：**必须带 worker 身份。** 原来这里不传 EMBYTG_WORKER，
   # gha_next3 落到默认值 "local" —— job_claim 里所有本机记录都是同一个
   # worker，worker_stat 的成功率/连续失败就分不清是哪条 lane，
   # 不健康剔除也就无从谈起（PC 之所以能看到 slot5，是因为它另外传了）。
-  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $SOURCE_ARG $SIZE_ARG $DISK_ARG" >"$JOB" 2>"$WORK/next.err"; then
+  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $SOURCE_ARG $SIZE_ARG $DISK_ARG $BUDGET_ARG" >"$JOB" 2>"$WORK/next.err"; then
     log "CLAIM_TRANSPORT_FAILED lane=$L"
     sleep 2
     if ! ssh_o "pgrep -af 'gha_next3.py.*$RUN_KEY' >/dev/null 2>&1"; then

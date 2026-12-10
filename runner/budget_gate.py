@@ -20,6 +20,9 @@ fill/upgrade（洗版）让路：洗版不许抢新增集的配额。
 
 判据是「已经落地多少」，不是「已经领了多少」：landed_at 只在文件落进 teldrive
 后才有，所以下载中的文件还没进账 —— 这是已知偏差，用 slack(1.25) 吸收。
+2026-12-11（E472）起，**决策会先把本机槽位在飞 claim 的 sizeof 扣掉**
+（remaining_eff = 日上限 − 已落地 − 在飞），并把这个数作为 claim_cap_gb 交给
+run_one → gha_next3 的 --budget-cap-gb 限制「这一单最大能领多大」。
 
 退出码
 ------
@@ -38,6 +41,9 @@ TG_BUDGET_MIN_STOP_GB       剩余低于此值直接停（默认 1.0）
 TG_BUDGET_MIN_RATE_GB_H     new lane 的速率下限（默认 2.0 GB/h）
 TG_BUDGET_NEW_RESERVE_FRAC  剩余预算低于日上限的这个比例时，非 new lane 停（默认 0.35）
 TG_BUDGET_WINDOW_SEC        滑动窗口（默认 3600）
+TG_BUDGET_COUNT_INFLIGHT    1/0：在飞 claim 是否从余量里扣（默认 1；0 = 旧行为）
+TG_BUDGET_COMMITTED_WAIT    余量被在飞吃光后的重查间隔秒（默认 600）
+TG_BUDGET_CLAIMS_DIR        claim 目录（默认 pipeline/.gha_claims）
 """
 import argparse
 import datetime
@@ -317,13 +323,18 @@ def _egress_gb_today(now):
 
 
 
-def _inflight_gb(now):
+def _inflight_gb(now, slots=None):
     """在飞字节：已领 claim、还没落地的下载量（上界）。
 
     为什么要算：landed_at 只在文件落进 teldrive 后才有 —— 4 个 lane 各抱着
     一个 4GB 的活时，闸门看到的窗口是 0，于是放行 → 四集同时落地，
     下个小时的额度被一口气吃掉（突发，不是超预算）。把在飞的 sizeof(claim)
     当上界先扣掉，闸门才会「按节奏放一个、等它落地再放下一个」。
+
+    2026-12-11（E472）：**只算本机槽位的 claim。** `.gha_claims` 是全机器的
+    claim 目录（远程节点也在控制面落 claim），而 300/9900 GB 是甲骨文**本机
+    出口**的自限 —— 把 slot3/4/5 的在飞算进甲骨文余量，等于用别人的流量卡
+    自己的闸门。slots 为空（未配置归属，测试/离线工具）时退回全量，与旧行为一致。
     """
     cd = os.environ.get("TG_BUDGET_CLAIMS_DIR") or os.path.join(PIPE, ".gha_claims")
     if not os.path.isdir(cd):
@@ -338,6 +349,14 @@ def _inflight_gb(now):
                     j = json.load(f)
             except Exception:                                      # noqa: BLE001
                 continue
+            if slots and j.get("worker") and not _worker_in(j.get("worker"), slots):
+                continue
+            if slots and not j.get("worker"):
+                # 老 claim 没有 worker 字段：从 run_id / 文件名里的 slotN 认，
+                # 认不出来才按「未知 = 本机」保守计入（少算本机流量永远是错方向）。
+                _m = re.search(r"slot(\d+)", "%s %s" % (j.get("run_id") or "", fn))
+                if _m and not _worker_in("slot" + _m.group(1), slots):
+                    continue
             ts = float(j.get("ts") or 0)
             # 只看还在跑的；超过 4 小时还没落地的 claim 由 claim_reap 处理，
             # 不能一直压在闸门头上（否则一个僵尸 claim 能把整机停 6 小时）
@@ -412,7 +431,10 @@ def evaluate(lane, now=None):
 
     remaining = daily - used_today
     month_left = safety - used_month
-    inflight = _inflight_gb(now) if os.environ.get("TG_BUDGET_COUNT_INFLIGHT", "1") != "0" else 0.0
+    # E472：在飞 claim 只算**本机槽位**的（.gha_claims 是全机器的，
+    # 远程节点的流量不进甲骨文出口额度）。
+    inflight = (_inflight_gb(now, _local_slots())
+                if os.environ.get("TG_BUDGET_COUNT_INFLIGHT", "1") != "0" else 0.0)
     # 窗口（最近 60 分钟）仍用台账口径：台账 ≥ 出站（实测比值 1.25~1.4），
     # 拿台账和出站额度比是**偏保守**的方向（会早停，不会超支），故保留不动。
     used_eff = used_window + inflight
@@ -437,7 +459,18 @@ def evaluate(lane, now=None):
         except Exception:                              # noqa: BLE001
             pass
 
-    pace = max(0.0, remaining) / hours_left
+    # ── E472（2026-12-11）：**在飞 claim 也是「即将发生的出口」，先从余量里扣。**
+    # 事故形状（12-10 日终 334.97 / 日上限，闸门自己在 20:24 判 daily_exhausted
+    # 时 used 已经是 326.71）：闸门只在**两次任务之间**被问一次，一条 lane 领了
+    # 4GB 的活到下次被问，这 4GB 早就落盘了；两条 lane 就是 8GB。而在此之前
+    # 闸门看到的是「还剩 4GB」，因为 claim 的 sizeof 从来没进过算式
+    # （字段有 inflight_gb，但只有 used_effective_gb 用，决策完全不看）。
+    # 现在两个数都算：remaining（已落地口径，报表用）与 remaining_eff（扣在飞，
+    # 决策与领片上限定它）。
+    remaining_eff = remaining - inflight
+    claim_cap = max(0.0, remaining_eff)
+
+    pace = max(0.0, remaining_eff) / hours_left
     is_new = lane in NEW_LANES
 
     # 2026-11-16（用户口径）：**不要小时节流，只看日/月总额度。**
@@ -449,14 +482,14 @@ def evaluate(lane, now=None):
     # 撞到额度自然落到下面的 daily_exhausted / month_exhausted。
     _pacing = os.environ.get("TG_BUDGET_PACING", "0") == "1"
     if not _pacing:
-        allow = max(remaining, 0.0)
+        allow = max(remaining_eff, 0.0)
     else:
         allow = max(pace * slack, 0.0)
         if is_new:
             allow = max(allow, min_rate)
         else:
             # 洗版让路：预算进入尾部（剩余不足日上限 reserve_frac）时停止非 new lane
-            if remaining < daily * reserve_frac:
+            if remaining_eff < daily * reserve_frac:
                 allow = 0.0
             else:
                 allow = max(allow * 0.5, 0.5)
@@ -469,6 +502,8 @@ def evaluate(lane, now=None):
         "used_month_gb": round(used_month, 1),
         "daily_gb": round(daily, 1),
         "remaining_gb": round(remaining, 2),
+        "remaining_eff_gb": round(remaining_eff, 2),
+        "claim_cap_gb": round(claim_cap, 2),
         "month_left_gb": round(month_left, 1),
         "hours_left": round(hours_left, 2),
         "pace_gb_h": round(pace, 2),
@@ -490,6 +525,12 @@ def evaluate(lane, now=None):
     if remaining <= min_stop:
         out.update({"rc": 3, "ok": False, "reason": "daily_exhausted",
                     "wait_sec": 1800})
+    elif remaining_eff <= min_stop:
+        # E472：日额度还有剩，但**已被在飞的 claim 吃掉**（12-10 20:24 之后
+        # 就是这个形状：remaining 还是正的，claim 一落地就变成超支）。
+        # 不再领新活，等在飞落地后重算；不用 1800s 的长睡，落地通常十几分钟。
+        out.update({"rc": 3, "ok": False, "reason": "budget_committed",
+                    "wait_sec": int(env_f("TG_BUDGET_COMMITTED_WAIT", 600))})
     elif month_left <= min_stop:
         out.update({"rc": 3, "ok": False, "reason": "month_exhausted",
                     "wait_sec": 3600})
