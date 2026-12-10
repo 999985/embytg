@@ -43,6 +43,8 @@ TG_BUDGET_NEW_RESERVE_FRAC  剩余预算低于日上限的这个比例时，非 
 TG_BUDGET_WINDOW_SEC        滑动窗口（默认 3600）
 TG_BUDGET_COUNT_INFLIGHT    1/0：在飞 claim 是否从余量里扣（默认 1；0 = 旧行为）
 TG_BUDGET_COMMITTED_WAIT    余量被在飞吃光后的重查间隔秒（默认 600）
+TG_BUDGET_DAILY_WAIT        daily_exhausted 的等待秒（默认 1800，跨日会被夹到零点）
+TG_BUDGET_MONTH_WAIT        month_exhausted 的等待秒（默认 3600，跨月会被夹到 1 号零点）
 TG_BUDGET_CLAIMS_DIR        claim 目录（默认 pipeline/.gha_claims）
 """
 import argparse
@@ -370,6 +372,38 @@ def _inflight_gb(now, slots=None):
     return float(total) / 1e9
 
 
+def secs_to_day_reset(now):
+    """距下一次「日额度重置」（本地次日 00:00）还有多少秒（>=1）。
+
+    E473：日额度在本地 00:00 归零，而 `daily_exhausted` 的等待原来是恒 1800s。
+    实测 12-10 23:54:05 开睡 → 12-11 00:24:04 才醒（slot2），slot1 23:58→00:28：
+    **零点之后额度已经回来（00:0x 实测 remaining 321.6GB），两条 lane 还在睡**，
+    白丢 2 × ~25 分钟/天。等待时长必须由闸门按「离重置还有多远」给。
+    """
+    day0 = datetime.datetime.combine(datetime.date.fromtimestamp(now),
+                                     datetime.time.min)
+    return max(1.0, (int(time.mktime(day0.timetuple())) + 86400) - float(now))
+
+
+def secs_to_month_reset(now):
+    """距下一次「月度额度重置」（下月 1 号 00:00）还有多少秒（>=1，同 E473）。"""
+    d = datetime.date.fromtimestamp(now)
+    nxt = (d.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
+    t = int(time.mktime(datetime.datetime.combine(nxt,
+                                                  datetime.time.min).timetuple()))
+    return max(1.0, t - float(now))
+
+
+def cap_wait_to_reset(wait_sec, secs_to_reset, margin=5.0, floor=60.0):
+    """E473：等待不许睡过额度重置点 —— min(配置等待, 距重置+margin)，下限 60s。
+
+    下限 60s 与 run_one.sh 的 `[ BUDGET_WAIT -lt 60 ] && BUDGET_WAIT=60` 同义：
+    贴近零点时给一个「重置后再问一次」的短醒，不空转也不能返 0。
+    """
+    return int(max(float(floor),
+                   min(float(wait_sec), float(secs_to_reset) + float(margin))))
+
+
 def evaluate(lane, now=None):
     """返回决策 dict。纯函数式：只读库和配置，不睡眠。"""
     now = float(now if now is not None else time.time())
@@ -523,8 +557,12 @@ def evaluate(lane, now=None):
         return out
 
     if remaining <= min_stop:
+        # E473（2026-12-11）：日额度零点重置，等待不许跨过它。跨日那一次是纯白等
+        # （12-10 23:54 睡到 00:24，2 条 lane 每天白丢 ~25min），但仍要留 60s 下限。
         out.update({"rc": 3, "ok": False, "reason": "daily_exhausted",
-                    "wait_sec": 1800})
+                    "wait_sec": cap_wait_to_reset(
+                        env_f("TG_BUDGET_DAILY_WAIT", 1800),
+                        secs_to_day_reset(now))})
     elif remaining_eff <= min_stop:
         # E472：日额度还有剩，但**已被在飞的 claim 吃掉**（12-10 20:24 之后
         # 就是这个形状：remaining 还是正的，claim 一落地就变成超支）。
@@ -532,8 +570,11 @@ def evaluate(lane, now=None):
         out.update({"rc": 3, "ok": False, "reason": "budget_committed",
                     "wait_sec": int(env_f("TG_BUDGET_COMMITTED_WAIT", 600))})
     elif month_left <= min_stop:
+        # E473：月额度 1 号 00:00 重置，等待同样夹到重置点（月末最后一小时不再睡 3600s）。
         out.update({"rc": 3, "ok": False, "reason": "month_exhausted",
-                    "wait_sec": 3600})
+                    "wait_sec": cap_wait_to_reset(
+                        env_f("TG_BUDGET_MONTH_WAIT", 3600),
+                        secs_to_month_reset(now))})
     elif allow <= 0.0:
         out.update({"rc": 75, "ok": False, "reason": "reserve_new",
                     "wait_sec": 900 + random.randint(0, 120)})

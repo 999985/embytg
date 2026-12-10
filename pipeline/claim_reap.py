@@ -124,16 +124,66 @@ def claim_age_min(path):
         return -1
 
 
+# ── 下载痕迹：一次有界扫描，不再每份 claim 全盘 recursive glob ──────────────
+# 2026-12-11（自省轮）：`download_evidence` 原来对**每一份** claim 做
+#   glob('/opt/embytg/**/<stem>*.part', recursive=True)
+# `/opt/embytg` 底下有 rclone 的 FUSE 挂载（mnt/embytg）、7.9G 的 teldrive
+# varc 缓存、上百个备份/日志目录 —— 实测单次 **6.05s**。五份 claim 一圈就是
+# 25–30s，机器稍有负载（并发跑回归）就放大到 **173s**（autofix stale_lock
+# 实测），而这一项每 30 分钟就要跑一次，白烧 CPU 和磁盘队列。
+# 判据本身没错（正在下载必有 .part），坏在「为一份 claim 走一遍全盘」。
+# 改成：**本进程内扫一次**所有可能落 .part 的根（有界 + 剪掉不可能放 .part
+# 的重目录），得到 basename 集合后按前缀匹配 —— 与旧 `<stem>*.part` 等价。
+PART_SCAN_ROOTS = ("/opt/embytg", "/opt/embytg-runner", "/tmp")
+# 这些目录里不可能出现「正在下载的 .part」，走进去只是替别人数文件：
+#   mnt      = rclone FUSE 挂载，走它等于把整个媒体库列一遍
+#   cache    = teldrive varc / rclone vfs 缓存（哈希命名，不会有 <片名>.part）
+#   backups/backup/pgdata/venv/tgvenv/.git/__pycache__/_archive/logs/www
+#            = 归档、运行时与文本，均不会落 .part
+PART_SCAN_PRUNE = {"mnt", "cache", "backups", "backup", "pgdata", "venv",
+                   "tgvenv", ".git", "__pycache__", "_archive", "logs",
+                   "node_modules", "www"}
+_PART_INDEX = None
+
+
+def part_index(refresh=False):
+    """本进程内的 `.part` 文件名索引（懒建一次，之后复用）。
+
+    返回 `set(basename)`，只收 basename —— 判据是「片名前缀匹配」，目录无关。
+    语义与旧 glob 一致：只收**以 `.part` 结尾**的名字（`pc_upload` 的
+    `<base>.part01` 旧代码也匹配不到，这里保持原样，不顺手改判据）。
+    """
+    global _PART_INDEX
+    if _PART_INDEX is not None and not refresh:
+        return _PART_INDEX
+    idx = set()
+    for root in PART_SCAN_ROOTS:
+        # 根目录本身也叫 mnt/cache 时同样不扫（防以后把缓存目录加进根列表）
+        if os.path.basename(os.path.normpath(root)) in PART_SCAN_PRUNE:
+            continue
+        for _dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if d not in PART_SCAN_PRUNE]
+            idx.update(f for f in fns if f.endswith(".part"))
+    _PART_INDEX = idx
+    return idx
+
+
+def _has_part(stem):
+    """片名 stem 是否对应一个本机 .part（等价于旧 `<stem>*.part` 的 glob）。
+
+    `len(f) > len(stem)` 不是废话：glob `<stem>*.part` 在 stem 本身以 `.part`
+    结尾时（文件名形如 `x.part.mp4`）匹配不到 `x.part` 本身，这里保持同一口径。
+    """
+    return any(len(f) > len(stem) and f.startswith(stem) for f in part_index())
+
+
 def download_evidence(claim):
     """本机上是否有它的下载痕迹（.part 或相关进程）。云盒上的不可见 → 只作辅助判据。"""
     name = os.path.basename(claim.get("target_rel") or claim.get("name") or "")
     stem = os.path.splitext(name)[0]
-    if stem:
-        for pat in ("/opt/embytg/**/%s*.part" % stem,
-                    "/opt/embytg-runner/**/%s*.part" % stem,
-                    "/tmp/**/%s*.part" % stem):
-            if glob.glob(pat, recursive=True):
-                return "有 .part"
+    # 2026-12-11（E475）：每份 claim 全盘 recursive glob → 本进程一次有界索引。
+    if stem and _has_part(stem):
+        return "有 .part"
     run_id = claim.get("run_id") or ""
     # 2026-11-15 修：**上传阶段也必须算「活着」。**
     # 原来只 pgrep `run_one.sh|pc_upload|gha_download`，漏了 gha_upload.py ——

@@ -28,6 +28,11 @@ import re
 import sys
 
 ROOT = "/opt/embytg"
+# E476：裸 "_archive" 是不是「读」取决于它出现在哪 —— 路径调用的实参才算。
+# 只认 fs/path 相关调用名（join/open/Path/glob/... ），名单里的裸名字不算。
+_PATH_CALL_RE = re.compile(
+    r"(?i)\b(?:join|open|path|glob|iglob|listdir|scandir|walk|exists|isdir|isfile|"
+    r"read_text|read_bytes|connect|urlopen|subprocess\.\w+)\s*\([^()]{0,88}$")
 PIPE = os.path.join(ROOT, "pipeline")
 DOCS = os.path.join(ROOT, "docs")
 ARCHIVE = os.path.join(DOCS, "archive")
@@ -162,6 +167,9 @@ ARCH_OK = {
     # 写入、src_guard 读取）。探测脚本要「先用存档 token 试 /Users/Me，200 就不重复登录」，
     # 读它是在读既有 token 库，不是把归档当运行时依赖；迁到 config/ 前这条是审阅过的例外。
     "movie_source_probe.py": "读 _archive/sources_probe.json 里的既有源站 token（src_login 的落盘位置）",
+    # 2026-12-11（E476）：判据改成「按用法」后第一次真正看见绝对路径形态 ——
+    # 同类例外：探测脚本要拿已有 token 去试源站，读的是 token 库不是运行时依赖。
+    "probe_source_servers.py": "读 _archive/sources_probe.json 里的既有源站 token（同 movie_source_probe）",
     "_tidy.py": "它就是归档目录的整理器",
 }
 
@@ -184,8 +192,16 @@ def check_archive_reads():
         # 只匹配**路径形态**："_archive" 或 ".../_archive/xxx"。
         # 宽松匹配会把文档字符串里提到的 _archive 也算进来，
         # 而这条检查要找的是"真的从那里读文件"。
-        for m in re.finditer(r"""["']((?:\.{0,60}/)?_archive(?:/[^"'\s]{0,80})?)["']""", txt):
+        #
+        # E476（2026-12-11）：裸 "_archive" 还误伤了「目录名名单」——claim_reap.py
+        # 的 PART_SCAN_PRUNE = {..., "_archive", ...} 是**剪枝名单**（声明不进这个目录），
+        # 被当成「从归档目录读」→ docs_lint + 回归双红。判据按**用法**分：
+        # 带 `/` 的字面量本身就是路径；裸名字只有在 join/open/Path/glob/... 这类
+        # 路径调用的实参位上才算读。名单里的裸名字只说明「知道这个目录存在」。
+        for m in re.finditer(r'''["']([^"'\s]*_archive(?!\w)(?:/[^"'\s]{0,80})?)["']''', txt):
             lit = m.group(1)
+            if "/" not in lit and not _PATH_CALL_RE.search(txt[max(0, m.start() - 90):m.start()]):
+                continue
             bad.append({"kind": "archive_read",
                         "detail": "%s 从归档目录读 %s（写进 ARCH_OK 并注明理由）"
                                   % (f, lit)})

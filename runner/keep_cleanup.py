@@ -50,8 +50,34 @@ def landed_index():
     return idx
 
 
+def _sweep_file(p, label, name, st, idx, dry, min_age_s, now):
+    """删掉「teldrive 已登记同名同尺寸」的暂存副本；返回 (freed, left) 的增量。"""
+    if st.st_size <= 100000000:
+        return 0.0, 0.0
+    if now - st.st_mtime < min_age_s or (name, st.st_size) not in idx:
+        return 0.0, float(st.st_size)
+    if dry:
+        print("work_sweep[dry]: 已落库 %s %s (%.2f GB)"
+              % (label, name, st.st_size / 1e9))
+        return float(st.st_size), 0.0
+    try:
+        os.remove(p)
+    except OSError as exc:
+        print("work_sweep: 删除失败 %s: %s" % (name, exc))
+        return 0.0, float(st.st_size)
+    print("work_sweep: 已落库 %s %s (%.2f GB)" % (label, name, st.st_size / 1e9))
+    return float(st.st_size), 0.0
+
+
 def sweep_work_staging(dry, min_age_s=1800):
-    """回收 work/<run>/media|.cache 里「teldrive 已登记同名同尺寸」的暂存片。"""
+    """回收 work/<run>/{media,.cache} 与 work/<run>/<片> 里「已登记同名同尺寸」的暂存片。
+
+    E474（2026-12-11）：还有第三类暂存 —— 单片/换片路径直接写 `work/<slug>/<片名>`
+    （毒液 2160p 1.98GB、喜羊羊 E56 274MB），没有 media|.cache 这一层。
+    原判据只扫两层结构 → 这两个文件 21h/12h 没人收，白占 2.2GB，磁盘从 36GB 掉到 22GB
+    时它俩还在。直接落 run 根的文件没有「写完即登记」的时序（可能一整部电影在根目录
+    躺到上传结束），所以冷却线比 media|.cache 长（默认 6h）。
+    """
     base = os.path.join(BASE, "work")
     if not os.path.isdir(base):
         return 0.0
@@ -59,9 +85,11 @@ def sweep_work_staging(dry, min_age_s=1800):
     if idx is None:
         return 0.0
     now = time.time()
+    direct_age = max(float(os.getenv("TG_WORK_DIRECT_MIN_AGE_H", "6")) * 3600, min_age_s)
     freed = left = 0.0
     for run in sorted(os.listdir(base)):
-        for sub in ("media", "cache"):
+        # ① 老结构：work/<run>/media|.cache/*
+        for sub in ("media", ".cache", "cache"):
             d = os.path.join(base, run, sub)
             if not os.path.isdir(d):
                 continue
@@ -71,23 +99,27 @@ def sweep_work_staging(dry, min_age_s=1800):
                     st = os.stat(p)
                 except OSError:
                     continue
-                if not os.path.isfile(p) or st.st_size <= 100000000:
+                if not os.path.isfile(p):
                     continue
-                if now - st.st_mtime < min_age_s or (name, st.st_size) not in idx:
-                    left += st.st_size
-                    continue
-                if dry:
-                    print("work_sweep[dry]: 已落库 %s/%s %s (%.2f GB)"
-                          % (run, sub, name, st.st_size / 1e9))
-                    freed += st.st_size
-                    continue
-                try:
-                    os.remove(p)
-                    freed += st.st_size
-                    print("work_sweep: 已落库 %s/%s %s (%.2f GB)"
-                          % (run, sub, name, st.st_size / 1e9))
-                except OSError as exc:
-                    print("work_sweep: 删除失败 %s: %s" % (name, exc))
+                f, l = _sweep_file(p, "%s/%s" % (run, sub), name, st, idx,
+                                   dry, min_age_s, now)
+                freed += f
+                left += l
+        # ② 新结构（E474）：work/<slug>/<片名> 直接落大文件
+        d = os.path.join(base, run)
+        if not os.path.isdir(d):
+            continue
+        for name in os.listdir(d):
+            p = os.path.join(d, name)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if not os.path.isfile(p):
+                continue
+            f, l = _sweep_file(p, run, name, st, idx, dry, direct_age, now)
+            freed += f
+            left += l
     print("work_sweep%s: 回收 %.2f GB，未落库/在跑 %.2f GB"
           % ("[dry]" if dry else "", freed / 1e9, left / 1e9))
     return freed

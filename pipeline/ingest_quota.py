@@ -139,6 +139,11 @@ def gate_snapshot():
             "used_month_gb": float(g.get("used_month_gb") or 0.0),
             "safety_gb": float(_BG.cfg().get("safety_gb") or 0.0),
             "remaining_gb": float(g.get("remaining_gb") or 0.0),
+            # E472：余量要扣掉本机在飞 claim（闸门给的 claim_cap_gb），
+            # 老版本闸门没有这个字段 → 退回 remaining_gb（旧行为）。
+            "remaining_eff_gb": float(g.get("remaining_eff_gb", g.get("remaining_gb")) or 0.0),
+            "claim_cap_gb": float(g.get("claim_cap_gb", g.get("remaining_gb")) or 0.0),
+            "inflight_gb": float(g.get("inflight_gb") or 0.0),
             "month_left_gb": float(g.get("month_left_gb") or 0.0),
             "reason": g.get("reason") or "",
         }
@@ -147,10 +152,15 @@ def gate_snapshot():
 
 
 def left_gb():
-    """还能下多少 GB（**本机出口**口径；闸门取不到才退回台账，宁可保守）。"""
+    """还能下多少 GB（**本机出口**口径；闸门取不到才退回台账，宁可保守）。
+
+    E472：用 claim_cap_gb（= 日上限 − 已落地 − 本机在飞 claim），不是
+    remaining_gb。换片/洗版是独立下载路径，不和 runner 共享领片上限；
+    按 remaining_gb 判就让「已领未落地」的那几 GB 被重复许诺一次。
+    """
     g = gate_snapshot()
     if g is not None:
-        return min(g["remaining_gb"], g["month_left_gb"])
+        return min(g.get("claim_cap_gb", g["remaining_gb"]), g["month_left_gb"])
     c = cfg()
     d_gb, _, m_gb, _ = usage()
     return min(c["daily_gb"] - d_gb, c["safety_gb"] - m_gb)
@@ -166,7 +176,9 @@ def status(explain=False):
     left_days = days_in_month - today.day + 1
     # 判定一律走本机出口；闸门取不到才退回台账（会偏严，但不会超支）。
     if g is not None:
-        d_left = max(0.0, g["remaining_gb"])
+        # E472：余量用 claim_cap_gb（扣本机在飞 claim），与 left_gb()/领片上限同一口径，
+        # 否则「今天最多可再下」会把手里的在飞量再算一遍。
+        d_left = max(0.0, g.get("claim_cap_gb", g["remaining_gb"]))
         m_left = max(0.0, g["month_left_gb"])
     else:
         d_left = max(0.0, c["daily_gb"] - d_gb)
