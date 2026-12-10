@@ -16,12 +16,40 @@ BASE="${EMBYTG_RUNNER_BASE:-/opt/embytg-runner}"
 LOG="$BASE/logs/loop.log"
 IDLE_MIN="${LOOP_IDLE_MIN:-20}"
 IDLE_MAX="${LOOP_IDLE_MAX:-300}"
+# E469：rc=2 但输出里没有任何配置错标记 = 半执行/漂移的一轮，不再当配置错误退场；
+# 连续这么多次才交 systemd（真坏件也要有出口，不能永远静默重试）。
+MAX_DRIFT="${LOOP_MAX_CONSEC_DRIFT:-5}"
 sleep_s="$IDLE_MIN"
 first=0   # E393：0-20s 抖动只在进程启动第一轮做
 last_inode=""   # E468：run_one.sh 的 inode，变了就记一行（部署可见性）
 bad=0     # E455：run_one.sh 语法闸门的连续失败计数
+drift=0   # E469：rc=2 且无配置标记的连续轮数
 
-mkdir -p "$BASE/logs"
+mkdir -p "$BASE/logs" "$BASE/work"
+
+# E469（2026-12-10）：**loop 自己的执行对象也不可变。**
+# E468 让 run_one.sh 每轮跑快照，但 runner_loop.sh 本身是 systemd 直接
+# ExecStart 的活文件：它被就地重写时，跑的 bash 从旧字节偏移读新内容 →
+# 半行命令 / 提前 exit → unit 判 failed，整条 lane 停摆到 ensure_lanes 拉起。
+# 正解同 E468：启动即自快照并 exec 之，此后活文件怎么改都影响不到本进程
+# （rename 部署仍然是首选，见 runner_deploy.sh E385）。
+if [ "${EMBYTG_LOOP_SNAP:-0}" != "1" ]; then
+    # 刻意不带 .sh：timer_audit.script_edit_hazard() 只认 *.sh 的「同 inode 且
+    # mtime 晚于进程启动」= 就地改写风险；exec 复用同一个 pid，快照 mtime 必然
+    # 晚于它自己的启动刻（cp 在 fork 之后），带 .sh 会永久误报 P2「脚本被就地改写」。
+    _snap="$BASE/work/.loop.snap.${RUNNER_SLOT:-x}"
+    _tmp="$_snap.$$.tmp"
+    if cp -f "$0" "$_tmp" 2>>"$LOG" && bash -n "$_tmp" 2>>"$LOG"; then
+        chmod 0700 "$_tmp" 2>/dev/null || true
+        # mv 换目录项：下一轮 restat 的是新 inode，本进程手里仍是旧 inode
+        mv -f "$_tmp" "$_snap" 2>>"$LOG" || cp -f "$_tmp" "$_snap"
+        echo "$(date '+%F %T') [loop] SELF_SNAPSHOT exec $_snap（此后改写活文件不影响本进程）" >>"$LOG"
+        EMBYTG_LOOP_SNAP=1 exec bash "$_snap"
+    fi
+    rm -f -- "$_tmp" 2>/dev/null || true
+    echo "$(date '+%F %T') [loop] SELF_SNAPSHOT_FAIL 快照复制/语法不过，退回执行活文件 $0" >>"$LOG"
+fi
+
 echo "$(date '+%F %T') [loop] start pid=$$ slot=${RUNNER_SLOT:-?} lane=${RUNNER_LANE:-auto}" >>"$LOG"
 
 while true; do
@@ -60,19 +88,44 @@ while true; do
         continue
     fi
     bad=0
-    RUNNER_SKIP_JITTER="$first" bash "$SNAP" >>"$LOG" 2>&1
-    rc=$?
+    # E469：本轮输出先落临时文件，用来判「这个 rc=2 到底是配置错还是半执行」。
+    OUT="$BASE/logs/.round.$$.out"
+    # tee：日志仍然边跑边追加（被 OOM 杀时前面的输出不丢），同时留一份给下面判标记
+    RUNNER_SKIP_JITTER="$first" bash "$SNAP" 2>&1 | tee -a "$LOG" >"$OUT"
+    rc=${PIPESTATUS[0]}
     rm -f -- "$SNAP"
     dur=$(( $(date +%s) - t0 ))
     first=1
+    cfg=0
+    if grep -qE '(^|[^A-Za-z])bad RUNNER_SLOT|no session for slot|(^|[^A-Za-z])BAD_LANE' "$OUT" 2>/dev/null; then cfg=1; fi
+    rm -f -- "$OUT"
 
     # E393：rc=2 = 槽位/配置错误（无 session、非法槽号、坏 lane 名）。进程内重试
     # 永远不会好，只会在日志里每 300s 刷一条「看起来在干活」。交还 systemd：
     # unit 的 RestartPreventExitStatus=2 会让它直接 failed 留证据，不重启。
+    # E469（2026-12-10）：**rc=2 不等于配置错误。** 18:25/18:29 那两次 rc=2 的
+    # run_one.sh 输出里根本没有配置标记（一单是 KEEP_SIZE_MISMATCH 之后正常跑完，
+    # 一单是上传完 24/24 段），真因是执行中的 bash 读到被原地重写的脚本（E385/E468）。
+    # 那些轮次死掉等于「一单白干 + lane 停摆到 ensure_lanes」，没有任何收益。
+    # 判据改成「输出里有配置标记才是配置错」——标记由 run_one.sh 自己打印
+    # （bad RUNNER_SLOT / no session for slot / BAD_LANE），没有标记的一律当
+    # 本轮失败继续跑；连续 MAX_DRIFT 轮都没有标记才交 systemd（真坏件有出口）。
     if [ "$rc" -eq 2 ]; then
-        echo "$(date '+%F %T') [loop] config error rc=2 slot=${RUNNER_SLOT:-?} → exit（交 systemd 判 failed）" >>"$LOG"
-        exit 2
+        if [ "$cfg" -eq 1 ]; then
+            echo "$(date '+%F %T') [loop] config error rc=2 slot=${RUNNER_SLOT:-?} → exit（交 systemd 判 failed；输出含配置标记）" >>"$LOG"
+            exit 2
+        fi
+        drift=$((drift + 1))
+        echo "$(date '+%F %T') [loop] script_drift rc=2 slot=${RUNNER_SLOT:-?} dur=${dur}s（输出无配置标记，判本轮失败；连续 $drift/$MAX_DRIFT）" >>"$LOG"
+        if [ "$drift" -ge "$MAX_DRIFT" ]; then
+            echo "$(date '+%F %T') [loop] script_drift 连续 $MAX_DRIFT 轮 → exit 2（交 systemd 判 failed）" >>"$LOG"
+            exit 2
+        fi
+        sleep_s="$IDLE_MIN"
+        sleep "$IDLE_MIN"
+        continue
     fi
+    drift=0
     # E393：0=干完/没活，1=本单失败（下一轮再来）是仅有的「可继续」返回码。
     # 其它（127 脚本缺失、126 无执行权、137 被 OOM/杀、未来新增的错误码）
     # 说明这一轮**根本没跑起来**，在循环里重试只会每 300s 刷一条 idle 日志，

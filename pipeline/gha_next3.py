@@ -14,6 +14,7 @@ No media is downloaded here. stdout is JSON only; it is redirected to the
 runner's private job file and must not be printed in Actions logs.
 """
 import argparse
+import atexit
 import contextlib
 import fcntl
 import hashlib
@@ -1180,6 +1181,21 @@ def _tgdb_ro():
 
 _TGDB_CONN = None
 _TGDB_MTIME = None
+
+
+def _close_tgdb():
+    """进程级缓存连接必须在退出时关：否则解释器关停阶段才被 GC，
+    会在别人的 stderr 捕获里冒 `unclosed database`（全量回归实测最后 1 条）。"""
+    global _TGDB_CONN
+    c, _TGDB_CONN = _TGDB_CONN, None
+    if c is not None:
+        try:
+            c.close()
+        except Exception:                                  # noqa: BLE001
+            pass
+
+
+atexit.register(_close_tgdb)
 
 
 def _ep_index_for(item, root_prefix):
