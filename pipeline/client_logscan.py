@@ -82,9 +82,32 @@ TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
 # PC 仍是「推送式」间歇节点（不在数据面，自己把探针结果 scp 回来）。
 NODES = {}
 NODE_META = {}
-_EXTRA_NODES = {
-    "pc": "ssh -o BatchMode=yes -o ConnectTimeout=6 pcnode",
+# 间歇节点（不进数据面、不走 ssh 探活）的**名单**只在 config/nodes.json 的
+# `intermittent` 段写一次；这里只保留「名字 → ssh 别名」的地址映射（机器地址
+# 不是节点名单，2026-12-11 统一口径）。
+_EXTRA_SSH_ALIAS = {
+    "pc": "pcnode",
 }
+_EXTRA_NODES = {}
+# 间歇节点集合由 load_nodes() 按注册表重建；PC 连不上是常态，不当故障判。
+OPTIONAL = set()
+
+
+def _intermittents():
+    """注册表的 intermittent 段；读不出来时退回地址表里的旧名单。
+
+    「配置文件坏了」不能演成「没有间歇节点」（那会让 pc 那一段从此消失，
+    看上去像节点被删），也不能演成「所有节点都失联」。
+    """
+    try:
+        import node_registry as _NR
+        got = _NR.intermittent()
+    except Exception:                                          # noqa: BLE001
+        got = []
+    if got:
+        return got
+    return [{"name": n, "ssh_alias": a, "client_dir": n}
+            for n, a in _EXTRA_SSH_ALIAS.items()]
 
 
 def load_nodes():
@@ -95,6 +118,14 @@ def load_nodes():
     for n in NR.nodes():
         NODES[n["name"]] = n["ssh"]
         NODE_META[n["name"]] = n
+    # 2026-12-11：间歇节点名单来自注册表（加一个就自动生效），地址取别名表。
+    _EXTRA_NODES.clear()
+    OPTIONAL.clear()
+    for _i in _intermittents():
+        _alias = _EXTRA_SSH_ALIAS.get(_i["name"]) or _i.get("ssh_alias") or _i["name"]
+        _EXTRA_NODES[_i["name"]] = ("ssh -o BatchMode=yes -o ConnectTimeout=6 %s"
+                                   % _alias)
+        OPTIONAL.add(_i["name"])
     for name, cmd in _EXTRA_NODES.items():
         NODES.setdefault(name, cmd)
         NODE_META.setdefault(name, {"name": name, "local": False, "lanes": [],
@@ -123,7 +154,8 @@ HARD_ZERO_REASONS = ("ZERO", "ZERO_PROGRESS")
 ETA_ZERO_MIN = 3           # 纯 ETA 放弃：2 次是正常抖动，连撞 3 次才说明上限估错
 # PC 是「想上传就上传」的间歇节点，连不上是常态，不算故障；
 # 它要是领了活却没交，用 claims/landings 判定，不用探针。
-OPTIONAL = {"pc"}
+# OPTIONAL 已改为 load_nodes() 从 config/nodes.json 的 intermittent 段重建
+# （2026-12-11：写死 {"pc"} 意味着新增间歇节点要改代码，等于名单有两份）。
 
 
 def alert(level, code, msg, extra=None):

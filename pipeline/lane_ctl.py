@@ -12,9 +12,9 @@
   所以收成一个入口；以后停 lane 只走这里，别再手敲 systemctl。
 
 用法：
-  python3 lane_ctl.py stop  --node aws --slot 5 --reason "session 被吊销，待人工重登" --disable
-  python3 lane_ctl.py start --node aws --slot 5
-  python3 lane_ctl.py status --node aws --slot 5
+  python3 lane_ctl.py stop  --node node2-qwen --slot 4 --reason "session 被吊销，待人工重登" --disable
+  python3 lane_ctl.py start --node node2-qwen --slot 4
+  python3 lane_ctl.py status --node node2-qwen --slot 4
 """
 import argparse
 import json
@@ -23,12 +23,28 @@ import subprocess
 import sys
 import time
 
-# 节点 → ssh 前缀（与 client_logscan.NODES 保持一致；None = 本机）
-NODES = {
-    "oracle": None,
-    "aws": "ssh -o BatchMode=yes -o ConnectTimeout=10 awsnode",
-    "pc": "ssh -o BatchMode=yes -o ConnectTimeout=6 pcnode",
-}
+def _node_prefixes():
+    """节点 → ssh 前缀（None = 本机）。唯一真源是 config/nodes.json。
+
+    2026-12-11：原来写死 oracle/aws/pc —— AWS 12-07 已退役还留在表里
+    （`--node aws` 会 ssh 一台死机），加节点/改名也要改代码。现在数据面节点
+    取 node_registry.nodes()，间歇节点取 intermittent 段 + 别名表。
+    """
+    out = {}
+    try:
+        import node_registry as NR
+        for n in NR.nodes():
+            out[n["name"]] = n["ssh"]
+        for i in NR.intermittent():
+            alias = i.get("ssh_alias") or i["name"]
+            out.setdefault(i["name"],
+                           "ssh -o BatchMode=yes -o ConnectTimeout=6 %s" % alias)
+    except Exception:                                          # noqa: BLE001
+        out = {"oracle": None}
+    return out
+
+
+NODES = _node_prefixes()
 BASE = "/opt/embytg-runner"
 
 

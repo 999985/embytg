@@ -453,6 +453,59 @@ def _read_ledger(db, t_day0, now, window, t_month, retry_sec=None):
     return None, last
 
 
+def _fail_open_diag(db, err):
+    """E482：读不到账时把判据写全。
+
+    03:31 那次只留了 `err=unable to open database file`：文件在、root 可读写，
+    这句话同时可能是 CANTOPEN / BUSY / EMFILE（5 条 lane + 6 个快照挤在一分钟），
+    事后完全无法区分，只能猜。这里把**能区分的判据**一次性带上：
+
+      errorname  sqlite3 的 e.sqlite_errorname（旧 Python 无此属性时按文案兜底）
+      dir_w      父目录对当前进程可写？—— 区分「目录没了/只读」和「fd 耗尽」
+      wal        -wal 是否在？—— 区分「库被别人正常打开」和「库路径本身就是错的」
+      fds        /proc/self/fd 条数 / RLIMIT_NOFILE 软上限 —— EMFILE 的直接证据
+      ts         本地时间戳 —— 整份 err 日志没有时间，以前只能靠 offset 反推
+
+    只读探针，任何一项取不到就写 `?`，不许因为诊断本身抛异常而改变 fail-open 行为。
+    """
+    name = getattr(err, "sqlite_errorname", None)
+    if not name:
+        m = str(err).lower()
+        if "unable to open" in m:
+            name = "CANTOPEN"
+        elif "locked" in m or "busy" in m:
+            name = "BUSY"
+        elif "read-only" in m or "readonly" in m:
+            name = "READONLY"
+        elif "disk" in m and "full" in m:
+            name = "FULL"
+        else:
+            name = type(err).__name__.upper()
+    try:
+        dir_w = os.access(os.path.dirname(os.path.abspath(db)) or ".", os.W_OK)
+    except Exception:                                              # noqa: BLE001
+        dir_w = "?"
+    try:
+        wal = os.path.exists(db + "-wal")
+    except Exception:                                              # noqa: BLE001
+        wal = "?"
+    try:
+        fds = len(os.listdir("/proc/self/fd"))
+        try:
+            import resource
+            fdmax = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+            if fdmax < 0:
+                fdmax = "inf"
+        except Exception:                                          # noqa: BLE001
+            fdmax = "?"
+    except Exception:                                              # noqa: BLE001
+        fds, fdmax = "?", "?"
+    # 时钟必须带时区：oracle 是 CST、node2-qwen 是 UTC（实测同一刻写 06:12 与 22:14），
+    # 不带偏移的时间戳在跨节点对照时会把人带偏。
+    return ("errorname=%s dir_w=%s wal=%s fds=%s/%s ts=%s"
+            % (name, dir_w, wal, fds, fdmax, time.strftime("%H:%M:%S%z")))
+
+
 def evaluate(lane, now=None):
     """返回决策 dict。只读库和配置；唯一会等的路径是 E480 的瞬时读账重试。"""
     now = float(now if now is not None else time.time())
@@ -514,7 +567,8 @@ def evaluate(lane, now=None):
         # 每轮 rc=0 reason=budget_unknown，日志里一行都没有，看着像闸门正常。
         # 现在同一句话同时写 stderr（run_one 把它落在 logs/budget_gate.err），
         # 任何调用方、任何缺库/坏库的情形都不再可能「静默放行」。
-        print("BUDGET_UNKNOWN db=%s err=%s" % (db_path(), str(e)[:120]),
+        print("BUDGET_UNKNOWN db=%s err=%s %s"
+              % (db_path(), str(e)[:120], _fail_open_diag(db_path(), e)),
               file=sys.stderr, flush=True)
         out.update({"rc": 0, "ok": True, "reason": "budget_unknown:%s" % str(e)[:60]})
         print(json.dumps(out, ensure_ascii=False))

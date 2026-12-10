@@ -156,6 +156,47 @@ def retired_client_dirs(p=None):
     return out
 
 
+def intermittent(p=None):
+    """间歇节点（不进数据面、不走 ssh 探活，只把自己推回来的探针结果交上来）。
+
+    2026-12-11：`pc` 只在 client_logscan / lane_ctl 里各写死一份 `_EXTRA_NODES`，
+    而它的日志目录 `logs/clients/pc` 需要被 ops_facts 认成「活节点」—— 结果
+    「哪些客户端目录算数」这件事散落在三个脚本里，`node2` 改名后就漏了个
+    旧目录在 FACTS 里冒充节点。现在节点名/目录名只在这份注册表的
+    `intermittent` 段写一次；地址仍由各脚本的 ssh 别名提供（那是机器地址，
+    不是节点名单）。
+
+    返回归一化字段：name / ssh_alias / client_dir / note。
+    """
+    out = []
+    for n in load(p).get("intermittent") or []:
+        if not isinstance(n, dict):
+            continue
+        name = str(n.get("name") or "").strip()
+        if not name:
+            continue
+        out.append({
+            "name": name,
+            "ssh_alias": str(n.get("ssh_alias") or name).strip(),
+            "client_dir": str(n.get("client_dir") or name).strip(),
+            "note": str(n.get("note") or ""),
+        })
+    return out
+
+
+def client_dirs(p=None):
+    """活跃客户端日志目录名集合 = 数据面节点名 + 间歇节点目录名。
+
+    `logs/clients/<dir>` 里只有落在这个集合里的目录才算活节点；不在
+    nodes/intermittent 里、也不在 retired 里的，是改名前/试装留下的历史目录
+    （2026-12-11 的 `node2` vs `node2-qwen`），不许当节点探活。
+    """
+    out = {n["name"] for n in nodes(p)}
+    for i in intermittent(p):
+        out.add(i["client_dir"])
+    return out
+
+
 def by_name(name, p=None):
     for n in nodes(p):
         if n["name"] == name:

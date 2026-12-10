@@ -104,6 +104,41 @@ def split_client_dirs(names, retired_dirs):
     return live, dead
 
 
+def classify_client_dirs(names, live_names, retired_dirs):
+    """客户端日志目录 → (活跃, 已退役, 历史遗留)。判据只有 nodes.json。
+
+    2026-12-11：`logs/clients/node2` 是节点改名（node2 → node2-qwen）前的旧目录，
+    既不在 `nodes` 也不在 `retired`。旧代码只排除 retired，于是每轮 FACTS 都把它
+    当活节点打印「node2 最后上报 12-10 16:51｜心跳 06:17（日志回传停了）」——
+    心跳还是靠前缀匹配从 node2-qwen **借**来的，读的人会以为有第二个节点半死，
+    而实际只有一个节点。与 E408 同一口径：**是不是 nodes.json 里的节点**才是判据，
+    目录存在与否不是。历史目录单列一行说明（不静默丢，也不当节点探活）。
+    """
+    ln = {str(x) for x in (live_names or ())}
+    rd = {str(x) for x in (retired_dirs or ())}
+    live = [n for n in names if n in ln]
+    dead = [n for n in names if n in rd]
+    orphan = [n for n in names if n not in ln and n not in rd]
+    return live, dead, orphan
+
+
+def hb_match(hb, name):
+    """心跳按节点名**精确**取。
+
+    旧写法 `k.startswith(name) or name.startswith(k.split("-")[0])` 会让
+    `node2` 命中 `node2-qwen` 的心跳 —— 2026-12-11 那条「node2 最后上报
+    12-10 16:51｜心跳 06:17（日志回传停了）」就是这么烘出来的：一个已经改名的
+    旧目录借了现节点的脉搏，看上去像「有第二个节点半死」。
+    client_health.json 的键本来就是 client_logscan 按注册表节点名写的，
+    精确匹配就够；匹配不上宁可不报心跳（缺数据好过借错数据）。
+    """
+    if not hb:
+        return None
+    if name in hb:
+        return float(hb[name])
+    return None
+
+
 def sec(t):
     print("\n[%s]" % t)
 
@@ -278,7 +313,10 @@ def main():
     # 2026-12-08：退役节点的目录还在（AWS 12-07 退役，logs/clients/aws 没删），
     # 旧代码照旧打印「aws 最后上报 12-07 01:34」—— 一个已退役节点被当成活节点读，
     # 与 E408 同一类事故（退役了还在被监控）。判定只认 config/nodes.json 的 retired。
-    _live, _dead = split_client_dirs(_dirs, NR.retired_client_dirs())
+    # 2026-12-11：再补一类 —— 改名前留下的旧目录（node2 vs node2-qwen）也不许当活节点。
+    _live_names = NR.client_dirs()   # 数据面节点 + 间歇节点（nodes.json 唯一真源）
+    _live, _dead, _orphan = classify_client_dirs(
+        _dirs, _live_names, NR.retired_client_dirs())
     # 心跳真源：client_logscan 每 30 分钟写 pipeline/logs/client_health.json。
     # 2026-12-10：node2 的日志回传停在 12-09 12:01（ship 通道断了），FACTS 只报
     # 「最后上报 12-09 12:01」→ 读的人以为节点失联 28h，而 lane 一直在跑。
@@ -293,15 +331,9 @@ def main():
     except Exception:                                          # noqa: BLE001
         _hb = {}
 
-    def _hb_for(name):
-        for k, ts in _hb.items():
-            if k == name or k.startswith(name) or name.startswith(k.split("-")[0]):
-                return ts
-        return None
-
     for node in _live:
         newest = node_last_seen(os.path.join(base, node))
-        hb = _hb_for(node)
+        hb = hb_match(_hb, node)
         bits = []
         if newest:
             bits.append("最后上报 %s" % time.strftime("%m-%d %H:%M",
@@ -317,6 +349,14 @@ def main():
         if newest and hb and hb - newest > 6 * 3600:
             tail = "（日志回传停了，心跳正常：节点在跑，只是看不到它的日志）"
         print("  %-6s %s%s" % (node, "｜".join(bits), tail))
+    if _orphan:
+        _desc = []
+        for n in _orphan:
+            _ts = node_last_seen(os.path.join(base, n))
+            _desc.append("%s（最后 %s）" % (
+                n, time.strftime("%m-%d %H:%M", time.localtime(_ts)) if _ts else "无文件"))
+        print("  历史目录 %d 个（不在 nodes.json，已忽略）：%s"
+              % (len(_orphan), "、".join(_desc)))
     if _dead:
         print("  已退役 %d 个目录（%s）→ 按 nodes.json 忽略，不再探活"
               % (len(_dead), ",".join(_dead)))
