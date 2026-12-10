@@ -339,9 +339,19 @@ def _save_cache(d):
     os.replace(tmp, CACHE)
 
 
-def lookup(query, kind=None, use_cache=True):
-    """搜一个标题，返回 TMDB 确认过的条目，找不到返回 None。"""
-    key = ("%s|%s" % (kind or "any", query)).strip()
+def lookup(query, kind=None, use_cache=True, year=None):
+    """搜一个标题，返回 TMDB 确认过的条目，找不到返回 None。
+
+    2026-12-10（E470）：加 year。原来缓存键只有 `kind|query`，同一标题的
+    「源站年份」被完全忽略 —— 频道里「秘密战士 (2026)」命中过 2018 年的
+    《漫威崛起：秘密勇士》后，这个错 id 会缓存 30 天，之后每次扫到都拿它。
+    现在年份进键、也进判据：年份对不上就不采纳（见下方 orig 分支）。
+    """
+    key = ("%s|%s|%s" % (kind or "any", query, (str(year)[:4] if year else ""))).strip()
+    try:
+        year = int(str(year).strip()[:4]) if str(year).strip()[:4].isdigit() else 0
+    except Exception:                                      # noqa: BLE001
+        year = 0
     cache = _load_cache()
     if use_cache and key in cache:
         c = cache[key]
@@ -397,6 +407,24 @@ def lookup(query, kind=None, use_cache=True):
         hit = tmdb_search_by_name(oname, kind, oyear)
         if not hit:
             continue
+        # 2026-12-10（E470）：**这条分支原来完全不校验，搜到就采纳。**
+        # 实测 DYPD_3/m7340：频道标题「秘密战士 (2026)」→ 某个搜索页里抠出
+        # 「Marvel Rising: Secret Warriors (2018)」→ 直接采纳 491633，
+        # 把一部印度真人片命名成 2018 年的漫威动画（错年份、错标题、错海报）。
+        # 判据：①源站年份与 TMDB 年份必须对得上（±1）；②源站没写年份时，
+        # 标题必须有实质重合。两条都不满足 = 「搜 A 得 B」，一律不采纳。
+        _hy = str(hit.get("year") or "")[:4]
+        if year and _hy.isdigit():
+            if abs(int(_hy) - year) > 1:
+                print("# web_lookup 年份矛盾，不采纳：%s(%s) ≠ tmdb %s %s(%s)"
+                      % (query, year, hit.get("name"), hit.get("year"), oname), file=sys.stderr)
+                continue
+        elif not title_match(query, {"name": hit.get("name"), "title": hit.get("name"),
+                                     "original_name": hit.get("orig"),
+                                     "original_title": hit.get("orig")}):
+            print("# web_lookup 标题不符且无年份可校验，不采纳：%s ≠ %s"
+                  % (query, hit.get("name")), file=sys.stderr)
+            continue
         rec = {"query": query, "kind": hit["kind"], "tmdb_id": hit["tmdb_id"],
                "name": hit["name"], "orig": hit.get("orig"),
                "year": hit.get("year") or "", "ts": time.time(),
@@ -412,6 +440,13 @@ def lookup(query, kind=None, use_cache=True):
         if not d:
             continue
         if not title_match(query, d):
+            continue
+        # 2026-12-10（E470）：标题像 ≠ 同一部片（「秘密战士」→「漫威崛起：秘密勇士」）。
+        # 有年份就再对一次，差 >1 年直接否掉。
+        _dy = (d.get("first_air_date") or d.get("release_date") or "")[:4]
+        if year and _dy.isdigit() and abs(int(_dy) - year) > 1:
+            print("# web_lookup 年份矛盾(tmdb页)，不采纳：%s(%s) ≠ tmdb %s(%s)"
+                  % (query, year, d.get("name") or d.get("title"), _dy), file=sys.stderr)
             continue
         rec = {"query": query, "kind": k, "tmdb_id": tid,
                "name": d.get("name") or d.get("title"),

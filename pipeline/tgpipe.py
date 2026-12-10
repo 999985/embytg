@@ -167,6 +167,14 @@ TV_LIBS = ['国产剧', '日韩剧', '欧美剧', '港台剧', '国漫', '日漫
 # 导致「恐怖」为主类型的片子被归成动作片。不要再在本文件里复制这张表。
 GENRE_PRIO = GENRE_LIB_PRIO
 
+# 2026-12-10（质量官）：**哪些 src 算「有 ID 的准入」**。
+# `web` 是 web_lookup 兜底回来的 TMDB id（见 meta 解析段），它和 `tmdb` 是同一个东西，
+# 只是来源不同。原来锚点/去重/NFO 三处都只认 `src=="tmdb"`，实测就漏了：
+# DYPD_3/m7340 走 web 兜底 → 目录没有 {tmdb=} 锚点、NFO 退回最小版、
+# resource_state.tmdb 一直是 None（A5_no_tmdb），整条只剩「名字像」这一条线索。
+# 所有需要「有没有 id」的地方统一用这个元组，别再各写各的字符串比较。
+ID_SRCS = ("tmdb", "web")
+
 # (用户名, 优先级, 解析器)
 CHANNELS = [
     ("yfqh06", 1, "movie_hash"),      # 4K 电影，大文件切片成相册
@@ -679,7 +687,7 @@ def normalize_tv_episode(it):
     air = it.get("air") or ""
     if not air and ep < 100:
         return False
-    mid = it.get("mid") if it.get("src") == "tmdb" else None
+    mid = it.get("mid") if it.get("src") in ID_SRCS else None
     if not mid:
         return False
     cur = tmdb_season_eps(mid, season)
@@ -749,6 +757,14 @@ def _tmdb_override(kind, title, year):
 
 def tmdb_search(kind, title, year):
     ep = "movie" if kind == "movie" else "tv"
+    # 2026-12-10（E470）：year 经常是字符串（频道标题里抠出来的「2026」），
+    # 下面 `abs(y - year)` 直接 TypeError → 整条准入炸掉，上层当「查无此片」。
+    # 与 meta_lookup 少调用那一行是同一类病：异常被吞 → 静默丢片。
+    # 入参一律收敛成 int（取不到就 0 = 不做年份过滤）。
+    try:
+        year = int(str(year).strip()[:4]) if str(year).strip()[:4].isdigit() else 0
+    except Exception:                                             # noqa: BLE001
+        year = 0
     _ov = _tmdb_override(kind, title, year)
     if _ov:
         return {"src": "tmdb", "id": _ov, "name": title, "override": True}
@@ -796,6 +812,12 @@ def tmdb_search_raw(kind, title, year=0, limit=8):
 
 
 def todb_search(kind, title, year):
+    # 2026-12-10（E470）：同 tmdb_search —— year 常是字符串，`abs(y - year)` 会 TypeError，
+    # 而 todb_search 是 TMDB 查不到时的第二条腿，两条腿一起炸就只剩 web_lookup 碰运气。
+    try:
+        year = int(str(year).strip()[:4]) if str(year).strip()[:4].isdigit() else 0
+    except Exception:                                             # noqa: BLE001
+        year = 0
     q = urllib.parse.urlencode({"title": title, "page": 1, "page_size": 12,
                                 **({"year": year} if year else {})})
     d = http_json(f"{TODB_API}/api/playback/video?{q}")
@@ -816,7 +838,66 @@ def todb_search(kind, title, year):
             "year": y, "genres": [], "country": ["CN"], "overview": ""}
 
 
-def meta_lookup(kind, title, year, cache):
+def _tmdb_detail(kind, tid):
+    """TMDB 单条详情 → 与 tmdb_search 同形状的准入结果（拿 genres/country/runtime）。"""
+    ep = "movie" if kind == "movie" else "tv"
+    d = http_json("%s/%s/%s?language=zh-CN" % (TMDB_API, ep, tid), TMDB_TK)
+    if not isinstance(d, dict) or "__err__" in d or not d.get("id"):
+        return None
+    date = d.get("release_date") or d.get("first_air_date") or ""
+    return {"src": "tmdb", "id": d.get("id"),
+            "name": (d.get("title") or d.get("name") or d.get("original_title") or "").strip(),
+            "year": int(date[:4]) if date[:4].isdigit() else 0,
+            "genres": [g.get("id") for g in (d.get("genres") or []) if isinstance(g, dict)],
+            "country": d.get("origin_country") or [],
+            "runtime": int(d.get("runtime") or 0),
+            "overview": (d.get("overview") or "")[:400]}
+
+
+def _tmdb_fuzzy(kind, title, year, dur):
+    """精确匹配失败后的兜底：**片长对得上才算同一部**（E470）。
+
+    为什么需要：TMDB 的中文条目普遍带全角冒号（「海贼王：红发歌姬」），
+    频道写「航海王红发歌姬」；而 name_ok 要求「包含关系」，于是 97% 的准入率
+    掉到查无此片。更麻烦的是频道年份经常是错的（实测「荒蛮故事」写成 2025，
+    TMDB 是 2014；「秘密战士」写成 2026 挂到 2018 的漫威片上）。
+
+    所以放宽两个判据、但补一个更强的：**本地片长 vs TMDB runtime（±15%）**。
+        · 有 dur：按标题相似度排序取前 4 个候选，片长对得上才采纳（年份可以错）
+        · 没 dur：只认高相似（≥0.92）且年份差 ≤1
+    片长是内容属性，改不了名、挂不上别人的 id —— 这是唯一能「看清楚了再入库」的免费判据。
+    """
+    try:
+        import difflib
+        cands = tmdb_search_raw(kind, title, 0, limit=8)
+        stack = []
+        for c in cands:
+            sim = max(difflib.SequenceMatcher(None, norm_title(title), norm_title(n)).ratio()
+                      for n in (c.get("name") or "", c.get("original") or "") if n)
+            stack.append((sim, c))
+        stack.sort(key=lambda x: -x[0])
+        for sim, c in stack[:4]:
+            if sim < 0.55:
+                continue
+            d = _tmdb_detail(kind, c["id"])
+            if not d:
+                continue
+            if dur and d.get("runtime") and kind == "movie":
+                got, want = float(dur) / 60.0, float(d["runtime"])
+                if abs(got - want) / want <= 0.15:
+                    print("# 片长确认准入 %s → tmdb/%s %s (%s, %.0f/%.0f min, sim=%.2f)"
+                          % (title, d["id"], d["name"], d.get("year"), got, want, sim),
+                          file=sys.stderr, flush=True)
+                    return d
+            elif not dur and sim >= 0.92 and (not year or not d.get("year")
+                                              or abs(int(d["year"]) - int(year)) <= 1):
+                return d
+    except Exception as e:                                # noqa: BLE001
+        print("# fuzzy 准入异常: %s" % type(e).__name__, file=sys.stderr, flush=True)
+    return None
+
+
+def meta_lookup(kind, title, year, cache, dur=None):
     """双源准入：TMDB 优先，TODB 补漏；命中返回规范中文名+ID，未命中 None。"""
     ck = f"{kind}|{norm_title(title)}|{year or ''}"
     if ck in cache:
@@ -826,6 +907,16 @@ def meta_lookup(kind, title, year, cache):
     # 把 None 永久落盘；下次 scan 命中 `k not in cache` 就短路，直接判
     # 「无 TMDB/TODB ID，不上」——一次 429/断网就能让某个标题永远不再入库，
     # 而且无日志无告警，只能人工清 meta_cache。
+    #
+    # 2026-12-10（E470）：**这里原来少了一行 `res = tmdb_search(...)`。**
+    # E138 的补丁把「调用」连同旧的 err 判断一起删掉了，只留下引用 res 的新判断，
+    # 于是 meta_lookup 从 11-16 起对**任何未缓存的标题**抛 NameError；
+    # 上层 `except` 把异常当「查无此片」，cache[ck]=None 并被写进
+    # tg_meta_cache.json（实测 848 条 None，含《雷霆特工队》《航海王：红发歌姬》
+    # 这种必然能查到的片子）。后果不是报错，是**静默丢片**：
+    # 双源准入全军覆没，只剩下 web_lookup 这条最弱的路（关键词碰运气）。
+    # DYPD_3「秘密战士 (2026)」就是这么被搜成《漫威崛起：秘密勇士》(2018) 的。
+    res = tmdb_search(kind, title, year)
     _tmdb_err = isinstance(res, dict) and res.get("err")
     if _tmdb_err:
         res = None
@@ -839,6 +930,9 @@ def meta_lookup(kind, title, year, cache):
             res = tmdb_search(kind, t2, year) or todb_search(kind, t2, year)
             if isinstance(res, dict) and res.get("err"):
                 res = None
+    if not res:
+        # 最后一道：片长确认（E470）。标题写法/年份都不靠谱时唯一可信的判据。
+        res = _tmdb_fuzzy(kind, title, year, dur)
     # 只有「确实查过、确实没有」才落缓存；查询出错/超时不缓存，下次重试。
     if _tmdb_err:
         print("# 元数据查询出错，不写缓存（下次重试）: %s" % title, file=sys.stderr, flush=True)
@@ -987,7 +1081,7 @@ def _gen_movie_nfo(it, media_path):
     except Exception:                                      # noqa: BLE001
         return None
     mid = it.get("mid")
-    if it.get("src") == "tmdb" and mid:
+    if it.get("src") in ID_SRCS and mid:
         _it, res = nfo_gen.fetch_movie({"id": int(mid), "media": media_path})
         if res and res.get("nfo"):
             return res["nfo"]
@@ -1203,7 +1297,7 @@ async def scan_channels(names, limit, state, full=False):
 def item_anchors(it):
     """同一条目的多重锚点：TMDB ID 最可靠（抗中文名规范化/年份差异），归一标题兜底。"""
     out = []
-    if it.get("src") == "tmdb" and it.get("mid"):
+    if it.get("src") in ID_SRCS and it.get("mid"):
         out.append("id:" + str(it["mid"]))
     for t in (it.get("raw_title"), it.get("title"), it.get("meta_name")):
         if t:
@@ -1223,7 +1317,7 @@ def dedupe(items, state, idx=None):
     st_mv, st_ep = set(), set()
     for v in state["keys"].values():
         sa = []
-        if v.get("src") == "tmdb" and v.get("mid"):
+        if v.get("src") in ID_SRCS and v.get("mid"):
             sa.append("id:" + str(v["mid"]))
         nm = re.split(r"\s*[（(]\d{4}|\s*[{[]tmdb|\s+S\d{2}E\d{2}", v.get("name") or "")[0]
         if norm_title(nm):
@@ -1409,11 +1503,11 @@ def file_name(it):
     _real_qual(it)
     name = it.get("meta_name") or it["title"]
     year = it.get("year") or "0000"
-    if not (it.get("src") == "tmdb" and it.get("mid")):
+    if not (it.get("src") in ID_SRCS and it.get("mid")):
         _m = _tmdb_mid(name, year, "movie" if it.get("kind") == "movie" else "tv")
         if _m:
             it["mid"], it["src"] = _m, "tmdb"
-    anchor = f' {{tmdb={it["mid"]}}}' if (it.get("src") == "tmdb" and it.get("mid")) else ""
+    anchor = f' {{tmdb={it["mid"]}}}' if (it.get("src") in ID_SRCS and it.get("mid")) else ""
     if it["kind"] == "movie":
         base = f"{name} ({year}){anchor}"
         return base, f'{base} - {it["qual"]}.mp4'
@@ -1848,22 +1942,49 @@ def main():
         if it.get("skip"):
             continue
         ck = f'{it["kind"]}|{norm_title(it["title"])}|{it.get("year") or ""}'
-        tasks.setdefault(ck, (it["kind"], it["title"], it.get("year")))
+        tasks.setdefault(ck, (it["kind"], it["title"], it.get("year"), it.get("dur")))
     todo = [k for k in tasks if k not in cache]
     print(f"# 唯一标题 {len(tasks)} 个，待查 {len(todo)} 个（缓存命中 {len(tasks)-len(todo)}）", flush=True)
     if todo and not a.no_meta:
         def _q(ck):
-            kind, title, year = tasks[ck]
+            kind, title, year, dur = tasks[ck]
             try:
-                return ck, meta_lookup(kind, title, year, {})
-            except Exception as e:
-                return ck, {"err": str(e)[:120]}
+                return ck, meta_lookup(kind, title, year, {}, dur=dur)
+            except Exception as e:                            # noqa: BLE001
+                # 2026-12-10（E470）：异常**必须留痕**。11-16 起 meta_lookup 少一行调用，
+                # 每个未缓存标题都抛 NameError，被这里压成 {"err"}，上层又把它当
+                # 「查无此片」缓存成 None —— 24 天静默丢片，一条告警都没有。
+                try:
+                    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                           "logs", "meta_lookup_err.jsonl"), "a",
+                              encoding="utf-8") as _ef:
+                        _ef.write(json.dumps({"ts": int(time.time()), "key": ck,
+                                              "err": "%s: %s" % (type(e).__name__, str(e)[:160])},
+                                             ensure_ascii=False) + "\n")
+                except Exception:                              # noqa: BLE001
+                    pass
+                return ck, {"err": "%s: %s" % (type(e).__name__, str(e)[:120])}
         t0 = time.time()
+        _errs = 0
         with ThreadPoolExecutor(max_workers=16) as ex:
             for n, (ck, res) in enumerate(ex.map(_q, todo), 1):
-                cache[ck] = res if not (isinstance(res, dict) and res.get("err")) else None
+                if isinstance(res, dict) and res.get("err"):
+                    # 查询出错 ≠ 查无此片：**不写缓存**，下轮重试（E138 原则，E470 补上实现）
+                    _errs += 1
+                else:
+                    cache[ck] = res
                 if n % 200 == 0:
                     print(f"  # 双源进度 {n}/{len(todo)}  {time.time()-t0:.0f}s", flush=True)
+        if _errs:
+            print(f"# ⚠ 双源查询出错 {_errs} 个（不缓存，下轮重试；明细 logs/meta_lookup_err.jsonl）",
+                  flush=True)
+            if _errs >= 5:
+                try:
+                    import alert as _AL
+                    _AL.alert("P2", "meta_lookup_err",
+                              "双源准入查询异常 %d 个（未缓存，下轮重试）" % _errs)
+                except Exception:                              # noqa: BLE001
+                    pass
         print(f"# 双源查询完成 {len(todo)} 个 / {time.time()-t0:.0f}s", flush=True)
     for it in items:
         if it.get("skip"):
@@ -1885,7 +2006,8 @@ def main():
                 try:
                     import web_lookup as WL
                     _hit = WL.lookup(it.get("title") or "",
-                                     it.get("kind") or None)
+                                     it.get("kind") or None,
+                                     year=it.get("year"))
                 except Exception as _e:                    # noqa: BLE001
                     _hit = None
                     print(f"  # web_lookup 异常: {type(_e).__name__}", flush=True)
@@ -1901,6 +2023,22 @@ def main():
             it["skip"] = "无 TMDB/TODB ID，不上"
             continue
         it["src"] = m["src"]; it["mid"] = m.get("id")
+        # 2026-12-10（质量官）**入口闸门：web 兜底只靠「标题像」，年份对不上就不是同一部。**
+        # 实测 DYPD_3/m7340：频道标题「秘密战士」+ 自报年份 2026，web_lookup 顺着
+        # 豆瓣页原名匹配到《漫威崛起：秘密勇士》(Marvel Rising: Secret Warriors, 2018,
+        # tmdb 491633)，内容是**印度真人片**（帧检：印度警察/女演员+中文字幕，6913s，
+        # 正片 4800s）→ 落成「漫威崛起：秘密勇士 (2026)」，tmdb 为空，污染知名标题。
+        # 判据：web 命中且两边年份都是真数字、相差 >1 年 → 不上。tmdb 直命中不设此闸
+        # （tmdb_search 自带年份过滤），只治「名字相似」这条最弱的准入。
+        if m.get("src") == "web":
+            _wy = str(m.get("year") or "").strip()[:4]
+            _iy = str(it.get("year") or "").strip()[:4]
+            if _wy.isdigit() and _iy.isdigit() and abs(int(_wy) - int(_iy)) > 1:
+                it["skip"] = "web兜底年份矛盾(频道%s/tmdb%s)，疑为错挂片名" % (_iy, _wy)
+                print("  # 年份矛盾跳过 %s/%s：%s %s ≠ tmdb %s %s"
+                      % (it.get("ch"), it.get("msg"), it.get("title"), _iy,
+                         m.get("name"), _wy), flush=True)
+                continue
         it["raw_title"] = it["title"]                  # 保留频道原名，供去重兜底
         it["meta_name"] = m["name"]; it["title"] = m["name"]   # 规范中文名用于命名 + 去重
         if not it.get("year"):
