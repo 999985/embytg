@@ -431,6 +431,34 @@ def script_edit_hazard(roots=("/opt/embytg", "/opt/embytg-runner")):
     return out
 
 
+
+def boot_unsafe_timers():
+    """处于 active 但 `is-enabled` 不是 enabled 的 embytg-*.timer。
+
+    为什么必须盯（2026-12-10）：`embytg-repair-lowq-movie.timer` 在
+    COMMANDER §7 里是「每日 01:10 换源推进」的常设机制，12-10 现场却是
+    `Active: active (waiting)` + `Loaded: ... disabled` —— 它是 12-08 被人
+    手工 `systemctl start` 起来的，能一直跑到下次重启；重启后**不再被拉起**，
+    每日换源静默停摆，日志里不会有一行错误（和 E313 源暂停同形的「看起来正常」）。
+
+    判据只看 timer：service 由 timer 拉起，disabled 是正常的。
+    `is-enabled` 取不到（未知）也报 —— 未知不等于安全。
+    """
+    out = _sh("systemctl list-units 'embytg-*.timer' --state=active "
+              "--no-legend --no-pager 2>/dev/null", timeout=20)
+    bad = []
+    for line in out.splitlines():
+        parts = line.split()
+        if not parts or not parts[0].endswith(".timer"):
+            continue
+        unit = parts[0]
+        en = _sh("systemctl is-enabled %s 2>/dev/null" % shlex.quote(unit),
+                 timeout=10).strip()
+        if en != "enabled":
+            bad.append({"unit": unit, "state": en or "unknown"})
+    return bad
+
+
 def main():
     as_json = "--json" in sys.argv
     quiet = "--quiet" in sys.argv
@@ -476,15 +504,19 @@ def main():
     lane_hold = [] if paused else lane_lock_health()
     # E455：常驻 bash 正在执行的脚本被就地改写（下次读到的就是半行命令）。
     script_edit = script_edit_hazard()
+    # 2026-12-10：active 但没 enable 的 timer —— 重启后静默停摆（repair-lowq-movie 现场）。
+    boot_unsafe = [] if paused else boot_unsafe_timers()
 
     problems = (bool(new_fail) or bool(job_fail_new) or silent or lock_stuck
-                or bool(lane_hold) or policy_spike or bool(script_edit))
+                or bool(lane_hold) or policy_spike or bool(script_edit)
+                or bool(boot_unsafe))
 
     report = {"ts": int(time.time()), "services": svc, "runner": run,
               "new_fail": new_fail, "problems": problems,
               "silent": silent, "lock_stuck": lock_stuck,
               "job_reject_new": job_reject_new, "policy_spike": policy_spike,
               "lane_hold": lane_hold, "script_edit": script_edit,
+              "boot_unsafe_timers": boot_unsafe,
               "lock_new": lock_new, "lock_total": cur_lock,
               "cursors": new_cursors}
 
@@ -530,6 +562,11 @@ def main():
             for x in lane_hold:
                 print("   ! lane=%s 选择锁已被 pid=%d 持有 %d 分钟（stage=%s）"
                       % (x["lane"], x["pid"], x["held_sec"] // 60, x.get("stage")))
+        if boot_unsafe:
+            print("== 定时器重启安全性 ==")
+            for x in boot_unsafe:
+                print("   ! %s 处于 active 但 is-enabled=%s —— 重启后不再触发"
+                      "（systemctl enable %s）" % (x["unit"], x["state"], x["unit"]))
         if script_edit:
             for x in script_edit:
                 print("   ! pid=%d 正在执行 %s，该文件在它启动后被就地改写（%ds 前）"
@@ -562,6 +599,10 @@ def main():
                     "%s/%dmin(pid=%d,stage=%s)" % (x["lane"], x["held_sec"] // 60,
                                                    x["pid"], x.get("stage"))
                     for x in lane_hold[:3])
+            if boot_unsafe:
+                top = (top + "，" if top else "") + "timer 重启后停摆（active 但未 enable）：%s" % ", ".join(
+                    "%s(%s)" % (x["unit"].replace(".timer", ""), x["state"])
+                    for x in boot_unsafe[:3])
             if script_edit:
                 top = (top + "，" if top else "") + "脚本被就地改写（bash 会读半行）：%s" % ", ".join(
                     "%s(pid=%d)" % (os.path.basename(x["script"]), x["pid"])
@@ -569,6 +610,9 @@ def main():
             code = "timer_silent" if (silent or lock_stuck) and not (new_fail or job_fail_new) else "timer_audit"
             if lane_hold and not (new_fail or job_fail_new or silent or lock_stuck):
                 code = "lane_lock_stuck"
+            if boot_unsafe and not (new_fail or job_fail_new or silent or lock_stuck
+                                    or lane_hold or script_edit):
+                code = "timer_boot"
             if script_edit and not (new_fail or job_fail_new or silent or lock_stuck or lane_hold):
                 code = "script_edit"
             A.alert("P1" if (silent or lock_stuck or lane_hold)

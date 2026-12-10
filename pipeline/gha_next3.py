@@ -2702,7 +2702,9 @@ def _prime_playback(st, episode_id):
     if r.status_code != 200:
         return "", ""
     d = r.json()
-    ms = (d.get("MediaSources") or [{}])[0]
+    # 2026-12-10：多版本源（lite 同集两个 MediaSource）必须选码率最高的，
+    # 否则 prime 返回低画质版的 MediaSourceId，直链就锁死在低码率版本。
+    ms = SP.best_ms(d)
     return str(ms.get("Id") or ""), str(d.get("PlaySessionId") or "")
 
 
@@ -2725,7 +2727,9 @@ def make_job(lane, item, season, ep, target, candidate, key, store_ch, store_cha
              slot, run_id, upgrade=False):
     episode = candidate["episode"]
     quality = candidate["quality"]["label"]
-    ms = (episode.get("MediaSources") or [{}])[0]
+    # 2026-12-10：多版本源（lite 同集多个 MediaSource）必须选码率最高的那个，
+    # 与 source_pull.quality_of 的评分口径一致，否则按高码率评分却下了低码率版。
+    ms = SP.best_ms(episode)
     runtime = int(episode.get("RunTimeTicks") or ms.get("RunTimeTicks") or 0)
     rel = os.path.relpath(target, A.MNT_ROOT).replace("\\", "/")
     # E228：需要播放会话的源，先建会话再拼直链（lite 的 stream 绑会话）

@@ -7,7 +7,8 @@
 流程（全部走既有唯一出口，不新造轮子）：
   1. 从 resource_state 算出低码率电影（口径与覆盖看板 view=low 完全一致）
   2. movie_source_probe.py --rel 探测各源，拿候选（含 size/dur/mbps/tier/codec）
-  3. 选片规则：mbps ≥ max(兜底线×1.3, 现值×1.5)，在合格候选里取**体积最小**的
+  3. 选片规则：mbps ≥ max(兜底线×1.3, 现值×1.5)，且体积 ≤ 单部上限
+     （默认 12GB，LOWQ_MAX_GB 可覆盖），在合格候选里取**体积最小**的
      （质量达标就行，不为多出来的码率多传几十 GB）
   4. replace_movie_from_source.py --src --src-id --rel --min-minutes 执行换片
      （它内部完成 上传→旧片改名 .dup→NFO→送扫→台账→drop_old）
@@ -88,52 +89,173 @@ def probe(rel):
     return cands, "候选 %d" % len(cands)
 
 
+_LOGIN_FAIL_TTL = 300.0        # 登录失败只记这么久，过期重试（见 _base_token docstring）
+
+
 def _base_token():
+    """按源标签取 (base, token)，**走源自己的出口代理**。
+
+    2026-12-10（本轮实测）：`cf.sfcj.org` / `yuntv` 本机直连登录是 **HTTP 403**
+    （geo 封禁），`config/source_proxy.json` 里这两家配了
+    `socks5h://127.0.0.1:11083`；同一份账号走代理 `POST /Users/AuthenticateByName`
+    就是 200 + AccessToken。而这里原来只调 `src_login.login()` 直连 →
+    两家永远返回 None → `verify()` 一律报「登录失败」→ 那一轮里 4 个 cf 候选 +
+    2 个 yuntv 候选被记成 `dead_links`（= 该部当晚白跳过，且诊断指向片子而不是出口）。
+
+    修法（与 `src_token_refresh` 同一条唯一出口，不另造轮子）：
+      ① 先用手上已有的存档 token（`sources_probe.json`，零请求）；
+      ② 没有就按 `source_proxy.json` 的代理登录一次，成功后 `save_token` 落盘复用；
+      ③ 仍不行才回落直连 `src_login.login()`（无代理的源行为不变）。
+    另外：失败**不再永久缓存**。旧实现 `cache[label] = None` 会把一次抖动放大成
+    「整轮这个源全死」，现在只记 `LOWQ_LOGIN_FAIL_TTL`（默认 300s），过期重试。
+    """
     import src_login
-    d = json.load(open(os.path.join(HERE, "config/sources.json"), encoding="utf-8"))
+    import movie_source_probe as P
+    with open(os.path.join(HERE, "config/sources.json"), encoding="utf-8") as fh:
+        d = json.load(fh)
     ss = d if isinstance(d, list) else d.get("sources", [])
-    cache = {}
-    def get(label):
+    cache, fails = {}, {}
+
+    def _login_via_proxy(base, src, label):
+        proxy = P._proxy_for(label)
+        if not proxy:
+            return ""
+        body = json.dumps({"Username": src.get("user"), "Pw": src.get("pw")}).encode()
+        clients = []
+        try:
+            import source_policy
+            pol = source_policy.get(label) or {}
+            if pol.get("client"):
+                clients.append(pol["client"])
+        except Exception:                                      # noqa: BLE001
+            pass
+        clients += [c for c in P.CLIENT_NAMES if c not in clients]
+        for cl in clients:
+            code, raw = P._post(base + "/Users/AuthenticateByName", body,
+                                proxy=proxy, client=str(cl or ""))
+            try:
+                tok = json.loads(raw).get("AccessToken") or ""
+            except Exception:                                  # noqa: BLE001
+                tok = ""
+            if tok:
+                try:
+                    src_login.save_token(label, base, tok)
+                except Exception:                              # noqa: BLE001
+                    pass
+                return tok
+        return ""
+
+    def get(label, refresh=False):
+        now = time.time()
+        if refresh:
+            cache.pop(label, None)
+            fails.pop(label, None)
         if label in cache:
             return cache[label]
+        if label in fails and now - fails[label] < _LOGIN_FAIL_TTL:
+            return None
         src = next((x for x in ss if x.get("label") == label), None)
         if not src:
             return None
         for u in src.get("urls") or []:
-            try:
-                tok = src_login.login(u, src.get("user"), src.get("pw"))
-                if tok:
-                    cache[label] = (u.rstrip("/"), tok)
-                    return cache[label]
-            except Exception:                                  # noqa: BLE001
-                continue
-        cache[label] = None
+            base = u.rstrip("/")
+            tok = ""
+            if not refresh:
+                try:
+                    tok = P._archived_token(label) or ""
+                except Exception:                              # noqa: BLE001
+                    tok = ""
+            if not tok:
+                tok = _login_via_proxy(base, src, label)
+            if not tok:
+                try:
+                    tok = src_login.login(u, src.get("user"), src.get("pw")) or ""
+                except Exception:                              # noqa: BLE001
+                    tok = ""
+            if tok:
+                cache[label] = (base, tok)
+                return cache[label]
+        fails[label] = now
         return None
     return get
 
 
-_get_src = _base_token()
+_GET_SRC = None
+
+
+def _src(label, refresh=False):
+    """懒加载：模块导入不再对每个源各登录一次（测试也不会打真站）。"""
+    global _GET_SRC
+    if _GET_SRC is None:
+        _GET_SRC = _base_token()
+    return _GET_SRC(label, refresh=refresh)
+
+
+def _stream_probe(base, tok, vid, label):
+    """拉 2KB 真数据。**源站配了出口代理就带上**，否则 geo 封禁的源恒 403。"""
+    url = "%s/Videos/%s/stream?Static=true&api_key=%s" % (base, vid, tok)
+    cmd = ["curl", "-sSL", "-o", "/dev/null", "-w", "%{http_code} %{size_download}",
+           "-r", "0-2048", "--max-time", "40"]
+    try:
+        import movie_source_probe as P
+        proxy = P._proxy_for(label)
+    except Exception:                                          # noqa: BLE001
+        proxy = ""
+    if proxy:
+        cmd += ["--socks5-hostname",
+                proxy.replace("socks5h://", "").replace("socks5://", "")]
+    cmd.append(url)
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    parts = (r.stdout or "").split()
+    if len(parts) == 2:
+        try:
+            return parts[0], "%s %s" % (parts[0], parts[1]), int(parts[1])
+        except ValueError:
+            return parts[0], " ".join(parts)[:40], 0
+    return "0", (r.stdout or r.stderr or "")[:40], 0
 
 
 def verify(c):
     """真去拉 2KB：源站里大量 smartstrm 死链，元数据能查、下载 404。"""
-    ses = _get_src(c["source"])
+    lab = c["source"]
+    ses = _src(lab)
     if not ses:
         return False, "登录失败"
-    base, tok = ses
-    url = "%s/Videos/%s/stream?Static=true&api_key=%s" % (base, c["id"], tok)
-    r = subprocess.run(["curl", "-sSL", "-o", "/dev/null", "-w", "%{http_code} %{size_download}",
-                        "-r", "0-2048", "--max-time", "40", url],
-                       capture_output=True, text=True)
-    parts = (r.stdout or "").split()
-    if len(parts) == 2 and parts[0] in ("200", "206") and int(parts[1]) > 0:
-        return True, "ok"
-    return False, (r.stdout or r.stderr or "")[:40]
+    for attempt in (0, 1):
+        base, tok = ses
+        code, why, n = _stream_probe(base, tok, c["id"], lab)
+        if code in ("200", "206") and n > 0:
+            return True, "ok"
+        # 401/403 也可能是存档 token 过期/换 IP：重登一次再判，别把好候选当死链
+        if attempt == 0 and code in ("401", "403"):
+            ses = _src(lab, refresh=True)
+            if not ses:
+                return False, "登录失败"
+            continue
+        return False, why
+    return False, "登录失败"
 
 
-def pick(cands, cur_mbps, floor, cur_tier, max_gb=30.0):
-    """质量达标（≥max(兜底×1.3, 现值×1.5)）→ 体积 ≤12GB → 优先 2160p → 体积小的优先。
+def _max_gb():
+    """单部换片体积上限（GB），默认 12，可用 LOWQ_MAX_GB 覆盖。
+
+    2026-12-10：默认值曾是 30GB，而同一函数的 docstring 与 2026-12-08 的注释
+    都写着「≤12GB / 15GB 要 2 小时且会僵死」—— 文档口径从未生效。实测 12-10
+    01:13 那轮：3 部失败全是 22.7 / 24.1 / 27.3 GB 的 aaa remux（下载 17–25 分钟
+    只拿到 0.00GB，ffprobe 读不出），3 部成功全是 1.4–2.6GB。上限落到文档口径，
+    既避开必僵死的大文件，也不让单部片吃掉 8%–15% 的日出口额度。
+    """
+    try:
+        return float(os.environ.get("LOWQ_MAX_GB") or 12.0)
+    except (TypeError, ValueError):
+        return 12.0
+
+
+def pick(cands, cur_mbps, floor, cur_tier, max_gb=None):
+    """质量达标（≥max(兜底×1.3, 现值×1.5)）→ 体积 ≤ max_gb（默认 12GB）→ 优先 2160p → 体积小的优先。
     当前是假 4K（2160p 但码率低于兜底）时，允许换成真 1080p 高码率。"""
+    if max_gb is None:
+        max_gb = _max_gb()
     need = max(floor * 1.3, cur_mbps * 1.5)
     ok = [c for c in cands if (c.get("mbps") or 0) >= need
           and 0 < (c.get("size") or 0) <= max_gb * 1e9]

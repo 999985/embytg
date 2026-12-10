@@ -1092,13 +1092,37 @@ def _ordered_sources(g, exclude=None, max_hosts=0, order_labels=None, host_pref=
     return order
 
 
+def best_ms(episode):
+    """从一个 episode 的多个 MediaSource 里挑码率最高的那个（2026-12-10）。
+
+    lite.cn2gias.uk 等源同一集暴露多个版本（喜羊羊 E56：v0 1.21Mbps/137MB、
+    v1 2.63Mbps/286MB）。旧代码 `(episode['MediaSources'] or [{}])[0]` 恒取第一个，
+    恰好是低码率版 → 判 below_admit_line、还按低画质入库。用户指出后改为
+    按码率挑最高的版本，且评分/拼直链/续传都用它，保证决策一致。
+    码率优先用 MS.Bitrate，缺失则用 Size/RunTimeTicks 估算。
+    """
+    mss = episode.get("MediaSources") or [{}]
+    if len(mss) == 1:
+        return mss[0]
+
+    def _rate(ms):
+        br = int(ms.get("Bitrate") or 0)
+        if br:
+            return br
+        sz = int(ms.get("Size") or 0)
+        ticks = int(ms.get("RunTimeTicks") or 0)
+        return int(sz * 8 / (ticks / 1e7)) if (sz and ticks) else 0
+
+    return max(mss, key=_rate)
+
+
 def quality_of(episode):
     """Return real stream quality, not the release name.
 
     Source Emby exposes MediaStreams only when Fields=MediaSources is requested.
-    The first video stream is authoritative; filename is only a last resort.
+    Highest-bitrate MediaSource is authoritative; filename is only a last resort.
     """
-    ms = (episode.get("MediaSources") or [{}])[0]
+    ms = best_ms(episode)
     streams = ms.get("MediaStreams") or []
     video = next((s for s in streams if s.get("Type") == "Video"), {})
     width = int(video.get("Width") or 0)
@@ -1769,7 +1793,8 @@ def no_source_verdict(notes):
 
 
 def pull(g, st, item, out, limit_mbps):
-    ms = (item.get("MediaSources") or [{}])[0]
+    # 2026-12-10：多版本源选码率最高的版本，续传判据 Size 与评分/直链一致
+    ms = best_ms(item)
     total = ms.get("Size") or 0
     url = "%s/Videos/%s/stream?Static=true&api_key=%s" % (st.host, item["Id"], st.token)
     have = os.path.getsize(out + ".part") if os.path.exists(out + ".part") else 0
