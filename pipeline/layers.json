@@ -260,6 +260,7 @@
   "pt_ingest.py",
   "pt_match.py",
   "pt_providers.py",
+  "pt_reject.py",
   "pt_search.py",
   "pt_seed.py",
   "purge_dups.py",

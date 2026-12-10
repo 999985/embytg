@@ -132,7 +132,8 @@ def _save(d):
 def _load():
     """主文件 → .bak（并补回主文件）→ 空。
 
-    只有「两份都没有、但 `.seen` 印记在」才判定为**丢了**：那是真异常，要出声。
+    只有「两处都没有、但 SEEN 印记在」才判定为**丢了**：那是真异常，要出声。
+    读路径**绝不**回退旧位置 logs/（否则「合法清空」会被旧文件复活，见 migrate_legacy）。
     """
     sig = _sig()
     if sig is not None and _CACHE["sig"] == sig:

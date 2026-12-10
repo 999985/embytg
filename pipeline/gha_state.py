@@ -1920,3 +1920,30 @@ def record_source_success(label):
         rec["ok"] = int(rec.get("ok") or 0) + 1
         _write_budget_guarded(d)
 
+
+def clear_source_cooldown(label):
+    """换好 token / 人核验源站可用之后，把预算账本里的冷却闸门打开。
+
+    2026-12-10（产能官）：`src_login.clear_stale()` 只清 `cache/src_health.json`，
+    而 `eligible_sources()` 读的是**本文件**的 `cooldown_until` —— 两处状态，
+    只清一处等于没清：emos 03:26 被 lane 的 401 判 TOKEN_STALE 12h，06:26
+    token 巡检用同一 token 探 /Users/Me 得 200，源却一直黑到 12:46。
+    只清冷却/失败计数，不动 day/ok/download_fails —— 产量口径不能被人工恢复改写。
+    返回清理前的值，便于留痕。
+    """
+    if not label:
+        return None
+    with _budget_lock():
+        d = _load_budget_unlocked()
+        rec = _source_record(d, str(label), time.time())
+        before = {
+            "cooldown_until": rec.get("cooldown_until", 0),
+            "fails": rec.get("fails", 0),
+            "day": rec.get("day", 0),
+            "ok": rec.get("ok", 0),
+        }
+        rec["cooldown_until"] = 0
+        rec["fails"] = 0
+        _write_budget_guarded(d)
+    return before
+

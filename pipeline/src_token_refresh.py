@@ -43,6 +43,47 @@ def log(msg):
         pass
 
 
+def _unblock(label):
+    """token 已被证明可用 → 把两处「失效/冷却」闸门一起打开。
+
+    2026-12-10（产能官）：源被 401 判 TOKEN_STALE 后，冷却落在**两个文件**里：
+    `cache/src_health.json`（src_guard 读）和 `.gha_src_budget.json`（eligible_sources
+    读）。src_login.clear_stale() 只清前者；本脚本「ok 就直接 return」时两处都不清
+    —— 实测 emos 03:26 被判 12h，06:26 用同一 token 探 /Users/Me 明明 200，源照样
+    黑到 12:46，最快的源白停半天。
+
+    只开 token 这道闸：health 里还有更长的 cool_until（429/5xx 打出来的）时，
+    预算账本的冷却**不动** —— 换 token 解决不了限流。
+    """
+    try:
+        import src_guard as SG
+        now = time.time()
+        rec = dict((SG._health_load() or {}).get(str(label)) or {})
+        if float(rec.get("token_stale_until") or 0) > now:
+            def _mut(r, _now):
+                stale = float(r.get("token_stale_until") or 0)
+                r["token_stale_until"] = 0
+                # _health_fail(401) 把 cool_until 抬到 token_stale_until；相等才一起清
+                if float(r.get("cool_until") or 0) <= stale + 1:
+                    r["cool_until"] = 0
+                return r
+            SG._health_rmw(label, _mut)
+        after = dict((SG._health_load() or {}).get(str(label)) or {})
+        if float(after.get("cool_until") or 0) > time.time():
+            return                    # 还有限流/宕机冷却：预算闸门保持关闭
+    except Exception as e:                                     # noqa: BLE001
+        log("  ! 清源健康表失败 %s: %s" % (label, str(e)[:80]))
+        return
+    try:
+        import gha_state as GS
+        before = GS.clear_source_cooldown(label)
+        if before and float(before.get("cooldown_until") or 0) > time.time():
+            log("  ✓ 预算账本冷却已清 %s（day=%s ok=%s）"
+                % (label, before.get("day"), before.get("ok")))
+    except Exception as e:                                     # noqa: BLE001
+        log("  ! 清预算账本冷却失败 %s: %s" % (label, str(e)[:80]))
+
+
 def check(src, dry=False):
     lab = src.get("label")
     base = (src.get("urls") or [""])[0].rstrip("/")
@@ -52,6 +93,8 @@ def check(src, dry=False):
     if tok:
         code, raw = P._get(base + "/Users/Me", tok, proxy=P._proxy_for(lab))
         if code == 200:
+            if not dry:
+                _unblock(lab)          # 200 已证明 token 可用：别让 401 留下的闸门继续拦
             return "ok"
         # probe 的 _get 把 HTTPError 归一成 code=0，401 只能从错误串里认
         _unauth = (code == 401) or ("401" in str(raw)) or ("Unauthorized" in str(raw))
@@ -83,6 +126,8 @@ def check(src, dry=False):
             t = ""
         if t:
             SL.save_token(lab, base, t)
+            SL.clear_stale(lab)        # 新 token 必须同时开闸，否则源继续黑 12h
+            _unblock(lab)              # 预算账本里的冷却也要清（另一处状态）
             return "login_ok(%s)" % cl
         time.sleep(3)
     return "login_failed"

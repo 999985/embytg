@@ -17,32 +17,104 @@ ffprobe 实测 3840x1606 / 2658.9s / 2.97 Mbps < 2160p 地板 3.0 → 拒收；
 ----------------
 veto 记的是 (tmdb, season, ep)（整部剧只有假 4K），会连带影响 HTTP 车道；
 这里记的是**某个种子**，只影响 PT 取种，不动其它源。
+
+持久化（M30 的教训）
+------------------
+状态放 `pipeline/state/`，不放 `logs/`（`prune_noise.sh` 按 14 天删，TTL 是 30 天）。
+主文件 + `.bak` 双写、原子 replace；`.seen` 印记区分「首次运行」与「曾经有过但丢了」，
+后者要出声（写 `state/pt_reject_events.jsonl` + stderr），不能静默当空名单。
 """
 import json
 import os
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PATH = os.path.join(HERE, "logs", "pt_reject.json")
+STATE_DIR = os.path.join(HERE, "state")
+PATH = os.path.join(STATE_DIR, "pt_reject.json")
 TTL_DAYS = 30
 
 
-def _load():
+def _bak(path=None):
+    return (path or PATH) + ".bak"
+
+
+def _seen(path=None):
+    return (path or PATH) + ".seen"
+
+
+def _events(path=None):
+    return os.path.join(os.path.dirname(path or PATH), "pt_reject_events.jsonl")
+
+
+def _note(event, extra=None):
+    """状态异常留痕（只写文件 + stderr，不阻断调用方）。"""
     try:
-        return json.load(open(PATH, encoding="utf-8")) or {}
+        rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "event": event,
+               **(extra or {})}
+        os.makedirs(os.path.dirname(_events()), exist_ok=True)
+        with open(_events(), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:                                          # noqa: BLE001
-        return {}
+        pass
+    print("⚠ pt_reject: %s %s" % (event, extra or ""), file=__import__("sys").stderr)
+
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def _write_atomic(path, d):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def _save(d):
     try:
-        os.makedirs(os.path.dirname(PATH), exist_ok=True)
-        tmp = PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False, sort_keys=True)
-        os.replace(tmp, PATH)
-    except Exception:                                          # noqa: BLE001
-        pass
+        _write_atomic(PATH, d)
+        _write_atomic(_bak(PATH), d)
+        try:
+            open(_seen(PATH), "w").close()
+        except Exception:                                      # noqa: BLE001
+            pass
+        return True
+    except Exception as e:                                     # noqa: BLE001
+        _note("save_failed", {"path": PATH, "err": str(e)[:200]})
+        return False
+
+
+def _load():
+    """读名单；主文件坏/丢了用 .bak 补回；两份都没有但有 .seen 印记 = 丢了，要出声。"""
+    d = _read(PATH)
+    if d is None:
+        b = _read(_bak(PATH))
+        if b is not None:
+            d = b
+            _note("restored_from_bak", {"path": PATH, "n": len(b)})
+            try:
+                _write_atomic(PATH, d)
+            except Exception:                                  # noqa: BLE001
+                pass
+        elif os.path.exists(_seen(PATH)):
+            d = {}
+            _note("both_files_missing", {"path": PATH})
+        else:
+            d = {}
+            try:
+                os.makedirs(STATE_DIR, exist_ok=True)
+                open(_seen(PATH), "w").close()
+            except Exception:                                  # noqa: BLE001
+                pass
+    return d
 
 
 def _key(tid):
