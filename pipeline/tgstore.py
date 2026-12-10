@@ -32,6 +32,7 @@
     load_state()                  -> {"channels": {...}, "keys": {...}}
     save_state(st)                -> 行级 upsert：只写 self._dirty 标记过的 key
 """
+import atexit
 import json
 import os
 import sqlite3
@@ -62,7 +63,20 @@ def _get_conn():
         # 之后每个读者/写者都要拖着一份 200MB 的 -wal 做快照（实测 196MB）。
         _conn.execute("PRAGMA journal_size_limit=67108864")
         _init_schema(_conn)
+        # 进程级单例必须在退出时显式关：否则解释器关停阶段 GC 才收它，
+        # 会在别人的 stderr 捕获窗口里冒 `unclosed database`（全量回归实测 1 条）。
+        atexit.register(_close_conn)
     return _conn
+
+
+def _close_conn():
+    global _conn
+    c, _conn = _conn, None
+    if c is not None:
+        try:
+            c.close()
+        except Exception:                                      # noqa: BLE001
+            pass
 
 
 def _is_locked(e):

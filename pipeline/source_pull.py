@@ -150,17 +150,20 @@ def _stat(kind):
     """
     try:
         c = _l2_conn()
-        c.execute("CREATE TABLE IF NOT EXISTS cache_stat(kind TEXT PRIMARY KEY, n INTEGER)")
-        c.execute("INSERT INTO cache_stat(kind,n) VALUES(?,1) "
-                  "ON CONFLICT(kind) DO UPDATE SET n=n+1", (kind,))
-        c.commit()
-        c.close()
+        try:
+            c.execute("CREATE TABLE IF NOT EXISTS cache_stat(kind TEXT PRIMARY KEY, n INTEGER)")
+            c.execute("INSERT INTO cache_stat(kind,n) VALUES(?,1) "
+                      "ON CONFLICT(kind) DO UPDATE SET n=n+1", (kind,))
+            c.commit()
+        finally:
+            c.close()
     except Exception:                                       # noqa: BLE001
         pass
 
 
 def cache_stats():
     out = {}
+    c = None
     try:
         c = _l2_conn()
         c.execute("CREATE TABLE IF NOT EXISTS cache_stat(kind TEXT PRIMARY KEY, n INTEGER)")
@@ -192,9 +195,11 @@ def cache_stats():
                     1 if sb else 0, int(lim or 0), int(sok if sok is not None else -1))
         except Exception:                                        # noqa: BLE001
             pass
-        c.close()
     except Exception:                                            # noqa: BLE001
         pass
+    finally:
+        if c is not None:
+            c.close()
     return out
 
 
@@ -202,8 +207,10 @@ def _ep_l2_get(k, now):
     try:
         c = _l2_conn()
         c.execute("CREATE TABLE IF NOT EXISTS ep_cache(k TEXT PRIMARY KEY, ts REAL, body TEXT)")
-        row = c.execute("SELECT ts, body FROM ep_cache WHERE k=?", (k,)).fetchone()
-        c.close()
+        try:
+            row = c.execute("SELECT ts, body FROM ep_cache WHERE k=?", (k,)).fetchone()
+        finally:
+            c.close()
         if not row:
             _stat("ep_miss")
             return None
@@ -269,9 +276,11 @@ def _ep_err_get(k, now):
     try:
         c = _l2_conn()
         c.execute("CREATE TABLE IF NOT EXISTS ep_cache(k TEXT PRIMARY KEY, ts REAL, body TEXT)")
-        row = c.execute("SELECT ts, body FROM ep_cache WHERE k=?",
-                        (_EP_ERR_PREFIX + k,)).fetchone()
-        c.close()
+        try:
+            row = c.execute("SELECT ts, body FROM ep_cache WHERE k=?",
+                            (_EP_ERR_PREFIX + k,)).fetchone()
+        finally:
+            c.close()
         if not row:
             return None
         ts, body = row
@@ -339,9 +348,11 @@ def _cap_get(label, now):
             c.execute("ALTER TABLE src_caps ADD COLUMN parent_ok INT DEFAULT 0")
         except Exception:                                        # noqa: BLE001
             pass
-        row = c.execute("SELECT ts, shows_bad, limit_ok, series_ok, parent_ok "
-                        "FROM src_caps WHERE label=?", (label,)).fetchone()
-        c.close()
+        try:
+            row = c.execute("SELECT ts, shows_bad, limit_ok, series_ok, parent_ok "
+                            "FROM src_caps WHERE label=?", (label,)).fetchone()
+        finally:
+            c.close()
         if not row:
             _CAP_MEM[label] = (now, None)
             return None
@@ -375,10 +386,12 @@ def _cap_put(label, shows_bad=None, limit_ok=None, series_ok=None, parent_ok=Non
         lim = old[1] if limit_ok is None else limit_ok
         sok = old[2] if series_ok is None else series_ok
         pok = old[3] if parent_ok is None else parent_ok
-        c.execute("INSERT OR REPLACE INTO src_caps VALUES(?,?,?,?,?,?)",
-                  (label, time.time(), int(bool(sb)), int(lim or 0), int(sok), int(pok or 0)))
-        c.commit()
-        c.close()
+        try:
+            c.execute("INSERT OR REPLACE INTO src_caps VALUES(?,?,?,?,?,?)",
+                      (label, time.time(), int(bool(sb)), int(lim or 0), int(sok), int(pok or 0)))
+            c.commit()
+        finally:
+            c.close()
     except Exception:                                            # noqa: BLE001
         pass
 
@@ -417,9 +430,11 @@ def _flag_get(label, flag):
         c = _l2_conn()
         c.execute("CREATE TABLE IF NOT EXISTS src_flags("
                   "label TEXT, flag TEXT, val INT, ts REAL, PRIMARY KEY(label, flag))")
-        row = c.execute("SELECT val, ts FROM src_flags WHERE label=? AND flag=?",
-                        (label, flag)).fetchone()
-        c.close()
+        try:
+            row = c.execute("SELECT val, ts FROM src_flags WHERE label=? AND flag=?",
+                            (label, flag)).fetchone()
+        finally:
+            c.close()
         if not row:
             return None
         val, ts = row
@@ -437,10 +452,12 @@ def _flag_put(label, flag, val):
         c = _l2_conn()
         c.execute("CREATE TABLE IF NOT EXISTS src_flags("
                   "label TEXT, flag TEXT, val INT, ts REAL, PRIMARY KEY(label, flag))")
-        c.execute("INSERT OR REPLACE INTO src_flags VALUES(?,?,?,?)",
-                  (label, flag, int(bool(val)), time.time()))
-        c.commit()
-        c.close()
+        try:
+            c.execute("INSERT OR REPLACE INTO src_flags VALUES(?,?,?,?)",
+                      (label, flag, int(bool(val)), time.time()))
+            c.commit()
+        finally:
+            c.close()
     except Exception:                                            # noqa: BLE001
         pass
 
@@ -888,9 +905,11 @@ def _list_mem_get(label, series):
         c = _l2_conn()
         c.execute("CREATE TABLE IF NOT EXISTS list_mem("
                   "k TEXT PRIMARY KEY, ts REAL, rows INT)")
-        row = c.execute("SELECT ts, rows FROM list_mem WHERE k=?",
-                        (_list_mem_key(label, series),)).fetchone()
-        c.close()
+        try:
+            row = c.execute("SELECT ts, rows FROM list_mem WHERE k=?",
+                            (_list_mem_key(label, series),)).fetchone()
+        finally:
+            c.close()
         if not row:
             return None
         ts, rows = float(row[0]), int(row[1] or 0)
@@ -915,14 +934,16 @@ def _list_mem_for(series):
         c = _l2_conn()
         c.execute("CREATE TABLE IF NOT EXISTS list_mem("
                   "k TEXT PRIMARY KEY, ts REAL, rows INT)")
-        for k, ts, rows in c.execute(
-                "SELECT k, ts, rows FROM list_mem WHERE k >= ? AND k < ?",
-                (p, p + "\uffff")):
-            rows = int(rows or 0)
-            ttl = _LIST_MEM_TTL_OK if rows > 0 else _LIST_MEM_TTL_EMPTY
-            if now - float(ts) < ttl:
-                out[k[len(p):]] = rows
-        c.close()
+        try:
+            for k, ts, rows in c.execute(
+                    "SELECT k, ts, rows FROM list_mem WHERE k >= ? AND k < ?",
+                    (p, p + "\uffff")):
+                rows = int(rows or 0)
+                ttl = _LIST_MEM_TTL_OK if rows > 0 else _LIST_MEM_TTL_EMPTY
+                if now - float(ts) < ttl:
+                    out[k[len(p):]] = rows
+        finally:
+            c.close()
     except Exception:                                       # noqa: BLE001
         pass
     return out
@@ -980,16 +1001,20 @@ def _empty_unreliable_labels(now=None):
     try:
         now = now or time.time()
         c = _l2_conn()
-        # 只读：表由 `_list_stat_bump`（写路径）创建。读路径不写生产库，
-        # 否则每次决策都多一次 CREATE TABLE（E377 的写锁教训）。
-        for label, ts, listed, empty in c.execute(
-                "SELECT label, ts, listed, empty FROM list_stat"):
-            listed, empty = int(listed or 0), int(empty or 0)
-            if (now - float(ts or 0) <= _LIST_STAT_TTL
-                    and listed >= _LIST_STAT_MIN
-                    and empty / float(max(listed, 1)) >= _LIST_STAT_RATIO):
-                out.add(label)
-        c.close()
+        try:
+            # 只读：表由 `_list_stat_bump`（写路径）创建。读路径不写生产库，
+            # 否则每次决策都多一次 CREATE TABLE（E377 的写锁教训）。
+            for label, ts, listed, empty in c.execute(
+                    "SELECT label, ts, listed, empty FROM list_stat"):
+                listed, empty = int(listed or 0), int(empty or 0)
+                if (now - float(ts or 0) <= _LIST_STAT_TTL
+                        and listed >= _LIST_STAT_MIN
+                        and empty / float(max(listed, 1)) >= _LIST_STAT_RATIO):
+                    out.add(label)
+        finally:
+            # list_stat 还没建出来（首次运行）时 execute 会抛 "no such table"，
+            # 上面的 except 吞掉异常，但连接必须在这里关（每轮决策都调本函数）。
+            c.close()
     except Exception:                                       # noqa: BLE001
         return set()
     return out
