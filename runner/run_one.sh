@@ -288,8 +288,20 @@ log() {
 # 事故：AWS 四条 lane 的 _keep 一天攒到 41G（最老 12-03），磁盘 91%，
 # DISK_GUARD 让每条 lane 都「领到单、0 字节成功」（client_logscan 误报成掉号）。
 # 规则：①超过 KEEP_TTL_MIN（默认 48h）必删；②本 slot 合计超过 KEEP_MAX_GB
-# （默认 8G）按 mtime 从旧到新删。protect = 本单要复用的那份，绝不删。
-KEEP_MAX_GB="${KEEP_MAX_GB:-8}"
+# 按 mtime 从旧到新删。protect = 本单要复用的那份，绝不删。
+#
+# 2026-12-10（E457）：默认 8G 是「大磁盘」时代的数。node2-qwen 是 30G 盘跑 3 槽，
+# 3×8G=24G 已接近整盘；_keep 实际攒到 15G，free 掉到 8.4G 后 DISK_GUARD
+# （need = 本单 + 8GiB）把三条 lane 全判死 —— 领到单也 0 字节，看着像掉号。
+# 规则：默认值必须按磁盘算，不能写死。每槽 ≤ 整盘的 1/12，上限 8G、下限 1G；
+# KEEP_MAX_GB 显式设置时仍以显式值为准（小盘节点可再压到 2G）。
+if [ -z "${KEEP_MAX_GB:-}" ]; then
+  _keep_disk_gb=$(df -Pk "$BASE" 2>/dev/null | awk 'NR==2{print int($2/1048576)}')
+  KEEP_MAX_GB=$(( ${_keep_disk_gb:-96} / 12 ))
+  [ "$KEEP_MAX_GB" -gt 8 ] && KEEP_MAX_GB=8
+  [ "$KEEP_MAX_GB" -lt 1 ] && KEEP_MAX_GB=1
+  unset _keep_disk_gb
+fi
 KEEP_TTL_MIN="${KEEP_TTL_MIN:-2880}"
 prune_keep() {
   local protect="${1:-}" f sz total max_bytes oldest
