@@ -28,12 +28,70 @@ import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ALERTS = os.path.join(HERE, "logs", "alerts.jsonl")
-COMM = "/opt/embytg/AgentCommunication.log"
 CHANNEL = os.path.join(HERE, ".alert_channel.json")
 
 
-STATE = os.path.join(HERE, ".alert_state.json")
+def _env_path(*names):
+    for n in names:
+        v = os.environ.get(n, "").strip()
+        if v:
+            return v
+    return ""
+
+
+def _test_context():
+    """本进程是不是测试？（E459，2026-12-10）
+
+    2026-12-10 08:29–08:30 生产告警流里出现 16 条 `veto_state`，path 指向
+    `tests/.tmp_veto_test_*.json` —— 测试进程把临时文件当成生产状态报了出来。
+    比噪音更糟的是模块级 `STATE`：测试只要发一条 `P1|disk_low`，生产里 6 小时
+    内真的 disk_low 就会被去重吞掉（哑报）；`smtp.enabled` 为真时测试告警还会
+    发进用户邮箱。
+
+    所以判据放在**入口**：测试进程的四个出口（alerts.jsonl / 去重状态 /
+    agent 队列 / AgentCommunication.log）全部改指 `logs/*.test.*`，外发
+    （邮件 / TG）一律关闭。只认本仓库 pipeline/tests 下的模块，避免把
+    site-packages 里带 tests 的第三方包误判成测试、让生产告警静音。
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    if os.environ.get("EMBYTG_TEST_MODE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    root = os.path.dirname(HERE) + os.sep
+    me = os.path.abspath(__file__)
+    # 子进程形态：测试把 alert.py 当命令跑时没有 test 模块可查，但 cwd 在 tests 下
+    try:
+        if (os.path.abspath(os.getcwd()) + os.sep).startswith(
+                os.path.join(root, "pipeline", "tests") + os.sep):
+            return True
+    except Exception:                                          # noqa: BLE001
+        pass
+    for m in list(sys.modules.values()):
+        f = getattr(m, "__file__", None)
+        if not f:
+            continue
+        try:
+            f = os.path.abspath(f)
+        except Exception:                                      # noqa: BLE001
+            continue
+        if f == me or not f.endswith(".py"):
+            continue
+        if f.startswith(root) and os.sep + "tests" + os.sep in f:
+            return True
+    return False
+
+
+TEST_CTX = _test_context()
+_SUFFIX = ".test" if TEST_CTX else ""
+ALERTS = _env_path("EMBYTG_ALERT_LOG") or os.path.join(HERE, "logs", "alerts%s.jsonl" % _SUFFIX)
+COMM = _env_path("EMBYTG_ALERT_COMM") or (
+    os.path.join(HERE, "logs", "AgentCommunication%s.log" % _SUFFIX) if TEST_CTX
+    else "/opt/embytg/AgentCommunication.log")
+
+
+STATE = _env_path("EMBYTG_ALERT_STATE") or (
+    os.path.join(HERE, "logs", ".alert_state%s.json" % _SUFFIX) if TEST_CTX
+    else os.path.join(HERE, ".alert_state.json"))
 DEDUPE = {"P0": 0, "P1": 6 * 3600, "P2": 24 * 3600}
 
 
@@ -137,6 +195,8 @@ def _tg_conf():
         except Exception:                                          # noqa: BLE001
             chat = ""
     off = os.environ.get("ALERT_TG", "").strip().lower() in ("0", "false", "no")
+    if TEST_CTX:
+        off = True                                     # E459：测试进程不许外发
     return {"bot": bot, "chat": chat, "enabled": bool(tg.get("enabled", True)) and not off}
 
 
@@ -166,8 +226,8 @@ RETIRED_CODES = {"gha_stall", "runner_stall", "gha_paused"}
 RETIRED_WORDS = ("GHA 疑似停摆", "GHA 已暂停", "GHA 停摆")
 
 
-AGENT_QUEUE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             "logs", "alerts_agent_queue.jsonl")
+AGENT_QUEUE = _env_path("EMBYTG_ALERT_QUEUE") or os.path.join(
+    HERE, "logs", "alerts_agent_queue%s.jsonl" % _SUFFIX)
 
 
 def _agent_queue(rec):
@@ -191,7 +251,9 @@ def _agent_queue(rec):
 
 
 def _mail_enabled():
-    """邮件默认关闭；只有配置里显式 smtp.enabled=true 才发。"""
+    """邮件默认关闭；只有配置里显式 smtp.enabled=true 才发。测试进程恒不发。"""
+    if TEST_CTX:
+        return False
     if os.environ.get("ALERT_MAIL", "").strip() in ("0", "false", "no"):
         return False
     try:
@@ -217,7 +279,7 @@ def alert(level, code, msg, extra=None):
         with open(ALERTS, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         return rec
-    if level == "P0":
+    if level == "P0" and not TEST_CTX:
         try:
             with open(COMM, "a", encoding="utf-8") as f:
                 f.write("\n## [%s] hermes-ops | 告警 | P0 %s\n- **结果**：%s（%s）\n"
@@ -249,7 +311,14 @@ def main():
     ap.add_argument("--msg", required=False)
     ap.add_argument("--json", dest="extra")
     ap.add_argument("--tail", type=int, default=0)
+    ap.add_argument("--where", action="store_true", help="打印本次解析到的四个出口路径")
     a = ap.parse_args()
+    if a.where:
+        print("TEST_CTX     %s" % TEST_CTX)
+        for k, v in (("ALERTS", ALERTS), ("STATE", STATE),
+                     ("AGENT_QUEUE", AGENT_QUEUE), ("COMM", COMM)):
+            print("%-12s %s" % (k, v))
+        return 0
     if a.tail:
         if not os.path.exists(ALERTS):
             print("暂无告警")
