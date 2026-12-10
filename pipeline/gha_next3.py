@@ -607,21 +607,27 @@ def _no_slot_diag(order, run_id):
             ts = float(cur.get("ts") or 0)
             ttl = float(cur.get("ttl") or 0)
             age = int(now - ts) if ts else -1
-            if ts and now >= ts + ttl:
+            # 预约旗先判：预约期内这个槽本来就不许别人拿，此时再说「孤儿证据成立
+            # (应可回收)」是自相矛盾（2026-12-11 02:1x 实测：emos-night 持有 slot2、
+            # 进程活着但 hb=missing，旧文案建议回收 —— 照做就会两进程撞同一个号）。
+            try:
+                reserved = bool(GS._reserve_active(s))
+            except Exception:                               # noqa: BLE001
+                reserved = False
+            if reserved:
+                verdict = "预约占用中(不可回收)"
+            elif ts and now >= ts + ttl:
                 verdict = "TTL过期(应可回收)"
             elif GS._orphan_evidence(rid):
                 verdict = "孤儿证据成立(应可回收)"
             else:
                 verdict = "持有者活"
             flags = "hb=%s" % GS.hb_state(rid)
+            if reserved:
+                flags += ",预约旗"
             try:
                 if GS.find_claim(rid)[0]:
                     flags += ",claim在"
-            except Exception:                               # noqa: BLE001
-                pass
-            try:
-                if GS._reserve_active(s):
-                    flags += ",预约旗"
             except Exception:                               # noqa: BLE001
                 pass
             segs.append("slot%d run=%s age=%ds ttl=%ds %s %s"
