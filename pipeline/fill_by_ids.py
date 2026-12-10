@@ -32,6 +32,8 @@ def real_qual(doc):
     for a in (getattr(d, "attributes", None) or []):
         if hasattr(a, "w"):
             w, h = int(getattr(a, "w", 0) or 0), int(getattr(a, "h", 0) or 0)
+            if h > w:                          # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
+                w, h = h, w
             if w >= 3000 or h >= 1800:
                 return "2160p"
             if w >= 1700 or h >= 1000:

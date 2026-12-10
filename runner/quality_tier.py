@@ -25,6 +25,8 @@ RANK = {t: i for i, t in enumerate(TIERS)}
 def quality_from_dims(width, height):
     """宽高 → 画质档（宽优先）。宽高任一缺失按 0 处理。"""
     width, height = int(width or 0), int(height or 0)
+    if height > width:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
+        width, height = height, width
     if height >= 1800 or width >= 3000:
         return "2160p"
     if height >= 1400 or width >= 2400:

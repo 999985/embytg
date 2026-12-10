@@ -53,6 +53,8 @@ def real_quality(w, h):
     反而制造新的不一致。
     """
     w, h = w or 0, h or 0
+    if h > w:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
+        w, h = h, w
     if w >= 3000 or h >= 1800:
         return "2160p"
     if w >= 1700 or h >= 1000:

@@ -50,6 +50,8 @@ def write_json(path, obj):
 
 def quality_of(width, height, rel):
     w, h = int(width or 0), int(height or 0)
+    if h > w:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
+        w, h = h, w
     if h >= 1800 or w >= 3000:
         return "2160p", 4
     if h >= 1400 or w >= 2400:

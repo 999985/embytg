@@ -13,6 +13,7 @@
    磁盘剩余 < 8G                   → 将满
    Emby 不可达                     → P0
    告警队列有未处理 P1             → 需人看
+   闸门读不到账（BUDGET_UNKNOWN 增量） → P2（额度实际无人守）
 """
 import json
 import os
@@ -29,6 +30,14 @@ EMBY = "http://127.0.0.1:8096"
 # 契约文件由 autoops 每 30 分钟重写一次；超过这个年龄 = 契约链自己停了，C1 已无监测。
 # 1 小时以内只「不判 C1」（避免拿化石判据报警），超过才报「看不到」。
 CONTRACT_MAX_AGE = int(os.environ.get("EMBYTG_CONTRACT_MAX_AGE", "7200"))
+# 出口额度闸门的 stderr（run_one.sh 把 budget_gate 的 stderr 落在这里）。
+# E477：闸门「读不到账」时 rc=0 放行（拦了就是全停，这是刻意的），只把
+# `BUDGET_UNKNOWN db=… err=…` 写进 stderr —— 在这之前没有任何任务读它，
+# 控制面 tg.db 坏掉/被删时额度可以一路无人守地跑下去。
+BUDGET_ERR = os.environ.get("EMBYTG_BUDGET_ERR",
+                            "/opt/embytg-runner/logs/budget_gate.err")
+BUDGET_ERR_STATE = os.environ.get("EMBYTG_BUDGET_ERR_STATE",
+                                  os.path.join(HERE, "logs", ".budget_gate_err_state.json"))
 
 
 def sh(cmd, timeout=60):
@@ -117,6 +126,80 @@ def contract_stale_problem(age, max_age=None):
     return None
 
 
+def _count_budget_unknown(buf):
+    """从一段字节里数「行首为 BUDGET_UNKNOWN」的行，返回 (条数, 首行样本)。
+
+    只认行首：budget_gate 每轮每 lane 还会往同一文件写 `# 日额度自动：…`
+    说明行（实测占 100% 行数），把它当故障就是纯噪音。
+    """
+    n = 0
+    sample = ""
+    for line in buf.split(b"\n"):
+        if line.startswith(b"BUDGET_UNKNOWN"):
+            n += 1
+            if not sample:
+                sample = line.decode("utf-8", "replace").strip()[:160]
+    return n, sample
+
+
+def budget_unknown_problem(path=None, state_path=None):
+    """「闸门读不到账」的**增量**判据：返回问题文本，正常/无新增返回 None。
+
+    为什么用增量而不是「近 1 小时」：budget_gate.err 的每行都没有时间戳，
+    而说明行每轮都写 → 文件 mtime 永远是新的，「一小时窗口」从文件内容里
+    根本算不出来。增量口径正好是用户要的「只报增量违例」：上次快照之后
+    又出现了 BUDGET_UNKNOWN 才算新问题，持续失明不会每 30 分钟吵一次。
+
+    三个坑：
+      ① 首行/残缺行：只认完整行（以 \n 结尾），offset 只推进到最后一个
+         \n —— 否则写到一半的行会被下轮重复计数；
+      ② 轮转/截断：size 变小或 inode 变了 = copytruncate/新文件，此刻文件里
+         的内容全是新的，从 0 读；轮转后残留的 BUDGET_UNKNOWN 是真新增；
+      ③ 文件不存在 = 这条 lane 还没跑过（远端节点不落本地），不是故障，
+         返回 None 且不写 state（下次真出现才知道是新的）。
+    """
+    p = BUDGET_ERR if path is None else path
+    sp = BUDGET_ERR_STATE if state_path is None else state_path
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    prev = {}
+    try:
+        with open(sp, encoding="utf-8") as f:
+            prev = json.load(f) or {}
+    except Exception:                                          # noqa: BLE001
+        prev = {}
+    offset = 0
+    if (prev.get("path") == p and prev.get("inode") == st.st_ino
+            and 0 <= int(prev.get("offset") or 0) <= st.st_size):
+        offset = int(prev["offset"])
+    try:
+        with open(p, "rb") as f:
+            f.seek(offset)
+            buf = f.read(st.st_size - offset)
+    except OSError:
+        return None
+    # 只消费到最后一个换行：残行留到下一轮，避免重复计数
+    cut = buf.rfind(b"\n")
+    n, sample = (0, "")
+    if cut >= 0:
+        n, sample = _count_budget_unknown(buf[:cut + 1])
+        offset += cut + 1
+    try:
+        os.makedirs(os.path.dirname(sp), exist_ok=True)
+        tmp = sp + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"path": p, "inode": st.st_ino, "offset": offset}, f)
+        os.replace(tmp, sp)
+    except OSError:
+        pass
+    if n <= 0:
+        return None
+    return ("闸门读不到账：%s 新增 %d 行 BUDGET_UNKNOWN（%s）—— 出口额度失去约束"
+            % (os.path.basename(p), n, sample or "无样本"))
+
+
 def _alert(level, code, msg):
     sys.path.insert(0, HERE)
     import alert
@@ -157,6 +240,9 @@ def main():
     _stale = contract_stale_problem(c1_age)
     if _stale:
         problems.append(_stale)
+    _bu = budget_unknown_problem()
+    if _bu:
+        problems.append(_bu)
     # 迁移是否卡住：服务确实 active + 迁移器自己说还有可迁的 + 30 分钟没降。
     # running 必须按逗号分段精确比对：`"active" in "inactive,inactive,"` 恒为真（10:12 假 P1）。
     running = any(p.strip() == "active" for p in svc.split(","))

@@ -42,6 +42,8 @@ Q_RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "sd": 0}
 
 def quality_from_dims(width, height):
     width, height = int(width or 0), int(height or 0)
+    if height > width:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
+        width, height = height, width
     if height >= 1800 or width >= 3000:
         return "2160p"
     if height >= 1400 or width >= 2400:
@@ -469,6 +471,8 @@ def episode_rank(episode):
             continue
         width = int(stream.get("Width") or 0)
         height = int(stream.get("Height") or 0)
+        if height > width:                              # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
+            width, height = height, width
         if height >= 1800 or width >= 3000:
             return 4
         if height >= 1400 or width >= 2400:

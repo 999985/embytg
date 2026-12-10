@@ -88,6 +88,8 @@ def norm_key(rel):
 
 
 def tier_of(w, h):
+    if h > w:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
+        w, h = h, w
     if w >= 3000 or h >= 1800:
         return "2160p"
     if w >= 1700 or h >= 1000:
@@ -180,7 +182,7 @@ def collect():
             named, real = m.group(1), tier_of(w, h)
             if RANK[named] > RANK[real]:
                 bad.setdefault("A1_label_over", set()).add(k)
-        if (w >= 3000 or h >= 1800) and dur and size:
+        if tier_of(w, h) == "2160p" and dur and size:      # 竖屏不算 4K 档（E479）
             if size * 8 / 1e6 / dur < FLOOR4K:
                 bad.setdefault("A2_fake4k", set()).add(k)
         # A5 只算「新出现的无 ID」：已经人工确认为 identity_unknown 的（TMDB 无此片）
