@@ -1191,9 +1191,15 @@ def title_variants(series):
 def _l2_conn():
     import sqlite3
     c = sqlite3.connect(_SEARCH_DB, timeout=8)
-    c.execute("PRAGMA journal_mode=WAL")
-    c.execute("CREATE TABLE IF NOT EXISTS search_cache("
-              "k TEXT PRIMARY KEY, ts REAL, hit INT, items TEXT)")
+    try:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("CREATE TABLE IF NOT EXISTS search_cache("
+                  "k TEXT PRIMARY KEY, ts REAL, hit INT, items TEXT)")
+    except BaseException:
+        # 探测失败（撞锁/只读/磁盘满）必须关掉再抛：缓存是热路径，
+        # 每轮漏一个 fd 会随重试次数线性涨。
+        c.close()
+        raise
     return c
 
 
@@ -1201,9 +1207,11 @@ def _l2_get(k, now):
     """返回 (ts, items, is_hit) 或 None。任何异常都当作未命中（缓存不能成为故障源）。"""
     try:
         c = _l2_conn()
-        row = c.execute("SELECT ts, hit, items FROM search_cache WHERE k=?",
-                        (k,)).fetchone()
-        c.close()
+        try:
+            row = c.execute("SELECT ts, hit, items FROM search_cache WHERE k=?",
+                            (k,)).fetchone()
+        finally:
+            c.close()
         if not row:
             return None
         ts, hit, blob = row
@@ -1219,13 +1227,15 @@ def _l2_put(k, rec):
     try:
         ts, items, hit = rec
         c = _l2_conn()
-        c.execute("INSERT OR REPLACE INTO search_cache VALUES(?,?,?,?)",
-                  (k, ts, 1 if hit else 0, json.dumps(items, ensure_ascii=False)))
-        # 顺手清过期（每写一次顺手做，成本 O(1) 索引扫描）
-        c.execute("DELETE FROM search_cache WHERE ts < ?",
-                  (ts - max(_SEARCH_TTL_HIT, _SEARCH_TTL_MISS) * 2,))
-        c.commit()
-        c.close()
+        try:
+            c.execute("INSERT OR REPLACE INTO search_cache VALUES(?,?,?,?)",
+                      (k, ts, 1 if hit else 0, json.dumps(items, ensure_ascii=False)))
+            # 顺手清过期（每写一次顺手做，成本 O(1) 索引扫描）
+            c.execute("DELETE FROM search_cache WHERE ts < ?",
+                      (ts - max(_SEARCH_TTL_HIT, _SEARCH_TTL_MISS) * 2,))
+            c.commit()
+        finally:
+            c.close()
     except Exception:                                       # noqa: BLE001
         pass
 

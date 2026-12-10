@@ -98,13 +98,18 @@ def usage():
     """返回 (今日GB, 今日文件数, 本月GB(自 month_start), 本月文件数)"""
     c = cfg()
     con = sqlite3.connect(DB)
-    today = datetime.date.today().isoformat()
-    d_gb, d_n = con.execute(
-        "select coalesce(sum(size),0)/1e9, count(*) from resource_state "
-        "where date(landed_at,'unixepoch','localtime')=?", (today,)).fetchone()
-    m_gb, m_n = con.execute(
-        "select coalesce(sum(size),0)/1e9, count(*) from resource_state "
-        "where date(landed_at,'unixepoch','localtime')>=?", (c["month_start"],)).fetchone()
+    try:
+        today = datetime.date.today().isoformat()
+        d_gb, d_n = con.execute(
+            "select coalesce(sum(size),0)/1e9, count(*) from resource_state "
+            "where date(landed_at,'unixepoch','localtime')=?", (today,)).fetchone()
+        m_gb, m_n = con.execute(
+            "select coalesce(sum(size),0)/1e9, count(*) from resource_state "
+            "where date(landed_at,'unixepoch','localtime')>=?",
+            (c["month_start"],)).fetchone()
+    finally:
+        # 台账缺表/撞锁时 execute 会抛；连接不能留给 GC（每轮漏一个 fd）
+        con.close()
     md, mm = manual_usage()
     return d_gb + md, d_n, m_gb + mm, m_n
 

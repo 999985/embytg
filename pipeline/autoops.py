@@ -731,12 +731,17 @@ def sense():
     f["containers"] = int(out.strip() or 0)
 
     # tg.db
+    con = None
     try:
         con = sqlite3.connect(os.path.join(HERE, "tg.db"))
         f["db_ok"] = con.execute("pragma quick_check").fetchone()[0] == "ok"
         f["pending"] = con.execute("select count(*) from pending").fetchone()[0]
     except Exception:                                              # noqa: BLE001
         f["db_ok"], f["pending"] = False, -1
+    finally:
+        # 探测失败也要关：sense() 每 15 分钟一轮，漏的 fd 会一直累到重启
+        if con is not None:
+            con.close()
 
     # Emby
     try:

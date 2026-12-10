@@ -213,11 +213,18 @@ def _write(con, body, tries=8):
 
 
 def _claim_db():
+    """建连 + 探测。**探测失败必须关掉再抛**（同 slot_lease.conn 的形状）：
+    撞锁/建表失败时若把连接丢给 GC，claim 枚举每轮漏一个 fd，
+    `ulimit -n` 撞上才以 `Too many open files` 暴露，那时已难回溯。"""
     con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=60)
-    con.execute("PRAGMA busy_timeout=60000")
-    _write(con, lambda c: c.execute(
-        "create table if not exists job_claim("
-        "key text primary key, worker text, ts integer, ttl integer)"))
+    try:
+        con.execute("PRAGMA busy_timeout=60000")
+        _write(con, lambda c: c.execute(
+            "create table if not exists job_claim("
+            "key text primary key, worker text, ts integer, ttl integer)"))
+    except BaseException:
+        con.close()
+        raise
     return con
 
 
@@ -288,6 +295,7 @@ def worker_health(min_rate=0.5, consec_limit=3, min_samples=3):
     只有 worker 类失败计入成功率；source/auth 失败不拉低评价。
     """
     out = {}
+    con = None
     try:
         con = _claim_db()
         con.execute("create table if not exists worker_stat("
@@ -298,9 +306,11 @@ def worker_health(min_rate=0.5, consec_limit=3, min_samples=3):
         rows = con.execute("select worker, ok, fail_worker, fail_source, fail_auth, "
                            "consec_fail, last_ts, last_reason from worker_stat").fetchall()
         con.commit()
-        con.close()
     except Exception:                                          # noqa: BLE001
         return out
+    finally:
+        if con is not None:
+            con.close()
     for w, ok, fw, fs, fa, cf, ts, why in rows:
         judged = int(ok or 0) + int(fw or 0)
         rate = (int(ok or 0) / judged) if judged else 1.0
@@ -526,6 +536,7 @@ def read_claims(include_legacy=True):
         files.append(d)
 
     rows = []
+    con = None
     try:
         con = _claim_db()
         rows = con.execute(
@@ -533,6 +544,9 @@ def read_claims(include_legacy=True):
             (int(time.time()),)).fetchall()
     except Exception:                                       # noqa: BLE001
         rows = []
+    finally:
+        if con is not None:
+            con.close()
 
     if not rows:
         # DB 不可用（或真的空）时才退回文件，避免整体瞎掉
