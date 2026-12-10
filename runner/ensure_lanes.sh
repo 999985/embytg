@@ -65,7 +65,23 @@ for k in $(sed -n 's/^\(TG_SESSION_STRING[_0-9]*\)=.*/\1/p' "$ENV" 2>/dev/null);
        --no-legend 2>/dev/null | grep -q .; then
     has_dedicated=1
   fi
-  [ "$has_dedicated" = "1" ] && continue
+  # E471（2026-12-10 22:1x）：有专属 unit 的槽原来只「跳过」，不收口。
+  # 于是任何人手工 `systemctl start embytg-runner@1` 都能与专属 unit 同时跑：
+  # 租约会把上传串行化（不是数据事故），但白烧 CPU，且两条 lane 共用
+  # work/.loop.snap.$n 快照路径（2026-12-10 21:25–21:29 实测 base 与 @1 并行）。
+  # 判据与「已划给远程节点」那段同形：模板实例只要不是 inactive/failed 就 stop，
+  # 幂等；稳态（inactive）下不写 systemctl，E380 的零写动作前提不变。
+  if [ "$has_dedicated" = "1" ]; then
+    U="embytg-runner@$n.service"
+    was=$(systemctl is-active "$U" 2>/dev/null || true)
+    case "$was" in
+      active|activating|reloading|deactivating)
+        systemctl stop "$U" >/dev/null 2>&1
+        echo "$(date '+%F %T') stopped $U（slot$n 已有专属 unit，模板实例不许并行，was=$was）" >> "$LOG" ;;
+    esac
+    echo "$(date '+%F %T') slot$n 有专属 unit，模板实例已收口（was=$was）" >> "$LOG"
+    continue
+  fi
   # 2026-12-03：号如果已经划给远程节点（AWS），本机不许再起 lane，
   # 否则两边同时用一份 session → AuthKeyDuplicated，两个都废。
   # 归属写在 runner.env 的 TG_NODE_SLOTS，例如 TG_NODE_SLOTS="3 5 6"
