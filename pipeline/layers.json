@@ -103,7 +103,9 @@
   "type_gate_cron.sh",
   "upload_health.py",
   "traffic_split.py",
-  "chapanda.py"
+  "chapanda.py",
+  "chapanda_pick.py",
+  "chapanda_ingest.py"
  ],
  "rule": "prod=systemd/timer/run_one 可达；cron=Hermes cron 点名；tool=有 CLI 入口；legacy=无入口也无人调用",
  "tool": [

@@ -275,8 +275,23 @@ def _upload_slot_for_this_machine():
     """
     import tg_common as Y
     env = Y.load_env()
-    remote = {int(x) for x in str(env.get("TG_NODE_SLOTS", "")).replace('"', " ")
-              .replace(",", " ").split() if x.isdigit()}
+    # 2026-12-10（E452）：`tg_common.load_env()` 只读 pipeline 的 env，**不含**
+    # runner.env 里的 TG_NODE_SLOTS —— 于是 remote 恒为空、local 变成 1..5，
+    # pt_ingest 会把 qwen 的 3/4/5 当成本机号。一旦哪条租约过期，它就会用
+    # qwen 正在跑的 session 在本机登录 → 双 IP 并发 → AuthKeyDuplicated 永久废号。
+    # 这里补一条兜底：env 里没有就直接读控制面的 runner.env。
+    _slots = str(env.get("TG_NODE_SLOTS", "") or "")
+    if not _slots.strip():
+        try:
+            for _l in open("/opt/embytg-runner/runner.env", encoding="utf-8"):
+                _l = _l.strip()
+                if _l.startswith("TG_NODE_SLOTS="):
+                    _slots = _l.split("=", 1)[1]
+                    break
+        except OSError:
+            pass
+    remote = {int(x) for x in _slots.replace('"', " ").replace(",", " ").split()
+              if x.isdigit()}
     total = len([k for k in env if k.startswith("TG_SESSION_STRING")])
     local = [s for s in range(1, max(total, 1) + 1) if s not in remote]
     return local, remote

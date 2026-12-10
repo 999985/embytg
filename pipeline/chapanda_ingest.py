@@ -77,15 +77,23 @@ def genre_dir(item):
 
 
 def download(item):
-    """返回本地路径。用 api_key 直链，不要 exp/sig 那个（只回残片）。"""
+    """返回本地路径。
+
+    坑（2026-12-10 实测）：流地址里的 id 是 **ep-XXXX**，不是 MediaSource.Id
+    （后者是 `root.xxx` 这种，用它去取只会回一个 6 秒的占位片）。正确做法是从
+    `DirectStreamUrl` 里取路径，再自己拼 `api_key` —— 带 `exp`/`sig` 的那个只回残片。
+    """
     os.makedirs(DL, exist_ok=True)
     d = C.api("/Items/%s/PlaybackInfo" % item["id"], UserId=C.UID)
     m = (d.get("MediaSources") or [None])[0]
     if not m:
         raise RuntimeError("没有 MediaSource")
-    media_id = m.get("Id")
-    ext = m.get("Container") or "mkv"
-    url = "%s/emby/videos/%s/stream.%s?api_key=%s" % (HOST, media_id, ext, C.TOKEN)
+    durl = str(m.get("DirectStreamUrl") or "")
+    if not durl:
+        raise RuntimeError("没有 DirectStreamUrl")
+    path = durl.split("?")[0]                     # /emby/videos/ep-4615/stream.mkv
+    url = "%s%s?api_key=%s" % (HOST, path, C.TOKEN)
+    ext = os.path.splitext(path)[1].lstrip(".") or (m.get("Container") or "mkv")
     out = os.path.join(DL, "%s.%s" % (item["tmdb"], ext))
     req = urllib.request.Request(url, headers={"User-Agent": C.UA, "X-Emby-Token": C.TOKEN})
     tmp = out + ".part"
