@@ -134,6 +134,7 @@ def slot_transfer(unit):
                 continue
         if not pids:
             return None
+        unknown = False
         for pid in pids:
             try:
                 with open("/proc/%d/cmdline" % pid, "rb") as fh:
@@ -142,7 +143,19 @@ def slot_transfer(unit):
                 continue
             if UPLOAD_RE.search(cmd):
                 return True
-        return False
+            if not cmd.strip():
+                # 空 cmdline 有两种：僵尸（Z，确定不是传输）与 fork 后 exec 前的
+                # 活进程（实测 Popen 返回后即刻读，68% 还是空的）。后者此刻判断
+                # 不了——当 False 用会让看门狗在传输刚起步的窗口把 lane 重启掉。
+                # 判成 unknown 交回全局判据（宁可不重启）。
+                try:
+                    with open("/proc/%d/stat" % pid, "rb") as fh:
+                        state = fh.read().rsplit(b")", 1)[1].split()[0]
+                except (OSError, IndexError):
+                    state = b"?"
+                if state != b"Z":
+                    unknown = True
+        return None if unknown else False
     except Exception:                                        # noqa: BLE001
         return None
 

@@ -41,15 +41,19 @@ say "per-title 已退出（等待 ${waited}s），开始连续清零"
 
 if ! /usr/bin/python3 ops_lock.py acquire --owner "$OWNER" --ttl 3600 --hold proc \
       --why "连续清空画质高报存量(relabel)" >/dev/null; then
-  say "放弃：作业锁被别的任务持有（$(/usr/bin/python3 ops_lock.py status)）"
-  exit 3
+  # E455（2026-12-10）：锁被别人持有 = **按设计让路**，不是崩溃。
+  # 实测 12-09 11:23–12:52 五轮 rc=3 全被 systemd 记 failed → timer_audit
+  # 08:05 报「relabel-drain×6 整单失败」，真正的坏件被噪声盖住（同 E210）。
+  # 退出码只表达「脚本自己坏没坏」：让路 → 0（timer 10 分钟后再来）。
+  say "YIELD_LOCK_BUSY 作业锁被别的任务持有（$(/usr/bin/python3 ops_lock.py status)）"
+  exit 0
 fi
 
 # 3) 连续跑到清零；连续 3 轮零进展就停（同一坏条目反复失败不能无限转）
 no_progress=0
 while :; do
   /usr/bin/python3 ops_lock.py acquire --owner "$OWNER" --ttl 3600 --hold proc --why "连续清空画质高报存量" >/dev/null || {
-      say "放弃：续约失败，锁已被别人取得"; exit 3; }
+      say "YIELD_LOCK_BUSY 续约失败，锁已被别人取得"; exit 0; }
   out=$(/usr/bin/python3 relabel_quality.py --limit "$LIMIT" --apply 2>&1 | tail -1)
   echo "$out" | tee -a "$LOG"
   left=$(echo "$out" | sed -n 's/.*待修总量 \([0-9]*\).*/\1/p')

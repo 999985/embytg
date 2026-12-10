@@ -18,12 +18,31 @@ IDLE_MIN="${LOOP_IDLE_MIN:-20}"
 IDLE_MAX="${LOOP_IDLE_MAX:-300}"
 sleep_s="$IDLE_MIN"
 first=0   # E393：0-20s 抖动只在进程启动第一轮做
+bad=0     # E455：run_one.sh 语法闸门的连续失败计数
 
 mkdir -p "$BASE/logs"
 echo "$(date '+%F %T') [loop] start pid=$$ slot=${RUNNER_SLOT:-?} lane=${RUNNER_LANE:-auto}" >>"$LOG"
 
 while true; do
     t0=$(date +%s)
+    # E455（2026-12-10）：**坏脚本不执行。** bash 是边读边执行的，run_one.sh 一旦被
+    # 就地重写（cp/patch/scp 覆盖同一 inode），正在跑的进程会从旧字节偏移继续读
+    # 新文件 → 执行半行命令，返回码随内容而定。实测 01:55:52 就地部署 run_one.sh，
+    # 01:56:43 与 02:05:50 两条 lane 先后 rc=2 → systemd 判 failed，日志里只剩
+    # 「config error rc=2」，真因（脚本被改）一点痕迹都没有。
+    # 部署侧的正解是原子替换（tmp + mv，见 runner_deploy.sh E385）；这里是兜底：
+    # 语法都过不了的 run_one.sh 一律不跑，连续 3 次才交 systemd 判 failed。
+    if ! bash -n "$BASE/run_one.sh" 2>>"$LOG"; then
+        bad=$((bad + 1))
+        echo "$(date '+%F %T') [loop] SCRIPT_INVALID run_one.sh 语法不过（连续 $bad 次），本轮不执行" >>"$LOG"
+        if [ "$bad" -ge 3 ]; then
+            echo "$(date '+%F %T') [loop] SCRIPT_INVALID 连续 3 次 → exit 2（交 systemd 判 failed）" >>"$LOG"
+            exit 2
+        fi
+        sleep 30
+        continue
+    fi
+    bad=0
     RUNNER_SKIP_JITTER="$first" bash "$BASE/run_one.sh" >>"$LOG" 2>&1
     rc=$?
     dur=$(( $(date +%s) - t0 ))

@@ -365,6 +365,72 @@ def lane_lock_health():
 
 
 
+def _proc_start_wall(pid):
+    """进程启动的墙钟时间（秒）。/proc/pid/stat 第 22 字段是开机后的 jiffies。"""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as fh:
+            raw = fh.read().decode("utf-8", "replace")
+        rest = raw[raw.rindex(")") + 2:].split()      # comm 里可能有空格/括号
+        start_ticks = int(rest[19])                    # 22 - 3
+        with open("/proc/uptime") as fh:
+            up = float(fh.read().split()[0])
+        return time.time() - up + start_ticks / os.sysconf("SC_CLK_TCK")
+    except Exception:                                  # noqa: BLE001
+        return None
+
+
+def script_edit_hazard(roots=("/opt/embytg", "/opt/embytg-runner")):
+    """E455：常驻 shell 进程正在执行的脚本被**就地**改写。
+
+    bash 边读边执行：cp/patch/scp 覆盖同一 inode 后，正在跑的进程会从旧字节偏移
+    继续读新文件 → 执行半行命令，返回码随内容而定。实测 2026-12-10 01:55:52
+    就地部署 run_one.sh，01:56:43 与 02:05:50 两条 lane 先后 rc=2 → systemd 判
+    failed，日志里只剩「config error rc=2」，真因（脚本被改）一点痕迹都没有。
+
+    判据（只有**同一 inode** 才算）：进程 fd 指向脚本 + 路径 inode 与 fd inode
+    相同（没被 mv 换掉）+ 路径 mtime 晚于进程启动时间（写发生在它开始执行之后）。
+    python 脚本不在此列：解释器启动时整份读入，改写不会让它执行半行代码。
+    """
+    out = []
+    try:
+        pids = [int(x) for x in os.listdir("/proc") if x.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        try:
+            with open("/proc/%d/comm" % pid) as fh:
+                if fh.read().strip() not in ("bash", "sh", "dash"):
+                    continue
+        except OSError:
+            continue
+        start = _proc_start_wall(pid)
+        if start is None:
+            continue
+        try:
+            fds = os.listdir("/proc/%d/fd" % pid)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                tgt = os.readlink("/proc/%d/fd/%s" % (pid, fd))
+            except OSError:
+                continue
+            if not tgt.startswith(roots) or not tgt.endswith(".sh"):
+                continue
+            try:
+                st_path = os.stat(tgt)
+                st_fd = os.stat("/proc/%d/fd/%s" % (pid, fd))
+            except OSError:
+                continue
+            if st_path.st_ino != st_fd.st_ino:
+                continue                    # 已原子替换 → 进程读的是旧 inode，安全
+            if st_path.st_mtime <= start:
+                continue                    # 写发生在启动之前，没有半行风险
+            out.append({"pid": pid, "script": tgt,
+                        "age_s": int(time.time() - st_path.st_mtime)})
+    return out
+
+
 def main():
     as_json = "--json" in sys.argv
     quiet = "--quiet" in sys.argv
@@ -408,15 +474,17 @@ def main():
 
     # E211：lane 选择锁持有超时 —— 一条 lane 整线领不到活，日志只有 reason=busy。
     lane_hold = [] if paused else lane_lock_health()
+    # E455：常驻 bash 正在执行的脚本被就地改写（下次读到的就是半行命令）。
+    script_edit = script_edit_hazard()
 
     problems = (bool(new_fail) or bool(job_fail_new) or silent or lock_stuck
-                or bool(lane_hold) or policy_spike)
+                or bool(lane_hold) or policy_spike or bool(script_edit))
 
     report = {"ts": int(time.time()), "services": svc, "runner": run,
               "new_fail": new_fail, "problems": problems,
               "silent": silent, "lock_stuck": lock_stuck,
               "job_reject_new": job_reject_new, "policy_spike": policy_spike,
-              "lane_hold": lane_hold,
+              "lane_hold": lane_hold, "script_edit": script_edit,
               "lock_new": lock_new, "lock_total": cur_lock,
               "cursors": new_cursors}
 
@@ -462,6 +530,11 @@ def main():
             for x in lane_hold:
                 print("   ! lane=%s 选择锁已被 pid=%d 持有 %d 分钟（stage=%s）"
                       % (x["lane"], x["pid"], x["held_sec"] // 60, x.get("stage")))
+        if script_edit:
+            for x in script_edit:
+                print("   ! pid=%d 正在执行 %s，该文件在它启动后被就地改写（%ds 前）"
+                      " —— bash 会读到半行命令，必须原子替换（tmp+mv）"
+                      % (x["pid"], x["script"], x["age_s"]))
 
     try:
         with open(STATE, "w", encoding="utf-8") as fh:
@@ -489,10 +562,17 @@ def main():
                     "%s/%dmin(pid=%d,stage=%s)" % (x["lane"], x["held_sec"] // 60,
                                                    x["pid"], x.get("stage"))
                     for x in lane_hold[:3])
+            if script_edit:
+                top = (top + "，" if top else "") + "脚本被就地改写（bash 会读半行）：%s" % ", ".join(
+                    "%s(pid=%d)" % (os.path.basename(x["script"]), x["pid"])
+                    for x in script_edit[:3])
             code = "timer_silent" if (silent or lock_stuck) and not (new_fail or job_fail_new) else "timer_audit"
             if lane_hold and not (new_fail or job_fail_new or silent or lock_stuck):
                 code = "lane_lock_stuck"
-            A.alert("P1" if (silent or lock_stuck or lane_hold) else "warn", code,
+            if script_edit and not (new_fail or job_fail_new or silent or lock_stuck or lane_hold):
+                code = "script_edit"
+            A.alert("P1" if (silent or lock_stuck or lane_hold)
+                    else ("P2" if script_edit else "warn"), code,
                     "定时任务异常：%s" % top)
         except Exception:                                   # noqa: BLE001
             pass

@@ -87,22 +87,68 @@ def _title_ok(name, titles):
 
     实测反例：`亚托莉 S01E11` 会撞上 `Fool in Love S01E10-E16`（季集号对、
     剧名完全无关）。这一层是必需的，不能只靠季集号。
+
+    2026-12-10：CJK 改成**按词比对**（`_title_match`），不再用子串包含。
+    旧实现把 `后西游记 | 第09集`（Beyond Wukong 2026）认成《西游记》(2010)
+    ——「西游记」是「后西游记」的子串，结果会把别的剧的集装进本剧。
+    用户红线：宁可少收，不污染库。
+    这里只认**强匹配**（全等）；弱匹配要年份闸，由 rank() 处理。
     """
-    n = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", " ", name.lower())
+    return _title_match(name, titles) == "exact"
+
+
+def _cjk_tokens(s):
+    """把串里的 CJK 连续段切成词：`后西游记 | 第09集` → [后西游记, 第, 集]。"""
+    return [t for t in re.split(r"[^\u4e00-\u9fff]+", s or "") if t]
+
+
+YEAR_RE = re.compile(r"(?<![\dx])(19\d{2}|20\d{2})(?![\dx])")
+
+
+def _year_ok(name, years):
+    """种名里的年份是否落在剧的播出年份窗内。
+
+    返回 True / False / None（种名没写年份，判不了）。
+    窗 = [首播年-1, 末播年+1]；长寿综艺（2015–2020）里 2017 的种仍然合法。
+    分辨率 `1920x1080` 里的 1920 不算年份（前后带 x 的已排除）。
+    """
+    first, last = (years or (0, 0))[:2]
+    if not first:
+        return None
+    yrs = [int(y) for y in YEAR_RE.findall(name or "")]
+    if not yrs:
+        return None
+    lo, hi = int(first) - 1, int(last or first) + 1
+    return any(lo <= y <= hi for y in yrs)
+
+
+def _title_match(name, titles):
+    """返回 'exact' / 'weak' / None。
+
+    exact：种名里有一个 CJK 词与标题全等，或拉丁实词命中 → 直接认；
+    weak ：CJK 词是标题的前后缀（译名后缀差异，如「亚托莉」vs「亚托莉 -我挚爱的时光-」）
+           → **必须**再过年份闸（种名要有年份且落在播出窗内），否则不认；
+    None ：剧名不符。
+    """
+    n = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", " ", (name or "").lower())
+    toks = _cjk_tokens(name)
+    best = None
     for t in titles:
         tl = (t or "").lower()
-        # 中日文：整串或前 3 字出现即可（译名常有后缀差异）
         cjk = re.sub(r"[^\u4e00-\u9fff]+", "", tl)
         if len(cjk) >= 2:
-            if cjk in re.sub(r"[^\u4e00-\u9fff]+", "", name):
-                return True
-            if len(cjk) >= 3 and cjk[:3] in re.sub(r"[^\u4e00-\u9fff]+", "", name):
-                return True
+            if cjk in toks:
+                return "exact"
+            for tok in toks:
+                if tok.startswith(cjk) or tok.endswith(cjk):
+                    best = best or "weak"
+                elif len(tok) >= 3 and cjk.startswith(tok):
+                    best = best or "weak"
         # 拉丁：至少一个 >=3 字的实词出现在种名里
-        toks = [w for w in re.split(r"[^0-9a-z]+", tl) if len(w) >= 3 and w not in STOP]
-        if toks and any(w in n for w in toks):
-            return True
-    return False
+        wt = [w for w in re.split(r"[^0-9a-z]+", tl) if len(w) >= 3 and w not in STOP]
+        if wt and any(w in n for w in wt):
+            best = best or "exact"
+    return best
 
 
 def _res(name):
@@ -112,7 +158,7 @@ def _res(name):
     return 0
 
 
-def rank(rows, season, ep, max_gb=12.0, min_seeds=1, titles=()):
+def rank(rows, season, ep, max_gb=12.0, min_seeds=1, titles=(), years=None):
     """过滤 + 排序。返回 (ranked, 丢弃原因计数)。"""
     pats = _ep_patterns(season, ep)
     out, why = [], {"季号不符": 0, "无集号": 0, "体积超限": 0, "做种不足": 0}
@@ -133,9 +179,19 @@ def rank(rows, season, ep, max_gb=12.0, min_seeds=1, titles=()):
         if not single and multi is None:
             why["无集号"] += 1
             continue
-        if titles and not _title_ok(n, titles):
-            why["剧名不符"] = why.get("剧名不符", 0) + 1
-            continue
+        if titles:
+            m = _title_match(n, titles)
+            if not m:
+                why["剧名不符"] = why.get("剧名不符", 0) + 1
+                continue
+            y = _year_ok(r["name"], years) if years else None
+            if y is False:
+                why["年份不符"] = why.get("年份不符", 0) + 1
+                continue
+            if m == "weak" and y is None:
+                # 弱匹配（剧名只是前缀/后缀）必须靠年份定身份；没有年份就不认
+                why["剧名不符"] = why.get("剧名不符", 0) + 1
+                continue
         if r["gb"] > max_gb:
             why["体积超限"] += 1
             continue
@@ -151,13 +207,17 @@ def rank(rows, season, ep, max_gb=12.0, min_seeds=1, titles=()):
 def find(tmdb_id, season, ep, max_gb=12.0, min_seeds=1, extra_titles=()):
     d = tmdb_tv(tmdb_id)
     titles = [t for t in [d.get("original_name"), d.get("name")] + list(extra_titles) if t]
+    # 年份窗：首播..末播（长寿剧的中间年份种仍然合法）；认不出年份返回 None 跳过闸
+    _first = (d.get("first_air_date") or "")[:4]
+    _last = (d.get("last_air_date") or "")[:4] or _first
+    years = (int(_first), int(_last)) if _first.isdigit() else None
     rows, seen = [], set()
     for t in titles[:3]:
         for r in PS.search(t):
             if r["name"] and r["id"] not in seen:
                 seen.add(r["id"])
                 rows.append(r)
-    ranked, why = rank(rows, season, ep, max_gb, min_seeds, titles)
+    ranked, why = rank(rows, season, ep, max_gb, min_seeds, titles, years)
     return ranked, why, titles
 
 

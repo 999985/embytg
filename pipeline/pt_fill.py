@@ -34,6 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import pt_match as PM                                           # noqa: E402
+import pt_reject as PRJ                                         # noqa: E402
 
 QUEUE = os.path.join(HERE, ".gha_queue_fill.json")
 
@@ -113,6 +114,14 @@ def main():
                 skipped.append((it.get("series"), ep, "匹配异常：%s" % str(e)[:60]))
                 continue
             ranked = [r for r in ranked if r["gb"] >= a.min_gb]
+            if ranked:
+                alive = [r for r in ranked if not PRJ.denied(r["id"])]
+                if not alive:
+                    # 同一个种不会因为再下一次就合格（码率/片长是文件属性）
+                    skipped.append((it.get("series"), ep,
+                                    "PT 已知拒绝（%s）" % (PRJ.reason_of(ranked[0]["id"]) or "已记")))
+                    continue
+                ranked = alive
             if not ranked:
                 skipped.append((it.get("series"), ep, "PT 无（%s）" % why))
                 continue
@@ -198,11 +207,25 @@ def main():
                 print("   PT 版低于地板线，HTTP 源也没有候选 → 按无替代放行")
                 rr = subprocess.run(args + ["--allow-below-floor"], capture_output=True, text=True)
                 out = (rr.stdout or rr.stderr)
+        if rr.returncode != 0:
+            _tail = (out or "").strip().splitlines()
+            _tail = _tail[-1] if _tail else ""
+            if _deterministic_reject(_tail):
+                # 同一个种重下不会变合格 → 记进拒绝名单，下一轮 dry 就不再列它
+                PRJ.mark(t["id"], _tail, series=p.get("series"), season=p.get("season"),
+                         ep=p.get("ep"), gb=t.get("gb"))
+                print("   ↳ 记入 PT 拒绝名单（%s），以后不再下载" % t["id"])
         print("   " + out.strip().splitlines()[-1][:120])
         if rr.returncode == 0:
             done += 1
     print("== 完成 %d 集 ==" % done)
     return 0
+
+
+def _deterministic_reject(msg):
+    """这些拒绝是文件属性（码率/片长/没有视频流），重下也不会变。"""
+    return any(k in (msg or "") for k in
+               ("低于地板线", "低于 FLOOR", "片长", "没有视频流", "不是视频"))
 
 
 def _lib_name(p, src_name):
