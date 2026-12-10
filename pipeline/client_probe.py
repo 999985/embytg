@@ -178,7 +178,7 @@ def parse_log(path, since):
     return [r for r in rows if r[0] >= since]
 
 
-def summarize(rows, remote=()):
+def summarize(rows, remote=(), order_rows=None):
     """把 (ts, slot, msg) 事件汇总成 per-slot 计数。
 
     2026-12-06（E381）：除窗口计数外，还要给出**事件顺序**——
@@ -187,6 +187,16 @@ def summarize(rows, remote=()):
     oracle slot2 12:49 rc=6、12:57 rc=7 之后，13:08:20 已经成功落片，
     13:08:40 的扫描仍按窗口里那 2 次报了 P2 —— lane 明明已经自己恢复。
     `failed_since_done` 在每次 DONE 时清零，服务端据此只报仍在持续的连败。
+
+    2026-12-10（E464）：`failed_since_done` 的「DONE」**不能受 --window 限制**。
+    秒级慢号（slot5 实测 0.10–0.22MB/s）按 slow_slot 的 cap 只领 ≤1GB 的片，
+    单周期 40–100 分钟 > 扫描窗口 30 分钟 → 上一次 DONE 永远落在窗口之外 →
+    探针看到的 done 恒为 0、failed_since_done 只会做加法，永远不会清零。
+    结果：17:27 slot5 明明 17:24 还在落盘（当天 95 条 / 132GB），却被按
+    「零进展 4 次」升级告警。判据变成「任意窗口内累计失败数」，与 E381
+    的「只看当前连败」正好相反 —— 231 次/天的告警里全是这一类。
+    现在 order_rows（全历史事件，main 里本来就要为 all_last 解析一遍）用于
+    判定 last_done_ts 与「DONE 之后的失败」，窗口计数（failed/done）不变。
     """
     lanes = {}
     for t, slot, msg in rows:
@@ -216,6 +226,25 @@ def summarize(rows, remote=()):
             d["failed"][k] = d["failed"].get(k, 0) + 1
             d["failed_since_done"][k] = d["failed_since_done"].get(k, 0) + 1
             d["last_fail_ts"] = t
+
+    # E464：用全历史事件重算「最后一次 DONE」与「其后的失败」。
+    if order_rows is not None:
+        last_done, since_done = {}, {}
+        for t, slot, msg in order_rows:
+            if slot in remote:
+                continue
+            if msg.startswith("DONE"):
+                last_done[slot] = t
+                since_done[slot] = {}
+            elif msg.startswith("UPLOAD_FAILED"):
+                m = re.search(r"reason=(\w+)", msg)
+                k = m.group(1) if m else "UNKNOWN"
+                s = since_done.setdefault(slot, {})
+                s[k] = s.get(k, 0) + 1
+        for slot, d in lanes.items():
+            if slot in last_done:
+                d["last_done_ts"] = last_done[slot]
+            d["failed_since_done"] = dict(since_done.get(slot) or {})
     return lanes
 
 
@@ -294,19 +323,22 @@ def main():
 
     _remote = remote_slots()
     _offline = offline_reasons()
-    _rows = []
+    # E464：一次解析拿全历史（本来就为 all_last 解析一遍），窗口计数从同一份
+    # 事件里过滤出来 —— 避免「窗口里看不到 DONE」把 failed_since_done 变成
+    # 只增不清的累计器。
+    _all_rows = []
     for path in lane_logs():
-        _rows.extend(parse_log(path, since))
-    lanes = summarize(_rows, _remote)
+        _all_rows.extend(parse_log(path, 0))
+    _rows = [r for r in _all_rows if r[0] >= since]
+    lanes = summarize(_rows, _remote, order_rows=_all_rows)
 
     # 全时段最后一次活动（窗口内没有也说清楚），用于判断「这条 lane 是不是死了」
     all_last = {}
-    for path in lane_logs():
-        for t, slot, msg in parse_log(path, 0):
-            if slot in _remote:
-                continue
-            if t > all_last.get(slot, 0):
-                all_last[slot] = t
+    for t, slot, msg in _all_rows:
+        if slot in _remote:
+            continue
+        if t > all_last.get(slot, 0):
+            all_last[slot] = t
 
     out_lanes = []
     for slot in sorted(lanes):

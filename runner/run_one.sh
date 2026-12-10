@@ -50,6 +50,19 @@ set -a
 . "$ENV"
 set +a
 
+# 2026-12-10（E465）：runner.env 里残留的 RUNNER_SLOT 会覆盖上面算好的槽号。
+# node2 的 -3/-4/-5 三份 runner.env 都写着 RUNNER_SLOT=4，于是 slot3/slot5 的
+# pc_upload 全部拿 `--session-slot 4`：
+#   · 吞吐样本记到 slot4 名下 —— 池表 slot3 停在 6 天前的 1.41MB/s，
+#     slow_slot 据此算 cap=6.77GB → 领 5–6GB 的片、整集下载完、只落地 3 段、
+#     ETA 闸门放弃，每 15–20 分钟白烧一轮（09:00/09:15/09:31 连续三轮）；
+#   · 分片大小按 slot4 的速率选，慢号注定传不完。
+# 槽号只能由启动方（start_lane.sh / systemd Environment）决定，env 文件不许决定它。
+if [ "${RUNNER_SLOT:-}" != "$SLOT" ]; then
+  echo "$(date '+%F %T') [slot$SLOT] ENV_SLOT_OVERRIDE runner.env 声明 RUNNER_SLOT=${RUNNER_SLOT:-空}，按启动方 $SLOT 执行" >> "$LOG" 2>/dev/null || true
+fi
+export RUNNER_SLOT="$SLOT"
+
 # 2026-12-05（E362）：远端 RPC 复用同一条 SSH 连接（ControlMaster）。
 # 现状：远端每条 lane 的心跳每 60s、lease renew 每 300s、claim/cancel/finish 各 ssh 一次，
 # 控制面 12 小时里建立 4,821 次 sshd session（journal 多出 4.8 万行），每次都是完整的
