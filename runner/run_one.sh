@@ -664,12 +664,55 @@ if [ "${TG_SLOW_SLOT_GATE:-1}" != "0" ]; then
     "go "*)
       SLOW_CAP="${SLOW_VERDICT#go }"
       case "$SLOW_CAP" in
-        ''|*[!0-9.]*) ;;
+        ''|*[!0-9.]*) SLOW_CAP="" ;;
         *) SIZE_ARG="--max-size-gb $SLOW_CAP"
            log "SLOW_SLOT_CAP slot=$SLOT 本轮只领 <=${SLOW_CAP}GB（按实测吞吐推预算）" ;;
       esac
       ;;
   esac
+fi
+# 2026-12-10：**领单前先算这台机器装不装得下。**
+# node2 是 30G 盘跑 3 条 lane。三条同时下传时 df 只剩 8G，slot4 领到一单
+# 9GiB 的片，到 DISK_GUARD（下传前才检查）才被 cancel —— claim 白丢一轮。
+# 三条 lane 各自只按自己的吞吐定 cap（可到 6.7G），谁也不知道另外两条占了多少。
+# 这里在**领单前**就按本机真实可用空间定上限：
+#   可用 = 剩余 + 本 lane 自己的暂存（下一单开头 rm -rf $MEDIA_DIR）
+#          - DISK_GUARD 同款 8GiB 余量（同一个数，不另调参）
+# 装不下就等，不领 —— 空转一轮远好过领了再 cancel（后者还会被 claim_reap 记一笔）。
+DISK_HEADROOM_GB="${DISK_HEADROOM_GB:-8}"
+disk_avail_gb() {
+  local own=0 free=0
+  [ -d "$MEDIA_DIR" ] && own=$(du -sk "$MEDIA_DIR" 2>/dev/null | cut -f1)
+  free=$(df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print $4}')
+  echo $(( (${free:-0} + ${own:-0}) / 1024 / 1024 - DISK_HEADROOM_GB ))
+}
+# df 读不到就**不要**按磁盘限流：读不到 ≠ 没空间。把一条 lane 因为一次
+# df 失败钉死在 DISK_WAIT 上，比偶尔白领一单坏得多。
+_FREE_KB=$(df -Pk "$BASE" 2>/dev/null | awk 'NR==2 {print $4}')
+case "${_FREE_KB:-}" in
+  ''|*[!0-9]*|0) AVAIL_GB=""
+                 log "DISK_BUDGET_UNKNOWN df 读不到 $BASE 的剩余空间，本轮不按磁盘限流" ;;
+  *) AVAIL_GB=$(disk_avail_gb) ;;
+esac
+if [ -n "$AVAIL_GB" ] && [ "$AVAIL_GB" -lt 1 ]; then
+  # 只有真被卡住时才动 _keep：平时要保留下单要复用的那份（E157，省源站配额）。
+  prune_keep ""
+  AVAIL_GB=$(disk_avail_gb)
+fi
+if [ -n "$AVAIL_GB" ] && [ "$AVAIL_GB" -lt 1 ]; then
+  _own_kb=$( [ -d "$MEDIA_DIR" ] && du -sk "$MEDIA_DIR" 2>/dev/null | cut -f1 || echo 0 )
+  log "DISK_WAIT free=$(( ${_FREE_KB:-0} / 1048576 ))GiB own_media=$(( ${_own_kb:-0} / 1048576 ))GiB avail=${AVAIL_GB}GiB（装不下就不领）"
+  ROUND_REASON=disk_wait
+  sleep 120
+  exit 0
+fi
+# 吞吐预算与磁盘预算各走各的参数：
+#   --max-size-gb  = 慢号吞吐预算（显式指定，gha_next3 不再叠 E174 限流）
+#   --disk-cap-gb  = 本机磁盘可用（只做上限的上限，与吞吐/时段上限取小）
+DISK_ARG=""
+if [ -n "$AVAIL_GB" ] && [ "$AVAIL_GB" -ge 1 ]; then
+  DISK_ARG="--disk-cap-gb $AVAIL_GB"
+  log "DISK_BUDGET slot=$SLOT avail=${AVAIL_GB}GB（作为 --disk-cap-gb，不改 max-size）"
 fi
 # 2026-12-04（E341）：断流闸门放在慢号让路之后 —— 让路的 lane 不消耗 probe 令牌。
 if [ "${TG_UPLOAD_BREAKER:-1}" != "0" ] && [ -f "$PIPELINE_DIR/upload_health.py" ]; then
@@ -788,7 +831,7 @@ for L in $LANES_ORDER; do
   # gha_next3 落到默认值 "local" —— job_claim 里所有本机记录都是同一个
   # worker，worker_stat 的成功率/连续失败就分不清是哪条 lane，
   # 不健康剔除也就无从谈起（PC 之所以能看到 slot5，是因为它另外传了）。
-  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $SOURCE_ARG $SIZE_ARG" >"$JOB" 2>"$WORK/next.err"; then
+  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $SOURCE_ARG $SIZE_ARG $DISK_ARG" >"$JOB" 2>"$WORK/next.err"; then
     log "CLAIM_TRANSPORT_FAILED lane=$L"
     sleep 2
     if ! ssh_o "pgrep -af 'gha_next3.py.*$RUN_KEY' >/dev/null 2>&1"; then

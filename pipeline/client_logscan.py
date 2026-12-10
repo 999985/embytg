@@ -19,7 +19,8 @@ ZERO_PROGRESS，就是因为没人去翻客户端的日志。
   lane_dead          lane 不在跑且 25 分钟没动静  → P1
   upload_fail        窗口内失败 >= 5 次          → P1（带原因分布）
   worker_error       窗口内有新的 worker.err 行   → P1（带最后一句）
-  disk_low           客户端剩余 < 10G            → P1
+  disk_low           回收暂存后仍 < 10G（或 < 2G）→ P1
+  disk_staging       当前 < 10G 但全是可回收暂存     → P2
   claim_no_done      领 >= 3 次却 0 次成功（在飞的一单不算）→ P1
   slow               有能力但窗口内 0 成功        → P2
   shipped_error      上报日志里命中错误签名        → P1（每 node 每轮一条）
@@ -325,10 +326,35 @@ def judge(node, d, window, findings):
                          {"node": node}))
         return
 
-    if d.get("disk_free_gb", 999) < 10:
+    # 2026-12-10：磁盘判据分「真占满」和「可回收暂存」两种。
+    # node2 是 30G 盘跑 3 条 lane：三条同时下传时 df 只剩 9G，探针按裸 free
+    # 报了两次 P1（10:38 / 10:53），可那 15G 全是 media.slotN 的在传暂存，
+    # run_one.sh 下一单开头就 rm -rf。按裸 free 判，等于每轮下传都喊一次盘满。
+    # 判据：free + staging（可回收）才是这台机器**真能用**的空间。
+    #   回收后仍 < 10G  → P1（真占满，下一单装不下）
+    #   回收后够、当前 < 10G → P2（暂存挤压，提示但不叫醒人）
+    #   < 2G 硬地板 → P1（写入随时失败，连回收都等不及）
+    # 旧探针没有 staging_gb 字段时 eff = free，行为与旧版一致（宁可多报）。
+    free_gb = d.get("disk_free_gb", 999)
+    try:
+        staging_gb = float(d["staging_gb"]) if d.get("staging_gb") is not None else 0.0
+    except (TypeError, ValueError, KeyError):
+        staging_gb = 0.0
+    eff_gb = free_gb + staging_gb
+    if free_gb < 2:
         findings.append(("P1", "disk_low",
-                         "%s 磁盘只剩 %dG" % (node, d["disk_free_gb"]),
-                         {"node": node}))
+                         "%s 磁盘只剩 %dG（低于 2G 硬地板）" % (node, free_gb),
+                         {"node": node, "staging_gb": staging_gb}))
+    elif free_gb < 10 and eff_gb < 10:
+        findings.append(("P1", "disk_low",
+                         "%s 磁盘只剩 %dG，可回收 %.1fG，回收后仍不足 10G"
+                         % (node, free_gb, staging_gb),
+                         {"node": node, "staging_gb": staging_gb}))
+    elif free_gb < 10:
+        findings.append(("P2", "disk_staging",
+                         "%s 磁盘剩 %dG，其中 %.1fG 是可回收暂存（回收后 %.1fG）"
+                         % (node, free_gb, staging_gb, eff_gb),
+                         {"node": node, "staging_gb": staging_gb}))
 
     now = int(time.time())
     for lane in d.get("lanes", []):

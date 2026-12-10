@@ -22,6 +22,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import time
@@ -107,6 +108,39 @@ def sh(cmd):
                               timeout=20).stdout.strip()
     except Exception:                                       # noqa: BLE001
         return ""
+
+
+def staging_gb():
+    """本机**可回收**的暂存空间（GiB）：media.slot* / _partials.slot* / _keep / work。
+
+    2026-12-10（E457）：node2 是 30G 盘跑 3 条 lane，三条同时下传时 df 只剩 9G，
+    探针按「剩余 < 10G」报了两次 P1。但那 15G 是 media.slotN 的**在传暂存**——
+    run_one.sh 下一单开头就 `rm -rf $MEDIA_DIR`，_keep 还有 TTL/容量双闸。
+    按裸 free 判「盘满」，等于把「三条 lane 正在干活」报成故障。
+
+    判据改成「回收后还剩多少」：free + staging。所以探针必须把 staging 量出来。
+    只统计 lane 自己能删的目录，别把挂载点/系统目录算进来（那才是真占满）。
+    """
+    paths = []
+    seen = set()
+    for root in [BASE] + LANE_DIRS:
+        for pat in ("media.slot*", "_partials.slot*", "_keep", "work"):
+            for p in glob.glob(os.path.join(root, pat)):
+                rp = os.path.realpath(p)
+                if rp in seen or not os.path.isdir(rp):
+                    continue
+                seen.add(rp)
+                paths.append(p)
+    if not paths:
+        return 0.0
+    # 一次 du 走完：这些目录里只有几个大文件，du -sb 只 stat 不读内容。
+    out = sh("du -sb -- " + " ".join(shlex.quote(p) for p in paths) + " 2>/dev/null")
+    total = 0
+    for ln in out.splitlines():
+        head = ln.split("\t", 1)[0].strip()
+        if head.isdigit():
+            total += int(head)
+    return round(total / float(1 << 30), 1)
 
 
 def lane_logs():
@@ -357,6 +391,7 @@ def main():
         "ts": int(time.time()), "host": socket.gethostname(),
         "work_mtime": work_mtime,
         "disk_free_gb": int(disk), "window": a.window,
+        "staging_gb": staging_gb(),
         "lanes": out_lanes, "worker_err": werr_info,
     }, ensure_ascii=False))
 

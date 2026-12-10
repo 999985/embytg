@@ -3352,6 +3352,28 @@ def series_has_active_claim(tmdb, active):
     return False
 
 
+def apply_disk_cap(max_gb, disk_cap_gb):
+    """E457：磁盘可用只做「上限的上限」，绝不参与「是否显式指定」的判定。
+
+    run_one.sh 领单前算出本机可用（free + 自己的暂存 - 8G 余量），传
+    --disk-cap-gb。它只能把上限**压小**：
+      · 与 effective_max_gb（白天 4G / 凌晨 8G）和 rate_limited_max_gb 取小；
+      · 绝不能塞进 --max-size-gb —— 那会把 _size_explicit 置真，
+        跳过 E174 的吞吐限流，0.2MB/s 的号会按「磁盘够」去领 15G 的片。
+    参数非法/为 None 时原样返回（宁可照旧，也不因为一个坏参数停摆）。
+    """
+    if max_gb is None or disk_cap_gb is None:
+        return max_gb
+    try:
+        d = float(disk_cap_gb)
+        m = float(max_gb)
+    except (TypeError, ValueError):
+        return max_gb
+    if d <= 0:
+        return max_gb
+    return min(m, d)
+
+
 def effective_max_gb(lane, hour=None):
     """单集体积上限（GB）。
 
@@ -3473,6 +3495,9 @@ def main():
     ap.add_argument("--max-active", type=int, default=2)
     ap.add_argument("--max-size-gb", type=float, default=None,
                     help="单集体积上限(GB)；不填=按车道与时段自动（见 effective_max_gb）")
+    ap.add_argument("--disk-cap-gb", type=float, default=None,
+                    help="本机磁盘可用上限(GB)：只做上限的上限（与吞吐/时段上限取小），"
+                         "不改变 --max-size-gb 的「显式指定」语义")
     ap.add_argument("--min-size-mb", type=float, default=20.0)
     ap.add_argument("--max-attempts", type=int, default=10)
     ap.add_argument("--max-eps-scan", type=int, default=2)
@@ -3862,6 +3887,19 @@ def main():
                   file=sys.stderr, flush=True)
             a.max_size_gb = _lim
             max_bytes = int(_lim * 1e9)
+
+    # 2026-12-10（E457）：**磁盘预算只是「上限的上限」。**
+    # run_one.sh 领单前算过本机可用空间（剩余 + 自己的暂存 - 8G 余量），
+    # 这里再与吞吐/时段上限取小。绝不能把磁盘值塞进 --max-size-gb：
+    # 那会把 _size_explicit 置真，跳过上面 E174 的吞吐限流 ——
+    # 0.2MB/s 的号会按「磁盘够」去领 15G 的片，白烧一整轮。
+    _before_cap = a.max_size_gb
+    _new_cap = apply_disk_cap(a.max_size_gb, getattr(a, "disk_cap_gb", None))
+    if _new_cap is not None and _new_cap != _before_cap:
+        print("  单集上限 %.2fGB → %.2fGB（本机磁盘可用，E457）"
+              % (_before_cap, _new_cap), file=sys.stderr, flush=True)
+        a.max_size_gb = _new_cap
+        max_bytes = int(_new_cap * 1e9)
 
     # 2026-11-14（E075 修正）：拿到租约后，**任何非成功领片的出口都必须归还**，
     # 否则一次 NOJOB 就把唯一的 session 锁死 3 小时，整条链路停摆。
