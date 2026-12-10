@@ -297,7 +297,7 @@ def too_low(size_bytes, dur_sec, qual):
 # ── 记账 ─────────────────────────────────────────────────────────────────
 def log_reject(kind, name, size, dur, qual, mbps_val, extra=""):
     """被闸门拦下的都留痕，方便事后看「是不是误杀」。"""
-    p = "/opt/embytg/pipeline/logs/quality_gate.jsonl"
+    p = os.environ.get("QG_REJECT_LOG") or "/opt/embytg/pipeline/logs/quality_gate.jsonl"
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "a", encoding="utf-8") as f:

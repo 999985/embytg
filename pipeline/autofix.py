@@ -945,8 +945,70 @@ def fix_mount(apply):
     return out
 
 
+def _pid_unit(pid):
+    """pid 所属的 systemd 单元名（/proc/<pid>/cgroup 里唯一形如 x.service 的段）。"""
+    try:
+        cg = open("/proc/%d/cgroup" % pid, encoding="utf-8").read()
+    except OSError:
+        return None
+    for line in cg.splitlines():
+        for part in line.split("/"):
+            if part.endswith(".service"):
+                return part
+    return None
+
+
+def fix_code_fresh(apply, grace_s=900):
+    """2026-12-10（E460）：改了代码 ≠ 代码生效 —— 常驻 --loop 进程加载的是启动时的模块。
+
+    今天实测：15:58 把 restart_storm 改成「只在还崩着时报」（E459），15:48 那轮循环
+    用的还是旧判据；daily_ops 16:05 体检直接报 FAIL「autoops.py(pid 2012534 旧 14h)」，
+    而它只提醒不动手 —— FAIL 会一直挂到下一轮自 reload（最多 30 分钟），
+    期间任何按体检结论办事的自动化都会以为基础设施坏了。
+
+    处置：常驻进程加载的脚本比进程新、且已落后超过 grace（900s，够 --loop 跑过一轮，
+    自 reload 都没救回来才算僵），就把**它所属的 embytg-*.service** restart 一次。
+    绝不重启自己（autofix 常常就跑在 autoops 的循环里）。
+    """
+    out = {"name": "code_fresh", "found": [], "fixed": [], "blocked": []}
+    try:
+        import daily_ops as D
+        stale = D.stale_code_procs()
+    except Exception as e:                                         # noqa: BLE001
+        out["error"] = "感知失败：%s" % str(e)[:160]
+        return out
+    me = _pid_unit(os.getpid())
+    for pid, script, age_h, lag_h in stale:
+        lag_s = max(0.0, (age_h - lag_h) * 3600.0)      # 已经落后多久（= now - 脚本 mtime）
+        if lag_s < grace_s:                             # 刚改的：--loop 下一轮会自己 reload
+            continue
+        unit = _pid_unit(pid)
+        item = {"pid": pid, "script": os.path.basename(script), "unit": unit,
+                "age_h": round(age_h, 1), "stale_min": round(lag_s / 60.0)}
+        out["found"].append(item)
+        if not unit or not unit.startswith("embytg-"):
+            out["blocked"].append(dict(item, why="不是 embytg 单元，不代管"))
+            continue
+        if unit == me:
+            out["blocked"].append(dict(item, why="就是当前进程所属单元（重启自己会中断本轮）"))
+            continue
+        if not apply:
+            continue
+        subprocess.run(["systemctl", "restart", unit], capture_output=True, text=True, timeout=180)
+        time.sleep(3)
+        active = subprocess.run(["systemctl", "is-active", unit],
+                                capture_output=True, text=True).stdout.strip()
+        # 验证只看两件硬事实：单元还活着 + 那个跑旧代码的 pid 已经消失。
+        # （不要拿 stale_code_procs() 二次比 —— 它按脚本 mtime 现算，无法证明「这个 pid 换了」）
+        alive = os.path.exists("/proc/%d" % pid)
+        (out["fixed"] if active == "active" and not alive else out["blocked"]).append(
+            dict(item, active=active, before_stale_min=round(lag_s / 60.0), old_pid_gone=not alive))
+    return out
+
+
 CHECKS = {
     "stale_lock": fix_stale_lock,
+    "code_fresh": fix_code_fresh,
     "mount": fix_mount,
     "trashed_newer": fix_trashed_newer,
     "trashed_parent": fix_trashed_parent,

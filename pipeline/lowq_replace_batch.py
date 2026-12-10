@@ -27,11 +27,23 @@ import subprocess
 import sys
 import time
 
+import pt_reject
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "tg.db")
 LOG = os.path.join(HERE, "logs", "lowq_replace.log")
 OUT = os.path.join(HERE, "logs", "lowq_replace_result_%s.json" % time.strftime("%Y%m%d_%H%M"))
 FLOOR = {"2160p": 2.0, "1080p": 0.8, "720p": 0.4}
+
+# 死胡同记忆（2026-12-10 指挥官）：27 部低于兜底线的片里绝大多数是**确定性死胡同**
+# （无更好候选 / 候选全超 12GB / 候选全是死链），而每晚 01:10 仍逐部重探一遍：
+# 01:13–03:22 烧 2 小时、约 30 次源站解析，收益 3 部。同一个源不会在同一晚突然变好，
+# 所以按**片子 rel** 落一份带 TTL 的拒绝名单（存储复用 pt_reject.Store，不另造轮子）。
+# TTL 按原因分：确定性（无候选/都不达标）7 天；可能是暂时性的（死链/换片失败）1 天。
+# 到期自动重试；`--ignore-reject` 可强制全量重探。
+REJ = pt_reject.Store(os.path.join(HERE, "state", "lowq_reject.json"), ttl_days=7,
+                      stem="lowq_reject")
+REJ_TTL = {"no_candidate": 7, "no_better": 7, "dead_links": 1, "fail": 1}
 
 
 def tier_of(w, h):
@@ -336,14 +348,33 @@ def main():
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--only", help="只处理标题包含该串的电影")
     ap.add_argument("--max-gb", type=float, default=120.0, help="单次运行最多上传多少 GB")
+    ap.add_argument("--ignore-reject", action="store_true",
+                    help="忽略死胡同名单，全部重探（名单丢了/源站大更新后用）")
     a = ap.parse_args()
 
     items = low_movies()
     if a.only:
         items = [x for x in items if a.only in x["rel"]]
+    skipped = []
+    if not a.ignore_reject:
+        kept = []
+        for it in items:
+            if REJ.denied(it["rel"]):
+                skipped.append(it)
+            else:
+                kept.append(it)
+        items = kept
+        if skipped:
+            sample = "；".join(
+                "%s（%s）" % (os.path.basename(x["rel"])[:28], REJ.reason_of(x["rel"])[:40])
+                for x in skipped[:3])
+            log("跳过 %d 部已知死胡同（TTL 内不再探测；%s%s）"
+                % (len(skipped), sample, " …" if len(skipped) > 3 else ""))
     if a.limit:
         items = items[:a.limit]
-    log("=== 低于兜底线电影 %d 部开始%s ===" % (len(items), "（dry）" if a.dry else ""))
+    log("=== 低于兜底线电影 %d 部开始%s ===%s" % (
+        len(items), "（dry）" if a.dry else "",
+        "（另有 %d 部已知死胡同未探测）" % len(skipped) if skipped else ""))
 
     results = []
     budget = a.max_gb
@@ -367,12 +398,16 @@ def main():
         cands, why = probe(rel)
         if not cands:
             log("  跳过：%s" % why)
+            if not a.dry:
+                REJ.mark(rel, "无更好候选: %s" % why, ttl_days=REJ_TTL["no_candidate"])
             results.append({**it, "status": "no_candidate", "why": why})
             continue
         ordered = pick(cands, it["mbps"], it["floor"], it["tier"])
         if not ordered:
-            log("  跳过：候选都不达标（%s）" % ", ".join(
-                "%s %.2f" % (c.get("tier"), c.get("mbps") or 0) for c in cands[:4]))
+            detail = ", ".join("%s %.2f" % (c.get("tier"), c.get("mbps") or 0) for c in cands[:4])
+            log("  跳过：候选都不达标（%s）" % detail)
+            if not a.dry:
+                REJ.mark(rel, "候选都不达标: %s" % detail, ttl_days=REJ_TTL["no_better"])
             results.append({**it, "status": "no_better", "cands": len(cands)})
             continue
         best, bad = None, []
@@ -385,6 +420,10 @@ def main():
             log("  候选不可用 %s/%s（%s），试下一个" % (c["source"], c["id"], why))
         if not best:
             log("  跳过：候选全部拉不动 %s" % " ".join(bad)[:100])
+            if not a.dry:
+                # 死链可能是**暂时**的（源站抖动/出口被封），只压 1 天
+                REJ.mark(rel, "候选全部拉不动: %s" % " ".join(bad)[:120],
+                         ttl_days=REJ_TTL["dead_links"])
             results.append({**it, "status": "dead_links", "bad": bad})
             continue
         if a.dry:
@@ -406,6 +445,11 @@ def main():
             log("  复核：%s %s" % (os.path.basename(rel)[:36], why))
             if not fixed:
                 ok = False
+            else:
+                REJ.forget(rel)          # 换好了就不再是死胡同（下次若又掉下去要重新探）
+        if not ok and not a.dry:
+            # 换片失败可能是当时的号/额度/源抖动，压 1 天即可
+            REJ.mark(rel, "换片失败 rc=%s" % rc, ttl_days=REJ_TTL["fail"])
         results.append({**it, "status": "done" if ok else "fail", "rc": rc,
                         "pick": {"source": best["source"], "id": best["id"],
                                  "mbps": best.get("mbps"), "gb": round((best.get("size") or 0) / 1e9, 2)},

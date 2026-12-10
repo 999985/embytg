@@ -49,6 +49,7 @@ except Exception:                                                  # noqa: BLE00
 # 每类处置在报告里怎么称呼（用项目里的说法，不写英文 key）
 LABEL = {
     "stale_lock": "僵尸 slot 锁/心跳",
+    "code_fresh": "常驻进程代码新鲜度（旧代码重载）",
     "trashed_newer": "被级联软删的新片",
     "trashed_parent": "整目录被软删的片（子文件还 active）",
     "disk": "磁盘冷缓存回收",

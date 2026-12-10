@@ -398,8 +398,20 @@ def send_alert(level, code, msg, extra=None):
 def audit(kind, **kw):
     rec = {"ts": time.strftime("%F %T"), "kind": kind}
     rec.update(kw)
-    os.makedirs(os.path.dirname(AUDIT), exist_ok=True)
-    with open(AUDIT, "a", encoding="utf-8") as f:
+    # 2026-12-10（E461）：测试进程不许写生产审计流。实测 16:00–16:08 我的回归跑一次
+    # 就往 logs/autoops_audit.jsonl 落 5 条 `pt_disk_purge removed 4 names=[t1,t2,t3,t4]`
+    # （临时 PT_DIR 里的假种），审计流里凭空多出「清过 4 个种」的历史，事后排障会被它带偏。
+    # 判据复用 alert._test_context()（同一套：PYTEST_CURRENT_TEST / EMBYTG_TEST_MODE /
+    # cwd 在 tests 下 / 栈里有 pipeline/tests 模块），出口改指 logs/autoops_audit.test.jsonl。
+    path = AUDIT
+    try:
+        import alert as _al
+        if _al._test_context():
+            path = AUDIT[:-len(".jsonl")] + ".test.jsonl"
+    except Exception:                                          # noqa: BLE001
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 

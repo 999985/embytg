@@ -1320,6 +1320,22 @@ def valid_candidates(cands, min_bytes, max_bytes, item=None):
     return out, reasons
 
 
+def _stock_ok(c, item=None):
+    """候选是否不低于「存量线」（2160p 2.0 / 1080p 0.8 / 720p 0.4）。
+
+    valid_candidates 会把结论写在 `qg_stock_ok`；少数路径（重试单候选）拿到的
+    dict 若没带这个键，就现算一次。算不出来时不误杀（返回 True），
+    与闸门自身出错时的既有做法一致。
+    """
+    v = c.get("qg_stock_ok")
+    if v is not None:
+        return bool(v)
+    try:
+        return not QG.candidate_verdict(c, item, line="stock").get("ok")
+    except Exception:                                          # noqa: BLE001
+        return True
+
+
 def fill_target(item, ep, cands, min_bytes, max_bytes):
     if not target_existing(item, ep):
         return None, "no_target"
@@ -1369,6 +1385,21 @@ def fill_target(item, ep, cands, min_bytes, max_bytes):
         QG.log_reject("fill_veto", "%s S%sE%s" % (item.get("series"), item.get("season"), ep),
                       c.get("size"), 0, q, (c.get("qg") or {}).get("mbps"), "fake_4k_veto")
         return None, "fake_4k_veto"
+    if not _stock_ok(c, item):
+        # 2026-12-10（用户口径「宁可少收也不污染库」/ GOAL 兜底线）：
+        # **兜底只能兜「达标但不够惊艳」，不能兜「低于存量线」。**
+        # 旧行为：只要不是假 4K，`qg_admit=False` 就一律兜底入库（只记一笔账）。
+        # 但剧集没有洗版车道（build_three_queues 的 UPGRADE_LANE 政策关闭），
+        # 一旦 0.5Mbps 的集进来就永远修不掉（红线：低画质不删）——
+        # 实测 12-10 莫斯科行动 E01/E02/E03/E31（0.52–0.64Mbps）、
+        # 12-09 圆桌派 4 集（0.68–0.77Mbps）都是这么进库的。
+        # 现在低于「该洗」线（2160p<2.0 / 1080p<0.8 / 720p<0.4）直接拒收并留证；
+        # 拒收原因会落集级冷却（gha_next3 fill 调用方），不会每轮重搜。
+        _m = (c.get("qg") or {}).get("mbps")
+        QG.log_reject("fill_below_stock",
+                      "%s S%sE%s" % (item.get("series"), item.get("season"), ep),
+                      c.get("size"), 0, q, _m, "below_stock_floor")
+        return None, "below_stock_floor(%sMbps)" % (("%.2f" % float(_m)) if _m else "?")
     if not c.get("qg_admit"):
         # 无高画质源兜底：收入当前最高版本防空集，单独记账，不计入达标产出
         QG.log_fallback("fill", {"series": item.get("series"), "season": item.get("season"),
@@ -1607,6 +1638,13 @@ def upgrade_target(item, cands, min_bytes, max_bytes):
     q = c["quality"]["label"]
     if rank_of(q) < 2:
         return None, "below_1080"
+    if not _stock_ok(c, item):
+        # 2026-12-10：升级车道同样不许把「低于存量线」的版本当交付（洗版本意是变好）。
+        _m = (c.get("qg") or {}).get("mbps")
+        QG.log_reject("upgrade_below_stock",
+                      "%s S%sE%s" % (item.get("series"), item.get("season"), item.get("ep")),
+                      c.get("size"), 0, q, _m, "below_stock_floor")
+        return None, "below_stock_floor(%sMbps)" % (("%.2f" % float(_m)) if _m else "?")
     if not c.get("qg_admit"):
         QG.log_fallback("upgrade", {"series": item.get("series"), "season": item.get("season"),
                                     "ep": item.get("ep"), "label": q,
@@ -2401,6 +2439,7 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
     # Emby/tg.db/teldrive 四连查，每集每次），也不该进主循环重新取候选。
     # 只统计不探测；剩下的缺口若全是它们，尾部会判 quality_floor（24h）。
     _veto_skipped = 0
+    _below_stock = 0
     _bad_quality = 0
     _bad_size = 0
     if by_ep:
@@ -2500,6 +2539,14 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
                           c.get("size"), 0, q, (c.get("qg") or {}).get("mbps"), "fake_4k_veto")
             _bad_quality += 1
             continue
+        if not _stock_ok(c, item2):
+            # 2026-12-10：new 车道同样不兜底「低于存量线」的版本
+            # （新剧首收 0.5Mbps 的集进来后没有任何修补路径 → 永久污染）。
+            _below_stock += 1
+            QG.log_reject("new_below_stock", "%s S%sE%s" % (series_name, season, ep),
+                          c.get("size"), 0, q, (c.get("qg") or {}).get("mbps"),
+                          "below_stock_floor")
+            continue
         if not c.get("qg_admit"):
             # 2026-11-25：new 车道漏记兜底账 —— fill/upgrade 早就写了，new 没写，
             # 于是 daily_ops 把「设计内的兜底入库」数成闸门漏网（近24h 11 条无法归因）。
@@ -2519,11 +2566,13 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
         item2 = {**item2, "season": season}
         return item2, {"target": target, "candidate": c,
                        "season": season, "ep": ep, "key": key}, ""
-    # 2026-12-10：剩下的缺口全是「已否决」的集（_bad_quality 全部来自 veto 命中）
+    # 2026-12-10：剩下的缺口全是「已否决 / 源站只有低于存量线」的集
+    # （_bad_quality 全部来自 veto 命中；_below_stock 是低于兜底线被拒收）
     # → 与「源站只有低画质」同义，落 quality_floor 24h 冷却。
     # 不加这一支会落到下面的 series_partial_done（12h）反复重扫；
     # 而 by_ep 里没有任何 dup_hits 时又会落到 no_candidate（3h）。
-    if _veto_skipped and not _bad_size and _bad_quality == _veto_skipped:
+    if (_veto_skipped or _below_stock) and not _bad_size \
+            and _bad_quality == _veto_skipped:
         return item2, None, "quality_floor"
     # 全部候选集都已存在：整部剧在源站能给的范围内已经收完。
     # 之前这里直接 return "series_complete"（无条件），却不落 new_done 冷却，
