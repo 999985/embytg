@@ -120,9 +120,22 @@ def classify(text):
     return "work"
 
 
+# 2026-12-11（E485）：收尾阶段也算「在干活」。
+# 事故：slot2 传 333MB 只跑得到 0.06MB/s，上传用了 86 分钟（loop.log 从 04:47:37
+# 的 CLAIMED 之后一条新行都没有），06:14:00 上传刚 40/40 段落地、正在走
+# scp → gha_finish 的收尾窗口，看门狗按「30 分钟无动静 + 无传输进程」把它 restart，
+# 收尾被腰斩 → EXIT rc=0 却记 result=fail reason=upload_rc_0，teldrive/tg.db/Emby
+# 三处全缺；字节已经进 TG（333MB），只能靠 gha_orphan_finish 事后补登记。
+# 旧判据只认 gha_upload/gha_download/pc_upload，**收尾期的进程一个都不认**
+# （gha_finish 在远端 ssh 里跑，本机 cgroup 里那条 cmdline 含 gha_finish.py），
+# 于是「刚传完正在登记」被当成「活着不出活」。
+INFLIGHT_PATTERNS = (r"gha_upload\.py|gha_download\.py|pc_upload\.py"
+                     r"|gha_finish\.py|post_ingest\.py|pc_register\.py|gha_cancel\.py")
+
+
 def has_transfer():
     r = subprocess.run(["bash", "-c",
-                        "ps -eo args | grep -cE 'gha_upload\\.py|gha_download\\.py|pc_upload\\.py'"],
+                        "ps -eo args | grep -cE '%s'" % INFLIGHT_PATTERNS],
                        capture_output=True, text=True, timeout=20)
     try:
         return int((r.stdout or "0").strip() or 0)
@@ -130,7 +143,7 @@ def has_transfer():
         return 0
 
 
-UPLOAD_RE = re.compile(r"(?:gha_upload\.py|gha_download\.py|pc_upload\.py)")
+UPLOAD_RE = re.compile("(?:%s)" % INFLIGHT_PATTERNS)
 
 
 def slot_transfer(unit):

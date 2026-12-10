@@ -29,6 +29,7 @@
 `logs/veto_errors.log` 并 P2 告警（alert 自带去重）。读路径加 mtime 缓存：
 预过滤会对一部剧的每一集调 `denied()`，不能每集都解析一遍 JSON。
 """
+import hashlib
 import json
 import os
 import time
@@ -41,7 +42,12 @@ ERRLOG = os.path.join(HERE, "logs", "veto_errors.log")
 PROD_PATH = PATH            # 导入时的生产路径：测试把 PATH 换掉后不再往生产通道写
 TTL_DAYS = 30
 
-_CACHE = {"sig": None, "data": {}}
+# 文件系统时间戳是粗粒度的（本机 overlay/ext 实测 4ms 一格，同一格内等长重写
+# mtime_ns 与 size 全都不变）。只靠 (mtime_ns, size) 做缓存键会读到旧名单，
+# 所以「读完的 RACY_WINDOW 内」必须再用内容摘要自证（见 _load）。
+RACY_WINDOW = 0.25
+
+_CACHE = {"sig": None, "data": {}, "at": 0.0, "digest": None}
 
 
 def _bak_path(path=None):
@@ -61,6 +67,20 @@ def _sig(path=None):
     except OSError:
         return None
     return (p, st.st_mtime_ns, st.st_size)
+
+
+def _digest(path=None):
+    """内容摘要 —— 时间戳同格时用它判断「到底变没变」。NUL 表示文件不在。"""
+    try:
+        with open(path or PATH, "rb") as fh:
+            return hashlib.blake2b(fh.read(), digest_size=16).hexdigest()
+    except OSError:
+        return None
+
+
+def _remember(d):
+    """把当前磁盘状态记进进程内缓存（sig/at/digest 必须与 d 同源）。"""
+    _CACHE.update(sig=_sig(), data=d, at=time.monotonic(), digest=_digest())
 
 
 def _read(path):
@@ -125,7 +145,7 @@ def _save(d):
                 fh.write(str(int(time.time())))
         except Exception:                                      # noqa: BLE001
             pass
-        _CACHE.update(sig=_sig(), data=d)
+        _CACHE.update(sig=_sig(), data=d, at=time.monotonic(), digest=_digest())
     return ok
 
 
@@ -136,8 +156,11 @@ def _load():
     读路径**绝不**回退旧位置 logs/（否则「合法清空」会被旧文件复活，见 migrate_legacy）。
     """
     sig = _sig()
-    if sig is not None and _CACHE["sig"] == sig:
-        return _CACHE["data"]
+    if _CACHE["at"] and _CACHE["sig"] == sig:
+        # 时间戳只有 4ms 粒度：刚读完的窗口内，等长重写会让 sig 完全不变，
+        # 必须用内容摘要自证；过了窗口期 mtime 才可信，直接命中缓存。
+        if time.monotonic() - _CACHE["at"] > RACY_WINDOW or _digest() == _CACHE["digest"]:
+            return _CACHE["data"]
 
     d = _read(PATH)
     if d is None:
@@ -154,7 +177,7 @@ def _load():
         if os.path.exists(_seen_path()):
             _note("both_files_missing", {"path": PATH})
         d = {}
-    _CACHE.update(sig=_sig(), data=d)
+    _remember(d)
     return d
 
 

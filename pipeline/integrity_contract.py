@@ -33,6 +33,10 @@ import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+# C6 的「同身份多文件」判据与 invariant_audit.A7 共用一份实现（规则只能有一份）。
+from invariant_audit import dup_groups  # noqa: E402
 
 
 class EmbyUnavailable(RuntimeError):
@@ -699,27 +703,22 @@ def main():
                  "used": [[r[0], int(r[1])] for r in used],
                  "unknown": unknown_ch}
 
-    # C6 重复
-    dup_m = [list(x) for x in con.execute(
-        "select tmdb, count(*) from resource_state where kind='movie' and coalesce(tmdb,0)>0 "
-        "group by tmdb having count(*)>1")]
-    by_ep = {}
-    # 2026-12-03：改名/换片在途时，老 rel 和新 rel 会同时存在几秒到几分钟，
-    # C6 因此偶发「剧集 1 组」假 FAIL（复跑即消失）。改写/新落盘 30 分钟内的行
-    # 不参与重复判定 —— 和 C1 的 newcomer 宽限同一个思路。
+    # C6 重复 —— 身份键与 Emby PUK 同口径（B1 判据，2026-12-11）
+    # 以前剧集用「父目录 + SxxExx」、电影用「tmdb 计数」，于是合法多版本
+    # （同目录 1080p + 2160p 并存，客户端 1 张卡片）会被当成重复；反过来，
+    # 同 tmdb 落在两个目录的真重复只能靠电影那一半抓到。
+    # 现在统一走 invariant_audit.identity_key + classify_identity_group（唯一实现）。
     _recent = {r[0] for r in con.execute(
         "select rel from resource_state where coalesce(landed_at,0) >= ?",
         (int(time.time()) - 1800,))}
-    for rel in led:
-        m = re.search(r"S(\d{1,2})E(\d{1,4})", rel)
-        if m and rel.lower().endswith((".mp4", ".mkv", ".ts", ".mov", ".m4v")):
-            if rel in _recent:
-                continue
-            k = (rel.rsplit("/", 1)[0], int(m.group(1)), int(m.group(2)))
-            by_ep[k] = by_ep.get(k, 0) + 1
-    dup_e = [[list(k), v] for k, v in by_ep.items() if v > 1]
+    dup_m, dup_e, ver_m, ver_e = dup_groups(
+        con.execute("select rel, coalesce(kind,''), coalesce(tmdb,0), "
+                    "coalesce(width,0), coalesce(height,0) from resource_state"),
+        _recent)
     res["C6"] = {"dup_movie": dup_m[:20], "dup_episode": dup_e[:20],
-                 "n_movie": len(dup_m), "n_episode": len(dup_e)}
+                 "n_movie": len(dup_m), "n_episode": len(dup_e),
+                 "multi_movie": ver_m[:20], "multi_episode": ver_e[:20],
+                 "n_multi_movie": len(ver_m), "n_multi_episode": len(ver_e)}
 
     con.close()
 
@@ -784,7 +783,11 @@ def main():
               % (res["C5"]["coverage"], okv, len(led), badv))
         for f in fails[:5]:
             print("     ✗ %s | %s" % (f[0][-50:], f[1]))
-        print("  C6 无重复     电影 %d 组 / 剧集 %d 组" % (len(dup_m), len(dup_e)))
+        print("  C6 无重复     电影 %d 组 / 剧集 %d 组（合法多版本 影 %d / 集 %d）"
+              % (len(dup_m), len(dup_e), res["C6"]["n_multi_movie"],
+                 res["C6"]["n_multi_episode"]))
+        for b in (dup_e + dup_m)[:3]:
+            print("     ✗ 重复 %s ×%s" % (b[0], b[1]))
         _used = ", ".join("%s(%s 片)" % (u[0], u[1]) for u in res["C7"]["used"][:4])
         print("  C7 频道可用   已登记 %d 个，在用：%s%s"
               % (len(known_ch), _used, "；未登记 %d 个" % len(unknown_ch) if unknown_ch else ""))

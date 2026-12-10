@@ -664,6 +664,10 @@ def verify_upgrade_emby(job, timeout=300):
     same_name = os.path.abspath(new_abs) == os.path.abspath(old_abs)
     season, ep = int(job["season"]), int(job["ep"])
     want_rank = Q_RANK.get(str(job.get("quality") or "sd").lower(), 0)
+    # 2026-12-11（B1）：`coexist` = 「低画质不删、高画质并存」车道。此时旧文件按设计
+    # 还在盘上、也还在 Emby（同 PUK 的第 2 个 MediaSource），判据从「只剩新文件」
+    # 改成「新文件在 + 画质达标」；非 coexist（默认洗版）判据一位不动。
+    coexist = bool(job.get("coexist"))
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
@@ -676,7 +680,8 @@ def verify_upgrade_emby(job, timeout=300):
         saw_old = (not same_name) and old_abs in paths
         new_ep = next((e for p, e in items if p == new_abs), {})
         got_rank = episode_rank(new_ep)
-        if (saw_new and not saw_old and paths == {new_abs}
+        if (saw_new and (coexist or not saw_old)
+                and (paths == {new_abs} or (coexist and new_abs in paths))
                 and got_rank >= want_rank):
             if len(items) > len(paths):
                 print("  ⚠ %s：%d 条同 Path 重复条目（E125 口径，不计洗版失败）"

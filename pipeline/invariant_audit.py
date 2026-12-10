@@ -87,6 +87,81 @@ def norm_key(rel):
     return rel
 
 
+def identity_key(rel, kind, tmdb):
+    """一条台账行「用户可见条目」的身份键 —— **与 Emby PUK 同口径**。
+
+    2026-12-11（B1 判据）：以前 C6/A7 用「父目录 + SxxExx」做键，于是同目录里
+    存在的第二个版本（低画质 + 高画质并存）会被当成两条重复。但 Emby 的 PUK 是
+    `p-tmdb-Episode-<剧tmdb>-<季>-<集>-…`，**只由剧/季/集号决定，与文件名无关** ——
+    同 PUK 的多份文件在客户端是 1 张卡片 + N 个 MediaSource（B1 实测，电影/剧集同）。
+    所以身份键必须跟着 PUK 走：剧集 = (tmdb, 季, 集号)，电影 = (tmdb)。
+    没有 tmdb 的剧集退回「目录 + 季 + 集号」—— 检测能力不丢，只是少认一类跨目录重复。
+    """
+    if kind == "movie":
+        return ("tmdb", int(tmdb)) if tmdb and int(tmdb) > 0 else None
+    m = re.search(r"S(\d{1,2})E(\d{1,4})", os.path.basename(rel), re.I)
+    if not m:
+        return None
+    s, e = int(m.group(1)), int(m.group(2))
+    if tmdb and int(tmdb) > 0:
+        return ("tmdb", int(tmdb), s, e)
+    return ("dir", os.path.dirname(rel), s, e)
+
+
+def classify_identity_group(paths):
+    """同一身份键下的多份文件：`version`（合法多版本）还是 `dup`（真重复）。
+
+    `paths` = [(rel, width, height), …]，长度 ≥ 2。
+    合法的唯一形状（Emby 原生多版本的定义，B1 已验证）：**同一目录 + 画质档互不重复**。
+    其余一律判重复 —— 同 Path 两条、跨目录同身份（错挂/重复下载）、同目录同档两份。
+    宽高为 0（没探测出来）时档位不可信，绝不因此放行。
+    """
+    rels = [p[0] for p in paths]
+    if len(set(rels)) < len(rels):
+        return "dup"                                   # E125 同 Path 重复条目
+    if len({os.path.dirname(r) for r in rels}) > 1:
+        return "dup"                                   # 跨目录同身份：真重复/错挂
+    if any(int(p[1] or 0) <= 0 or int(p[2] or 0) <= 0 for p in paths):
+        return "dup"                                   # 档位不可知，不放行
+    tiers = [tier_of(int(p[1]), int(p[2])) for p in paths]
+    if len(set(tiers)) < len(tiers):
+        return "dup"                                   # 同目录同档两份 = 重复下载
+    return "version"
+
+
+VIDEO_EXT = (".mp4", ".mkv", ".ts", ".mov", ".m4v")
+
+
+def dup_groups(rows, recent_rel=()):
+    """把台账行按身份键分组并判定重复 —— C6 与 A7 的唯一实现。
+
+    rows = [(rel, kind, tmdb, width, height), …]；recent_rel = 近 30 分钟新落盘
+    （改名/换片在途时新旧 rel 会同时存在，必须宽限，否则假 FAIL）。
+    返回 (dup_movie, dup_episode, ver_movie, ver_episode)：
+      dup_* = [[身份键, 文件数], …]            ← 真重复，必须 FAIL
+      ver_* = [[身份键, [rel…]], …]            ← 合法多版本，只报数量不 FAIL
+    """
+    groups = {}
+    for rel, kind, tmdb, w, h in rows:
+        if rel in recent_rel:
+            continue
+        if not (rel or "").lower().endswith(VIDEO_EXT):
+            continue
+        ik = identity_key(rel, kind, tmdb)
+        if ik:
+            groups.setdefault(ik, []).append((rel, int(w or 0), int(h or 0)))
+    dup_m, dup_e, ver_m, ver_e = [], [], [], []
+    for ik, items in groups.items():
+        if len(items) < 2:
+            continue
+        is_movie = len(ik) == 2
+        if classify_identity_group(items) == "version":
+            (ver_m if is_movie else ver_e).append([list(ik), [p[0] for p in items]])
+        else:
+            (dup_m if is_movie else dup_e).append([list(ik), len(items)])
+    return dup_m, dup_e, ver_m, ver_e
+
+
 def tier_of(w, h):
     if h > w:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
         w, h = h, w
@@ -159,7 +234,7 @@ def collect():
     rows = con.execute(
         "select rel, coalesce(width,0), coalesce(height,0), coalesce(size,0), "
         "coalesce(dur_sec,0), coalesce(landed_at,0), coalesce(kind,''), "
-        "coalesce(note,'') from resource_state"
+        "coalesce(note,''), coalesce(tmdb,0) from resource_state"
     ).fetchall()
     con.close()
 
@@ -167,7 +242,7 @@ def collect():
     keys = {}
     landed_of = {}
     now = time.time()
-    for rel, w, h, size, dur, landed, kind, note in rows:
+    for rel, w, h, size, dur, landed, kind, note, tmdb in rows:
         k = norm_key(rel)
         landed_of[k] = landed
         m = re.search(r"-\s*(2160p|1080p|720p|SD)(?=[.\s]|$)", rel)
@@ -189,11 +264,9 @@ def collect():
         # 不再计入，否则存量噪音会淹没真正的漏网（用户口径：不要从海里找错误）
         if "{tmdb=" not in rel and note != "identity_unknown":
             bad.setdefault("A5_no_tmdb", set()).add(k)
-        if kind == "episode":
-            mm = re.search(r"S(\d{1,2})E(\d{1,3})", os.path.basename(rel))
-            mt = re.search(r"\{tmdb=(\d+)\}", rel)
-            if mm and mt:
-                keys.setdefault((mt.group(1), int(mm.group(1)), int(mm.group(2))), []).append(k)
+        ik = identity_key(rel, "episode", tmdb) if kind == "episode" else None
+        if ik:
+            keys.setdefault(ik, []).append((rel, w, h))
         p = os.path.join(MNT, rel)
         _exists = os.path.exists(p)
         _mt = 0.0
@@ -206,9 +279,11 @@ def collect():
                           os.path.exists(os.path.splitext(p)[0] + ".nfo"),
                           landed, now, _mt):
             bad.setdefault("A6_no_nfo", set()).add(k)
-    for k, v in keys.items():
-        if len(set(v)) > 1:
-            bad.setdefault("A7_dup_key", set()).update(v)
+    # A7 同身份键：只有「合法多版本形状」才放行（同目录 + 档位互不重复），
+    # 其余（同 Path 重复 / 跨目录同集 / 同档两份）仍算重复键。
+    for _ik, v in keys.items():
+        if len(v) > 1 and classify_identity_group(v) == "dup":
+            bad.setdefault("A7_dup_key", set()).update(norm_key(p[0]) for p in v)
 
     return bad, landed_of
 
