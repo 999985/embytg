@@ -279,14 +279,44 @@ def main():
     # 旧代码照旧打印「aws 最后上报 12-07 01:34」—— 一个已退役节点被当成活节点读，
     # 与 E408 同一类事故（退役了还在被监控）。判定只认 config/nodes.json 的 retired。
     _live, _dead = split_client_dirs(_dirs, NR.retired_client_dirs())
+    # 心跳真源：client_logscan 每 30 分钟写 pipeline/logs/client_health.json。
+    # 2026-12-10：node2 的日志回传停在 12-09 12:01（ship 通道断了），FACTS 只报
+    # 「最后上报 12-09 12:01」→ 读的人以为节点失联 28h，而 lane 一直在跑。
+    # 判活要两行都给：日志回传（诊断可见性）不等于节点活着（心跳）。
+    _hb = {}
+    try:
+        with open(os.path.join(PIPE, "logs", "client_health.json"),
+                  encoding="utf-8") as _f:
+            for _k, _v in (json.load(_f).get("nodes") or {}).items():
+                if _v.get("ts"):
+                    _hb[str(_k)] = float(_v["ts"])
+    except Exception:                                          # noqa: BLE001
+        _hb = {}
+
+    def _hb_for(name):
+        for k, ts in _hb.items():
+            if k == name or k.startswith(name) or name.startswith(k.split("-")[0]):
+                return ts
+        return None
+
     for node in _live:
         newest = node_last_seen(os.path.join(base, node))
+        hb = _hb_for(node)
+        bits = []
         if newest:
-            print("  %-6s 最后上报 %s" % (node, time.strftime("%m-%d %H:%M",
-                                                             time.localtime(newest))))
-        else:
+            bits.append("最后上报 %s" % time.strftime("%m-%d %H:%M",
+                                                     time.localtime(newest)))
+        if hb:
+            bits.append("心跳 %s" % time.strftime("%m-%d %H:%M",
+                                                 time.localtime(hb)))
+        if not bits:
             # 空目录也要说出来：留白会让模型自己猜「大概没上报吧」。
             miss("%-6s 未取到（该节点没有任何上报文件）" % node)
+            continue
+        tail = ""
+        if newest and hb and hb - newest > 6 * 3600:
+            tail = "（日志回传停了，心跳正常：节点在跑，只是看不到它的日志）"
+        print("  %-6s %s%s" % (node, "｜".join(bits), tail))
     if _dead:
         print("  已退役 %d 个目录（%s）→ 按 nodes.json 忽略，不再探活"
               % (len(_dead), ",".join(_dead)))

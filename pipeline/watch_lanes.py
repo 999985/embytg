@@ -47,6 +47,31 @@ STALE_MIN = int(os.environ.get("WATCH_STALE_MIN", "30"))
 LEASE_GRACE_MIN = int(os.environ.get("WATCH_LEASE_GRACE_MIN", "120"))
 STATE = "/opt/embytg/pipeline/.watch_lanes.json"
 CGROUP_ROOT = "/sys/fs/cgroup"          # cgroup v2；测试可指向临时目录
+_GENUINE_RUN = subprocess.run           # 下面 _sysctl 用它判「有没有人替这次调用记账」
+
+
+def _test_context():
+    """是否跑在回归套件里（复用 alert 的一套判据，不另写一个）。"""
+    try:
+        import alert as _al
+        return bool(_al._test_context())
+    except Exception:                                          # noqa: BLE001
+        return bool(os.environ.get("EMBYTG_TEST_MODE"))
+
+
+def _sysctl(verb, unit, timeout=90):
+    """systemctl 的唯一出口。
+
+    2026-12-10（E462）事故：回归套件里某个用例没 mock `subprocess.run`，
+    daily_ops 16:05 跑一遍体检 → 16:08:48 真的 `systemctl restart embytg-runner@2`，
+    slot2 正在传的片被腰斩（测试不该有生产副作用）。
+    判据很窄：**测试上下文 + subprocess.run 还是原函数** = 这次调用没人替它记账，
+    一律不动手。测试里 mock 掉的 run 仍然能截到调用（断言不受影响）。
+    """
+    argv = ["systemctl", verb, unit]
+    if _test_context() and subprocess.run is _GENUINE_RUN:
+        return None
+    return subprocess.run(argv, capture_output=True, timeout=timeout)
 
 LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}).*?\[slot(\d)\]")
 
@@ -400,7 +425,7 @@ def main():
             was = unit_state(unit)
             if was in ("active", "activating", "reloading"):
                 if not a.dry:
-                    subprocess.run(["systemctl", "stop", unit], capture_output=True, timeout=90)
+                    _sysctl("stop", unit, timeout=90)
                 notes.append("slot%d 本机无 session，已停掉 %s（was=%s）" % (slot, unit, was))
             st[str(slot)] = {"no_session": True}
             continue
@@ -432,7 +457,7 @@ def main():
               % (slot, unit, age_min, up, own, xfer, kind, n))
         if a.dry:
             continue
-        subprocess.run(["systemctl", "restart", unit], capture_output=True, timeout=90)
+        _sysctl("restart", unit, timeout=90)
         restarted.append(slot)
         if n >= 3:
             alert.append("slot%d 连续 %d 次重启仍不出活" % (slot, n))
