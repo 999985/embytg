@@ -146,7 +146,14 @@ def owner_is_local(owner):
         me = ""
     if o == "localhost" or (me and o == me):
         return True
-    return bool(me) and me in o
+    # 新格式 <tool>-<host>-<pid>：host 段必须**整段等于**本机 hostname。
+    # 原来用 `me in o` 子串匹配，本机 hostname 恰好叫 "localhost" 时任何
+    # "…-localhost-…" 都算本机（同机多进程的租约互相被当成「自己人」，
+    # 2026-12-10 pc_upload 闸门因此放行了同机的第二个进程）。
+    m = re.fullmatch(r"(?:pc_upload|drop-old)-(.+)-(\d+)", o)
+    if m:
+        return bool(me) and m.group(1) == me
+    return bool(me) and me != "localhost" and me in o
 
 
 def reap_dead_owners(c, now=None):

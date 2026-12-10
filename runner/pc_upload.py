@@ -813,7 +813,25 @@ def _lease_gate(session_slot, sess_str):
         # pipeline 目录，写不了 cred_leases。新格式带 hostname，跨机可分辨。
         if o == "localhost" or _re.fullmatch(r"(pc_upload|drop-old)-\d+", o):
             return True
-        return bool(_me) and _me in o
+        # 新格式 <tool>-<host>-<pid>：**同机也必须按 pid 判自己**。
+        # 2026-12-10 事故：本机 hostname 就叫 "localhost"，原来的 `_me in o`
+        # 把 pc_upload-localhost-<别的进程> 也认成自己 → 闸门放行 → 本机 runner
+        # 的 slot2 fill 与手工换片同时用同一份 session，传了 10 分钟 keepalive
+        # 才发现租约被续走（rc=9），白下一遍片。语义：
+        #   同 pid = 自己；别的 pid 活着 = 冲突；别的 pid 已死 = 残留租约可接管
+        #   （acquire 里的 reap_dead_owners 会回收）。
+        m = _re.fullmatch(r"(?:pc_upload|drop-old)-(.+)-(\d+)", o)
+        if m:
+            _host, _pid = m.group(1), int(m.group(2))
+            if _host != _me and not (_host == "localhost" and _me == "localhost"):
+                return False                      # 别的机器
+            if _pid == os.getpid():
+                return True
+            try:
+                return not _SL.pid_alive(_pid)
+            except Exception:                     # noqa: BLE001
+                return False                      # 判不了就当别人的，宁可拒绝
+        return bool(_me) and _me != "localhost" and _me in o
 
     _c = _SL.conn()
     try:
@@ -835,7 +853,12 @@ def _lease_gate(session_slot, sess_str):
 
     _row = _rows.get(_key)
     _owner = "pc_upload-%s-%d" % (_me, os.getpid())
-    if not _row or float(_row[2] or 0) <= _now:
+    # 2026-12-10：只要这行不是**自己这个 pid**写的，就必须 acquire 一次把租约
+    # 落到自己名下。原判据只看 expires：死进程留下的行还没过期时直接跳过
+    # acquire → 进程手里没有租约，300s 后 keepalive renew 失败 → rc=9。
+    # acquire 内部会 reap_dead_owners（死 pid 且过宽限才删），活着的别人
+    # 已在上面拒绝，所以这里不会抢走活进程的租约。
+    if not _row or float(_row[2] or 0) <= _now or str(_row[0]) != _owner:
         _ok, _r = _SL.acquire(int(session_slot),
                               owner=_owner,
                               ttl=1800, cred=_cred, note="pc_upload")

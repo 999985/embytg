@@ -365,6 +365,7 @@ run_summary() {
                   6)   reason="zero_progress" ;;
                   7)   reason="eta_too_slow" ;;
                   8)   reason="no_admin_channel" ;;
+                  9)   reason="lease_busy" ;;
                   124) reason="upload_timeout" ;;
                   *)   reason="upload_rc_${UPLOAD_RC:-?}" ;;
                 esac ;;
@@ -1135,7 +1136,13 @@ if [ "$UPLOAD_OK" != "1" ]; then
         && log "KEEP_SAVE name=$MEDIA_NAME bytes=$(stat -c %s "$KEEP_DIR/$MEDIA_NAME" 2>/dev/null || echo 0)"
     fi
   fi
-  cancel_claim upload_failed
+  if [ "${UPLOAD_RC:-0}" = "9" ]; then
+    # 2026-12-10：rc=9 = pc_upload 的凭据闸门拒绝（同机/跨机另一个进程持有这份
+    # session）。这是「让路」，不是这集的失败 —— 记 lease_busy，不进按集冷却。
+    cancel_claim lease_busy
+  else
+    cancel_claim upload_failed
+  fi
   # 2026-12-09（产能官）：**放弃 claim 必须回查，不能"调过就算"。**
   # 实测 slot5 06:08 ZERO_PROGRESS 退出后，06:10–06:38 连续 15 轮
   # `NOJOB reason=no_session`（约 30 分钟零产量），06:39 才自愈。no_session

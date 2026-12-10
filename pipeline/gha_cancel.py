@@ -132,7 +132,8 @@ def main():
         #
         # 现在：只要不是「主动让路」类原因（no_session / paused / manual /
         # shutdown 之类），就记一次按集失败，第 3 次起进 24h 冷却。
-        _skip = ("no_session", "paused", "manual", "shutdown", "restart", "owner")
+        _skip = ("no_session", "paused", "manual", "shutdown", "restart", "owner",
+                 "lease_busy")
         _reason_l = str(a.reason or "").lower()
         if not any(k in _reason_l for k in _skip):
             _vid = job.get("key") or job.get("video_id")
