@@ -4,9 +4,16 @@
 用户目标里一直有「起播最快」，但此前**没有任何数字**——不知道现在是多少，
 任何优化都是猜。这个脚本给基线：
 
-对 N 个真实条目，用 Emby 直连串流端点请求一个 1KB 片段，测：
-    time_starttransfer  首字节到手的时间（起播延迟的主要成分）
-    speed_download      首段吞吐
+对 N 个真实条目，用 Emby 直连串流端点请求一个 1MiB 片段，测：
+    首字节时间          从发起请求到第一个字节（起播延迟的主要成分）
+    首段吞吐            第一个 1MiB 的下载速率（字节/秒 → Mbps）
+
+2026-12-10 指挥官修（口径缺陷）：
+  ① 旧实现 `-r 0-1023` 只取 1KB，speed_download 恒为 ~0（1KB/秒级）→ 每次输出
+     「首段吞吐 0.0 Mbps」，指标等于瞎的（和「契约文件过期」同族）。
+  ② 旧实现把 HTTP 200 也当成功：服务端若忽略 Range 返回 200，curl 会一直下到
+     --max-time 30 才停 —— 一次探测就可能整片读（1.7GB 级）把 VFS 缓存冲光。
+     改为 Python 显式 Range + 硬上限 1MiB 读取，200/206 都最多读 1MiB 即关闭。
 
 产出：中位数 / P90，按画质分档对比。之后再谈 moov 前置、vfs 预热、分片调优。
 
@@ -22,11 +29,15 @@ import statistics
 import subprocess
 import sys
 import re
+import time
 import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+
+# 首段读取上限：1MiB。足够量出真实吞吐（KB 级量不出），又不会把 VFS 缓存冲掉。
+RANGE_BYTES = 1 << 20
 
 
 def emby():
@@ -54,15 +65,30 @@ def probe_item(base, tok, it):
     ms = (it.get("MediaSources") or [{}])[0]
     url = "%s/Videos/%s/stream?static=true&api_key=%s&MediaSourceId=%s" % (
         base, it["Id"], tok, ms.get("Id") or "")
-    r = subprocess.run(["curl", "-s", "-o", "/dev/null", "--max-time", "30",
-                        "-r", "0-1023", "-w", "%{http_code} %{time_starttransfer} %{speed_download}",
-                        url], capture_output=True, text=True)
+    req = urllib.request.Request(url, headers={
+        "Range": "bytes=0-%d" % (RANGE_BYTES - 1)})
+    t0 = time.monotonic()
     try:
-        code, ttfb, spd = (r.stdout or "").split()
-        return {"rel": (it.get("Path") or it.get("Name") or "")[-60:], "code": int(code),
-                "ttfb": float(ttfb), "speed": float(spd)}
+        with urllib.request.urlopen(req, timeout=20) as f:
+            code = f.getcode()
+            first = f.read(1)              # 等第一个字节 = 起播延迟
+            t1 = time.monotonic()
+            if not first:
+                return None
+            got = 1
+            # 硬上限：服务端忽略 Range 返回 200 时也只读到 RANGE_BYTES 就断开，
+            # 绝不让一次探测变成整片读（旧 curl 实现在 200 下会下到 max-time）。
+            while got < RANGE_BYTES:
+                chunk = f.read(min(65536, RANGE_BYTES - got))
+                if not chunk:
+                    break
+                got += len(chunk)
+            t2 = time.monotonic()
     except Exception:                                          # noqa: BLE001
         return None
+    dur = max(t2 - t1, 1e-6)
+    return {"rel": (it.get("Path") or it.get("Name") or "")[-60:], "code": int(code),
+            "ttfb": round(t1 - t0, 3), "speed": (got - 1) / dur, "bytes": got}
 
 
 def main():

@@ -40,6 +40,37 @@ RECHECK_S = int(os.environ.get("EMBY_WATCHDOG_RECHECK_S", "20"))
 WAIT_S = int(os.environ.get("EMBY_WATCHDOG_WAIT_S", "120"))
 LOCK_OWNER = "emby-watchdog"
 
+MOUNT = os.environ.get("EMBYTG_MOUNT", "/opt/embytg/mnt/embytg")
+
+
+def mount_probe(timeout=20):
+    """挂载点必须真的是 mount 且能列目录。
+
+    2026-12-10 事故：13:43–14:02 挂载没了 19.5 分钟，Emby HTTP 一直是 200，
+    这个看门狗只探 Emby，完全看不见。FUSE 卡死时 ls 会挂在内核态，所以用
+    子进程 + 硬超时，绝不把看门狗自己拖住。
+    """
+    try:
+        r = subprocess.run(["timeout", str(timeout), "sh", "-c",
+                            "mountpoint -q %s && ls %s >/dev/null" % (MOUNT, MOUNT)],
+                           capture_output=True, text=True, timeout=timeout + 5)
+        return r.returncode == 0
+    except Exception:                                                 # noqa: BLE001
+        return False
+
+
+def mount_recover():
+    """重启 mount 单元并等它真的可读。调用方必须已持 ops_lock。"""
+    t0 = time.time()
+    rc, out = run("systemctl restart embytg-mount", timeout=180)
+    ok = False
+    while time.time() - t0 < 150:
+        if mount_probe():
+            ok = True
+            break
+        time.sleep(5)
+    return {"ok": ok, "rc": rc, "waited_s": round(time.time() - t0, 1), "out": out[-200:]}
+
 
 def _cfg():
     try:
@@ -156,6 +187,29 @@ def main(argv):
         if a.startswith("--url="):
             url = a.split("=", 1)[1]
     url = url or _cfg()[0]
+    if not mount_probe():
+        log(kind="mount_fail", mount=MOUNT)
+        if dry:
+            print("mount down (%s)，dry：本应 systemctl restart embytg-mount" % MOUNT)
+            return 0
+        got, why = _lock_wait()
+        if not got:
+            log(kind="lock_busy", mount="down", why=why)
+            print("mount down 但作业锁被占：%s" % why)
+            return 4
+        try:
+            mr = mount_recover()
+        finally:
+            _lock_release()
+        log(kind="mount_recover", **mr)
+        if not mr["ok"]:
+            _alert("P1", "mount_down",
+                   "rclone 挂载不可用且重启失败：%s" % json.dumps(mr, ensure_ascii=False), mr)
+            print("mount 自愈失败：%s" % json.dumps(mr, ensure_ascii=False))
+            return 3
+        print("mount 已恢复（%.1fs）" % mr["waited_s"])
+        if _wait_200(url, time.time() + WAIT_S) == "200":
+            return 0
     code1 = probe(url)
     if code1 == "200":
         if not quiet:

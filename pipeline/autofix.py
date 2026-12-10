@@ -883,8 +883,71 @@ def fix_ghost_series(apply):
 
 
 
+def _rclone_mount_pids():
+    """所有 rclone mount 进程（读 /proc/*/cmdline，锚定 argv[0]，不用 pgrep -f）。
+
+    E458 的教训：`pgrep -f '/usr/bin/rclone mount embytg:'` 会匹配到「命令行里
+    含这段字符串」的 shell（包括调用者自己），必须只看真正的 rclone 进程。
+    """
+    pids = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % d, "rb") as fh:
+                argv = fh.read().split(b"\0")
+        except OSError:
+            continue
+        if len(argv) >= 3 and argv[0] == b"/usr/bin/rclone" and argv[1] == b"mount" \
+                and argv[2].startswith(b"embytg:"):
+            pids.append(int(d))
+    return pids
+
+
+# ── N. 挂载掉线 / 野 rclone 占住 5572 → 只走 unit 重启（E458）────────
+def fix_mount(apply):
+    """2026-12-10 事故：agent 在 unit 之外手工起 rclone，占住端口 5572，
+    unit 每次 ExecStart 都 bind 失败 → Restart=always 75 次重启风暴。
+    处置只许 `systemctl restart embytg-mount`（ExecStartPre 会清野进程）。
+    """
+    out = {"name": "mount", "found": [], "fixed": [], "blocked": []}
+    active = subprocess.run(["systemctl", "is-active", "embytg-mount"],
+                            capture_output=True, text=True).stdout.strip()
+    mainpid = subprocess.run(["systemctl", "show", "embytg-mount", "-p", "MainPID", "--value"],
+                             capture_output=True, text=True).stdout.strip()
+    stray = []
+    for pid in _rclone_mount_pids():
+        if pid == int(mainpid or 0):
+            continue
+        try:
+            cg = open("/proc/%d/cgroup" % pid, encoding="utf-8").read()
+        except OSError:
+            cg = ""
+        if "embytg-mount.service" not in cg:
+            stray.append(pid)
+    mounted = subprocess.run(["mountpoint", "-q", "/opt/embytg/mnt/embytg"]).returncode == 0
+    if active == "active" and mounted and not stray:
+        return out
+    out["found"].append({"active": active, "mounted": mounted, "stray": stray,
+                         "nrestarts": subprocess.run(
+                             ["systemctl", "show", "embytg-mount", "-p", "NRestarts", "--value"],
+                             capture_output=True, text=True).stdout.strip()})
+    if apply:
+        subprocess.run(["systemctl", "restart", "embytg-mount"],
+                       capture_output=True, text=True, timeout=180)
+        time.sleep(5)
+        active = subprocess.run(["systemctl", "is-active", "embytg-mount"],
+                                capture_output=True, text=True).stdout.strip()
+        mounted = subprocess.run(["mountpoint", "-q", "/opt/embytg/mnt/embytg"]).returncode == 0
+        left = _rclone_mount_pids()
+        (out["fixed"] if (active == "active" and mounted and len(left) == 1) else out["blocked"]).append(
+            {"active": active, "mounted": mounted, "rclone_pids": left})
+    return out
+
+
 CHECKS = {
     "stale_lock": fix_stale_lock,
+    "mount": fix_mount,
     "trashed_newer": fix_trashed_newer,
     "trashed_parent": fix_trashed_parent,
     "disk": fix_disk,
