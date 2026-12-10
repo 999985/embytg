@@ -190,6 +190,21 @@ def contract_health():
                        "pass": last.get("pass")}}
 
 
+def _alert_kind(r):
+    """告警类型：生产方 `alert.py` 写的是 `code`，老行可能是 `kind`。
+
+    2026-12-10 12:00 实测（本轮根因）：复盘官只读 `kind`，而生产方最近 24h 的
+    **48/48** 条都只写 `code` → `by_kind` 恒 `[[None, 48]]`，12 个真实类型
+    （veto_state 16 / watch_lanes 11 / 入库不变量 9 …）一个都看不见，
+    「哪里在漏」这一问等于没有输入。按 `code` 优先读、`kind` 兼容旧行。
+    """
+    for k in ("code", "kind"):
+        v = r.get(k)
+        if v:
+            return str(v)
+    return "unknown"
+
+
 def alert_density():
     rows = read_jsonl(os.path.join(LOGS, "alerts.jsonl"))
     cut = time.time() - 86400
@@ -203,7 +218,14 @@ def alert_density():
             except Exception:                                  # noqa: BLE001
                 return 0.0
     recent = [r for r in rows if _ts(r) >= cut]
-    return {"last24h": len(recent), "by_kind": Counter(r.get("kind") for r in recent).most_common(5)}
+    # 记账 ≠ 送达：alert.py 对去重命中的告警仍写一行，但 channels.skipped=dedupe。
+    # 只数行数会把「记了 48 条」说成「发了 48 条」——实测 22/48（45.8%）被去重拦下。
+    deduped = sum(1 for r in recent
+                  if str((r.get("channels") or {}).get("skipped") or "") == "dedupe")
+    levels = Counter(str(r.get("level") or "?").upper() for r in recent)
+    return {"last24h": len(recent), "sent": len(recent) - deduped, "deduped": deduped,
+            "by_level": levels.most_common(),
+            "by_kind": Counter(_alert_kind(r) for r in recent).most_common(5)}
 
 
 def git_churn(n=15):
@@ -254,7 +276,10 @@ def main():
                  "，来源 %s" % os.path.relpath(ct["source"], "/opt/embytg")
                  if ct.get("source") else ""))
     if al:
-        print("  告警 24h  %d 条 %s" % (al["last24h"], al["by_kind"]))
+        lv = " ".join("%s %d" % (k, v) for k, v in al.get("by_level") or []) or "-"
+        print("  告警 24h  %d 条（送达 %d / 去重 %d）%s；类型 %s"
+              % (al["last24h"], al.get("sent", al["last24h"]), al.get("deduped", 0),
+                 lv, al["by_kind"]))
     if gt:
         print("  提交      %d 条，其中 fix/revert %d 条（比例高说明问题多）" % (gt["commits"], gt["fix_like"]))
     return 0

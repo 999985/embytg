@@ -1796,6 +1796,23 @@ select count(*) from tree
              % (_dt, _dl, _mt, _ml, _left,
                 "（尾部慢跑中）" if _g.get("reason") == "throttle_tail" else "",
                 _b_note))
+        # 出口去向拆账（nftables 计数器）：回答「流量到底花在哪」。
+        # 2026-12-10 排查时只能拿 RUN_SUMMARY bytes= 比网卡，得出「68GB 废流量」的
+        # 错误结论（bytes= 只覆盖成功作业）。这里给的是链路层实测。
+        try:
+            import subprocess as _sp
+            _r = _sp.run([sys.executable, os.path.join(HERE, "traffic_split.py"), "--json"],
+                         capture_output=True, text=True, timeout=40)
+            _d = json.loads(_r.stdout.strip().splitlines()[-1])
+            _sp2 = _d.get("split_gb") or {}
+            _tot = _d.get("total_gb") or 0
+            _tg = _sp2.get("tg_out", 0)
+            _other = _tot - _tg
+            line(True, "出口去向",
+                 "Telegram %.1f GB / 其它 %.1f GB（合计 %.1f GB）"
+                 % (_tg, _other, _tot))
+        except Exception as e:                                      # noqa: BLE001
+            line(False, "出口去向", "拆账读不到：%s" % str(e)[:50])
     except Exception as e:                                          # noqa: BLE001
         line(False, "出站流量", str(e)[:70])
 

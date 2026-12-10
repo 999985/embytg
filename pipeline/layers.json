@@ -101,7 +101,8 @@
   "tunnel_heal.py",
   "type_gate.py",
   "type_gate_cron.sh",
-  "upload_health.py"
+  "upload_health.py",
+  "traffic_split.py"
  ],
  "rule": "prod=systemd/timer/run_one 可达；cron=Hermes cron 点名；tool=有 CLI 入口；legacy=无入口也无人调用",
  "tool": [
