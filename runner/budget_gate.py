@@ -459,6 +459,14 @@ def evaluate(lane, now=None):
 
     except Exception as e:                                         # noqa: BLE001
         # 读不到账 = 不知道预算 → 不拦（拦了就是全停），但要吼出来
+        # E476（2026-12-11）：以前只把原因写进 stdout 的 reason，而 run_one.sh
+        # 只在 rc != 0 时落日志 —— 于是「闸门在跑、却读不到账」完全静默。
+        # node2-qwen 的 slot3/4/5 就是这样跑了 4 天：无 tg.db、无 vnstat，
+        # 每轮 rc=0 reason=budget_unknown，日志里一行都没有，看着像闸门正常。
+        # 现在同一句话同时写 stderr（run_one 把它落在 logs/budget_gate.err），
+        # 任何调用方、任何缺库/坏库的情形都不再可能「静默放行」。
+        print("BUDGET_UNKNOWN db=%s err=%s" % (db_path(), str(e)[:120]),
+              file=sys.stderr, flush=True)
         out.update({"rc": 0, "ok": True, "reason": "budget_unknown:%s" % str(e)[:60]})
         print(json.dumps(out, ensure_ascii=False))
         return out
