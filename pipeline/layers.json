@@ -14,6 +14,7 @@
   "metrics_snapshot.py",
   "naming_health.py",
   "nfo_name_to_emby.py",
+  "node_logship.py",
   "notify_replay.py",
   "ops1_autopilot.py",
   "ops1_selfcheck.py",
@@ -26,7 +27,7 @@
   "teldrive_session_guard.py",
   "verify_improvements.py"
  ],
- "generated": "2026-12-09",
+ "generated": "2026-12-10",
  "legacy": [
   "_db_state.py",
   "_inspect_td.py",
