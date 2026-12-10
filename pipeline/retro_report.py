@@ -3,7 +3,7 @@
 
 没有数据就没有改进，只有感想。这个脚本把系统自己的运行痕迹算成指标：
 
-  1  吞吐趋势       logs/metrics.jsonl 里 flat 数的斜率（部/分）
+  1  吞吐趋势       resource_state.landed_at 的落地集数（集/分、集/日）——**不是**迁移进度
   2  单部成本       迁移日志里每条 OK 自报的 elapsed= 中位数（没有才回落到相邻行时间差）
   3  失败率         迁移日志 OK / FAIL 比，以及最近 20 条失败原因归类
   4  契约健康       contract_history.jsonl 里 C1 相等的比例
@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -47,7 +48,18 @@ def read_jsonl(path, limit=None):
     return out[-limit:] if limit else out
 
 
-def throughput():
+DB = os.path.join(HERE, "tg.db")
+
+
+def _legacy_flat_slope():
+    """旧口径：metrics.jsonl 的 `flat` 斜率。
+
+    `flat` 是「扁平电影条目数」（metrics_snapshot.flat_count 的 SQL：Movies/ 下
+    rel 深度为 2 的 movie 条目），是**旧电影迁移的进度计数器**，不是产能。
+    A1 收尾后它从 3960 掉到 0，于是「(f0-f1)/dt」变成 3960 除以整个窗口 ——
+    2026-12-11 实测报 1.35 部/分（≈1944 集/日），而真实落地 425 集/24h。
+    保留这个函数只为让旧数字可见（`legacy_flat`），不许再拿来当吞吐。
+    """
     rows = read_jsonl(os.path.join(LOGS, "metrics.jsonl"), 500)
     pts = [(r["ts"], r["flat"]) for r in rows if "ts" in r and "flat" in r and r["flat"] >= 0]
     if len(pts) < 2:
@@ -59,6 +71,47 @@ def throughput():
         return None
     return {"per_min": round((f0 - f1) / dt, 2), "span_min": round(dt, 1),
             "from": f0, "to": f1}
+
+
+def _landed_count(hours, now=None, db=None):
+    """窗口内落地的**集数**。landed_at 存 epoch（生产方 resource_state 写）。"""
+    now = time.time() if now is None else float(now)
+    lo = int(now - float(hours) * 3600)
+    con = sqlite3.connect("file:%s?mode=ro" % (db or DB), uri=True, timeout=20)
+    try:
+        return int(con.execute(
+            "select count(*) from resource_state where landed_at > ?", (lo,)).fetchone()[0])
+    finally:
+        con.close()
+
+
+def throughput(hours=24, now=None, db=None):
+    """产能 = 落地集数 / 时间。**不是**迁移进度，也不再读 metrics 的 flat。
+
+    为什么改（2026-12-11 06:0x，M43）：旧实现量的是 `flat` 斜率 —— 一个已经
+    收尾的迁移计数器从 3960 掉到 0，斜率因此把「窗口内清零」读成「1.35 部/分」，
+    折 1944 集/日；同一时刻 stage_report/runner_report 的真实口径是 425 集/24h。
+    乐观 4.6 倍的假数字会让「产能是否达标（500/日）」这一问永远判绿
+    —— SELF_IMPROVE §1 第 3 问「哪里在骗我」里最贵的一种。
+    口径与 runner_report/stage_report 对齐：resource_state.landed_at。
+    """
+    leg = _legacy_flat_slope()
+    try:
+        n = _landed_count(hours, now=now, db=db)
+        n6 = _landed_count(min(6.0, float(hours)), now=now, db=db)
+    except Exception as e:                                     # noqa: BLE001
+        if not leg:
+            return None
+        return {"source": "metrics_flat(legacy)", "warning": str(e)[:200],
+                "per_min": leg["per_min"], "per_day": round(leg["per_min"] * 1440, 1),
+                "span_min": leg["span_min"], "from": leg["from"], "to": leg["to"],
+                "legacy_flat": leg}
+    h = float(hours)
+    return {"source": "resource_state.landed_at", "window_h": h, "count": n,
+            "per_min": round(n / (h * 60.0), 3),
+            "per_day": round(n / h * 24.0, 1),
+            "recent_6h": n6, "per_hour_6h": round(n6 / 6.0, 2),
+            "legacy_flat": leg}
 
 
 _ELAPSED_RE = re.compile(r"\belapsed=([0-9.]+)s")
@@ -252,7 +305,13 @@ def main():
                           data["alerts"], data["git"])
     print("=== 自我改进数据面 ===")
     if tp:
-        print("  吞吐      %.2f 部/分（%.0f 分钟，flat %d → %d）" % (tp["per_min"], tp["span_min"], tp["from"], tp["to"]))
+        if tp.get("source") == "resource_state.landed_at":
+            print("  吞吐      %.2f 集/分 ≈ %.0f 集/日（近 %dh 落地 %d 集；近 6h %d 集 = %.2f/时；来源 %s）"
+                  % (tp["per_min"], tp["per_day"], tp["window_h"], tp["count"],
+                     tp["recent_6h"], tp["per_hour_6h"], tp["source"]))
+        else:
+            print("  吞吐      %.2f 集/分（⚠ 来源 %s：%s）"
+                  % (tp["per_min"], tp.get("source"), tp.get("warning", "")))
     if mg:
         print("  迁移      OK %d / FAIL %d（失败率 %.1f%%），单部中位 %s 秒"
               "（均值 %s / p90 %s，n=%d，来源 %s%s）"
