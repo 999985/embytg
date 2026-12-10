@@ -55,6 +55,14 @@ MOUNT_RETRY_N = int(os.environ.get("RV_MOUNT_RETRY_N", "3"))
 # 冲掉：prewarm 预热的头部活不过一小时（同一文件刚预热 0.1s、隔一小时 13.3s），
 # 「起播快」实际上没生效。
 # 首次验证（read_verify 无行）不受窗口影响，仍在下一轮就被验；坏片 6h 重试也不变。
+# E456（2026-12-10）：**busy() 把常驻上传当重活 → 复查 3 天 111/111 轮全跳过。**
+# 本机 slot1/slot2 的 gha_upload.py 是 24/7 常驻，而 busy() 见到任何上传进程就
+# 放弃整轮；journalctl 里每 20 分钟一行「跳过本轮：有重活在跑（9000）」（9000 是
+# `timeout` 的秒数，进程名根本没打出来）。12-03 验过的那批 12-10 18:05 就到 7 天
+# 窗口 —— 到期后同样验不了。实测上传 2.7MB/s 在跑时挂载 head 探针 367–1381ms，
+# 超时阈值是 25s（复读 150s），原判据「带宽被抢→假失败」的前提（1.2MB/s 的 PC 线）
+# 已不成立。改为：只有 repair_from_tg.py（同挂载写回）硬拦；上传在跑时进 canary
+# 模式（限条数、争用类失败不记账）。
 REVERIFY_DAYS = float(os.environ.get("RV_REVERIFY_DAYS", "7"))
 
 # E411：Errno 5（EIO）不是「这一条坏了」的证据。rclone 在挂载被重活占满、
@@ -62,6 +70,14 @@ REVERIFY_DAYS = float(os.environ.get("RV_REVERIFY_DAYS", "7"))
 # 一轮全是 EIO，事后 dd 每条都读得出）。这类错误要和单文件损坏分开：
 # 同目录兄弟文件也读不出 = 挂载/目录层故障，不记 fail_at。
 EIO_MARKS = ("Errno 5", "Input/output error")
+
+# E456：争用类错误 = 证据是「此刻读不动」，不是「这条坏了」。canary 模式下不落库。
+CONTENTION_MARKS = ("读超时", "冷读超时", "Errno 107", "Transport endpoint",
+                    "Errno 5", "Input/output error", "timed out", "Timeout")
+
+
+def _is_contention_err(err):
+    return any(m in (err or "") for m in CONTENTION_MARKS)
 
 DDL = """
 CREATE TABLE IF NOT EXISTS read_verify(
@@ -165,7 +181,7 @@ def _rot_window(tries):
         return "all"
 
 
-def _probe_once(p, windows="all"):
+def _probe_once(p, windows="all", timeout_factor=6):
     """读一次：windows=all 读头/中/尾三窗口，否则只读一个窗口。返回 (ok, err)。"""
     ok, err = True, ""
     # 必须用子进程 + 硬超时：FUSE 上的读会永久阻塞，进程内 read() 没法超时，
@@ -188,20 +204,20 @@ def _probe_once(p, windows="all"):
         # 1.3MB/s —— 判据比物理下限还紧，等于把健康片记成坏片。
         try:
             r = subprocess.run(cmd, capture_output=True, text=True,
-                               timeout=READ_TIMEOUT * 6)
+                               timeout=READ_TIMEOUT * timeout_factor)
             if r.returncode != 0:
                 ok = False
                 err = (r.stderr or "读失败").strip()[:80]
             else:
                 err = "冷读超时，复读成功"
         except subprocess.TimeoutExpired:
-            ok, err = False, "读超时 >%ds（复读仍挂死）" % (READ_TIMEOUT * 6)
+            ok, err = False, "读超时 >%ds（复读仍挂死）" % (READ_TIMEOUT * timeout_factor)
     except Exception as e:                                   # noqa: BLE001
         ok, err = False, type(e).__name__ + ": " + str(e)[:50]
     return ok, err
 
 
-def verify(rel, c=None, rotate=False):
+def verify(rel, c=None, rotate=False, contended=False):
     """验一条。返回 (ok, err, ms)。写 read_verify。
 
     E426：rotate=True 只用于 7 天复查（targets 的兜底分支）。理由见 _rot_window：
@@ -209,6 +225,10 @@ def verify(rel, c=None, rotate=False):
     长期覆盖率不变、单次成本降到 1/3（teldrive vfs 以 16MiB 为单位，一条 48→16MiB）。
     首验（无行）与 retry 仍走三窗口 —— 上传截断/尾坏是入库当刻才有的风险。
     单窗失败一律用三窗口复探确认后才记账，假失败率不升。
+
+    E456：contended=True（上传在跑）时，复探预算从 6×READ_TIMEOUT 收到
+    2×READ_TIMEOUT，且**争用类失败不落库**（返回 ok=None）—— 宁可不验，
+    也不把「线被占满」记成「这条坏了」；成功与确定性失败照常记账。
     """
     own = c is None
     if own:
@@ -234,10 +254,11 @@ def verify(rel, c=None, rotate=False):
         except Exception:                                  # noqa: BLE001
             row = None
         win = _rot_window((row[0] if row else 0))
-    ok, err = _probe_once(p, win)
+    factor = 2 if contended else 6
+    ok, err = _probe_once(p, win, factor)
     if not ok and win != "all":
         # 单窗失败不足以判死：先按原来的三窗口口径复探一次
-        ok, err = _probe_once(p, "all")
+        ok, err = _probe_once(p, "all", factor)
         if ok:
             err = ""
     if not ok and (_is_mount_err(err) or _is_eio(err)):
@@ -247,7 +268,7 @@ def verify(rel, c=None, rotate=False):
             time.sleep(MOUNT_RETRY_WAIT)
             if not os.path.exists(p):
                 break
-            ok, err = _probe_once(p)
+            ok, err = _probe_once(p, "all", factor)
             if ok or not (_is_mount_err(err) or _is_eio(err)):
                 break
         if not ok and _is_eio(err) and _dir_canary(p) is False:
@@ -257,6 +278,11 @@ def verify(rel, c=None, rotate=False):
             if own:
                 c.close()
             return True, "目录整片 EIO（挂载类，不记失败）", int((time.time() - t0) * 1000)
+    if not ok and contended and _is_contention_err(err):
+        # E456：争用未证实是坏片 —— 不写 fail_at，也不动 tries。
+        if own:
+            c.close()
+        return None, err, int((time.time() - t0) * 1000)
     ms = int((time.time() - t0) * 1000)
     now = int(time.time())
     if ok:
@@ -272,7 +298,9 @@ def verify(rel, c=None, rotate=False):
     return ok, err, ms
 
 
-BUSY_MARKS = ("repair_from_tg.py", "pc_upload.py", "gha_upload.py")
+# E456：硬拦只剩「同挂载写回」这一类；上传改为 canary（见 _match_proc）。
+HARD_BUSY_MARKS = ("repair_from_tg.py",)
+UPLOAD_MARKS = ("gha_upload.py", "pc_upload.py")
 
 
 def _iter_cmdlines():
@@ -285,20 +313,39 @@ def _iter_cmdlines():
             continue
 
 
-def busy(scan=None):
-    """有重活（上传/自救重传）在跑时不要做读回验证。
+def _match_proc(scan, marks):
+    """第一个命中 marks 的进程 → 返回**脚本名**。
 
-    2026-12-01 实测：窗口审计跑到 1,000 个报 136 个失败，事后复核只有 11 个真坏 ——
-    多出来的全是因为同时有 3.6GB 下载在抢同一条 1.2MB/s 的线上，
-    读超时把人骗了。宁可不验，也不要报假警。
+    旧实现返回 `cmdline.split("\x00")[1]`，对 `timeout 9000 python gha_upload.py`
+    取到的是 "9000"（timeout 的秒数）—— 日志里「有重活在跑（9000）」就是这么来的，
+    真正该看的进程名反而看不见（E456）。
     """
     try:
         for cmd in (scan or _iter_cmdlines()):
-            if any(m in cmd for m in BUSY_MARKS):
-                return cmd.split("\x00")[1] if "\x00" in cmd else cmd[:40]
+            for m in marks:
+                if m in cmd:
+                    for tok in cmd.replace("\x00", " ").split():
+                        if m in tok:
+                            return os.path.basename(tok)[:48]
+                    return m
     except Exception:                                          # noqa: BLE001
         return None
     return None
+
+
+def busy(scan=None):
+    """同挂载写回类重活（repair_from_tg）在跑 → 整轮不验。
+
+    2026-12-01 的教训仍然有效（3.6GB 下载抢 1.2MB/s 线 → 136 个假失败），但那条线
+    已经不在了；把**常驻上传**继续算成重活，等于让复查永不发生（E456）。
+    上传的影响改由 uploads_active() + canary 模式吸收。
+    """
+    return _match_proc(scan, HARD_BUSY_MARKS)
+
+
+def uploads_active(scan=None):
+    """上传在跑 → canary 模式：照验，但争用类失败不记账。"""
+    return _match_proc(scan, UPLOAD_MARKS)
 
 
 def targets(c, mode, n):
@@ -364,7 +411,13 @@ def main():
     # 保留参数只为兼容旧调用，显式提示，免得再有人以为加并发能提速。
     ap.add_argument("--workers", type=int, default=1,
                     help="（未实现，忽略）并发读的瓶颈是 rclone 冷读，不是 CPU")
-    ap.add_argument("--force", action="store_true", help="有重活在跑也验（会摘到假失败）")
+    ap.add_argument("--force", action="store_true",
+                    help="忽略写回硬拦与 canary 争用判定，按严格口径验（会摘到假失败）")
+    ap.add_argument("--contended-max", type=int, default=60,
+                    help="上传在跑时本轮最多验多少条（默认 60 ≈ 180 条/小时，"
+                         "覆盖 2.5 万集 7 天复查的 ~150 条/小时；单轮 churn <1GB）")
+    ap.add_argument("--contended-abort", type=int, default=3,
+                    help="canary 模式连续争用类失败到这个数就收手（默认 3）")
     ap.add_argument("--max-seconds", type=float, default=1500,
                     help="本轮墙钟预算：到点干净收尾（E298：别让 systemd 的 "
                          "TimeoutStartSec=1800 中途 kill 掉整轮）")
@@ -396,10 +449,17 @@ def main():
     if not a.rel:
         b = busy()
         if b and not a.force:
-            print("跳过本轮：有重活在跑（%s）" % b, flush=True)
+            print("跳过本轮：同挂载写回在跑（%s）" % b, flush=True)
             c.close()
             return 0
-    todo = targets(c, "retry" if a.retry else "backfill", n)
+    # E456：上传常驻不再让整轮空转；改成 canary 模式（限条数 + 争用不记账）。
+    contended = None if a.force else uploads_active()
+    cap = n
+    if contended:
+        cap = max(1, min(n, a.contended_max))
+        print("上传在跑（%s）→ canary 模式：本轮最多 %d 条，争用类失败不记账"
+              % (contended, cap), flush=True)
+    todo = targets(c, "retry" if a.retry else "backfill", cap)
     if not todo:
         row = c.execute("SELECT min(ok_at) FROM read_verify WHERE ok_at>0").fetchone()
         oldest = int((row or [0])[0] or 0)
@@ -418,13 +478,23 @@ def main():
     # 到点自己收手：进度是逐条 commit 的，下一轮接着往后验。
     t0 = time.time()
     done = 0
+    contended_hits = 0
     for i, (rel, rot) in enumerate(todo, 1):
         if a.max_seconds and time.time() - t0 > a.max_seconds:
             print("  ⏹ 预算 %.0fs 用尽，本轮停在 %d/%d（累计失败 %d）"
                   % (a.max_seconds, i - 1, len(todo), bad), flush=True)
             done = i - 1
             break
-        ok, err, ms = verify(rel, c, rotate=rot)
+        ok, err, ms = verify(rel, c, rotate=rot, contended=bool(contended))
+        if ok is None:
+            # E456：争用类失败不记账；连续几条读不动说明线/后端正忙，本轮收手。
+            contended_hits += 1
+            print("  ⏸ 争用未记账 %s | %s" % (rel[-56:], err), flush=True)
+            if contended_hits >= a.contended_abort:
+                print("  ⏹ 连续争用 %d 条 → 提前收手（本轮 0 条假失败）"
+                      % contended_hits, flush=True)
+                break
+            continue
         done = i
         if not ok:
             bad += 1
@@ -432,8 +502,8 @@ def main():
         if i % 100 == 0:
             print("  … %d/%d 失败 %d" % (i, len(todo), bad), flush=True)
     s = stats(c)
-    print("== 本轮 %d 条，失败 %d ==  覆盖 %d/%d (%.1f%%)"
-          % (done, bad, s["可读"], s["台账"], s["覆盖"]))
+    print("== 本轮 %d 条，失败 %d，争用 %d ==  覆盖 %d/%d (%.1f%%)"
+          % (done, bad, contended_hits, s["可读"], s["台账"], s["覆盖"]))
     c.close()
     return 0
 

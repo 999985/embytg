@@ -271,7 +271,18 @@ print(json.dumps(last, ensure_ascii=False))
 PYJ
 }
 
-log() { printf '%s [slot%s] %s\n' "$(date '+%F %T')" "$SLOT" "$*" | tee -a "$LOG"; }
+log() {
+  local _m
+  _m=$(printf '%s [slot%s] %s' "$(date '+%F %T')" "$SLOT" "$*")
+  printf '%s\n' "$_m" >> "$LOG"
+  # stdout 已经指向同一个日志文件时不要再回显：start_lane.sh 是
+  # `bash run_one.sh >> $LOG 2>&1`，而这里再 tee -a 一次 → **每行写两遍**
+  # （qwen 的 runner.log 重复率 100%，计数类判据全被放大一倍）。
+  # 用 $$ 而不是 /proc/self：命令替换里 fd1 是管道，stat 看到的是管道不是日志。
+  if [ "$(readlink /proc/$$/fd/1 2>/dev/null)" != "$(readlink -f "$LOG" 2>/dev/null)" ]; then
+    printf '%s\n' "$_m"
+  fi
+}
 
 # 2026-12-04（E357）：_keep 只做「下一单硬链接复用」，不是仓库。
 # 事故：AWS 四条 lane 的 _keep 一天攒到 41G（最老 12-03），磁盘 91%，

@@ -122,7 +122,8 @@ def _iter_completed(futs, stall_sec=0, poll=5.0):
         if stall_sec and stall_sec > 0 and (time.time() - last) >= float(stall_sec):
             raise UploadStalled(
                 "连续 %.0fs 没有任何区段落地（%d 个仍挂着）"
-                % (time.time() - last, len(pending)))
+                % (time.time() - last, len(pending)),
+                secs=time.time() - last)
 
 
 # E354（2026-12-04 21:05）：ETA 早停/尾巴僵死时主动 SIGKILL 掉在传的 worker，
@@ -137,7 +138,16 @@ class JobTooSlow(RuntimeError):
 
 
 class UploadStalled(RuntimeError):
-    """E221：本轮**一个区段都没落地**且已经过了「一段的物理下限时间」——僵死，不是慢。"""
+    """E221：本轮**一个区段都没落地**且已经过了「一段的物理下限时间」——僵死，不是慢。
+
+    2026-12-10：`secs` 记录**真正的停滞时长**（最后一次区段落地到现在），
+    不能拿「整轮已跑时长」冒充 —— slot5 那次闸门按设计 600s 触发，日志却写
+    「本轮 2396s 无新区段落地」，看日志的人会以为闸门坏了 4 倍。
+    """
+
+    def __init__(self, msg, secs=0.0):
+        super().__init__(msg)
+        self.secs = float(secs)
 
 
 def stall_window(chunk_bytes, ceiling, min_rate=0.05, floor=600):
@@ -1737,9 +1747,11 @@ def main():
                   " —— 判僵死，交回 claim 换号复领" % (_el3, _pend), flush=True)
             _rc = 6
         else:
-            print("STALL_NO_PART 本轮 %.0fs 无新区段落地（已落地 %d 段，"
+            # 报**停滞时长**，不是整轮时长（见 UploadStalled.secs 注释）
+            _stall_secs = getattr(_st, "secs", _el3)
+            print("STALL_NO_PART 连续 %.0fs 无新区段落地（整轮 %.0fs，已落地 %d 段，"
                   "%d 个 worker 仍挂着）—— 尾巴僵死，manifest 保留交回 claim 续传"
-                  % (_el3, _eta_parts, _pend), flush=True)
+                  % (_stall_secs, _el3, _eta_parts, _pend), flush=True)
             _rc = 7
         _STOP["deliberate"] = True
         _kill_workers()

@@ -268,10 +268,13 @@ EMBY_POS_TTL = float(os.environ.get("EMBYTG_EMBY_POS_TTL", "1800"))
 
 
 class BadSource(RuntimeError):
-    def __init__(self, label, reason):
+    def __init__(self, label, reason, key=""):
         super().__init__(reason)
         self.label = str(label or "")
         self.reason = str(reason or "source_preflight_failed")[:200]
+        # 这一集的去重键（state_key）：预检失败要按**条目**退避，
+        # 不能只罚源（2026-12-10 自省，见 gha_state.record_preflight_failure）
+        self.key = str(key or "")
 
 
 # 2026-11-14（E075）：本次进程持有的 TG session 租约 (slot, run_id) 或 None。
@@ -2782,7 +2785,7 @@ def make_job(lane, item, season, ep, target, candidate, key, store_ch, store_cha
     reported_size = int(job.get("size") or 0)
     actual_size, valid_video = probe_source(job)
     if not valid_video:
-        raise BadSource(candidate["st"].label, "source_preflight_not_video")
+        raise BadSource(candidate["st"].label, "source_preflight_not_video", key)
     if actual_size and actual_size != reported_size:
         job["source_reported_size"] = reported_size
         job["size"] = actual_size
@@ -2982,7 +2985,12 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                                 store_ch, store_channels, slot, run_id)
             except BadSource as _bs:
                 try:
-                    GS.record_source_failure(_bs.label, "source_preflight_not_video")
+                    if str(_bs.reason).startswith("source_preflight_not_video"):
+                        # 条目级缺陷：退避这一集，源不动（第 N 次连败才升级，见 gha_state）
+                        GS.record_preflight_failure(
+                            _bs.label, ep_cool_key(item, _season, ep) or _bs.key, _bs.reason)
+                    else:
+                        GS.record_source_failure(_bs.label, _bs.reason)
                 except Exception:                          # noqa: BLE001
                     pass
                 print("fill: 源 %s 不是视频，换下一个候选（E132c）" % _bs.label,
@@ -3967,6 +3975,7 @@ def main():
               "detail": "queue_sources_throttled:%d" % len(_qsrc)})
         return 0
     _aset = set(_allowed_now)
+    _skip_labels = set()          # 本轮升级为源级失败的源（预检连败），后续条目直接跳过
     if _aset:
         items = sorted(items, key=lambda _x: 0 if _x.get("source_label") in _aset else 1)
     attempts = 0
@@ -3980,6 +3989,8 @@ def main():
         # 后者更坏：会把**真实存在的剧**误判成 no_source_probe 冷藏 2-4 天。
         # （实测：拿 12 个条目直接走 hint+max_hosts=1，12/12 全部取得集，
         #   平均 50 集/部 —— 说明 hint 本身可靠，失败都是"拿了错的源去试"造成的。）
+        if item.get("source_label") in _skip_labels:
+            continue
         if _aset and item.get("source_label") not in _aset:
             break
         if attempts >= a.max_attempts:
@@ -4014,13 +4025,26 @@ def main():
         except BadSource as e:
             print("source preflight rejected %s: %s" % (
                 e.label[:80], e.reason), file=sys.stderr)
+            _escalated = True
             try:
-                GS.record_source_failure(e.label, e.reason)
+                if str(e.reason).startswith("source_preflight_not_video"):
+                    # 2026-12-10（自省）：预检「不是视频」是**条目级**缺陷 ——
+                    # 退避这一集（state_key），源只在连续 N 次预检失败且期间
+                    # 零成功下载时才升级冷却。一个坏文件不该让整源停摆。
+                    _consec, _escalated = GS.record_preflight_failure(
+                        e.label, e.key or item.get("video_id") or "", e.reason)
+                    print("source preflight item-level source=%s consec=%d escalated=%s"
+                          % (e.label[:60], _consec, _escalated), file=sys.stderr)
+                else:
+                    GS.record_source_failure(e.label, e.reason)
             except Exception as record_error:              # noqa: BLE001
                 print("source failure record failed: %s" % (
                     str(record_error)[:160]), file=sys.stderr)
-            available_labels = [
-                label for label in available_labels if label != e.label]
+            if _escalated:
+                available_labels = [
+                    label for label in available_labels if label != e.label]
+                _aset.discard(e.label)
+                _skip_labels.add(e.label)
             continue
         except Exception as e:                             # noqa: BLE001
             print("lane=%s 解析失败 %s: %s" % (

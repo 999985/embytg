@@ -1266,6 +1266,51 @@ def record_source_failure(label, reason=""):
         _write_budget_guarded(d)
 
 
+# 2026-12-10（自省）：**预检「不是视频」是条目级缺陷，不是源级故障。**
+# 实测 lite.cn2gias.uk 当天 100 次下载成功（3.8–6.3MB/s），download_fails=32
+# 全是 source_preflight_not_video —— 按源级计费每 2 次冷却整源 10 分钟，
+# 而 new 队列 1050/3000 条点名 lite，冷却期这些条目只能 hint_source_busy 空转。
+# 一个坏文件不该让整个源停摆；但也不能完全不罚源（真坏源会被反复打）：
+#   · 每次预检失败 → record_episode_failure(该集的 key)：长退避，第 3 次起 1 天；
+#   · 源上**连续** N 次预检失败、且 **30 分钟内没有任何成功下载** → 升级为源级；
+#   · record_source_success() 把连续计数清零并刷新 ok_at（有成功下载 = 这个源是好的）。
+# 为什么还要「30 分钟没成功」这道闸：lite 一天 100 次成功、32 次预检失败，
+# 3 连败在健康源上也会偶然出现；只看连败次数会把健康源按坏源冷却。
+# 连续计数不在 _DAILY_REC_KEYS 里 → 跨日保留，23:59 连败 3 次不会 00:00 洗白。
+PREFLIGHT_SRC_ESCALATE = int(os.environ.get("EMBYTG_PREFLIGHT_SRC_ESCALATE") or 3)
+PREFLIGHT_SRC_OK_GRACE = float(os.environ.get("EMBYTG_PREFLIGHT_SRC_OK_GRACE") or 1800)
+
+
+def record_preflight_failure(label, episode_key="", reason="source_preflight_not_video"):
+    """预检拿到「不是视频」：先按**条目**计费，连续 N 次且久无成功才升级到源级。
+
+    返回 (consec, escalated)，便于调用方决定本轮还要不要继续用这个源。
+    """
+    reason = str(reason or "source_preflight_not_video")[:200]
+    if episode_key:
+        try:
+            record_episode_failure(episode_key, reason)
+        except Exception:                                  # noqa: BLE001
+            pass
+    if not label:
+        return 0, False
+    now = time.time()
+    with _budget_lock():
+        d = _load_budget_unlocked()
+        rec = _source_record(d, str(label), now)
+        consec = int(rec.get("preflight_consec") or 0) + 1
+        rec["preflight_consec"] = consec
+        rec["last_preflight_at"] = now
+        rec["last_preflight_error"] = reason
+        _write_budget_guarded(d)
+        ok_at = float(rec.get("ok_at") or 0)
+    escalated = (consec >= PREFLIGHT_SRC_ESCALATE
+                 and now - ok_at > PREFLIGHT_SRC_OK_GRACE)
+    if escalated:
+        record_source_failure(label, reason)
+    return consec, escalated
+
+
 # ---------- 按集失败退避（E074） ----------
 # 2026-11-14：`record_source_failure` 只冷却「源」（10 分钟），不记「集」。
 # 于是出现死循环：《超市特工 S01E08》在源站是移动云盘 504（下不动），
@@ -1916,6 +1961,10 @@ def record_source_success(label):
         rec["cooldown_until"] = 0
         rec["download_fails"] = 0
         rec["download_cooldown_until"] = 0
+        # 2026-12-10：一次成功下载就是「这个源是好的」的证据 —— 预检连败计数清零，
+        # 并刷新 ok_at（record_preflight_failure 用它判断「多久没成功了」）。
+        rec["preflight_consec"] = 0
+        rec["ok_at"] = time.time()
         # 成功出片 +1：这是"这个源到底有没有用"的唯一客观依据。
         rec["ok"] = int(rec.get("ok") or 0) + 1
         _write_budget_guarded(d)
