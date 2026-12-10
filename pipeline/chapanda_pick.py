@@ -43,7 +43,12 @@ def mine_tmdb():
 
 
 def probe(item):
-    """取一个条目的 (size_gb, height, mbps)。剧集取第一集。"""
+    """取一个条目的 (size_gb, width, height, mbps)。剧集取第一集。
+
+    E483（2026-12-11）：原来只取 Height。竖屏素材（1080x1920）的 Height 就是
+    长边 1920，判档按 `h>=1800` 直接当 2160p → 地板按 3.0 Mbps 卡，1.2–2.5 Mbps
+    的竖屏 1080p 全被判「不过地板」，一条都进不了清单。Width 必须一起取。
+    """
     kind = item.get("Type")
     target = item
     if kind == "Series":
@@ -58,19 +63,52 @@ def probe(item):
     if not m:
         return None
     h = 0
+    w = 0
     for st in m.get("MediaStreams") or []:
         if st.get("Type") == "Video":
             h = int(st.get("Height") or 0)
+            w = int(st.get("Width") or 0)
             break
     size = int(m.get("Size") or 0)
     mbps = float(m.get("Bitrate") or 0) / 1e6
-    return {"size_gb": size / 1e9, "height": h, "mbps": mbps,
+    return {"size_gb": size / 1e9, "width": w, "height": h, "mbps": mbps,
             "media_id": m.get("Id"), "container": m.get("Container"),
             "ep_item": target.get("Id"), "ep_name": target.get("Name")}
 
 
-def tier_of(h):
-    return 2160 if h >= 1800 else (1080 if h >= 1000 else (720 if h >= 700 else 0))
+def tier_of(w, h):
+    """画质档位（返回 2160/1080/720/0）。
+
+    E483：与 `invariant_audit.tier_of`（E479 后的唯一尺子）逐点一致 —— 竖屏先按
+    短边归一，再走原高度梯子。竖屏不再是 2160p，地板也就不会再按 4K 卡。
+    """
+    if w > 0 and h > w:                        # 竖屏（1080x1920）：1920 行不是 2160p
+        w, h = h, w
+    # w == 0 = 源没报宽度：不许据此降档（4K 会被算成 1080p、地板从 3.0 掉到 1.5，
+    # 等于给假 4K 开后门）。此时按高判，与 E479 之前的入库口径一致。
+    if w >= 3000 or h >= 1800:
+        return 2160
+    if w >= 1700 or h >= 1000:
+        return 1080
+    if w >= 1200 or h >= 700:
+        return 720
+    return 0
+
+
+def annotate(p):
+    """给探到的条目挂上 tier / pass_floor（纯函数，单测直接喂 dict）。"""
+    tier = tier_of(p.get("width") or 0, p["height"])
+    p["tier"] = tier
+    p["pass_floor"] = p["mbps"] >= FLOOR.get(tier, 99)
+    return p
+
+
+def res_label(p):
+    """清单里显示分辨率：竖屏写 `宽x高`（`1920p` 会让人以为它是 4K）。"""
+    w, h = int(p.get("width") or 0), int(p.get("height") or 0)
+    if w and h and h > w:
+        return "%dx%d" % (w, h)
+    return "%dp" % h
 
 
 def main():
@@ -114,10 +152,9 @@ def main():
             failed += 1
             continue
         t = str((it.get("ProviderIds") or {}).get("Tmdb"))
-        tier = tier_of(p["height"])
         p.update({"tmdb": t, "name": it.get("Name"), "year": it.get("ProductionYear"),
-                  "type": it.get("Type"), "id": it["Id"], "tier": tier,
-                  "pass_floor": p["mbps"] >= FLOOR.get(tier, 99)})
+                  "type": it.get("Type"), "id": it["Id"]})
+        annotate(p)
         out.append(p)
         if i % 25 == 0:
             print("  探了 %d/%d" % (i, len(todo)), flush=True)
@@ -135,12 +172,12 @@ def main():
     print("  >30GB  %d 条  合计 %.1f GB" % (len(over), sum(x["size_gb"] for x in over)))
     print("\n== ≤30GB 画质前 15 ==")
     for x in under[:15]:
-        print("  %-30s %4dp %6.2f Mbps %6.1f GB  %s"
-              % (str(x["name"])[:30], x["height"], x["mbps"], x["size_gb"], x["type"]))
+        print("  %-30s %9s %6.2f Mbps %6.1f GB  %s"
+              % (str(x["name"])[:30], res_label(x), x["mbps"], x["size_gb"], x["type"]))
     print("\n== >30GB 最小 5 ==")
     for x in over[:5]:
-        print("  %-30s %4dp %6.2f Mbps %6.1f GB  %s"
-              % (str(x["name"])[:30], x["height"], x["mbps"], x["size_gb"], x["type"]))
+        print("  %-30s %9s %6.2f Mbps %6.1f GB  %s"
+              % (str(x["name"])[:30], res_label(x), x["mbps"], x["size_gb"], x["type"]))
 
     if a.json:
         json.dump({"under": under, "over": over}, open(a.json, "w"), ensure_ascii=False, indent=1)

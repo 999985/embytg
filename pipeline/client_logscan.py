@@ -692,7 +692,10 @@ def main():
         import runner_parity as RP
         _nodes = [(n, p) for n, p in NODES.items()
                   if (not only or n in only) and n not in OPTIONAL]
-        _rep = RP.compare(nodes=_nodes)
+        # retry_secs=5：改完 runner 代码到推到各节点之间必然有几秒「控制面新、节点旧」。
+        # 2026-12-11 00:29 / 02:15 两条 P2 runner_code_drift 就是 E476/E477 落在推送窗口里
+        # 的假漂移（事后两边 md5 一致）。真漂移持续数分钟以上，5 秒重比只吃掉假阳。
+        _rep = RP.compare(nodes=_nodes, retry_secs=5)
         _bad = RP.drift(_rep)
         if _bad:
             findings.append((

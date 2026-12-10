@@ -404,8 +404,57 @@ def cap_wait_to_reset(wait_sec, secs_to_reset, margin=5.0, floor=60.0):
                    min(float(wait_sec), float(secs_to_reset) + float(margin))))
 
 
+def _read_ledger(db, t_day0, now, window, t_month, retry_sec=None):
+    """读台账的日/窗口/月三条，返回 ((日, 窗口, 月), 最后一次异常)。
+
+    E482（2026-12-11 03:31 实测）：本地两条 lane 同一分钟内同时报
+    `BUDGET_UNKNOWN … unable to open database file` —— 库没坏、路径没变，
+    就是那一刻打不开（sqlite 把 EMFILE/EACCES/CANTOPEN 都报成这一句）。
+    当时 5 条 lane + 6 个并发快照 + 改档清零挤在同一分钟。单这一下就让
+    闸门**整轮失明**（fail-open 是刻意的，等于放行一轮不许超支的流量）。
+
+    修法：只读查询重试一次（幂等，不会重复扣账）。
+      · 库文件**在**但打不开 = 瞬时 → 重试；成功时往 stderr 留一行可审计说明，
+        不是吞异常（下轮真坏了照样 BUDGET_UNKNOWN）。
+      · 库文件**不在** = node2-qwen 那种「压根没有 tg.db」→ 不重试，
+        立刻 BUDGET_UNKNOWN（E476 的判据不变）。
+    TG_BUDGET_RETRY_SEC 可覆盖；设 0 关掉重试（测试用）。
+    """
+    if retry_sec is None:
+        try:
+            retry_sec = float(os.environ.get("TG_BUDGET_RETRY_SEC", "1.5"))
+        except ValueError:
+            retry_sec = 1.5
+    q = "file:%s?mode=ro" % db
+    last = None
+    for i in (0, 1):
+        con = None
+        try:
+            con = sqlite3.connect(q, uri=True, timeout=10)
+            trio = (_sum_between(con, t_day0),
+                    _sum_between(con, now - window),
+                    _sum_between(con, t_month))
+            con.close()
+            if i:
+                print("# 首读失败（%s）→ 重试成功，闸门本轮照常按账" % str(last)[:80],
+                      file=sys.stderr, flush=True)
+            return trio, None
+        except Exception as e:                                     # noqa: BLE001
+            last = e
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:                                  # noqa: BLE001
+                    pass
+            if i == 0 and (retry_sec > 0) and os.path.exists(db):
+                time.sleep(retry_sec)
+            else:
+                break          # 缺库/关掉重试：立刻报，不空转
+    return None, last
+
+
 def evaluate(lane, now=None):
-    """返回决策 dict。纯函数式：只读库和配置，不睡眠。"""
+    """返回决策 dict。只读库和配置；唯一会等的路径是 E480 的瞬时读账重试。"""
     now = float(now if now is not None else time.time())
     c = cfg()
     daily = float(c["daily_gb"])
@@ -436,12 +485,11 @@ def evaluate(lane, now=None):
 
     out = {"ok": False, "lane": lane, "ts": int(now)}
     metric = os.environ.get("TG_BUDGET_METRIC", "egress")
-    try:
-        con = sqlite3.connect("file:%s?mode=ro" % db_path(), uri=True, timeout=10)
-        used_today, _ = _sum_between(con, t_day0)
-        used_window, _ = _sum_between(con, now - window)
-        used_month, _ = _sum_between(con, t_month)
-        con.close()
+    _trio, _err = _read_ledger(db_path(), t_day0, now, window, t_month)
+    if _err is None:
+        used_today = _trio[0][0]
+        used_window = _trio[1][0]
+        used_month = _trio[2][0]
         used_today_ledger = used_today
         if metric == "egress":
             # 日与月必须同一把尺子（E260）：月额度按网卡出站计费，
@@ -457,7 +505,8 @@ def evaluate(lane, now=None):
             if _eg_m is not None:
                 used_month = _eg_m
 
-    except Exception as e:                                         # noqa: BLE001
+    else:                                                          # noqa: BLE001
+        e = _err
         # 读不到账 = 不知道预算 → 不拦（拦了就是全停），但要吼出来
         # E476（2026-12-11）：以前只把原因写进 stdout 的 reason，而 run_one.sh
         # 只在 rc != 0 时落日志 —— 于是「闸门在跑、却读不到账」完全静默。

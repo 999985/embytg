@@ -15,6 +15,7 @@
    告警队列有未处理 P1             → 需人看
    闸门读不到账（BUDGET_UNKNOWN 增量） → P2（额度实际无人守）
 """
+import hashlib
 import json
 import os
 import sqlite3
@@ -153,8 +154,9 @@ def budget_unknown_problem(path=None, state_path=None):
     三个坑：
       ① 首行/残缺行：只认完整行（以 \n 结尾），offset 只推进到最后一个
          \n —— 否则写到一半的行会被下轮重复计数；
-      ② 轮转/截断：size 变小或 inode 变了 = copytruncate/新文件，此刻文件里
-         的内容全是新的，从 0 读；轮转后残留的 BUDGET_UNKNOWN 是真新增；
+      ② 轮转/截断：size 变小、inode 变了、或**前 256 字节变了** = copytruncate/
+         新文件（第三种是最阴的：体积还能长得跟原来差不多），此刻文件里的内容
+         全是新的，从 0 读；轮转后残留的 BUDGET_UNKNOWN 是真新增；
       ③ 文件不存在 = 这条 lane 还没跑过（远端节点不落本地），不是故障，
          返回 None 且不写 state（下次真出现才知道是新的）。
     """
@@ -170,10 +172,26 @@ def budget_unknown_problem(path=None, state_path=None):
             prev = json.load(f) or {}
     except Exception:                                          # noqa: BLE001
         prev = {}
+    # 轮转的第三种形态（2026-12-11 03:3x 踩到）：copytruncate 把文件重写成**体积
+    # 相近**的新内容，inode 不变、size 也没变小，只是 offset 之前的内容全变了。
+    # 只看 (inode, size) 会从旧 offset 往后读 → 整段新内容静默丢失（那时一条
+    # BUDGET_UNKNOWN 就是这么消失的）。状态里再存「前 256 字节的 sha1」，
+    # 头部变了就当新文件从 0 读。
+    try:
+        with open(p, "rb") as f:
+            head = hashlib.sha1(f.read(256)).hexdigest()
+    except OSError:
+        return None
+    # 头部指纹只在「上次读到的位置已经超过 256 字节」时可比：文件更短时，
+    # 前 256 字节包含整份内容，任何追加都会改变它 —— 那样等同于每轮从 0 读，
+    # 增量口径就废了（E477 的「同一条只报一次」会红）。
+    prev_off = int(prev.get("offset") or 0) if prev.get("path") == p else -1
+    head_ok = bool(prev.get("head")) and prev_off >= 256 and st.st_size >= 256
     offset = 0
     if (prev.get("path") == p and prev.get("inode") == st.st_ino
-            and 0 <= int(prev.get("offset") or 0) <= st.st_size):
-        offset = int(prev["offset"])
+            and 0 <= prev_off <= st.st_size
+            and (not head_ok or prev.get("head") == head)):
+        offset = prev_off
     try:
         with open(p, "rb") as f:
             f.seek(offset)
@@ -190,7 +208,8 @@ def budget_unknown_problem(path=None, state_path=None):
         os.makedirs(os.path.dirname(sp), exist_ok=True)
         tmp = sp + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"path": p, "inode": st.st_ino, "offset": offset}, f)
+            json.dump({"path": p, "inode": st.st_ino, "offset": offset,
+                       "head": head}, f)
         os.replace(tmp, sp)
     except OSError:
         pass

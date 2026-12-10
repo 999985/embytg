@@ -590,7 +590,7 @@ def fix_code_drift(apply):
         out["blocked"].append("import runner_parity 失败：%s" % str(e)[:120])
         return out
     try:
-        rep = RP.compare()
+        rep = RP.compare(retry_secs=5)
     except Exception as e:                                      # noqa: BLE001
         out["blocked"].append("compare 失败：%s" % str(e)[:120])
         return out
@@ -648,7 +648,7 @@ def fix_code_drift(apply):
 
     if apply and out["fixed"]:
         try:
-            left = RP.drift(RP.compare())
+            left = RP.drift(RP.compare(retry_secs=5))
         except Exception as e:                                  # noqa: BLE001
             out["blocked"].append("复核失败：%s" % str(e)[:100])
             return out
