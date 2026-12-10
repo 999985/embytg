@@ -9,6 +9,7 @@
 
    迁移在跑但 30 分钟没进展        → 卡住
    C1 三方不相等                   → 数据可能错乱
+   契约文件取不到 / 超过 2h 未更新   → C1 已无监测（看不到 ≠ 正常）
    磁盘剩余 < 8G                   → 将满
    Emby 不可达                     → P0
    告警队列有未处理 P1             → 需人看
@@ -23,7 +24,11 @@ import time
 HERE = "/opt/embytg/pipeline"
 DB = os.path.join(HERE, "tg.db")
 OUT = os.path.join(HERE, "logs", "metrics.jsonl")
+CONTRACT = os.path.join(HERE, "logs", "integrity_contract.json")
 EMBY = "http://127.0.0.1:8096"
+# 契约文件由 autoops 每 30 分钟重写一次；超过这个年龄 = 契约链自己停了，C1 已无监测。
+# 1 小时以内只「不判 C1」（避免拿化石判据报警），超过才报「看不到」。
+CONTRACT_MAX_AGE = int(os.environ.get("EMBYTG_CONTRACT_MAX_AGE", "7200"))
 
 
 def sh(cmd, timeout=60):
@@ -70,7 +75,7 @@ def c1_problem(d, now=None):
     计数只用于展示，且「文件缺失/超过 1 小时」时不判，避免拿化石告警。
     """
     if not isinstance(d, dict) or "C1" not in d:
-        return False, "取不到"
+        return False, "取不到", "P1"
     c = d["C1"]
     text = "C1 三方集合   teldrive %s / 台账 %s / Emby %s" % (
         c.get("teldrive", 0), c.get("ledger", 0), c.get("emby", 0))
@@ -80,7 +85,7 @@ def c1_problem(d, now=None):
     except Exception:                                              # noqa: BLE001
         stale = True
     if stale:
-        return False, text
+        return False, text, "P1"
     bad = not bool((d.get("verdict") or {}).get("C1_三方集合", True))
     # 小偏差降级：台账 30 分钟一轮、Emby 扫描有延迟，三方差 ≤3 基本都是在飞状态，
     # 下一次复核就自愈（2026-12-09：一天 3 次 P1 全是这种）。
@@ -97,6 +102,27 @@ def c1_problem(d, now=None):
     return bad, text, ("P2" if bad and small else "P1")
 
 
+def contract_stale_problem(age, max_age=None):
+    """契约文件太旧/取不到 = C1 已经没有监测。返回问题文本，正常时返回 None。
+
+    2026-12-10 10:2x：c1_problem 的「取不到/过期」分支原来返回 2 元组，而 main()
+    按 3 元组解包 → ValueError 被 except 吞掉 → c1_ok 保持 True。等于契约链一停、
+    C1 断了也没人知道（「观测不到」被写成了「正常」，CRON_COMMON §三 明令禁止）。
+    """
+    if age is None:
+        return "契约取不到（C1 无监测）"
+    limit = CONTRACT_MAX_AGE if max_age is None else max_age
+    if age > limit:
+        return "契约 %.1fh 未更新（C1 无监测）" % (age / 3600.0)
+    return None
+
+
+def _alert(level, code, msg):
+    sys.path.insert(0, HERE)
+    import alert
+    alert.alert(level, code, msg)
+
+
 def main():
     now = time.time()
     flat, total = flat_count()
@@ -104,15 +130,16 @@ def main():
     disk = sh("df --output=avail -BG / | tail -1 | tr -dc '0-9'") or "0"
     emby = sh("curl -s -o /dev/null -w '%{http_code}' --max-time 10 " + EMBY + "/System/Info/Public")
     svc = sh("systemctl is-active embytg-pertitle embytg-pertitle-parallel 2>/dev/null | tr '\\n' ','")
-    c1, c1_ok, c1_level = "取不到", True, "P1"
+    c1, c1_ok, c1_level, c1_age = "取不到", True, "P1", None
     try:
-        _d = json.load(open(os.path.join(HERE, "logs", "integrity_contract.json"),
-                            encoding="utf-8"))
+        with open(CONTRACT, encoding="utf-8") as _f:
+            _d = json.load(_f)
         _bad, c1, _lv = c1_problem(_d)
         c1_ok = not _bad
         c1_level = _lv
+        c1_age = now - float(_d.get("ts") or 0)
     except Exception:                                          # noqa: BLE001
-        pass
+        c1_age = None
     row = {"ts": now, "flat": flat, "total": total, "remain": remain, "disk_gb": int(disk or 0),
            "emby": emby, "svc": svc, "c1": c1}
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
@@ -127,6 +154,9 @@ def main():
         problems.append("磁盘剩余 %sG < 8G" % disk)
     if not c1_ok:
         problems.append("C1 不相等：%s" % c1.strip()[:60])
+    _stale = contract_stale_problem(c1_age)
+    if _stale:
+        problems.append(_stale)
     # 迁移是否卡住：服务确实 active + 迁移器自己说还有可迁的 + 30 分钟没降。
     # running 必须按逗号分段精确比对：`"active" in "inactive,inactive,"` 恒为真（10:12 假 P1）。
     running = any(p.strip() == "active" for p in svc.split(","))
@@ -140,10 +170,10 @@ def main():
             pass
     if problems:
         print("值班异常：" + "；".join(problems))
+        # 契约过期只是「看不到」，不是数据错乱 → 单独出现时 P2；其余仍 P1。
+        level = c1_level if not c1_ok else ("P2" if len(problems) == 1 else "P1")
         try:
-            sys.path.insert(0, HERE)
-            import alert
-            alert.alert(c1_level, "commander_watch", "；".join(problems))
+            _alert(level, "commander_watch", "；".join(problems))
         except Exception:                                      # noqa: BLE001
             pass
     return 0
