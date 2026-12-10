@@ -105,7 +105,8 @@
   "traffic_split.py",
   "chapanda.py",
   "chapanda_pick.py",
-  "chapanda_ingest.py"
+  "chapanda_ingest.py",
+  "chapanda_direct.py"
  ],
  "rule": "prod=systemd/timer/run_one 可达；cron=Hermes cron 点名；tool=有 CLI 入口；legacy=无入口也无人调用",
  "tool": [

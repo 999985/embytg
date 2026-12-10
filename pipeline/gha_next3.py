@@ -2618,6 +2618,11 @@ def _source_url(st, episode_id, media_source_id=""):
     if getattr(st, "label", "") == "emos.enic65.eu.org":
         import emos_direct
         return emos_direct.direct_url(st.host, st.token, episode_id)
+    # chapanda（YiYi-play-agent）：流 Id 在 DirectStreamUrl 里（ep-XXXX），
+    # 用聚合 Id（agg-XXX）去取只会回 6 秒占位片。见 chapanda_direct.py。
+    if getattr(st, "label", "") == "live.chapanda.sbs":
+        import chapanda_direct
+        return chapanda_direct.direct_url(st.host, st.token, episode_id)
     # E228：lite 实测「带 api_key 反而 404、把 token 放 X-Emby-Authorization 里
     # 才 206」，所以这类源用 auth_via_header 开关，URL 不带 api_key。
     if _auth_via_header(getattr(st, "label", "")):
