@@ -651,17 +651,37 @@ def unit_restart_window(unit, minutes=UNIT_RESTART_WINDOW_MIN):
     `Failed with result` = 该次退出不是成功退出（exit-code/signal/timeout…）。
     干净退出的再启（代码热更新、空闲重启）不计入 failed。
     """
-    rc, out = run("journalctl -u %s --since '-%dmin' -o cat --no-pager" % (unit, minutes),
+    # 2026-12-10：改用 short-unix（行首是 epoch），才能算出「最后一次失败距今多久」。
+    # 只用 6h 窗口计数会出现「已经好了 45 分钟还在每小时报一次 P1」——mount 13:43
+    # 那场风暴修好之后 14:48/15:48 又各报一次，就是因为历史计数还留在窗口里。
+    rc, out = run("journalctl -u %s --since '-%dmin' -o short-unix --no-pager" % (unit, minutes),
                   timeout=30)
     if rc != 0:
         return None
     restarts = failed = 0
+    last_fail = 0.0
     for ln in (out or "").splitlines():
-        if "Scheduled restart job" in ln:
+        # 正式路径用 `-o short-unix`（行首是 epoch），但历史用例/别的调用方可能
+        # 传 `-o cat` 的裸文本 —— 两种都要能数，只是裸文本算不出"多久前"。
+        parts = ln.split(" ", 1)
+        ts = 0.0
+        if parts and parts[0].replace(".", "", 1).isdigit():
+            try:
+                ts = float(parts[0])
+            except ValueError:
+                ts = 0.0
+            rest = parts[1] if len(parts) > 1 else ""
+        else:
+            rest = ln
+        if "Scheduled restart job" in rest:
             restarts += 1
-        elif "Failed with result" in ln:
+        elif "Failed with result" in rest:
             failed += 1
-    return {"restarts": restarts, "failed": failed, "minutes": minutes}
+            if ts:
+                last_fail = max(last_fail, ts)
+    age = (time.time() - last_fail) / 60.0 if last_fail else None
+    return {"restarts": restarts, "failed": failed, "minutes": minutes,
+            "last_fail_age_min": None if age is None else round(age, 1)}
 
 
 def sense():
@@ -980,11 +1000,16 @@ def analyze(f, st=None):
             continue
         failed, restarts = int(w.get("failed") or 0), int(w.get("restarts") or 0)
         mins = int(w.get("minutes") or UNIT_RESTART_WINDOW_MIN)
-        if failed >= RESTART_FAIL_P1:
+        # 只在**还在崩**的时候报：最后一次失败距今超过 15 分钟 = 已经恢复，
+        # 历史计数不该继续每小时喊一次（告警要代表当前状态，不是历史档案）。
+        age = w.get("last_fail_age_min")
+        still = age is None or float(age) <= 15.0
+        if failed >= RESTART_FAIL_P1 and still:
             out.append(("P1", "restart_storm",
-                        "%s 近 %d 分钟内失败退出 %d 次（再启 %d 次，Result=%s）"
-                        % (unit, mins, failed, restarts, rres.get(unit) or "?"), "alert"))
-        elif restarts >= RESTART_SPIN_P2:
+                        "%s 近 %d 分钟内失败退出 %d 次（再启 %d 次，Result=%s，最后一次 %.0f 分钟前）"
+                        % (unit, mins, failed, restarts, rres.get(unit) or "?",
+                           float(age) if age is not None else -1.0), "alert"))
+        elif restarts >= RESTART_SPIN_P2 and still:
             out.append(("P2", "restart_spin",
                         "%s 近 %d 分钟内重启 %d 次（均干净退出：代码热更新/部署过频）"
                         % (unit, mins, restarts), "alert"))
