@@ -90,17 +90,24 @@ def _retry(fn, what="lease"):
 
 def conn():
     c = sqlite3.connect(DB, timeout=max(5.0, LEASE_BUSY_MS / 1000.0))
-    c.execute("PRAGMA busy_timeout=%d" % LEASE_BUSY_MS)
-    # E377：原来每次调用都执行 CREATE TABLE IF NOT EXISTS —— 那是写锁，
-    # 十几个 runner 每 20s 轮一次，纯属自己跟自己抢。改成只读探测，
-    # 只有真的缺表（全新库）才建。
+    # 建连后任何一步失败（busy_timeout pragma、只读探测、建表）都必须关掉再抛 ——
+    # 否则 _retry 每次重试都留一个未关的连接（实测：acquire 撞锁重试一轮漏一个，
+    # GC 时才冒 `unclosed database`，测试侧表现为别人的 stderr 里多几行）。
     try:
-        c.execute("select 1 from cred_leases limit 0")
-    except sqlite3.OperationalError as e:
-        if "no such table" not in str(e).lower():
-            raise
-        c.execute(SCHEMA)
-        c.commit()
+        c.execute("PRAGMA busy_timeout=%d" % LEASE_BUSY_MS)
+        # E377：原来每次调用都执行 CREATE TABLE IF NOT EXISTS —— 那是写锁，
+        # 十几个 runner 每 20s 轮一次，纯属自己跟自己抢。改成只读探测，
+        # 只有真的缺表（全新库）才建。
+        try:
+            c.execute("select 1 from cred_leases limit 0")
+        except sqlite3.OperationalError as e:
+            if "no such table" not in str(e).lower():
+                raise
+            c.execute(SCHEMA)
+            c.commit()
+    except BaseException:
+        c.close()
+        raise
     return c
 
 

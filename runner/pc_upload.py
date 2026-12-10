@@ -348,6 +348,48 @@ def job_eta_exceeded(remaining_bytes, done_bytes, elapsed, budget,
     return (rem / (done / el)) > bud
 
 
+ETA_BUDGET_GUARD_SEC = 300
+
+
+def eta_budget_sec(env=None):
+    """整单早停预算（秒）。0 = 关闭早停（只跑不判）。
+
+    E466（2026-12-10）：**早停闸门必须由真实墙钟推导，不能借「领片预算」。**
+
+    旧实现 `EMBYTG_UPLOAD_ETA_BUDGET_SEC → EMBYTG_LANE_UPLOAD_BUDGET_SEC → 6000`，
+    把两个不同的问题塞进一个数字：
+      · 领片（gha_next3.rate_limited_max_gb）：0.22MB/s × 6000s × 0.8 ≈ 1.06GB ——
+        「这单值不值得试」的规划口径；
+      · 早停（这里）：「按当前实测速率，这单能不能在进程被墙钟杀掉之前跑完」。
+
+    实测代价（2026-12-10，node2-qwen slot3/4/5）：全天 14 次 ETA_TOO_SLOW，其中 5 次
+    的预计完成时间是 6029 / 6120 / 6134 / 6460 / 6983s —— 全部小于
+    `TG_UPLOAD_TIMEOUT=7200` 的墙钟，却在 6000s 被判决杀；5 集（5.19GB 源站下载）
+    白费，对应 5 个 key 当天仍未入库（`state_key` 全空）。6000 不是「太慢」的判据，
+    它只是领片时的规划数 —— 墙钟才是物理事实。
+
+    默认 = 墙钟 − ETA_BUDGET_GUARD_SEC（300s ≈ 一个 26-32MiB 区段在途 + manifest
+    落盘的余量）。墙钟取 `TG_UPLOAD_TIMEOUT`（run_one.sh 导出，默认 7200）。
+    墙钟未知/异常时回落到旧的 6000，行为不倒退。
+    显式 `EMBYTG_UPLOAD_ETA_BUDGET_SEC` 优先（测试与排障仍可把它压到 2s 或 0）。
+    """
+    e = os.environ if env is None else env
+    raw = e.get("EMBYTG_UPLOAD_ETA_BUDGET_SEC")
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return max(0, int(float(raw)))
+        except (TypeError, ValueError):
+            pass
+    try:
+        wall = float(e.get("TG_UPLOAD_TIMEOUT") or 7200)
+    except (TypeError, ValueError):
+        wall = 7200.0
+    if wall <= 600:
+        return 6000
+    return int(max(600, wall - ETA_BUDGET_GUARD_SEC))
+
+
+
 def feasible_weights(slots, weights, chunk_bytes, mbps_by_slot,
                      floor_timeout=1800, safety=0.9, min_rate_floor=0.0):
     """E173：把「一个区段在 floor 预算内物理上跑不完」的会话权重压到 0。
@@ -1584,14 +1626,14 @@ def main():
     elif a.worker_timeout and a.worker_timeout > 0:
         print("  区段超时=固定 %ds（TG_WORKER_TIMEOUT 显式覆盖）"
               % a.worker_timeout, flush=True)
-    # E216：整单墙钟预算，与 gha_next3.rate_limited_max_gb 同一口径（默认 6000s）。
+    # E216 / E466：整单早停预算 = 真实墙钟 − 余量（见 eta_budget_sec 的注释）。
+    # 注意与 gha_next3.rate_limited_max_gb 的「领片预算」是**两个问题**，不再共用 6000。
     # 0 = 关闭早停（只跑不判）。
-    try:
-        _eta_budget = int(os.getenv("EMBYTG_UPLOAD_ETA_BUDGET_SEC",
-                                    os.getenv("EMBYTG_LANE_UPLOAD_BUDGET_SEC",
-                                              "6000")) or 0)
-    except ValueError:
-        _eta_budget = 6000
+    _eta_budget = eta_budget_sec()
+    if _eta_budget > 0:
+        print("  整单早停预算=%ds（墙钟 TG_UPLOAD_TIMEOUT=%ss − 余量 %ds）"
+              % (_eta_budget, os.getenv("TG_UPLOAD_TIMEOUT") or "7200",
+                 ETA_BUDGET_GUARD_SEC), flush=True)
     _eta_parts = 0            # 本轮（不含历史 manifest）落地的区段数
     # 样本门槛：默认「至少 300s 且至少 2 段」才判；测试/调试可用环境变量收紧。
     try:

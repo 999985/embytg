@@ -18,6 +18,7 @@ IDLE_MIN="${LOOP_IDLE_MIN:-20}"
 IDLE_MAX="${LOOP_IDLE_MAX:-300}"
 sleep_s="$IDLE_MIN"
 first=0   # E393：0-20s 抖动只在进程启动第一轮做
+last_inode=""   # E466：run_one.sh 的 inode，变了就记一行（部署可见性）
 bad=0     # E455：run_one.sh 语法闸门的连续失败计数
 
 mkdir -p "$BASE/logs"
@@ -32,9 +33,25 @@ while true; do
     # 「config error rc=2」，真因（脚本被改）一点痕迹都没有。
     # 部署侧的正解是原子替换（tmp + mv，见 runner_deploy.sh E385）；这里是兜底：
     # 语法都过不了的 run_one.sh 一律不跑，连续 3 次才交 systemd 判 failed。
-    if ! bash -n "$BASE/run_one.sh" 2>>"$LOG"; then
+    # E466（2026-12-10）：**执行快照，不执行活文件。**
+    # E455 的 bash -n 闸门只挡得住「新起一轮时文件已经坏了」，挡不住「跑到一半被改写」：
+    # bash 边读边执行，就地覆盖同一 inode（write_file / patch / heredoc 这类写法）会让
+    # 正在跑的进程从旧字节偏移继续读新内容 → 执行半行命令，返回码随内容而定。
+    # 18:25:17 一次就地部署 run_one.sh，同一秒起 slot2 与 slot1 先后 rc=2 被判 failed；
+    # slot1 那单已把 4.4GB 全部传上 TG，却停在 finish 之前（孤儿上传），日志只剩一行
+    # 「config error rc=2」，真因毫无痕迹 —— 语法闸门当时是通过的，因为文件本身没坏，
+    # 坏的是「正在读它的人」。正解不是加判断，而是让执行对象不可变：每轮把 run_one.sh
+    # 复制成本轮独占的快照（新 inode）再执行，此后任何时刻改写活文件都影响不到在跑的进程。
+    SNAP="$BASE/work/.run_one.snap.$$.sh"
+    cur_inode=$(stat -c '%d:%i' "$BASE/run_one.sh" 2>/dev/null || echo '?')
+    if [ "$cur_inode" != "${last_inode:-}" ]; then
+        echo "$(date '+%F %T') [loop] SCRIPT_CHANGED inode=${last_inode:-?}→$cur_inode（此后各轮按快照执行，在跑的进程不受影响）" >>"$LOG"
+        last_inode="$cur_inode"
+    fi
+    if ! cp -f "$BASE/run_one.sh" "$SNAP" 2>>"$LOG" || ! bash -n "$SNAP" 2>>"$LOG"; then
         bad=$((bad + 1))
-        echo "$(date '+%F %T') [loop] SCRIPT_INVALID run_one.sh 语法不过（连续 $bad 次），本轮不执行" >>"$LOG"
+        echo "$(date '+%F %T') [loop] SCRIPT_INVALID 快照复制/语法不过（连续 $bad 次），本轮不执行" >>"$LOG"
+        rm -f -- "$SNAP"
         if [ "$bad" -ge 3 ]; then
             echo "$(date '+%F %T') [loop] SCRIPT_INVALID 连续 3 次 → exit 2（交 systemd 判 failed）" >>"$LOG"
             exit 2
@@ -43,8 +60,9 @@ while true; do
         continue
     fi
     bad=0
-    RUNNER_SKIP_JITTER="$first" bash "$BASE/run_one.sh" >>"$LOG" 2>&1
+    RUNNER_SKIP_JITTER="$first" bash "$SNAP" >>"$LOG" 2>&1
     rc=$?
+    rm -f -- "$SNAP"
     dur=$(( $(date +%s) - t0 ))
     first=1
 
