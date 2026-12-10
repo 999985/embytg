@@ -18,7 +18,7 @@ IDLE_MIN="${LOOP_IDLE_MIN:-20}"
 IDLE_MAX="${LOOP_IDLE_MAX:-300}"
 sleep_s="$IDLE_MIN"
 first=0   # E393：0-20s 抖动只在进程启动第一轮做
-last_inode=""   # E466：run_one.sh 的 inode，变了就记一行（部署可见性）
+last_inode=""   # E468：run_one.sh 的 inode，变了就记一行（部署可见性）
 bad=0     # E455：run_one.sh 语法闸门的连续失败计数
 
 mkdir -p "$BASE/logs"
@@ -33,7 +33,7 @@ while true; do
     # 「config error rc=2」，真因（脚本被改）一点痕迹都没有。
     # 部署侧的正解是原子替换（tmp + mv，见 runner_deploy.sh E385）；这里是兜底：
     # 语法都过不了的 run_one.sh 一律不跑，连续 3 次才交 systemd 判 failed。
-    # E466（2026-12-10）：**执行快照，不执行活文件。**
+    # E468（2026-12-10）：**执行快照，不执行活文件。**
     # E455 的 bash -n 闸门只挡得住「新起一轮时文件已经坏了」，挡不住「跑到一半被改写」：
     # bash 边读边执行，就地覆盖同一 inode（write_file / patch / heredoc 这类写法）会让
     # 正在跑的进程从旧字节偏移继续读新内容 → 执行半行命令，返回码随内容而定。
