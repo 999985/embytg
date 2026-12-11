@@ -3701,6 +3701,43 @@ def rate_limited_max_gb(base_gb, mbps, budget_sec=None, floor_gb=None):
     return round(min(float(base_gb), cap), 3)
 
 
+def order_by_source_affinity(items, allowed, load):
+    """E508：**同源在飞的条目排到队尾**（软亲和，不互斥）。
+
+    2026-12-12 02:16/02:26 两轮 slot3 下载直接 `源返回 HTTP 429`（lite.cn2gias.uk），
+    同一时刻本机 slot1 正在下同一部剧的下一集、也走 lite —— 项目规则写着「单源并发 1」，
+    但那时只有控制面元数据 GET 有闸，下载流是各 lane 各自的 requests，没有跨机信号量。
+    E508 只把「撞到 429 就丢整轮」改成「等一会儿再试」，没有减少撞的次数。
+
+    这里做的是**排序**而不是排除：`load` 来自 tg.db.job_claim（所有 lane、所有机器），
+    同源已有在飞 claim 的条目降到队尾，让还有别的源可选的 lane 先去别处；
+    队列里如果只剩这一个源，排序不变 —— 不会把 lane 饿死（硬互斥要另一档改动）。
+
+    返回新列表：稳定排序，同档内保留调用方原本的次序（命中率/游标）。
+    """
+    load = {str(k): int(v or 0) for k, v in (load or {}).items()}
+    allowed = {str(x) for x in (allowed or ())}
+
+    def _rank(x):
+        lab = str(x.get("source_label") or "")
+        if allowed and lab not in allowed:
+            return 2
+        return 1 if load.get(lab) else 0
+
+    return sorted(items, key=_rank)
+
+
+def affinity_demoted(items, allowed, load):
+    """有多少条被「同源在飞」降权（只用于日志与验收，不改行为）。"""
+    load = {str(k): int(v or 0) for k, v in (load or {}).items()}
+    n = 0
+    for x in items:
+        lab = str(x.get("source_label") or "")
+        if (not allowed or lab in allowed) and load.get(lab):
+            n += 1
+    return n
+
+
 def cool_pool_slot(slot, sec=None):
     """把一个「实测跑不动」的号放进池子冷却（跨进程安全，E234）。
 
@@ -4286,7 +4323,19 @@ def main():
     # 本轮每源预检「不是视频」的连败计数；封顶逻辑与理由见 _note_preflight_run_skip。
     _run_pf_fail = {}
     if _aset:
-        items = sorted(items, key=lambda _x: 0 if _x.get("source_label") in _aset else 1)
+        # E508：先按「点名源可用」排，再在可用集合内把**同源已有在飞 claim** 的条目降到队尾。
+        # 理由与红线见 order_by_source_affinity 的 docstring（排序不是互斥，剩一个源时不变）。
+        # 回滚开关：GHA_SOURCE_AFFINITY=0 退回旧的两档排序（不重启 lane，下一轮即生效）。
+        if os.environ.get("GHA_SOURCE_AFFINITY", "1") == "0":
+            items = sorted(items, key=lambda _x: 0 if _x.get("source_label") in _aset else 1)
+        else:
+            _dem = affinity_demoted(items, _aset, leased_load)
+            items = order_by_source_affinity(items, _aset, leased_load)
+            if _dem:
+                _busy = {k: v for k, v in (leased_load or {}).items() if v}
+                print("  同源在飞降权 %d 条（%s）" % (
+                    _dem, ",".join("%s×%d" % (k, v) for k, v in sorted(_busy.items()))),
+                    file=sys.stderr, flush=True)
     attempts = 0
     # 2026-11-14：no_job 只告诉我们“试了 N 条都跳过”，不告诉为什么。
     # 排查时只能猜（cooldown？series_active？no_source？）。

@@ -260,21 +260,59 @@ mkdir -p "$BASE/work" "$TG_MANIFEST_DIR" "$TG_PARTIAL_DIR" "$MEDIA_DIR"
 # "已有实例在跑"，于是一小时一小时地空转（qwen 实测停了 1 小时）。
 # 判据：锁文件在 + 一个 run_one 进程都没有 → 一定是泄漏，删锁重来。
 LOCKF="/run/lock/embytg-runner-slot${SLOT}.lock"
+# 2026-12-12（E512）：**「本槽有没有活实例」必须认得快照名。**
+#
+# 现场：多槽启动器（runner-4/start_lane.sh）把 run_one.sh 复制成
+# `$base/work/.run_one.snap.slotN.<pid>.sh` 再执行，cmdline 里没有 "run_one.sh"；
+# 而 E448 的漏锁清理只 `pgrep -f "run_one\.sh"` → 看不见快照实例 → 认为本槽没人跑
+# → 删掉锁文件 → 第二个实例锁到新 inode 并继续 → 它的「清孤儿」把在飞实例的
+# gha_upload/gha_download TERM 掉。slot4 实测 **22 次清孤儿 / 22 次 rc=143** 一一对应；
+# slot3 的 15:37/15:38 两次 rc=143 前也是同一形状。
+#
+# 判据三件事，缺一条就会重演：
+#   ① 认得快照名（`-- .run_one.snap.slotN.`）；
+#   ② 只数「实例根」（父进程不在候选集合里）—— 子 shell / 心跳子进程不算第二个实例；
+#   ③ 槽号认 `RUNNER_SLOT` 环境变量（启动器导出，快照实例也带着），cwd 只做兜底
+#      —— 多槽启动器的 cwd 是 runner-4，按 cwd 判会把 slot3 的实例认成别人的。
+slot_instance_pids() {
+  local _all _p _pp _rs _c _cmd
+  _all=$(pgrep -f 'run_one\.sh|\.run_one\.snap\.' 2>/dev/null || true)
+  for _p in $_all; do
+    [ "$_p" = "$$" ] && continue
+    _pp=$(sed 's/.*) //' "/proc/$_p/stat" 2>/dev/null | awk '{print $2}')
+    [ -z "$_pp" ] && continue
+    case " $_all " in *" $_pp "*) continue ;; esac      # 子进程，不是实例根
+    _cmd=$(tr '\0' ' ' <"/proc/$_p/cmdline" 2>/dev/null || true)
+    case "$_cmd" in *" -c "*) continue ;; esac          # 内联脚本（探针/巡检）不是实例
+    case "$_cmd" in *run_one.sh*|*run_one.snap.*) ;; *) continue ;; esac
+    _rs=$(tr '\0' '\n' <"/proc/$_p/environ" 2>/dev/null | sed -n 's/^RUNNER_SLOT=//p' | head -1)
+    _c=$(readlink "/proc/$_p/cwd" 2>/dev/null || true)
+    if [ "$_rs" = "$SLOT" ] || { [ -z "$_rs" ] && [ "$_c" = "$BASE" ]; }; then
+      echo "$_p"
+    fi
+  done
+}
+
 # 判据要精确到「锁真的被持有」：先试探一次 flock。
-# 只在「被持有 + 一个 run_one 进程都没有」时才删 —— 单纯看文件存在会误删
+# 只在「被持有 + 本槽一个活实例都没有」时才删 —— 单纯看文件存在会误删
 # 并发启动时的合法锁（两个 run_one 同时起，会各自锁到不同 inode 上）。
 if [ -e "$LOCKF" ] && ! flock -n "$LOCKF" true 2>/dev/null; then
   # 2026-12-11：原来数的是「全机所有 run_one」，而 qwen 一台跑 4 条 lane，
   # 只要别的槽在跑，_others 就永远 >0 —— 本槽的泄漏锁永远清不掉，
   # 于是 slot6 每轮秒退 "already active" 空转（加新槽时实测）。
-  # 改成只数**本槽目录**下的 run_one：别的槽与我无关。
-  _others=0
-  for _p in $(pgrep -f "run_one\.sh" 2>/dev/null); do
-    [ "$_p" = "$$" ] && continue
-    _c=$(readlink "/proc/$_p/cwd" 2>/dev/null || true)
-    [ "$_c" = "$BASE" ] && _others=$((_others + 1))
+  # 2026-12-12（E512）：判据从「有没有实例进程」升级成「占有者是不是活实例」。
+  # 只看实例进程会被两种情况骗：① 实例的残留子 shell（ppid=1）被当成实例；
+  # ② 实例活着但锁早就被别人换过 inode（锁不是它占的）。这里直接问 fd：
+  # 活实例的 /proc/<pid>/fd 里有这个锁文件才拦删除；envd/残留子 shell 占着的
+  # 一律按泄漏删掉（它们不会自己放）。
+  _held_by_live=0
+  for _p in $(slot_instance_pids 2>/dev/null); do
+    if ls -l "/proc/$_p/fd" 2>/dev/null | grep -qF -- "$LOCKF"; then
+      _held_by_live=1
+      break
+    fi
   done
-  if [ "${_others:-0}" -eq 0 ]; then
+  if [ "${_held_by_live:-0}" -eq 0 ]; then
     rm -f "$LOCKF" 2>/dev/null || true
   fi
 fi
@@ -284,14 +322,26 @@ flock -n 9 || { echo "runner slot $SLOT already active"; exit 0; }
 # 2026-12-10（E448 同案）：kill run_one.sh **不会**带走它的 python 子进程
 # （bash 不转发信号），孤儿 gha_upload/gha_download 会继续占账号带宽和上传台账，
 # 新任务于是永远传不完（qwen 实测卡了 1 小时）。
-# 拿到锁就说明本 slot 只该有一个 runner —— 带 -slotN- 的孤儿一律清掉。
+# 2026-12-12（E512）：**只清真孤儿（PPid==1）**。旧判据只看 cmdline 带 `-slotN-`，
+# 于是第二个实例（锁被换 inode 才进来的）会把在飞实例的 python 子进程一起 TERM 掉
+# —— slot4 实测 22 次「清掉孤儿」/ 22 次 rc=143 一一对应，slot3 15:37 的两次也是。
+# 有活父进程的子进程由它自己的 run_one 收尾，这里一个都不许动。
+_slot_skipped=0
 for _p in $(pgrep -f "gha_upload\.py|gha_download\.py" 2>/dev/null); do
   _cmd=$(tr '\0' ' ' <"/proc/$_p/cmdline" 2>/dev/null || true)
   case "$_cmd" in
-    *"-slot${SLOT}-"*) kill -TERM "$_p" 2>/dev/null || true
-                       echo "runner slot $SLOT 清掉孤儿 ${_p}（上一轮遗留的 python 子进程）" ;;
+    *"-slot${SLOT}-"*)
+      _pp=$(sed 's/.*) //' "/proc/$_p/stat" 2>/dev/null | awk '{print $2}')
+      if [ "${_pp:-0}" = "1" ]; then
+        kill -TERM "$_p" 2>/dev/null || true
+        echo "runner slot $SLOT 清掉孤儿 ${_p}（上一轮遗留的 python 子进程）"
+      else
+        _slot_skipped=$((_slot_skipped + 1))
+      fi
+      ;;
   esac
 done
+[ "${_slot_skipped:-0}" -gt 0 ] && echo "runner slot $SLOT 跳过 ${_slot_skipped} 个非孤儿 python（父进程还在）"
 
 # 账号级租约在 log() 定义之后才拿（函数体里要用 log，提前调用会 command not found）
 
