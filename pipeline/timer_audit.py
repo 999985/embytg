@@ -125,24 +125,30 @@ def _failure_lines(txt, unit=None):
     return len(fails), last
 
 
+UNIT_SUFFIX_RE = re.compile(
+    r"^[A-Za-z0-9@:_.\-\\]+\.(?:service|timer|socket|mount|target|path|slice|"
+    r"scope|automount|device|swap)$")
+
+
 def _unit_names(raw):
     """把 `systemctl list-units` 的输出解析成单元名。
 
     2026-12-11（E492）：`--no-legend` **不去掉**失败/未激活单元前面的 `●`
-    标记 —— 于是 `awk '{print $1}'` 返回的是 `●`，那个单元的**名字**被丢掉了。
-    后果正好打在最该被巡检的时刻：单元一进入 failed，巡检就看不见它了；
-    同时状态文件里多出一条名为 `●` 的垃圾游标（现场证据).
-    两层兜底：调用处带 `--plain`（systemd 自己不写标记），这里再丢弃任何
-    不含 `.` 的 token（单元名必带后缀）。
+    标记，而标记与单元名之间是**空格**：
+    `● embytg-mount.service loaded failed failed ...`。
+    旧代码 `awk '{print $1}'` 于是拿到 `●`，单元名被丢掉 —— 正好在最该被
+    巡检的时刻漏报（单元一进 failed 就从列表里消失），状态文件里还留下
+    一条名为 `●` 的垃圾游标（现场证据）。
+    两层兜底：调用处带 `--plain`（systemd 自己不写标记）；这里逐 token 找
+    第一个匹配单元名语法的 token，标记/图例/`0 loaded units listed.` 都丢弃。
     """
     out = []
     for line in (raw or "").splitlines():
         for tok in line.split():
             name = tok.strip("●*×").strip()
-            if "." not in name:
-                continue        # 标记 `●` / 计数行 / 图例都落这里
-            out.append(name)
-            break
+            if UNIT_SUFFIX_RE.match(name):
+                out.append(name)
+                break
     return out
 
 
