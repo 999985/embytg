@@ -88,12 +88,15 @@ def start_cmd(unit):
     """
     q = shlex.quote(unit)
     # 2026-12-11（E483）：**撞过 StartLimitBurst 的 unit 必须先 reset-failed。**
-    # mount 12-10 连崩 83 次后加了 StartLimitBurst=5，但恢复路径（watch_lanes /
-    # autofix / emby_watchdog）只发 start/restart —— 处于 start-limit-hit 的 unit
-    # 会被 systemd 直接拒绝（"start request repeated too quickly"），于是「已重启」
-    # 的日志写在 rc≠0 上，lane 实际停到窗口过去（最长 10 分钟）才被下一次拉起。
-    return ("systemctl reset-failed %s >/dev/null 2>&1 || true; "
-            "systemctl enable %s >/dev/null 2>&1 || true; systemctl start %s" % (q, q, q))
+    # mount 12-10 连崩 83 次后加了 StartLimitBurst=5，处于 start-limit-hit 的 unit
+    # 会被 systemd 直接拒绝 start/restart（"start request repeated too quickly"），
+    # 恢复路径只发 start 就会「日志说重启了、lane 实际没起」，停到 10 分钟窗口过去。
+    # 只在真的 failed（start-limit-hit / 上一次失败）时才 reset —— NRestarts 是
+    # daily_ops 判「自己把自己重启死」的唯一依据，活着的 unit 不能清计数器。
+    return ("if [ \"$(systemctl is-failed %s)\" = failed ]; "
+            "then systemctl reset-failed %s >/dev/null 2>&1 || true; fi; "
+            "systemctl enable %s >/dev/null 2>&1 || true; systemctl start %s"
+            % (q, q, q, q))
 
 
 def stop_cmd(unit, disable):

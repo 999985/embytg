@@ -933,11 +933,15 @@ def fix_mount(apply):
                              ["systemctl", "show", "embytg-mount", "-p", "NRestarts", "--value"],
                              capture_output=True, text=True).stdout.strip()})
     if apply:
-        # 2026-12-11（E483）：先 reset-failed。mount 撞满 StartLimitBurst=5 后，
-        # systemd 会拒绝一切 start/restart（"start request repeated too quickly"），
-        # 恢复动作会「看起来执行了但没起来」。reset 是清 start-limit-hit 的唯一入口。
-        subprocess.run(["systemctl", "reset-failed", "embytg-mount"],
-                       capture_output=True, text=True, timeout=60)
+        # 2026-12-11（E483）：先 reset-failed —— 但只在 failed 时。mount 撞满
+        # StartLimitBurst=5 后 systemd 拒绝一切 start/restart（"start request
+        # repeated too quickly"），恢复动作会「看起来执行了但没起来」；而单元活着
+        # 时 reset 会清 NRestarts，那是 daily_ops 判重启风暴的依据。
+        st = subprocess.run(["systemctl", "is-failed", "embytg-mount"],
+                            capture_output=True, text=True, timeout=30).stdout.strip()
+        if st == "failed":
+            subprocess.run(["systemctl", "reset-failed", "embytg-mount"],
+                           capture_output=True, text=True, timeout=60)
         subprocess.run(["systemctl", "restart", "embytg-mount"],
                        capture_output=True, text=True, timeout=180)
         time.sleep(5)

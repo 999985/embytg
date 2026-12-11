@@ -64,7 +64,10 @@ def mount_recover():
     t0 = time.time()
     # 2026-12-11（E483）：撞满 StartLimitBurst 后 systemd 拒绝 restart，必须先
     # reset-failed 才能重新拉起；否则看门狗每一轮都拿到 rc≠0 却当「已重启」。
-    run("systemctl reset-failed embytg-mount", timeout=60)
+    # 只在 failed 时 reset —— NRestarts 是 daily_ops 判重启风暴的依据，别清活着的计数。
+    rc_f, out_f = run("systemctl is-failed embytg-mount", timeout=30)
+    if (out_f or "").strip() == "failed":
+        run("systemctl reset-failed embytg-mount", timeout=60)
     rc, out = run("systemctl restart embytg-mount", timeout=180)
     ok = False
     while time.time() - t0 < 150:

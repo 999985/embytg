@@ -1106,8 +1106,10 @@ def act(findings, f, st, dry):
                            "库索引差 refresh %d 次无效（索引/挂载层卡住）：%s"
                            % (REFRESH_MAX_TRIES, json.dumps(skipped, ensure_ascii=False)[:300]))
         elif action == "restart_mount" and (f.get("sessions") or 0) <= 0:
-            # E483：撞过 StartLimitBurst 的 unit 不能被 restart，先清 start-limit-hit
-            run("systemctl reset-failed embytg-mount", timeout=60)
+            # E483：撞过 StartLimitBurst 的 unit 不能被 restart，先清 start-limit-hit；
+            # 单元活着时不清（NRestarts 是 daily_ops 判重启风暴的依据）
+            if (run("systemctl is-failed embytg-mount", timeout=30)[1] or "").strip() == "failed":
+                run("systemctl reset-failed embytg-mount", timeout=60)
             rc, out = run("systemctl restart embytg-mount", timeout=180)
             audit("action", code=code, action=action, rc=rc, out=out[-300:])
             print("  ✔ 重启挂载 rc=%d" % rc)
