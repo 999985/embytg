@@ -92,8 +92,19 @@ def masters_of(node):
             for s in (node.get("lanes") or [])]
 
 
-def survey(dirs):
-    """一次 ssh：列出这些目录下所有 start_lane.sh 的 pid/ppid/cwd，以及目录/在离线标记。"""
+FARM_PROBE = "/opt/embytg-runner/bootstrap_slot.sh"
+
+
+def survey(dirs, slots=()):
+    """一次 ssh：master 进程 + 目录/在离线标记 + **每个槽的脚本农场体检**（E507）。"""
+    farm = ""
+    if slots:
+        farm = r'''
+for s in %s; do
+  o=$(bash /opt/embytg-runner/bootstrap_slot.sh $s --check --no-venv 2>&1 | tail -1); rc=${PIPESTATUS[0]}
+  echo "farm $s $rc $o"
+done
+''' % " ".join(str(s) for s in slots)
     script = r'''
 for D in %s; do
   base="$D"
@@ -106,7 +117,38 @@ for D in %s; do
   done
 done
 ''' % " ".join('"%s"' % d for d in dirs)
-    return sh(SSH + [REMOTE, script], timeout=120)
+    return sh(SSH + [REMOTE, script + farm], timeout=120)
+
+
+def parse_farm(out):
+    """把 `farm <slot> <rc> <msg>` 解析成 {slot: (rc, msg)}。取不到就是 {}（不假设健康）。"""
+    got = {}
+    for m in re.finditer(r"^farm (\d+) (\d+) ?(.*)$", out or "", re.M):
+        got[int(m.group(1))] = (int(m.group(2)), m.group(3).strip())
+    return got
+
+
+def farm_plan(farm):
+    """要自愈的槽：rc!=0 **或** 输出不是 CHECK ok。
+
+    两个判据并联是故意的：rc 走的是 `cmd | tail` 这条管线，只认管尾状态会把
+    「缺件」看成 0（2026-12-12 02:2x 现场：probe 报 0 但正文是 CHECK missing，
+    保活因此一条都不补）。正文是组件的自述，rc 是外壳的状态，任一不健康都补。
+    """
+    return sorted(s for s, (rc, m) in (farm or {}).items()
+                  if rc != 0 or "CHECK ok" not in (m or ""))
+
+
+def heal_farm(slot, probe=FARM_PROBE):
+    """幂等补齐一个槽的脚本农场，返回 (再体检 rc, 补齐输出尾两行)。"""
+    script = ("cd /opt/embytg-runner && bash %s %d --no-venv 2>&1 | tail -2" % (probe, slot))
+    out = sh(SSH + [REMOTE, script], timeout=240).strip()
+    rc = sh(SSH + [REMOTE, "bash %s %d --check --no-venv >/dev/null 2>&1; echo $?" % (probe, slot)],
+            timeout=120).strip()
+    try:
+        return int(rc or 1), out
+    except ValueError:
+        return 1, out
 
 
 def start_master(d):
@@ -121,11 +163,22 @@ def remote_node(node):
     name = node.get("name")
     wants = masters_of(node)
     dirs = [m["dir"] for m in wants]
-    out = survey(dirs)
+    slots = sorted({s for m in wants for s in (m.get("slots") or [])})
+    out = survey(dirs, slots)
     roots, _all = parse_survey(out)
     missing = set(re.findall(r"^missing (\S+)$", out or "", re.M))
     offline = set(re.findall(r"^offline (\S+)$", out or "", re.M))
     lines = []
+    # E507：脚本农场先于 master 判活 —— 农场不全时拉起 master 只会白领单（rc=2、0 字节）。
+    farm = parse_farm(out)
+    for slot in farm_plan(farm):
+        rc, msg = heal_farm(slot)
+        if rc == 0:
+            lines.append("%s: slot%d 农场缺件 → 已补齐（%s）"
+                         % (name, slot, (farm[slot][1] or "?")[:90]))
+        else:
+            lines.append("%s: slot%d 农场缺件且补齐失败 rc=%d → 阻塞：%s"
+                         % (name, slot, rc, " ".join(msg.split())[:140]))
     for m in wants:
         d = m["dir"]
         if d in missing:
