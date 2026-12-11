@@ -66,7 +66,10 @@ SIGS = (
     ("UPLOAD_FAILED", re.compile(r"UPLOAD_FAILED")),
     ("ZERO_PROGRESS", re.compile(r"ZERO_PROGRESS")),
     ("FloodWait", re.compile(r"FloodWait|FLOOD_WAIT")),
-    ("429", re.compile(r"(?<!\d)429(?!\d)")),
+    # 429 必须是独立的 HTTP 状态码，不能是 id/时间戳/hex 的一段：
+    # 2026-12-12 误报证据 —— `DONE 41c-a883-429edc6418a7`、`slot3-new-429a99`
+    # 都命中过，1 条成功 DONE 被算成 P1「429×1」。所以左右都不许挨着字母/数字/连字符。
+    ("429", re.compile(r"(?<![\w-])429(?![\w-])")),
     ("send 失败", re.compile(r"send\s*失败")),
     ("read timeout", re.compile(r"read\s*timeout|ReadTimeout|读超时", re.I)),
 )
