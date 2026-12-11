@@ -157,9 +157,13 @@ def owner_is_local(owner):
     # 原来用 `me in o` 子串匹配，本机 hostname 恰好叫 "localhost" 时任何
     # "…-localhost-…" 都算本机（同机多进程的租约互相被当成「自己人」，
     # 2026-12-10 pc_upload 闸门因此放行了同机的第二个进程）。
-    m = re.fullmatch(r"(?:pc_upload|drop-old)-(.+)-(\d+)", o)
+    # 2026-12-11（E502）：runner 的槽位租约原来 owner=$(hostname)="localhost"，
+    # 没有 pid、没有机器段 —— 结果 (a) pc_upload 的闸门把「别的本机进程」当自己人
+    # 放行，(b) 崩掉的 runner 租约只能等满 TTL 才回收。改成 runner-<host>-<pid>。
+    m = re.fullmatch(r"(?:pc_upload|drop-old|runner)-(.+)-(\d+)", o)
     if m:
-        return bool(me) and m.group(1) == me
+        return bool(me) and (m.group(1) == me
+                             or (m.group(1) == "localhost" and me == "localhost"))
     return bool(me) and me != "localhost" and me in o
 
 
@@ -204,6 +208,36 @@ def reap(c):
     return _retry(lambda: _reap(c), "reap")
 
 
+def live_local_acct_conflict(c, slot, now=None, owner=""):
+    """同一 slot 上有没有**活着的本机进程**持有的 acct 租约。
+
+    2026-12-11（E502）实测：b1 换片脚本 21:15:14 拿到 slot1 的 acct 锁，run_one
+    21:15:19 仍然拿到 slot:1，两条路同时用同一个号；runner 白下 1.36GB，到上传口
+    才被 SESSION_LEASED_ELSEWHERE 打回 rc=9（3 分钟 + 1.36GB 纯浪费，且同时段
+    双进程同号上传是 AuthKeyDuplicated 的口子）。
+
+    根因：`slot:N` 与 `acct:<指纹>` 是同一张表里的两把锁，写的人各写一把、谁也不
+    看对方。这个函数补「拿 slot 锁时看 acct」的方向；反方向（先拿 acct 后拿 slot）
+    由 pc_upload 的闸门 + 抢到 acct 后回查 slot 兜住。两边都是「先写再回查」，
+    因此即使同时通过预检，后写完的一方必然看见对方并让路。
+
+    只认「本机 + 带 pid + 进程还活着」的 acct 行：远端机器的行（node2 的 slot4/5）
+    与死进程的残留行都不算冲突 —— 前者是不同的号，后者 acquire 里的 reap 会收。
+    """
+    now = time.time() if now is None else now
+    for r in c.execute("select key, owner, host, since, expires from cred_leases "
+                       "where slot=? and key like 'acct:%'", (int(slot),)).fetchall():
+        k, o, exp = str(r[0]), str(r[1] or ""), float(r[4] or 0)
+        if exp <= now or o == owner:
+            continue
+        if not owner_is_local(o):
+            continue
+        pid = owner_pid(o)
+        if pid and pid != os.getpid() and pid_alive(pid):
+            return (k, o, str(r[2] or ""), float(r[3] or 0), exp)
+    return None
+
+
 def acquire(slot, owner, ttl=DEFAULT_TTL, note="", cred=""):
     key = key_for(slot, cred)
     host = socket.gethostname()
@@ -224,6 +258,18 @@ def acquire(slot, owner, ttl=DEFAULT_TTL, note="", cred=""):
                           (now + ttl, host, slot, key))
                 ok = True
             c.commit()
+            if ok and not cred:
+                # E502：只拿 slot 锁的人（run_one）必须看见同槽的 acct 锁。
+                # 回查放在 commit 之后：后写的一方一定能看见先写的，先写的一方
+                # 由对方的对称回查让路，TOCTOU 窗口被两侧回查夹死。
+                conflict = live_local_acct_conflict(c, slot, now, owner)
+                if conflict:
+                    note_row = c.execute("select note from cred_leases where key=? and owner=?",
+                                         (key, owner)).fetchone()
+                    if not ((note_row[0] or "").startswith("reserved") if note_row else False):
+                        c.execute("delete from cred_leases where key=? and owner=?", (key, owner))
+                    c.commit()
+                    return False, conflict
             row = c.execute("select key, owner, host, since, expires from cred_leases where key=?",
                             (key,)).fetchone()
             return ok, row

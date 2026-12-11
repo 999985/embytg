@@ -164,7 +164,11 @@ RUN_HB_PIDS=()
 # 2026-12-03：用户加了第二台机器，要求「本机额度用完就把号让给别的机器」。
 # 唯一红线是同一个 session 不能在两台机器同时用（AuthKeyDuplicated 会废号）。
 # 所以每台机器开工前必须先向控制面租 slot，退出/等额度时释放。
-LEASE_OWNER="${LEASE_OWNER:-$(hostname)}"
+# 2026-12-11（E502）：owner 必须能定位到进程。
+# 旧值 $(hostname)="localhost" 没 pid 没机器段，pc_upload 的闸门把「别的本机进程」
+# 认成自己人（换片脚本因此能和生产 lane 同时用同一个号），崩掉的 runner 租约也
+# 只能等满 30 分钟 TTL 才回收。runner-<host>-<pid> 让两边都能判「这是谁」。
+LEASE_OWNER="${LEASE_OWNER:-runner-$(hostname)-$$}"
 LEASE_SLOT_HELD=0
 lease_cli() {
     # 控制面本机：直接跑；外部节点（AWS）没有 pipeline 目录，租约通过 ssh 打到控制面执行。

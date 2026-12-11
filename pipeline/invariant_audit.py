@@ -108,12 +108,56 @@ def identity_key(rel, kind, tmdb):
     return ("dir", os.path.dirname(rel), s, e)
 
 
+COEX_SUFFIX = " HQ"          # 并存车道自己起的版本后缀（replace_movie_from_source.coexist_name）
+COEX_MIN_RATIO = 1.3         # 同档并存的最小码率倍数（与 E496「有药」同一口径）
+
+
+def _line_mbps(size, dur):
+    """台账行 → Mbps；缺 size/dur 返回 0（= 不可判，绝不放行）。"""
+    try:
+        size, dur = float(size or 0), float(dur or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return size * 8 / 1e6 / dur if size > 0 and dur > 0 else 0.0
+
+
+def _deliberate_same_tier_coexist(paths):
+    """同目录**同档**两份：只有显式并存命名 + 码率显著更高才算法定多版本。
+
+    745 集「假 4K」（2160p 但码率 1.0–2.0Mbps）的修复车道就是这个形状：
+    新片也是 2160p（客户端只有一个 4K 按钮），但码率高一个身位（2–15Mbps）。
+    按「同档 = 重复下载」一刀切，这条车道每修一集都会把 C6/A7 打红 —— 判据必须
+    能区分「同一档的重复下载」与「同一档里换成了真 4K」。
+    三条同时成立才放行（缺一条按重复算，宁可误报）：
+      ① 恰好两份；
+      ② 文件名里恰好一份带 COEX_SUFFIX（并存车道起的名字，重复下载不会这么叫）；
+      ③ 两份都有 size/dur，带 HQ 的那份码率 ≥ 另一份 × COEX_MIN_RATIO。
+    """
+    if len(paths) != 2:
+        return False
+    hq = [p for p in paths
+          if os.path.splitext(os.path.basename(p[0]))[0].endswith(COEX_SUFFIX)]
+    if len(hq) != 1:
+        return False
+    other = [p for p in paths if p is not hq[0]]
+    if len(other) != 1:
+        return False
+    mh = _line_mbps(hq[0][3], hq[0][4]) if len(hq[0]) >= 5 else 0.0
+    mo = _line_mbps(other[0][3], other[0][4]) if len(other[0]) >= 5 else 0.0
+    if mh <= 0 or mo <= 0:
+        return False
+    return mh >= mo * COEX_MIN_RATIO
+
+
 def classify_identity_group(paths):
     """同一身份键下的多份文件：`version`（合法多版本）还是 `dup`（真重复）。
 
-    `paths` = [(rel, width, height), …]，长度 ≥ 2。
-    合法的唯一形状（Emby 原生多版本的定义，B1 已验证）：**同一目录 + 画质档互不重复**。
-    其余一律判重复 —— 同 Path 两条、跨目录同身份（错挂/重复下载）、同目录同档两份。
+    `paths` = [(rel, width, height[, size, dur]), …]，长度 ≥ 2。
+    合法的形状（Emby 原生多版本的定义，B1 已验证）：**同一目录**，且
+      · 画质档互不重复（正常洗版/升级），或
+      · 同档但显式并存（`… HQ`）+ 码率 ≥1.3×（假 4K 换真 4K，见
+        `_deliberate_same_tier_coexist`）。
+    其余一律判重复 —— 同 Path 两条、跨目录同身份（错挂/重复下载）、同档同码率两份。
     宽高为 0（没探测出来）时档位不可信，绝不因此放行。
     """
     rels = [p[0] for p in paths]
@@ -125,7 +169,7 @@ def classify_identity_group(paths):
         return "dup"                                   # 档位不可知，不放行
     tiers = [tier_of(int(p[1]), int(p[2])) for p in paths]
     if len(set(tiers)) < len(tiers):
-        return "dup"                                   # 同目录同档两份 = 重复下载
+        return "version" if _deliberate_same_tier_coexist(paths) else "dup"
     return "version"
 
 
@@ -135,21 +179,24 @@ VIDEO_EXT = (".mp4", ".mkv", ".ts", ".mov", ".m4v")
 def dup_groups(rows, recent_rel=()):
     """把台账行按身份键分组并判定重复 —— C6 与 A7 的唯一实现。
 
-    rows = [(rel, kind, tmdb, width, height), …]；recent_rel = 近 30 分钟新落盘
+    rows = [(rel, kind, tmdb, width, height[, size, dur]), …]；recent_rel = 近 30 分钟新落盘
     （改名/换片在途时新旧 rel 会同时存在，必须宽限，否则假 FAIL）。
     返回 (dup_movie, dup_episode, ver_movie, ver_episode)：
       dup_* = [[身份键, 文件数], …]            ← 真重复，必须 FAIL
       ver_* = [[身份键, [rel…]], …]            ← 合法多版本，只报数量不 FAIL
+    size/dur 只用于「同档并存」的码率判据（见 `_deliberate_same_tier_coexist`），可缺。
     """
     groups = {}
-    for rel, kind, tmdb, w, h in rows:
+    for row in rows:
+        rel, kind, tmdb, w, h = row[0], row[1], row[2], row[3], row[4]
         if rel in recent_rel:
             continue
         if not (rel or "").lower().endswith(VIDEO_EXT):
             continue
         ik = identity_key(rel, kind, tmdb)
         if ik:
-            groups.setdefault(ik, []).append((rel, int(w or 0), int(h or 0)))
+            groups.setdefault(ik, []).append(
+                (rel, int(w or 0), int(h or 0)) + tuple(row[5:7]))
     dup_m, dup_e, ver_m, ver_e = [], [], [], []
     for ik, items in groups.items():
         if len(items) < 2:
@@ -266,7 +313,7 @@ def collect():
             bad.setdefault("A5_no_tmdb", set()).add(k)
         ik = identity_key(rel, "episode", tmdb) if kind == "episode" else None
         if ik:
-            keys.setdefault(ik, []).append((rel, w, h))
+            keys.setdefault(ik, []).append((rel, w, h, size, dur))
         p = os.path.join(MNT, rel)
         _exists = os.path.exists(p)
         _mt = 0.0

@@ -848,6 +848,64 @@ def _lease_start_keepalive():
         _LEASE_STARTED["v"] = False
 
 
+def _proc_ancestors():
+    """本进程的祖先进程 pid 集合（读 /proc/<pid>/stat，最多 64 层）。
+
+    E502：runner 的 slot 租约由 run_one.sh 持有，真正上传的是它的孙子进程
+    pc_upload。只判「同机」无法区分「我的父进程」和「另一个手工换片进程」——
+    2026-12-11 21:15 就是这样让换片脚本与生产 lane 同时用同一个号（白下
+    1.36GB、上传口 rc=9）。必须看进程树。
+    """
+    out = set()
+    pid = os.getpid()
+    for _ in range(64):
+        try:
+            with open("/proc/%d/stat" % pid, "r", encoding="utf-8",
+                      errors="ignore") as f:
+                data = f.read()
+            ppid = int(data.rsplit(")", 1)[1].split()[1])
+        except Exception:                                   # noqa: BLE001
+            break
+        if ppid <= 1 or ppid in out:
+            break
+        out.add(ppid)
+        pid = ppid
+    return out
+
+
+def _lease_owner_is_mine(owner, me, alive, self_pid=None, ancestors=None):
+    """这份租约是不是「我自己 / 我的父进程」持有的（E502）。
+
+    判据必须回答「是不是这条进程链写的」，不能回答「是不是这台机器」：
+    本机 hostname 恰好叫 localhost，旧判据 `owner == "localhost"` 让换片脚本
+    把 run_one 的 slot 租约当成自己人 → 两边同时用同一个号上传。
+
+    - <tool>-<host>-<pid>：机器段必须等于本机；pid = 自己 / 祖先 / 已死 → 自己人
+    - 旧格式 <tool>-<pid>：同上（客户端节点写不了租约，只可能是本机）
+    - 裸 "localhost"：没有 pid，无法证明属于这条链 → 一律当别人（保守）
+    """
+    o = str(owner or "")
+    if not o:
+        return False
+    self_pid = os.getpid() if self_pid is None else self_pid
+    ancestors = _proc_ancestors() if ancestors is None else ancestors
+    m = re.fullmatch(r"(?:pc_upload|drop-old|runner)-(.+)-(\d+)", o)
+    if m:
+        host, pid = m.group(1), int(m.group(2))
+        if host != me and not (host == "localhost" and me == "localhost"):
+            return False
+        if pid == self_pid or pid in ancestors:
+            return True
+        return not alive(pid)
+    m = re.fullmatch(r"(?:pc_upload|drop-old)-(\d+)", o)
+    if m:
+        pid = int(m.group(1))
+        if pid == self_pid or pid in ancestors:
+            return True
+        return not alive(pid)
+    return bool(me) and me != "localhost" and me in o
+
+
 def _lease_gate(session_slot, sess_str):
     """跨机凭据闸门（E349 / E406）：同一 session 只允许一台机器在用。
 
@@ -879,33 +937,11 @@ def _lease_gate(session_slot, sess_str):
     _me = _socket.gethostname()
     _now = time.time()
 
+    _ancestors = _proc_ancestors()
+
     def _mine(owner):
-        o = str(owner or "")
-        if not o:
-            return False
-        # 旧格式 pc_upload-<pid> / drop-old-<pid> 只可能是本机：客户端节点没有
-        # pipeline 目录，写不了 cred_leases。新格式带 hostname，跨机可分辨。
-        if o == "localhost" or _re.fullmatch(r"(pc_upload|drop-old)-\d+", o):
-            return True
-        # 新格式 <tool>-<host>-<pid>：**同机也必须按 pid 判自己**。
-        # 2026-12-10 事故：本机 hostname 就叫 "localhost"，原来的 `_me in o`
-        # 把 pc_upload-localhost-<别的进程> 也认成自己 → 闸门放行 → 本机 runner
-        # 的 slot2 fill 与手工换片同时用同一份 session，传了 10 分钟 keepalive
-        # 才发现租约被续走（rc=9），白下一遍片。语义：
-        #   同 pid = 自己；别的 pid 活着 = 冲突；别的 pid 已死 = 残留租约可接管
-        #   （acquire 里的 reap_dead_owners 会回收）。
-        m = _re.fullmatch(r"(?:pc_upload|drop-old)-(.+)-(\d+)", o)
-        if m:
-            _host, _pid = m.group(1), int(m.group(2))
-            if _host != _me and not (_host == "localhost" and _me == "localhost"):
-                return False                      # 别的机器
-            if _pid == os.getpid():
-                return True
-            try:
-                return not _SL.pid_alive(_pid)
-            except Exception:                     # noqa: BLE001
-                return False                      # 判不了就当别人的，宁可拒绝
-        return bool(_me) and _me != "localhost" and _me in o
+        return _lease_owner_is_mine(owner, _me, _SL.pid_alive,
+                                    self_pid=os.getpid(), ancestors=_ancestors)
 
     _c = _SL.conn()
     try:
@@ -945,6 +981,26 @@ def _lease_gate(session_slot, sess_str):
                    "owner": _owner, "key": _key,
                    "held_at": time.time(), "last_part": time.time()})
     _lease_start_keepalive()
+    # E502：抢到 acct 锁后回查 slot:N —— 与 run_one 的「抢到 slot 后回查 acct」
+    # 对称。双方同时通过预检时，后写完的一方在这里看见对方并让路；自己的父进程
+    # （run_one）持有的 slot:N 由 _mine 按进程树认出来，不会误伤自己。
+    _c2 = _SL.conn()
+    try:
+        _slot_row = _c2.execute("select owner, host, expires from cred_leases "
+                                "where key=?", ("slot:%d" % int(session_slot),)).fetchone()
+    finally:
+        _c2.close()
+    if _slot_row and float(_slot_row[2] or 0) > time.time() and not _mine(_slot_row[0]):
+        _rel = getattr(_SL, "release", None)
+        if _rel:
+            try:
+                _rel(int(session_slot), _owner, cred=_cred)
+            except Exception:                           # noqa: BLE001
+                pass
+        _LEASE.clear()
+        print("SESSION_LEASE_RACE slot=%s 凭据 %s 的 slot 锁被 %s 持有，让路"
+              % (session_slot, _cred, _slot_row[0]), flush=True)
+        raise SystemExit(9)
     return True
 
 

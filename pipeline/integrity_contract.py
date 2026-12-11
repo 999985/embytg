@@ -713,7 +713,8 @@ def main():
         (int(time.time()) - 1800,))}
     dup_m, dup_e, ver_m, ver_e = dup_groups(
         con.execute("select rel, coalesce(kind,''), coalesce(tmdb,0), "
-                    "coalesce(width,0), coalesce(height,0) from resource_state"),
+                    "coalesce(width,0), coalesce(height,0), "
+                    "coalesce(size,0), coalesce(dur_sec,0) from resource_state"),
         _recent)
     res["C6"] = {"dup_movie": dup_m[:20], "dup_episode": dup_e[:20],
                  "n_movie": len(dup_m), "n_episode": len(dup_e),
