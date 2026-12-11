@@ -1903,6 +1903,92 @@ def item_cool_key(item):
 _PARKED_REASONS = ("hint_no_episodes", "hint_not_found", "no_source_probe")
 
 
+# 2026-12-11（自省 E488）：**停泊的前提会失效，读侧必须复核。**
+#
+# `.gha_new_done.json` 的键只是 video_id（new 车道），记录里只有 reason 与到期时间；
+# 而有些 reason 描述的其实是**队列条目当时的状态**，不是源站的状态：
+#   no_tmdb / bad_tmdb  前提 =「这条队列项自己也没有 tmdb」
+#   no_missing          前提 =「条目 missing 为空」
+# 队列每天重建、TODB 补配会填上 tmdb、fill 的 missing 也会变 —— 停泊却按 video_id
+# 记了 30 天，没有任何一处复核前提。实测（2026-12-11）：424 条 no_tmdb 停泊里
+# 170 条仍在队列，其中 **139 条的队列项已经带 tmdb**（合计 6369 集），
+# 被一条早就失效的停泊挡在门外，最长的还要再挡 29 天。
+def park_premise_ok(item, rec=None):
+    """这条停泊对**当前**队列项是否仍成立（reason 的前提是否还活着）。"""
+    why = str((rec or {}).get("reason") or "")
+    if why.startswith(("no_tmdb", "bad_tmdb")):
+        try:
+            return not int(item.get("tmdb") or 0)
+        except (TypeError, ValueError):
+            return True
+    if why == "no_missing":
+        mf = item.get("missing")
+        if not isinstance(mf, list):
+            return True
+        return not mf
+    return True
+
+
+def item_parked(item, hot=None):
+    """队列项当前是否真在停泊（前提已失效的停泊不算）。
+
+    与 `item_cool_key(x) not in hot` 的区别只有一条：命中后复核前提。
+    hot 为 None 时走快照（一轮只解析一次）。
+    """
+    hot = new_done_hot_set() if hot is None else hot
+    if not hot:
+        return False
+    k = item_cool_key(item) or str(item.get("video_id") or "")
+    if not k or k not in hot:
+        return False
+    return park_premise_ok(item, _new_done_snapshot().get(k))
+
+
+def unpark_premise_dead(items, hot=None):
+    """把前提已失效的停泊记录删掉（返回删除条数）。
+
+    只删「当前队列项证明它不成立」的键：no_tmdb 但条目已有 tmdb。
+    读侧 item_parked() 已经不会挡它，这里是为了让 `queue_state()` 的停泊
+    口径与实际一致（否则日报一直说「424 条停泊」，其中 139 条根本不该算），
+    **不推迟/不清除任何仍然成立的停泊**。写侧仍走 .lock + os.replace。
+    """
+    hot = new_done_hot_set() if hot is None else hot
+    if not hot or not items:
+        return 0
+    snap = _new_done_snapshot()
+    dead = set()
+    for it in items:
+        k = item_cool_key(it) or str(it.get("video_id") or "")
+        if k and k in hot and not park_premise_ok(it, snap.get(k)):
+            dead.add(k)
+    if not dead:
+        return 0
+    import fcntl
+    n = 0
+    with open(NEW_DONE + ".lock", "a+") as lk:
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+        try:
+            try:
+                d = json.load(open(NEW_DONE, encoding="utf-8"))
+            except Exception:                              # noqa: BLE001
+                return 0
+            for k in dead:
+                if d.pop(k, None) is not None:
+                    n += 1
+            if n:
+                tmp = NEW_DONE + ".tmp.%d" % os.getpid()
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(d, f, ensure_ascii=False, indent=1)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, NEW_DONE)
+        finally:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+    if n:
+        print("unpark: 前提已失效的停泊 %d 条已撤销（no_tmdb 但队列项已有 tmdb）" % n,
+              file=sys.stderr, flush=True)
+    return n
+
+
 def parked_pairs(now=None):
     """(tmdb, 源标签) 的负缓存集合 —— 只在还没到期时返回。
 
@@ -3207,7 +3293,7 @@ def try_upgrade(item, available_labels, leased, min_bytes, max_bytes, run_id,
 
 def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
             store_ch, store_channels, slot, lane="new", leased_load=None, active=None, allowed=None):
-    if new_done_hot(item.get("video_id")):
+    if item_parked(item):
         return None, "cooldown"
     # 该剧已有 claim 在跑（任意集）→ 整部跳过，别逐集重扫。
     # 见 series_has_active_claim() 的说明：亚托莉 E9 下载中时，E1..E8 每轮被
@@ -4077,16 +4163,21 @@ def main():
         items = sorted(items, key=lambda x: -_rate.get(str(x.get("source_label")), 0.5))
 
     if _hot:
+        # E488：过滤之前先撤销「前提已失效」的停泊（no_tmdb 但条目已有 tmdb），
+        # 让队列口径与日报口径一起回到真实值；仍然成立的停泊一条不动。
+        _unparked = unpark_premise_dead(items, _hot)
+        if _unparked:
+            _hot = new_done_hot_set()
         # 2026-11-15：fill/upgrade 条目没有 video_id，以前这里读 None → 永远不进
         # 冷却过滤 → 陈旧的 fill item 每轮都被重新探测。改走 item_cool_key()。
-        items = [x for x in items if item_cool_key(x) not in _hot]
+        items = [x for x in items if not item_parked(x, _hot)]
         if not items:
             emit({"ok": False, "reason": "no_job", "lane": a.lane,
                   "detail": "all_cooldown:%d" % len(_hot)})
             return 0
     _qsrc = sorted({x.get("source_label") for x in items
                     if x.get("source_label")
-                    and item_cool_key(x) not in _hot})
+                    and not item_parked(x, _hot)})
     if not _qsrc:
         _qsrc = sorted({x.get("source_label") for x in items if x.get("source_label")})
     try:
@@ -4108,7 +4199,7 @@ def main():
         # 分片只是分工，不该让 lane 饿死；并行安全由 claim + state_key 保证，不靠分片。
         _qsrc_all = sorted({x.get("source_label") for x in _unsharded
                             if x.get("source_label")
-                            and str(x.get("video_id")) not in _hot})
+                            and not item_parked(x, _hot)})
         _allowed_now = GS.eligible_sources(_qsrc_all, leased, load=leased_load)
         if _allowed_now:
             items = _unsharded

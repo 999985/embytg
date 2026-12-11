@@ -30,6 +30,10 @@ TGDB = os.path.join(PIPE, "tg.db")
 RECON_STATE = os.path.join(PIPE, "logs", "reconcile_state.json")
 LOG = os.path.join(ROOT, "AgentCommunication.log")
 EMBY_LOG = "/var/lib/docker/volumes/embytg_embydata/_data/logs/embyserver.txt"
+# E489：闭环判据只认 agent_log.unclosed_keys（同一份实现，见 agent_log.py 注释）。
+# 原来本文件对每条 开始/进行中 都扫全表、且内层每次重新 regex 解析 —— 实测 9.5s/13.4s。
+sys.path.insert(0, PIPE)
+from agent_log import unclosed_keys  # noqa: E402
 
 
 def sh(cmd, timeout=20):
@@ -367,26 +371,28 @@ def collect():
     # 6) 协作日志闭环：最后一条「开始/进行中」有没有对应「完成/中止」
     d["open_tasks"] = []
     if os.path.isfile(LOG):
-        txt = open(LOG, encoding="utf-8").read().splitlines()
-        heads = [(i, l) for i, l in enumerate(txt) if re.match(r"^## \[\d{4}-", l)]
-        for i, l in heads:
-            m = re.match(r"^## \[([^\]]+)\] ([^|]+)\|\s*([^|]+)\|", l)
+        # 一次解析 + 一次反向扫描（O(N)）。原实现是「每条 开始/进行中 → 扫全表 + 每行重跑 regex」，
+        # 2850×24433 的 regex 解析实测占本脚本 13.4s 里的 9.5s，且日志越长越二次变慢。
+        heads = []
+        for i, l in enumerate(open(LOG, encoding="utf-8")):
+            l = l.rstrip("\n")
+            # 只认带日期头的真条目（老判据是 ^## \[\d{4}-）：日志开头的模板行
+            # 「## [YYYY-MM-DD HH:MM] <agent 名字> …」不算条目。
+            m = re.match(r"^## \[(\d{4}-[^\]]*)\] ([^|]+)\|\s*([^|]+)\|", l)
             if not m:
                 continue
-            name, status = m.group(2).strip(), m.group(3).strip()
-            if status in ("开始", "进行中"):
-                task_text = l.split("|", 3)[-1].strip()
-                if task_text.startswith("广播"):
-                    continue
-                # 找同名之后有没有完成/中止
-                closed = any(
-                    (m2 := re.match(r"^## \[([^\]]+)\] ([^|]+)\|\s*([^|]+)\|", l2))
-                    and m2.group(2).strip() == name and m2.group(3).strip() in ("完成", "中止")
-                    and j > i
-                    for j, l2 in heads)
-                if not closed:
-                    d["open_tasks"].append({"time": m.group(1), "agent": name,
-                                            "status": status, "task": task_text[:90]})
+            heads.append((i, m.group(1), m.group(2).strip(), m.group(3).strip(), l))
+        unclosed = unclosed_keys((i, name, status) for i, _t, name, status, _l in heads)
+        for i, ts, name, status, l in heads:
+            if status not in ("开始", "进行中"):
+                continue
+            task_text = l.split("|", 3)[-1].strip()
+            if task_text.startswith("广播"):
+                continue
+            if i not in unclosed:
+                continue
+            d["open_tasks"].append({"time": ts, "agent": name,
+                                    "status": status, "task": task_text[:90]})
         cst = timezone(timedelta(hours=8))
         now = datetime.now(cst)
         for t in d["open_tasks"]:
@@ -400,7 +406,7 @@ def collect():
                 t["age_h"] = 999.0
         d["open_tasks_recent"] = [t for t in d["open_tasks"] if t["age_h"] <= 3.0]
         d["open_tasks_historical"] = [t for t in d["open_tasks"] if t["age_h"] > 3.0]
-        d["log_last"] = heads[-1][1][:130] if heads else "?"
+        d["log_last"] = heads[-1][4][:130] if heads else "?"
         d["log_entries"] = len(heads)
     return d
 

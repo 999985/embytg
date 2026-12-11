@@ -40,6 +40,29 @@ LOG = os.environ.get("AGENT_LOG", "/opt/embytg/AgentCommunication.log")
 CST = timezone(timedelta(hours=8))
 HEAD_RE = re.compile(r"^## \[(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\] ([^|]+)\| ([^|]+)\| (.*)$")
 STATUSES = ("开始", "进行中", "广播", "完成", "中止")
+
+# 2026-12-11（E489）：闭环判据的唯一实现。
+# 原来 status_now.py 与 verify() 各自写「对每条 开始/进行中，扫全表找它之后有没有同名的
+# 完成/中止」，status_now 那边还**每次内层迭代重新跑一遍 regex** —— 实测 2850 条 × 24433 行
+# 的 regex 解析 = 9.5s，占 status_now 总耗时 13.4s 的 71%，且随日志线性变长而二次变慢
+# （COMMON §4：N=20 万时必爆）。语义等价的一次反向扫描：从末尾往前走，遇到 完成/中止 就把
+# 该 agent 记进 closed，遇到 开始/进行中 时看它是否已在 closed 里 —— j>i 的条件由「反向已扫过的
+# 都在 i 之后」天然满足，复杂度 O(N)、内存 O(agents)。两个调用方都只走这一个实现，不再各写一份。
+def unclosed_keys(seq):
+    """seq: 按日志顺序的 (key, name, status)。返回「之后没有同名 完成/中止」的 key 集合。
+
+    key 只用来回指调用方的条目（行号/索引），不参与匹配 —— 与原判据一致：
+    同名 agent 之后任意一条 完成/中止 就把它之前所有 开始/进行中 结掉（广播不算闭环证据）。
+    """
+    closed = set()
+    out = set()
+    for key, name, status in reversed(list(seq)):
+        if status in ("完成", "中止"):
+            closed.add(name)
+        elif status in ("开始", "进行中"):
+            if name not in closed:
+                out.add(key)
+    return out
 # 2026-11-16（E144 同轮）：判「未闭环」的年龄门槛。
 # 上一版把**任何**没有后续 完成/中止 的 开始/进行中 都算悬空 → 实测每轮必 FAIL：
 # `embytg-pipeline` 是机械写入者，每 6 分钟写一条「进行中 | 韩国双槽上片」，
@@ -173,6 +196,8 @@ def verify():
     # R2 未闭环：§7.3「一个 agent 同时只允许一条进行中」→ 同名 agent 之后
     # 任意一条 完成/中止 都把该 agent 之前所有 开始/进行中 结掉（广播类 note 常换任务名，
     # 按任务名精确匹配会把「广播→done(广播(...))」误判成悬空，实测踩过）。
+    # E489：闭环一次性算完（O(N)），不再对每条 开始/进行中 扫全表。
+    _unclosed = unclosed_keys((e[0], e[2], e[3]) for e in entries)
     probs = hard
     open_tasks = []      # 超过 STALE_OPEN_MIN 仍没结 → 真悬空（算 FAIL）
     inflight = []        # 还在门槛内 → 正常进行中（不算 FAIL）
@@ -187,9 +212,7 @@ def verify():
         # `进行中|广播` 的条目按广播对待，不再计入悬空。
         if st == "进行中" and task.strip() == "广播":
             continue
-        closed = any(e[2] == nm and e[3] in ("完成", "中止") and j > idx
-                     for j, e in enumerate(entries))
-        if closed:
+        if ln not in _unclosed:
             continue
         try:
             age = (now - datetime.strptime(ts, "%Y-%m-%d %H:%M").replace(tzinfo=CST)
