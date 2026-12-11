@@ -29,6 +29,20 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 # 2026-11-13 交接：qwenpaw 停用，改读 Hermes cron 任务表（/root/.hermes/cron/jobs.json）
 HERMES_CRON_JOBS = "/root/.hermes/cron/jobs.json"
+# 2026-12-11（E491）：Hermes 任务的 pre-run 脚本住在 ~/.hermes/scripts/，
+# 探测链的 embytg_precheck.py 就在那儿。旧判据只查 pipeline/ 四处，
+# 把「写对了的真实路径」判成 missing_script，daily_ops 68 项里天天红 1 条。
+HOME_SCRIPTS = os.path.expanduser("~/.hermes/scripts")
+
+
+def script_dirs():
+    """脚本引用允许解析的目录（顺序无关，命中即算存在）。"""
+    return [HERE, os.path.join(HERE, "tests"), os.path.dirname(HERE),
+            "/opt/embytg-runner", HOME_SCRIPTS]
+
+
+def script_exists(name):
+    return any(os.path.exists(os.path.join(d, name)) for d in script_dirs())
 SCRIPT_RE = re.compile(r"\b([a-zA-Z_][a-zA-Z0-9_]*\.py)\b")
 CRON_RE = re.compile(r"^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)$")
 
@@ -146,11 +160,8 @@ def main():
             # 2026-11-30（E258）：runner 是**另一个仓库**（/opt/embytg-runner），
             # 定时器里合法地会引用 pc_upload.py / gha_upload.py 这类脚本。
             # 只在 pipeline 里找会把「写对了的绝对路径」判成 missing_script。
-            _cands = [os.path.join(HERE, s),
-                      os.path.join(HERE, "tests", s),
-                      os.path.join(os.path.dirname(HERE), s),
-                      os.path.join("/opt/embytg-runner", s)]
-            if not any(os.path.exists(x) for x in _cands):
+            _ok = script_exists(s)
+            if not _ok:
                 problems.append({"job": name, "kind": "missing_script", "detail": s})
         # 2) cron 合法
         if sched:
@@ -191,12 +202,8 @@ def main():
     for unit in glob.glob("/etc/systemd/system/embytg-*.service") + glob.glob("/etc/cron.d/embytg_*"):
         txt = open(unit, encoding="utf-8", errors="ignore").read()
         for s in set(SCRIPT_RE.findall(txt)):
-            _cands = [os.path.join(HERE, s),
-                      os.path.join(HERE, "tests", s),
-                      os.path.join(os.path.dirname(HERE), s),
-                      os.path.join("/opt/embytg-runner", s),
-                      os.path.join("/opt/embytg-runner/venv/bin", s)]
-            if not any(os.path.exists(x) for x in _cands):
+            if not (script_exists(s)
+                    or os.path.exists(os.path.join("/opt/embytg-runner/venv/bin", s))):
                 problems.append({"job": os.path.basename(unit), "kind": "missing_script", "detail": s})
 
     # 7) systemd unit 静默失效

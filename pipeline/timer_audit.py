@@ -125,6 +125,27 @@ def _failure_lines(txt, unit=None):
     return len(fails), last
 
 
+def _unit_names(raw):
+    """把 `systemctl list-units` 的输出解析成单元名。
+
+    2026-12-11（E492）：`--no-legend` **不去掉**失败/未激活单元前面的 `●`
+    标记 —— 于是 `awk '{print $1}'` 返回的是 `●`，那个单元的**名字**被丢掉了。
+    后果正好打在最该被巡检的时刻：单元一进入 failed，巡检就看不见它了；
+    同时状态文件里多出一条名为 `●` 的垃圾游标（现场证据).
+    两层兜底：调用处带 `--plain`（systemd 自己不写标记），这里再丢弃任何
+    不含 `.` 的 token（单元名必带后缀）。
+    """
+    out = []
+    for line in (raw or "").splitlines():
+        for tok in line.split():
+            name = tok.strip("●*×").strip()
+            if "." not in name:
+                continue        # 标记 `●` / 计数行 / 图例都落这里
+            out.append(name)
+            break
+    return out
+
+
 def service_failures(hours=24, cursors=None, since_ts=None):
     """每个 embytg 单元**自上次巡检以来**的失败次数与最后一条原因。
 
@@ -135,9 +156,9 @@ def service_failures(hours=24, cursors=None, since_ts=None):
     窗口内的历史失败数另存 window_fails，只作背景，不触发告警。
     """
     cursors = cursors or {}
-    units = [u.strip() for u in _sh(
-        "systemctl list-units 'embytg-*' --all --no-legend --no-pager "
-        "| awk '{print $1}'").splitlines() if u.strip()]
+    units = _unit_names(_sh(
+        "systemctl list-units 'embytg-*' --all --no-legend --plain --no-pager "
+        "| awk '{print $1}'"))
     out = []
     new_cursors = {}
     for u in units:
