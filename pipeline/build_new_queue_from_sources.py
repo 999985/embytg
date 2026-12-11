@@ -20,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import gha_state as GS  # noqa: E402
 import src_guard as SG  # noqa: E402
+import catalog_enrich as CE  # noqa: E402 —— 「tmdb → 年份」唯一入口（E501）
 
 DB = os.path.join(HERE, "tg.db")
 OUT = os.path.join(HERE, ".gha_queue_new.json")
@@ -75,6 +76,26 @@ def item_year(item):
         m = YEAR.search(str(item.get("Path") or ""))
         year = int(m.group(1)) if m else 0
     return year
+
+
+def item_year_resolved(item):
+    """源站目录只给 tmdb、不给年份时，按 tmdb 解析真实年份。
+
+    2026-12-11（E501）：`item_year()` 只看源站目录的 ProductionYear / 路径里的 `(年)`。
+    emby.bangumi.ca 这类源两者都不给 → 队列条目 `year: 0`，而命名侧 fallback 成
+    `(未知)`，进库就造出 `TV/国产剧/家有女友 (未知) {tmdb=83103}`（S01E01/E02 现场）。
+    有 tmdb 时年份是确定的，走 `catalog_enrich.year_of_tmdb`（本地 catalog → 缓存 → TMDB）。
+    """
+    y = item_year(item)
+    if y > 0:
+        return y
+    tmdb = item_tmdb(item)
+    if not tmdb:
+        return 0
+    try:
+        return int(CE.year_of_tmdb(tmdb, "tv") or 0)
+    except Exception:                                          # noqa: BLE001
+        return 0
 
 
 def lib_from_path(path):
@@ -558,7 +579,15 @@ def build(limit=2000, apply=False):
                 # 集数未知时给一个保守默认值，让它至少能进队列参与试片。
                 if episodes < 1:
                     episodes = UNKNOWN_EPISODES
-                key = ("tmdb", tmdb) if tmdb else ("title", nt, item_year(item))
+                year = item_year_resolved(item)
+                # 2026-12-11（E501）：**有 tmdb 却解析不出年份 → 不入队。**
+                # 旧行为是照收，命名侧 fallback 成 `(未知)`，进库就造违例目录，
+                # 而且 `(未知)` 不会自己变好（只有 rename 车道能修）。有 tmdb 时
+                # 年份是确定信息，解析不出只可能是临时失败 → 下一轮重建会再试。
+                if tmdb and year <= 0:
+                    stats[label]["no_year"] = int(stats[label].get("no_year") or 0) + 1
+                    continue
+                key = ("tmdb", tmdb) if tmdb else ("title", nt, year)
                 row = {
                     "lane": "new",
                     "video_id": int(zlib.crc32(
@@ -566,7 +595,7 @@ def build(limit=2000, apply=False):
                     ) & 0x7FFFFFFF),
                     "series": name,
                     "origin_title": name,
-                    "year": item_year(item),
+                    "year": year,
                     "lib": lib_from_item(item),
                     "tmdb": tmdb or None,
                     "target_quality": "auto",
@@ -692,12 +721,14 @@ def build(limit=2000, apply=False):
             if _buckets[_l]:
                 _inter.append(_buckets[_l].pop(0))
     rows = _inter
+    _no_year = sum(int(v.get("no_year") or 0) for v in stats.values() if isinstance(v, dict))
     result = {
         "ok": True,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "source": "source-library-catalog",
         "candidate_total": len(candidates),
         "selected": len(rows),
+        "no_year_dropped": _no_year,
         "selected_by_source": per_count,
         "source_caps": _caps,
         "queue_floor": QUEUE_SRC_FLOOR,
@@ -713,6 +744,7 @@ def build(limit=2000, apply=False):
                 "generated_at": result["generated_at"],
                 "source": result["source"],
                 "lane": "new",
+                "no_year_dropped": _no_year,
                 "items": rows,
             }, fh, ensure_ascii=False, indent=1)
         os.chmod(tmp, 0o600)

@@ -2415,6 +2415,30 @@ def _identity_index():
     return idx
 
 
+def _catalog_year(tmdb):
+    """E501：tmdb → 年份，只读本地 catalog（零请求）。
+
+    node2 上没有 tg.db（A.TGDB 打不开）→ 返回 0，由调用方 fail-closed。
+    远程节点拿到的队列条目已经由控制面补好 year，这条只是兜底。
+    """
+    if not tmdb:
+        return 0
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % A.TGDB, uri=True, timeout=15)
+        try:
+            row = con.execute("select date from catalog where tmdb_id=? and kind='tv'",
+                              (int(tmdb),)).fetchone()
+        finally:
+            con.close()
+    except Exception:                                          # noqa: BLE001
+        return 0
+    m = re.match(r"^(\d{4})", str((row or [""])[0] or ""))
+    if not m:
+        return 0
+    y = int(m.group(1))
+    return y if 1900 <= y <= 2100 else 0
+
+
 def existing_dir(tmdb, series_name=None, year=0):
     """返回 (lib, 目录名, 规范 tmdb)。找不到返回 (None, None, tmdb)。
 
@@ -2530,8 +2554,16 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
         # 同一部剧的另一个 TODB/TMDB 条目（别名）：并入已存在目录，
         # 后续 state_key / 判重 / TODB 查集标题统一用规范 id，否则会重复下载。
         tmdb = int(canon_tmdb)
-    dirname = old_dir or ("%s (%s) {tmdb=%d}" % (
-        series_name, year or item.get("year") or "未知", tmdb))
+    if not old_dir and year <= 0:
+        # 2026-12-11（E501）：源站只给 tmdb、不给年份时，旧代码把 `未知` 写进目录名
+        # （`TV/国产剧/家有女友 (未知) {tmdb=83103}`，S01E01/E02 现场），而 `(未知)`
+        # 是命名审计的违例、且不会自己变好。有 tmdb 时年份是确定的：先查本地
+        # catalog（零请求）；查不到就 **不入库**（no_year），让控制面下一轮重建
+        # 队列时补年份 —— 宁可不收，也不要在库里造一个错目录。
+        year = _catalog_year(tmdb)
+        if year <= 0:
+            return None, None, "no_year"
+    dirname = old_dir or ("%s (%s) {tmdb=%d}" % (series_name, year, tmdb))
     item2 = {
         **item, "tmdb": tmdb, "series": series_name,
         "year": year, "lib": lib or item.get("lib") or "国产剧",
@@ -3494,6 +3526,15 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
             # 而实测一轮 30 次尝试里有 16 次花在这类条目上（排序后它们被顶到最前）。
             # 它们没有 tmdb 就写不出 NFO/建不了剧，扫了也是白扫。
             mark_new_done(item["video_id"], days=30, reason=why)
+        elif why == "no_year":
+            # 2026-12-11（E501）：有 tmdb 但解析不出年份 → 命名会写出 `(未知)` 目录。
+            # 6 小时冷却（NO_YEAR_COOLDOWN_H 可覆盖）：控制面下一轮重建队列会把年份补上，
+            # 补不上就是元数据/源侧的临时问题，别 5 分钟问一次。
+            try:
+                _h = float(os.environ.get("NO_YEAR_COOLDOWN_H", "6"))
+            except Exception:                              # noqa: BLE001
+                _h = 6.0
+            mark_new_done(item["video_id"], days=_h / 24.0, reason="no_year")
         return None, why
     job = make_job(lane, item2, chosen["season"], chosen["ep"], chosen["target"],
                    chosen["candidate"], chosen["key"], store_ch, store_channels,

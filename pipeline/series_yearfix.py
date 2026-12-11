@@ -1225,6 +1225,36 @@ def manifest_update(plan, new_sid):
 
 
 # ---------------------------------------------------------------- gate
+def scope_problems(man, td, led, eb):
+    """迁移范围的判据（纯函数，可单测）。
+
+    2026-12-11：旧判据是 `s != exp`（三方各自等于迁移当时的集数），而剧还在连载 ——
+    迁移后新集落地，三方都变成 6 集、exp 仍是 3 集 → 判 FAIL。这不是数据错乱，
+    是判据把「快照时刻」当成了不变量：迁移的契约只有两条
+      ① 新前缀下 teldrive / 台账 / Emby **三方相等**（差集必须 0）；
+      ② 迁移当时的每一集仍在（exp ⊆ 三方集合，允许后续新增）；
+      ③ 旧前缀三方残留 0。
+    """
+    bad = []
+    for old, e in man.items():
+        new = e["new_rel"]
+        exp = {x["new_rel"] for x in e["episodes"]}
+        td_s = {p for p in td if p.startswith(new + "/")}
+        led_s = {p for p in led if p.startswith(new + "/")}
+        eb_s = {p for p in eb if p.startswith(new + "/")}
+        if not (td_s == led_s == eb_s):
+            bad.append((new, "三方不等", (len(td_s), len(led_s), len(eb_s)), len(exp)))
+        missing = exp - td_s
+        if missing:
+            bad.append((new, "迁移集缺失", len(missing), 0))
+        # 旧前缀必须彻底消失
+        for name, s in (("td", td), ("led", led), ("emby", eb)):
+            left = [p for p in s if p.startswith(old + "/")]
+            if left:
+                bad.append((old, "residue-" + name, len(left), 0))
+    return bad
+
+
 def gate(check_global=True):
     sys.path.insert(0, HERE)
     import integrity_contract as IC
@@ -1238,21 +1268,7 @@ def gate(check_global=True):
     led = {r[0] for r in con.execute("select rel from resource_state")}
     con.close()
     eb = {IC.norm(p) for p in IC.emby_paths()}
-    bad = []
-    for old, e in man.items():
-        new = e["new_rel"]
-        exp = {x["new_rel"] for x in e["episodes"]}
-        td_s = {p for p in td if p.startswith(new + "/")}
-        led_s = {p for p in led if p.startswith(new + "/")}
-        eb_s = {p for p in eb if p.startswith(new + "/")}
-        for name, s in (("td", td_s), ("led", led_s), ("emby", eb_s)):
-            if s != exp:
-                bad.append((new, name, len(s), len(exp)))
-        # 旧前缀必须彻底消失
-        for name, s in (("td", td), ("led", led), ("emby", eb)):
-            left = [p for p in s if p.startswith(old + "/")]
-            if left:
-                bad.append((old, "residue-" + name, len(left), 0))
+    bad = scope_problems(man, td, led, eb)
     if bad:
         say("C1 迁移范围 FAIL：%d 项" % len(bad))
         for b in bad[:20]:

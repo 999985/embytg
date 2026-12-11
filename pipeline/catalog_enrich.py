@@ -54,6 +54,86 @@ def _tmdb(path, **q):
     return json.loads(urllib.request.urlopen(r, timeout=30).read().decode())
 
 
+YEAR_CACHE = os.path.join(HERE, "state", "tmdb_year.json")
+YEAR_TTL_DAYS = 30
+
+
+def _year_cache_load():
+    try:
+        with open(YEAR_CACHE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:                                          # noqa: BLE001
+        return {}
+
+
+def _year_cache_save(d):
+    try:
+        os.makedirs(os.path.dirname(YEAR_CACHE), exist_ok=True)
+        tmp = YEAR_CACHE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, YEAR_CACHE)
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
+def year_from_date(date):
+    """`2019-01-12` / `2019` → 2019；其余 → 0（不猜）。"""
+    s = str(date or "").strip()
+    if not re.fullmatch(r"\d{4}(?:-\d{2}-\d{2})?", s):
+        return 0
+    y = int(s[:4])
+    return y if 1900 <= y <= 2100 else 0
+
+
+def year_of_tmdb(tid, kind="tv", ttl_days=None):
+    """tmdb id → 首播/上映年（int，0 = 查不到）。
+
+    2026-12-11：入库命名用 `剧名 (年) {tmdb=N}`，而源站目录经常只给 tmdb、不给年份，
+    于是 `gha_next3` 写出 `(未知)` 目录（家有女友 S01E01/E02 就是这样进库的）。
+    这里给「tmdb → 年」一个唯一入口：
+      ① 本地 catalog.date（零请求，已同步过的都命中）；
+      ② 30 天缓存（`state/tmdb_year.json`，`EMBYTG_TMDB_YEAR_TTL_DAYS` 可覆盖）；
+      ③ TMDB `/tv|movie/{id}`（一次请求，结果落缓存）。
+    查不到返回 0 —— 调用方必须 fail-closed（不建 `(未知)` 目录），不要编年份。
+    """
+    tid = int(tid or 0)
+    if tid <= 0:
+        return 0
+    try:
+        c = sqlite3.connect(DB, timeout=30)
+        try:
+            row = c.execute("select date from catalog where tmdb_id=? and kind=?",
+                            (tid, kind)).fetchone()
+        finally:
+            c.close()
+    except Exception:                                          # noqa: BLE001
+        row = None
+    if row:
+        y = year_from_date(row[0])
+        if y:
+            return y
+    try:
+        ttl = float(os.environ.get("EMBYTG_TMDB_YEAR_TTL_DAYS") or YEAR_TTL_DAYS)
+    except Exception:                                          # noqa: BLE001
+        ttl = float(YEAR_TTL_DAYS)
+    cache = _year_cache_load()
+    k = "%s:%d" % (kind, tid)
+    ent = cache.get(k) or {}
+    if ent and (time.time() - float(ent.get("ts") or 0)) < ttl * 86400:
+        return int(ent.get("year") or 0)
+    try:
+        d = _tmdb("/%s/%d" % (kind, tid))
+    except Exception:                                          # noqa: BLE001
+        return int(ent.get("year") or 0)
+    date = d.get("first_air_date") or d.get("release_date") or ""
+    y = year_from_date(date)
+    cache[k] = {"year": y, "date": date, "ts": time.time()}
+    _year_cache_save(cache)
+    return y
+
+
 def one(c, tid, kind):
     d = _tmdb("/%s/%d" % (kind, tid))
     genres = ",".join(g.get("name", "") for g in (d.get("genres") or []))
