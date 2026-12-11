@@ -319,6 +319,49 @@ def save_state(d):
         pass
 
 
+def parse_survey(name, stdout, stale_min=45):
+    """把远程巡检的一次输出解析成告警行（纯函数，单测直接喂字符串）。
+
+    输入四行（顺序固定，ssh 命令里 echo 的次序）：
+      <procs>        在跑的 run_one 进程数（含 E450 快照名 .run_one.snap.slotN.<pid>.sh）
+      <age_sec>      runner.log 最后一条带时间戳的行距今秒数，读不到为 -1
+      guard_ok|guard_missing   farm 里双 IP 闸脚本在不在
+      <workers>      在飞的上传/下载进程数（缺行按 0，兼容旧调用）
+
+    「日志不动」≠「lane 死了」：一个 1GB 的片在 0.1MB/s 的慢号上要传 2.4 小时，
+    期间 gha_upload 一个字节都不打日志（实浏 slot3 圣母在上 36 分钟无输出但
+    进程活着、超时设的是 9000s）。所以有 worker 在飞时，静默是**正常工作**，
+    只在 worker=0 且日志超时才报。（2026-12-12，和 run_one 快照名同一类误报。）
+    """
+    bad = []
+    lines = [x.strip() for x in (stdout or "").splitlines() if x.strip()]
+    try:
+        procs = int(lines[0])
+    except (IndexError, ValueError):
+        procs = 0
+    try:
+        workers = int(lines[3]) if len(lines) > 3 else 0
+    except ValueError:
+        workers = 0
+    if procs <= 0:
+        bad.append("%s 没有在跑的 run_one（含快照名，整机产能停摆）" % name)
+    else:
+        try:
+            age_sec = int(lines[1]) if len(lines) > 1 else -1
+        except ValueError:
+            age_sec = -1
+        if age_sec < 0:
+            bad.append("%s runner.log 读不到时间戳（不是「正常」，是没查到）" % name)
+        elif age_sec / 60.0 > stale_min and workers <= 0:
+            bad.append("%s runner.log 已 %.0f 分钟没动且无在飞 worker（>%d）"
+                       % (name, age_sec / 60.0, stale_min))
+    # 闸脚本缺失是独立故障：lane 每轮 rc=2 空转，runner.log 还在「动」，
+    # 只把它当成「不出活」会让人以为是源/号慢。
+    if len(lines) > 2 and lines[2] == "guard_missing":
+        bad.append("%s farm 缺 lane_guard.py（每条 lane 每轮空转，不是 IP 冲突）" % name)
+    return bad
+
+
 def check_remote_nodes(stale_min=45):
     """远程节点活性检查（2026-12-10 新增）。
 
@@ -371,7 +414,14 @@ def check_remote_nodes(stale_min=45):
                  # 老模式 old=0 / 新模式 new=6，同时 runner.log age=16s 仍在出活）。
                  "pgrep -c -f '[r]un_one'; "
                  "L=$(grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' /opt/embytg-runner-4/logs/runner.log | tail -1 | cut -c1-19); "
-                 "if [ -n \"$L\" ]; then echo $(( $(date +%s) - $(date -d \"$L\" +%s 2>/dev/null || date +%s) )); else echo -1; fi"],
+                 "if [ -n \"$L\" ]; then echo $(( $(date +%s) - $(date -d \"$L\" +%s 2>/dev/null || date +%s) )); else echo -1; fi; "
+                 # E508：start_lane.sh 每轮先跑 lane_guard.py（双 IP 闸）。脚本不在 farm 时
+                 # python 以 rc=2 退出，被误记成「双 IP 闸拒绝启动」→ lane 静默空转，人还会
+                 # 得出「有 IP 冲突」的错误结论。这里直接把 farm 里有没有闸报出来。
+                 "[ -x /opt/embytg-runner/lane_guard.py ] && echo guard_ok || echo guard_missing; "
+                # 第 4 行（2026-12-12）：在飞的上传/下载进程数。慢号传一个大片
+                # 可能几小时不打一行日志，那时「日志不新鲜」是正常而非故障。
+                "pgrep -c -f '[g]ha_upload|[g]ha_download' 2>/dev/null; true"],
                 capture_output=True, text=True, timeout=25)
         except Exception as e:                                 # noqa: BLE001
             bad.append("%s ssh 异常：%s" % (name, str(e)[:40]))
@@ -379,24 +429,7 @@ def check_remote_nodes(stale_min=45):
         if r.returncode != 0:
             bad.append("%s ssh 失败 rc=%d" % (name, r.returncode))
             continue
-        lines = [x.strip() for x in (r.stdout or "").splitlines() if x.strip()]
-        try:
-            procs = int(lines[0])
-        except (IndexError, ValueError):
-            procs = 0
-        if procs <= 0:
-            bad.append("%s 没有 run_one.sh 进程（整机产能停摆）" % name)
-            continue
-        if len(lines) > 1:
-            try:
-                age_sec = int(lines[1])
-            except ValueError:
-                age_sec = -1
-            if age_sec < 0:
-                bad.append("%s runner.log 读不到时间戳（不是「正常」，是没查到）" % name)
-            elif age_sec / 60.0 > stale_min:
-                bad.append("%s runner.log 已 %.0f 分钟没动（>%d）"
-                           % (name, age_sec / 60.0, stale_min))
+        bad.extend(parse_survey(name, r.stdout, stale_min))
     return bad
 
 

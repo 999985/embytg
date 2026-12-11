@@ -5,6 +5,7 @@
   "agent_log.py",
   "alert_drain.py",
   "autofix_watch.py",
+  "cron_audit.py",
   "cron_lint.py",
   "cspt_watch.py",
   "daily_ops.py",

@@ -69,27 +69,73 @@ def snapshot():
             "head": head, "handled_total": done}
 
 
+TURN_GRACE_MIN = int(os.environ.get("PATROL_TURN_GRACE_MIN", "50"))
+BENIGN_LOG = os.path.join(HERE, "logs", "patrol_benign.log")
+
+
+def _save(obj, path=None):
+    """原子写状态（tmp + os.replace）。
+
+    E509：旧代码 `json.dump(open(STATE,'w'))` 先截断再写，两个巡检重叠时
+    第二个进程可能读到空/半截文件 → 解析失败 → 「上一轮未 verify」整条判据
+    静默跳过（观测不到 ≠ 正常）。
+    """
+    path = path or STATE
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def _benign(reason, prev, st):
+    """重叠/已干活但漏 verify → 只留痕，不叫醒人（E509）。
+
+    输出即信号：写进告警流就等于照样叫醒人。降级为日志一行；真正的空转
+    由该轮自己的 --verify（patrol_idle）兜住，超过 TURN_GRACE_MIN 才叫醒。
+    """
+    try:
+        os.makedirs(os.path.dirname(BENIGN_LOG), exist_ok=True)
+        with open(BENIGN_LOG, "a", encoding="utf-8") as f:
+            f.write("%s\t%s\tprev=%s\tnow_pending=%d\tnow_findings=%d\n"
+                    % (time.strftime("%F %T"), reason, prev.get("at", "?"),
+                       len(st.get("pending") or []), len(st.get("findings") or [])))
+    except Exception:                                          # noqa: BLE001
+        pass
+    print("（判良性：%s；上一轮 %s 未 verify，不投 P1）"
+          % (reason, prev.get("at", "?")))
+
+
 def cmd_start():
-    # 上一轮留下了「有活 + 没 verify」→ 说明模型跑完就撒手了，先报警再开新轮
+    st = snapshot()            # 先取现场，再用它证明「上一轮到底干没干活」
     try:
         prev = json.load(open(STATE, encoding="utf-8"))
-        had = bool(prev.get("pending")) or bool(prev.get("findings"))
-        if had and not prev.get("verified"):
+    except Exception:                                          # noqa: BLE001
+        prev = {}
+    had = bool(prev.get("pending")) or bool(prev.get("findings"))
+    if had and not prev.get("verified"):
+        did_work = ((st.get("handled_total") or 0) > (prev.get("handled_total") or 0)
+                    or (bool(prev.get("head")) and st.get("head") != prev.get("head")))
+        age_min = max(0.0, (time.time() - float(prev.get("ts") or 0)) / 60.0)
+        if did_work:
+            _benign("上一轮有 mark/commit，只是没跑 --verify", prev, st)
+        elif age_min < TURN_GRACE_MIN:
+            # 上一轮窗口还没走完：唤醒与定时撞车时这是常态；真没干活会被那一轮
+            # 自己的 --verify 判 patrol_idle。
+            _benign("上一轮才开始 %.0f 分钟，可能仍在跑" % age_min, prev, st)
+        else:
             try:
                 import alert
                 alert.alert("P1", "patrol_unverified",
-                            "上一轮巡检（%s）开始时有 %d 条待办 / %d 项探测异常，"
-                            "但没跑 patrol_guard.py --verify，处置结果无法证明。"
-                            % (prev.get("at", "?"), len(prev.get("pending") or []),
+                            "上一轮巡检（%s，%.0f 分钟前）开始时有 %d 条待办 / %d 项探测异常，"
+                            "既没 mark/commit 也没跑 patrol_guard.py --verify，处置结果无法证明。"
+                            % (prev.get("at", "?"), age_min,
+                               len(prev.get("pending") or []),
                                len(prev.get("findings") or [])))
             except Exception:                                  # noqa: BLE001
                 pass
-            print("！上一轮未 verify，已投 P1 patrol_unverified")
-    except Exception:                                          # noqa: BLE001
-        pass
-    st = snapshot()
-    os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    json.dump(st, open(STATE, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+            print("！上一轮未 verify 且无任何动作（%.0f 分钟），已投 P1 patrol_unverified" % age_min)
+    _save(st)
     print("巡检开始：待处置告警 %d 条 / 探测异常 %d 项 / HEAD %s"
           % (len(st["pending"]), len(st["findings"]), st["head"]))
     for f in st["findings"]:
@@ -111,7 +157,7 @@ def cmd_verify():
 
     before["verified"] = True
     try:
-        json.dump(before, open(STATE, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        _save(before)
     except Exception:                                          # noqa: BLE001
         pass
     print("巡检校验：开始时有活=%s（告警 %d / 探测 %d）；本轮新增处置 %d、提交 %d；现存 %d"
