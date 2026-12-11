@@ -240,6 +240,10 @@ def _agent_queue(rec):
     改法：告警照旧写 alerts.jsonl（全量留痕），另写一份 agent 队列；
     由 hermes cron 的「告警自愈」任务消费：能修的自己修，
     修不了才升级到 TG 找用户。邮件通道默认关闭（smtp.enabled=false）。
+
+    2026-12-11 补漏：队列一直是「只写不读」——cron 拿行数水位跳过就算完，
+    137 条没有任何处置记录，人还得自己来催。消费协议见 alert_drain.py：
+    每条有稳定 id，处置结果写 alerts_handled.json，没 mark 等于没处理。
     """
     try:
         os.makedirs(os.path.dirname(AGENT_QUEUE), exist_ok=True)

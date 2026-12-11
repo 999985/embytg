@@ -19,6 +19,7 @@ state 取值（固定四个，便于统计闭合率）：
     noise      判定为噪音（note 写为什么是噪音，通常会连带改判据）
     selfhealed 已自愈（note 写当前实测值）
     escalated  修不了，必须人做（note 写 blocker）
+    archived   历史积压一次性归档（不清事实，只是不再占用待办列表）
 
 用法：
     python3 alert_drain.py --list                 # 新告警（默认全部）
@@ -38,7 +39,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUEUE = os.path.join(HERE, "logs", "alerts_agent_queue.jsonl")
 HANDLED = os.path.join(HERE, "logs", "alerts_handled.json")
-STATES = ("fixed", "noise", "selfhealed", "escalated")
+STATES = ("fixed", "noise", "selfhealed", "escalated", "archived")
 
 
 def aid(rec):
@@ -46,7 +47,10 @@ def aid(rec):
     return hashlib.sha1(key.encode("utf-8", "ignore")).hexdigest()[:12]
 
 
-def load_queue(path=QUEUE):
+def load_queue(path=None):
+    # 注意：默认值必须在**调用时**取 QUEUE，不能写成 path=QUEUE ——
+    # 默认参数在函数定义时绑定，测试里改 D.QUEUE 会失效（2026-12-11 踩到）。
+    path = path or QUEUE
     out = []
     if not os.path.exists(path):
         return out
@@ -121,6 +125,8 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--mark", nargs="+", metavar="VALUE",
                     help="<id> <state> [note]")
+    ap.add_argument("--open", action="store_true",
+                    help="列出 state=escalated 的（还没解决、要每轮重试）")
     ap.add_argument("--stats", action="store_true")
     ap.add_argument("--prune-test", action="store_true")
     a = ap.parse_args()
@@ -140,6 +146,17 @@ def main():
         note = " ".join(a.mark[2:]) if len(a.mark) > 2 else ""
         print("已记 %s → %s" % (_id, state))
         return mark([_id], state, note)
+
+    if a.open:
+        h = load_handled()
+        rows = [dict(r, _id=aid(r), _h=h[aid(r)]) for r in load_queue()
+                if h.get(aid(r), {}).get("state") == "escalated"]
+        print("未解决 %d 条：" % len(rows))
+        for r in rows:
+            print("  %-12s %-5s %s" % (r["_id"], r.get("level"),
+                                       str(r.get("msg"))[:70]))
+            print("      %s" % (r["_h"].get("note") or "")[:110])
+        return 0
 
     if a.stats:
         total, done, by = stats()

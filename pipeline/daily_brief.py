@@ -191,15 +191,56 @@ def unrecognized(limit=5):
         line("  磁盘可见电影文件: %d 个（抽样最大 %d）" % (len(miss), limit))
 
 
+def _aid(rec):
+    """与 alert_drain.aid 同算法（同一条告警必须算出同一个 id）。"""
+    import hashlib
+    key = "%s|%s|%s" % (rec.get("ts"), rec.get("code"), rec.get("msg"))
+    return hashlib.sha1(key.encode("utf-8", "ignore")).hexdigest()[:12]
+
+
+def _handled():
+    try:
+        return json.load(open(os.path.join(PIPE, "logs", "alerts_handled.json"),
+                               encoding="utf-8")) or {}
+    except Exception:                                          # noqa: BLE001
+        return {}
+
+
+def _queue_ids():
+    """agent 队列里的 id 集合 —— 只有入队的告警才需要「处置」。
+
+    告警有去重（P1 6h / P2 24h）：窗口内重复的同一件事**仍写 alerts.jsonl
+    但不入队**。所以 24h 里看到的条数 ≠ 待办数。用队列当唯一待办源，
+    否则日报会一直喊「未处置 11 条」而其实那 11 条全是被去重掉的重复。
+    """
+    import sys as _s
+    if PIPE not in _s.path:
+        _s.path.insert(0, PIPE)
+    try:
+        import alert_drain
+        return {alert_drain.aid(r) for r in alert_drain.load_queue()}
+    except Exception:                                          # noqa: BLE001
+        return set()
+
+
 def alerts():
+    """24h 告警分类，并标注每条是否已有处置结论（alert_drain 协议）。
+
+    2026-12-11：旧版只数条数，于是「P1 告警 10 条」直接进「需要立即处理」，
+    而其中 9 条早就修完了 —— 用户看到的就是「一堆没人管的红字」，只能自己来催。
+    任务要求：简报只把**真的还没关闭**的推到人面前。
+    """
     sec("告警（24h）")
     p = os.path.join(PIPE, "logs", "alerts.jsonl")
     if not os.path.exists(p):
         line("  无 alerts.jsonl")
-        return {}
+        return {}, 0, 0
     cnt = {}
+    h = _handled()
+    qids = _queue_ids()
     now = time.time()
-    for row in open(p, encoding="utf-8").readlines()[-600:]:
+    pend = esc = rep = 0
+    for row in open(p, encoding="utf-8").readlines()[-1200:]:
         try:
             r = json.loads(row)
             t = time.mktime(time.strptime(r.get("ts", ""), "%Y-%m-%d %H:%M:%S"))
@@ -208,12 +249,31 @@ def alerts():
         if now - t > 86400:
             continue
         k = "%s %s" % (r.get("level"), r.get("code"))
-        cnt[k] = cnt.get(k, 0) + 1
+        slot = cnt.setdefault(k, {"n": 0, "done": 0, "pend": 0})
+        slot["n"] += 1
+        i = _aid(r)
+        st = h.get(i, {}).get("state")
+        if st:
+            slot["done"] += 1
+            if st == "escalated":
+                esc += 1
+        elif i in qids:
+            slot["pend"] += 1
+            pend += 1
+        else:
+            rep += 1                     # 去重后的重复行，不需要处置
     if not cnt:
         line("  无")
-    for k, v in sorted(cnt.items(), key=lambda x: -x[1])[:6]:
-        line("  %-24s %d" % (k, v))
-    return cnt
+    for k, v in sorted(cnt.items(), key=lambda x: -x[1]["pend"] or -x[1]["n"])[:6]:
+        if v["pend"]:
+            mark = "⚠ 待处置 %d" % v["pend"]
+        elif v["done"]:
+            mark = "✅ 已处置 %d" % v["done"]
+        else:
+            mark = "重复 %d（已去重）" % v["n"]
+        line("  %-24s %d（%s）" % (k, v["n"], mark))
+    line("  待处置 %d 条 · 未解决 %d 条 · 去重重复 %d 条" % (pend, esc, rep))
+    return cnt, pend, esc
 
 
 def optimizations():
@@ -246,7 +306,7 @@ def main():
     ok = contract()
     quality()
     unrecognized()
-    al = alerts()
+    al, pend, esc = alerts()
     n_opt = optimizations()
 
     sec("需要立即处理")
@@ -257,9 +317,10 @@ def main():
         todo.append("容器异常：%s" % ",".join(bad))
     if ok is False:
         todo.append("完整性契约 FAIL")
-    p1 = sum(v for k, v in al.items() if k.startswith("P1"))
-    if p1 >= 5:
-        todo.append("P1 告警 %d 条（看上面分类）" % p1)
+    if pend:
+        todo.append("告警未处置 %d 条（告警自愈 cron 还没跑完，见上）" % pend)
+    if esc:
+        todo.append("告警未解决 %d 条（已判 escalated，需要人）" % esc)
     if errs >= 20:
         todo.append("Emby 日志错误 %d 行" % errs)
     if not todo:
