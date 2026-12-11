@@ -116,25 +116,60 @@ def throughput(hours=24, now=None, db=None):
 
 _ELAPSED_RE = re.compile(r"\belapsed=([0-9.]+)s")
 
+# 2026-12-12（E514，复盘官）：**窗口化**。旧实现把整份日志（含 12-09 一次
+# 收尾批次的 3995 部）当成「今天的单部成本」，报告中位恒为 39.0 秒 ——
+# 而那批迁移 12-09 22:19 就结束了，今天窗口内一条都没有。
+# 后果：复盘官按「单部成本高 → 找最贵的一步」去优化 pertitle_migrate 的
+# refresh/verify 两阶段（占 41% / 32%），而那两段今天**一次都没跑**，
+# 等于拿一个死了三天的数字指导今天的工作（SELF_IMPROVE §1 第 3 问「哪里在骗我」）。
+# 判据：只统计窗口内的行；窗口内 0 条时显式报「日志属 YYYY-MM-DD 批次」，
+# 不再把历史中位当现状。全量数字保留在 all_* 里做对照，只作参考不作目标。
+MIGRATE_WINDOW_H = float(os.environ.get("RETRO_MIGRATE_WINDOW_H", "24"))
 
-def migrate_stats():
-    """迁移吞吐与「单部成本」。
 
-    单部成本**优先取生产方每行自报的 `elapsed=`**（pertitle_migrate.log_result 必写），
+def _stat_block(cost, ok, fail, reasons, fail_elapsed):
+    return {
+        "ok": ok, "fail": fail,
+        "fail_rate": round(100.0 * fail / max(ok + fail, 1), 1),
+        "median_sec": round(statistics.median(cost), 1) if cost else None,
+        "mean_sec": round(statistics.mean(cost), 1) if cost else None,
+        "p90_sec": round(sorted(cost)[min(len(cost) - 1, int(0.9 * len(cost)))], 1) if cost else None,
+        "cost_n": len(cost),
+        "fail_median_sec": round(statistics.median(fail_elapsed), 1) if fail_elapsed else None,
+        "total_h": round(sum(cost) / 3600.0, 2) if cost else None,
+        "top_reasons": reasons.most_common(5),
+    }
+
+
+def migrate_stats(window_h=None):
+    """迁移吞吐与「单部成本」，**只看窗口内的行**。
+
+    单部成本优先取生产方每行自报的 `elapsed=`（pertitle_migrate.log_result 必写），
     只有整份日志都没有 elapsed= 时才回落到「相邻 OK 行的墙钟差」。
 
     为什么（2026-12-10 00:00 实测）：批量模式同一秒内写多行 OK，墙钟差中位恒为
     0.0 秒，报告连续多轮显示「单部中位 0.0 秒」—— 一个看起来完美的假数字；
-    同一份日志里 elapsed= 的中位是 39.0 秒（n=3995，均值 41.8，p90 56.0，
-    累计 46.4 小时）。指标读成 0 而不是 39，会让「单部成本 → 1.5 秒」这条改进线
-    永远被判为已达标，这是「假 PASS」里最贵的一种（SELF_IMPROVE §1 第 3 问）。
+    后来改成读 elapsed= 的中位 39.0 秒（n=3995）。
+
+    为什么再改（2026-12-12 06:5x）：那 3995 部全部属于 **2026-12-09** 那一次
+    收尾批次（日志最后一行 12-09 22:19），今天窗口内 0 条 —— 报告却持续把
+    39.0 秒当成「当前单部成本」，逼着复盘去优化今天根本没跑的两个阶段。
+    「零样本」与「贵」是相反结论，必须分开报：窗口内无样本 → median=None +
+    batch_last，绝不用历史中位冒充现状。
     """
     path = os.path.join(LOGS, "pertitle_migrate.log")
+    win = MIGRATE_WINDOW_H if window_h is None else float(window_h)
+    cut = time.time() - win * 3600.0 if win > 0 else 0.0
     ok = fail = 0
     cost_elapsed = []
     fail_elapsed = []
     wall = []
     reasons = Counter()
+    # 全量（全部历史）对照口径
+    a_ok = a_fail = 0
+    a_cost = []
+    a_reasons = Counter()
+    last_ts = 0.0
     try:
         with open(path, encoding="utf-8", errors="ignore") as f:
             lines = f.read().splitlines()
@@ -146,8 +181,15 @@ def migrate_stats():
         if not m:
             continue
         ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S"))
+        last_ts = max(last_ts, ts)
         e = _ELAPSED_RE.search(ln)
+        inwin = ts >= cut
         if " OK " in ln:
+            a_ok += 1
+            if e:
+                a_cost.append(float(e.group(1)))
+            if not inwin:
+                continue
             ok += 1
             if e:
                 cost_elapsed.append(float(e.group(1)))
@@ -155,23 +197,33 @@ def migrate_stats():
                 wall.append(ts - prev)
             prev = ts
         elif " FAIL " in ln:
+            a_fail += 1
+            mm = re.search(r'err="([^"]{0,60})', ln)
+            a_reasons[mm.group(1) if mm else "unknown"] += 1
+            if not inwin:
+                continue
             fail += 1
             if e:
                 fail_elapsed.append(float(e.group(1)))
-            mm = re.search(r'err="([^"]{0,60})', ln)
             reasons[mm.group(1) if mm else "unknown"] += 1
             prev = ts
     cost = cost_elapsed or wall
     src = "elapsed" if cost_elapsed else ("wallclock" if wall else "none")
-    return {"ok": ok, "fail": fail,
-            "fail_rate": round(100.0 * fail / max(ok + fail, 1), 1),
-            "median_sec": round(statistics.median(cost), 1) if cost else None,
-            "mean_sec": round(statistics.mean(cost), 1) if cost else None,
-            "p90_sec": round(sorted(cost)[min(len(cost) - 1, int(0.9 * len(cost)))], 1) if cost else None,
-            "cost_n": len(cost), "cost_src": src,
-            "fail_median_sec": round(statistics.median(fail_elapsed), 1) if fail_elapsed else None,
-            "total_h": round(sum(cost_elapsed) / 3600.0, 2) if cost_elapsed else None,
-            "top_reasons": reasons.most_common(5)}
+    out = _stat_block(cost, ok, fail, reasons, fail_elapsed)
+    out.update({
+        "window_h": win,
+        "cost_src": src,
+        "batch_last": (time.strftime("%Y-%m-%d", time.localtime(last_ts))
+                       if last_ts else None),
+        # 窗口内有失败但 0 条 OK 成本样本时，别把「没干活」当成「很快」
+        "stale": bool(last_ts and last_ts < cut) if win > 0 else False,
+        "all_ok": a_ok, "all_fail": a_fail,
+        "all_cost_n": len(a_cost),
+        "all_median_sec": round(statistics.median(a_cost), 1) if a_cost else None,
+        "all_total_h": round(sum(a_cost) / 3600.0, 2) if a_cost else None,
+        "all_top_reasons": a_reasons.most_common(5),
+    })
+    return out
 
 
 def _contract_paths():
@@ -313,15 +365,22 @@ def main():
             print("  吞吐      %.2f 集/分（⚠ 来源 %s：%s）"
                   % (tp["per_min"], tp.get("source"), tp.get("warning", "")))
     if mg:
-        print("  迁移      OK %d / FAIL %d（失败率 %.1f%%），单部中位 %s 秒"
-              "（均值 %s / p90 %s，n=%d，来源 %s%s）"
-              % (mg["ok"], mg["fail"], mg["fail_rate"], mg["median_sec"],
-                 mg["mean_sec"], mg["p90_sec"], mg["cost_n"], mg["cost_src"],
-                 "，累计 %.2f 小时" % mg["total_h"] if mg.get("total_h") else ""))
+        if mg.get("stale"):
+            print("  迁移      窗口 %gh 内 0 条（日志最后一行为 %s 的收尾批次："
+                  "全量 n=%d、中位 %s 秒）—— 这是历史，不是今天的成本"
+                  % (mg.get("window_h", 0), mg.get("batch_last"),
+                     mg.get("all_cost_n") or 0, mg.get("all_median_sec")))
+        else:
+            print("  迁移      窗口 %gh 内 OK %d / FAIL %d（失败率 %.1f%%），单部中位 %s 秒"
+                  "（均值 %s / p90 %s，n=%d，来源 %s%s）"
+                  % (mg.get("window_h", 0), mg["ok"], mg["fail"], mg["fail_rate"],
+                     mg["median_sec"], mg["mean_sec"], mg["p90_sec"], mg["cost_n"],
+                     mg["cost_src"],
+                     "，累计 %.2f 小时" % mg["total_h"] if mg.get("total_h") else ""))
         if mg["cost_src"] == "wallclock":
             print("  单部成本  日志里没有 elapsed=，已回落到墙钟差 —— 批量同秒写会失真，先查生产方")
-        elif mg["cost_src"] == "none":
-            print("  单部成本  日志里没有可用的成本样本（无数据 ≠ 0 秒）")
+        elif mg["cost_src"] == "none" and not mg.get("stale"):
+            print("  单部成本  窗口内没有可用的成本样本（无数据 ≠ 0 秒）")
         if mg["top_reasons"]:
             print("  失败原因  " + "; ".join("%s×%d" % (k[:28], v) for k, v in mg["top_reasons"]))
     if ct:

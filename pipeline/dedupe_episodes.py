@@ -1,7 +1,17 @@
 #!/usr/bin/env python3
-"""dedupe_episodes.py —— 同一集有多份文件时，留最好的，其余直接删。
+"""dedupe_episodes.py —— 同一集有多份**重复**文件时，留最好的，其余直接删。
 
 用户 2026-11-19：「不用移出到某个地方 直接删了 保持整洁度和完美度」。
+
+口径（2026-12-12 指挥官，E513，与 C6 统一成一份判据）：
+    **合法多版本不删**，只收「真重复」。判据不在这里写第二份，直接调
+    `invariant_audit.classify_identity_group`（C6/A7 用的同一函数）：
+      · 同目录、画质档互不相同（洗版/升级后的旧低画质 + 新高画质）→ version
+      · 同目录、同档但文件名带 ` HQ` 且码率 ≥1.3×（假 4K 换真 4K）→ version
+      · 其余（同档同码率两份、同 Path、档位不可知）→ dup
+    以前这里「同集多文件一律删」，与 C6 的「合法并存」判据相反（E506 同型：
+    同一个事实两份判据）。结果 22:29 一集刚验完的 HQ 并存，被本脚本 30 分钟后
+    收掉 —— 用户口径「高画质并存、客户端默认高画质」在生产里从未成立过。
 
 选留规则与 best_pick 一致：分辨率档 > 编解码(HEVC/AV1 优先) > 码率。
 删除走 drop_old.py 的五处清理（TG 消息 / teldrive / 台账 / state_key / Emby）。
@@ -27,6 +37,7 @@ sys.path.insert(0, HERE)
 DB = os.path.join(HERE, "tg.db")
 sys.path.insert(0, HERE)
 import best_pick as BP                                        # noqa: E402
+import invariant_audit as IA                                  # noqa: E402  C6 同一判据
 
 
 def load():
@@ -98,9 +109,24 @@ def main():
         time.strftime("%Y-%m-%d %H:%M:%S"), "--apply" if a.apply else "--dry-run", a.min_age_min))
 
     groups = load()
-    dups = {k: v for k, v in groups.items() if len(v) > 1}
+    multi = {k: v for k, v in groups.items() if len(v) > 1}
+    # 口径统一（E513）：合法多版本（洗版后的高低画质并存、假 4K→真 4K 的
+    # `… HQ` 并存）由 C6 的同一判据认出，**不删**；只收真重复。
+    # 判据跑在分组之后、选 best_pick 之前，且计数与判定用同一份结果 ——
+    # 否则表头会继续报「可删 N 个」而一个都不删（口径两处，E506 同型）。
+    def _cls(items):
+        return IA.classify_identity_group(
+            [(i["rel"], i["width"], i["height"], i["size"], i["duration"]) for i in items])
+
+    legal = {k: v for k, v in multi.items() if _cls(v) == "version"}
+    dups = {k: v for k, v in multi.items() if k not in legal}
     total_kill = sum(len(v) - 1 for v in dups.values())
-    print("  同集多文件 %d 组，可删 %d 个多余文件" % (len(dups), total_kill))
+    print("  同集多文件 %d 组（合法多版本 %d 组保留），可删 %d 个真重复"
+          % (len(multi), len(legal), total_kill))
+    for key in sorted(legal):
+        print("  保留 %-28s E%-3d：合法多版本 %d 份（C6 同判据，不删）%s"
+              % (key[0].split("/")[-1][:28], key[2], len(legal[key]),
+                 "".join(" [%s]" % os.path.basename(i["rel"])[-14:] for i in legal[key][:2])))
 
     busy = active_keys()
     cutoff = time.time() - max(0, a.min_age_min) * 60

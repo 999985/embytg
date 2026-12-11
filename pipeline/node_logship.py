@@ -28,6 +28,8 @@ work 日志，三条 lane 的 runner.log / upload.log 一个都传不上去。
 退役节点在 nodes.json 的 retired 里，node_registry 不会返回，天然不再探活。
 加一台机器 = 注册表加一条（可选 logship_dest/port/key 覆盖默认）。
 """
+import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -44,11 +46,61 @@ DEFAULT_PORT = os.environ.get("LOG_SHIP_PORT", "22323")
 DEFAULT_KEY = os.environ.get("LOG_SHIP_KEY", "/root/.ssh/oracle_ed25519")
 TIMEOUT = int(os.environ.get("NODE_LOGSHIP_TIMEOUT", "180"))
 
+CLIENT = os.path.join(HERE, "client_logship.py")
+
+
+def _client_bytes():
+    with open(CLIENT, "rb") as fh:
+        return fh.read()
+
+
+def client_sha(src=None):
+    return hashlib.sha256(src if src is not None else _client_bytes()).hexdigest()
+
+
+# ── 客户端脚本自愈（E514，2026-12-12）────────────────────────────────────
+# 事故：03:00 起 node2 的 /opt/embytg-runner/client_logship.py 消失，node_logship
+# 每 30 分钟 ERR「can't open file … client_logship.py」，日志回传静默停了 3.5 小时，
+# 没有任何告警（client_logscan 的「回传停了」判据要落后心跳 6h 才说话）。
+# 根因：client_logship.py **不在任何部署清单里** —— 谁建节点就靠人手 scp 一份，
+#   provision_lane.sh 只软链 farm 顶层文件、farm 里又没有它 → 丢了/换机就静默半死。
+# 修法：把「装客户端」并进同一条 ssh，用 sha 判齐（原子写 .new + mv）：
+#   缺失 → 装上；版本漂移 → 覆盖；已一致 → 一个字节都不写（幂等，可每 30 分钟跑）。
+# 换新节点 = nodes.json 加一条，第一次 ship 就自动装好，不需要任何手工步骤。
+_CLIENT_SYNC_SH = r"""
+# ---- client_logship.py 自愈（E514）：缺失/漂移就原子写入，一致则零写入 ----
+CSHA="%(sha)s"
+CF="$ROOT/client_logship.py"
+CHAVE=""
+[ -f "$CF" ] && CHAVE=$(sha256sum "$CF" 2>/dev/null | awk '{print $1}')
+if [ "$CHAVE" != "$CSHA" ]; then
+  if printf '%%s' '%(b64)s' | base64 -d > "$CF.new.$$" 2>/dev/null \
+     && mv -f "$CF.new.$$" "$CF"; then
+    echo "CLIENT_SYNCED $CF sha=$CSHA$( [ -n "$CHAVE" ] && echo " (was $CHAVE)" )"
+  else
+    rm -f "$CF.new.$$" 2>/dev/null
+    echo "CLIENT_SYNC_FAIL $CF"
+    exit 9
+  fi
+fi
+"""
+
+
+def client_sync_sh(src=None):
+    """返回节点侧「装客户端」的 sh 片段（纯函数，测试直接在本机 bash 里跑）。"""
+    src = src if src is not None else _client_bytes()
+    return _CLIENT_SYNC_SH % {
+        "sha": hashlib.sha256(src).hexdigest(),
+        "b64": base64.b64encode(src).decode("ascii"),
+    }
+
+
 # 节点侧执行的 sh 片段：单一 BASE 视图 + 增量上报。
 # RECENT_RUNS=12 / MAX_AGE_MIN=720 与 remote/aws/logship_stage.sh 同口径。
 REMOTE_SH = r"""
 set -u
 ROOT="%(root)s"
+%(client_sync)s
 STAGE="$ROOT/_logship_stage"
 STATE="$ROOT/.logship_state.json"          # 必须在 stage 之外，否则每轮被删=全量重传
 RECENT_RUNS=12
@@ -83,6 +135,7 @@ EMBYTG_BASE="$STAGE" LOG_SHIP_STATE="$STATE" \
 """ % {
     "root": "/opt/embytg-runner",
     "host": "__HOST__", "dest": "__DEST__", "port": "__PORT__", "key": "__KEY__",
+    "client_sync": client_sync_sh(),
 }
 
 
@@ -127,12 +180,17 @@ def main():
             continue
         ok, msg = ship_node(n, apply=apply)
         rows.append((n["name"], ok, msg))
-    for name, ok, msg in rows:
-        _log("%s %s %s" % ("OK " if ok else "ERR", name, msg))
-    print("\n".join("%s %s %s" % ("OK " if ok else "ERR", name, msg)
-                    for name, ok, msg in rows))
+    # 唯一落盘路径是 _log()（cron 的 stdout 也重定向到同一个文件）：
+    # 旧写法 _log()+print() 会把每行写两遍，`sort|uniq -d` 里 15668 行全是重复，
+    # 读日志先要自己去重。人在终端看的时候才打屏。
+    lines = ["%s %s %s" % ("OK " if ok else "ERR", name, msg)
+             for name, ok, msg in rows]
     if not rows:
-        print("注册表里没有远程节点，跳过")
+        lines = ["注册表里没有远程节点，跳过"]
+    for ln in lines:
+        _log(ln)
+    if sys.stdout.isatty():
+        print("\n".join(lines))
     return 0 if all(ok for _n, ok, _m in rows) else 0   # 节点离线由探针报警，这里不失败
 
 

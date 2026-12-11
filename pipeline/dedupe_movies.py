@@ -9,6 +9,15 @@
 本脚本按 **tmdb id 优先**（三种写法都能抽出来）+ 片名年份兜底分组，
 每组保留**分辨率档最高、同档体积最大**的一份（`_better_key`），其余走 drop_old 五处清理。
 
+口径（2026-12-12 指挥官，E513，与 C6 统一成一份判据）：
+    **合法多版本不删**，只收「真重复」。判定不在这里写第二份，直接调
+    `invariant_audit.classify_identity_group`（C6/A7 同一函数）：
+      · 同目录、档位不同（1080p + 2160p 并存）→ version，保留
+      · 同目录、同档但带 ` HQ` 且码率 ≥1.3×（假 4K 换真 4K）→ version，保留
+      · 跨目录同 tmdb（错挂/重复下载）、同档同码率、档位不可知 → dup，收掉
+    以前这里「同片多文件一律删」，把用户口径「高画质并存、低画质不删」
+    在生产里做成了相反的事实。
+
 用法：
     python3 dedupe_movies.py --dry-run
     python3 dedupe_movies.py --limit 10 --apply
@@ -23,6 +32,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import invariant_audit as IA                                   # noqa: E402  C6 同一判据
 
 DB = os.path.join(HERE, "tg.db")
 
@@ -80,10 +91,23 @@ def main():
             m = re.match(r"^(.*?)\s*\((\d{4})\)", os.path.basename(rel))
             key = ("name", (m.group(1).strip(), m.group(2))) if m else ("one", rel)
         groups[key].append({"rel": rel, "size": size or 0, "duration": dur or 0,
-                            "vcodec": vc or "", "label": label_of(os.path.basename(rel))})
+                            "vcodec": vc or "", "width": w or 0, "height": h or 0,
+                            "label": label_of(os.path.basename(rel))})
 
-    dups = {k: v for k, v in groups.items() if len(v) > 1}
-    print("  同片多版本 %d 组，可删 %d 个" % (len(dups), sum(len(v) - 1 for v in dups.values())))
+    multi = {k: v for k, v in groups.items() if len(v) > 1}
+    # 口径统一（E513）：合法多版本（同目录高低画质并存 / ` HQ` 真 4K 换假 4K）
+    # 由 C6 的同一判据认出，不删；只收真重复（跨目录同 tmdb、同档同码率、档位不可知）。
+    def _cls(items):
+        return IA.classify_identity_group(
+            [(i["rel"], i["width"], i["height"], i["size"], i["duration"]) for i in items])
+
+    legal = {k: v for k, v in multi.items() if _cls(v) == "version"}
+    dups = {k: v for k, v in multi.items() if k not in legal}
+    print("  同片多版本 %d 组（合法多版本 %d 组保留），可删 %d 个真重复"
+          % (len(multi), len(legal), sum(len(v) - 1 for v in dups.values())))
+    for key in sorted(legal):
+        print("  保留 %-34s：合法多版本 %d 份（C6 同判据，不删）"
+              % (os.path.basename(legal[key][0]["rel"])[:34], len(legal[key])))
     done = 0
     freed = 0
     for key in sorted(dups, key=lambda k: -len(dups[k])):
