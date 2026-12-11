@@ -108,6 +108,34 @@ def collect_all(g, series, season, ep, year, tmdb, allowed, cap_sources=0):
     return rows, errs
 
 
+def cur_mbps_of(rel):
+    """这台机器上这一集现在的真实码率（Mbps）；查不到返回 0。
+
+    先查 `.lowq_library.json`（Emby RunTimeTicks 口径算出来的，daily_ops 生成），
+    再退回台账 `resource_state` 的 size/dur_sec —— 两个都是本地事实，不发请求。
+    """
+    try:
+        for x in json.load(open(LOW, encoding="utf-8")):
+            if (x.get("rel") or "") == rel:
+                return float(x.get("mbps") or 0)
+    except Exception:                                          # noqa: BLE001
+        pass
+    try:
+        import sqlite3
+        con = sqlite3.connect("file:%s/pipeline/tg.db?mode=ro" % os.path.dirname(HERE),
+                              uri=True, timeout=15)
+        try:
+            r = con.execute("select size, dur_sec from resource_state where rel=?",
+                            (rel,)).fetchone()
+        finally:
+            con.close()
+        if r and r[0] and r[1]:
+            return float(r[0]) * 8 / 1e6 / float(r[1])
+    except Exception:                                          # noqa: BLE001
+        pass
+    return 0.0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rel")
@@ -123,8 +151,15 @@ def main():
     jobs = []
     if a.rel:
         s, se, ep, tmdb = parse_rel(a.rel)
+        # 2026-12-11（E494c）：`--rel` 不传 --cur-mbps 时，现值恒 0 → 每个候选的
+        # ratio 恒 0、库存表 cur_mbps 恒 0，「有药/没药」只能看绝对值，选片会挑
+        # 22Mbps/9.7GB 的大件而不是 3.4Mbps/1.4GB 的够用件（实测 12:1x 就是这样）。
+        # 现值真源两个：.lowq_library.json（rel 精确匹配）＞ 台账 size/dur。
+        cur = float(a.cur_mbps or 0)
+        if cur <= 0:
+            cur = cur_mbps_of(a.rel)
         jobs.append({"series": s, "season": se, "ep": ep, "tmdb": tmdb,
-                     "mbps": a.cur_mbps, "rel": a.rel})
+                     "mbps": cur, "rel": a.rel})
     elif a.series and a.ep:
         jobs.append({"series": a.series, "season": a.season, "ep": a.ep,
                      "tmdb": 0, "mbps": a.cur_mbps})

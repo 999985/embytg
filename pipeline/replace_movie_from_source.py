@@ -297,6 +297,78 @@ def _upload_slot_for_this_machine():
     return local, remote
 
 
+def _lease_keys_for(slot):
+    """这个号在 cred_leases 里可能出现的那几个键。
+
+    2026-12-11（E494b）：pc_upload 写租约用的是 `acct:<凭据指纹>`
+    （`slot_lease.key_for(cred=…)`），而 `run_one` 写的是 `slot:N`。
+    换片选号只查 `slot:N` → 生产 lane 正在用这个号时**看起来空闲**，
+    选它、下完片、到上传口才被 `SESSION_LEASED_ELSEWHERE` 打回 rc=9
+    （实测 12:52 白下 1.4GB）。所以先按本机 env 的 session 算出同一个 acct 键。
+    """
+    keys = ["slot:%d" % int(slot)]
+    try:
+        import slot_lease as SL
+        env = {}
+        try:
+            import tg_common as Y
+            env = Y.load_env() or {}
+        except Exception:                                      # noqa: BLE001
+            env = {}
+        ss = str(env.get("TG_SESSION_STRING_%d" % int(slot)) or "")
+        if not ss and int(slot) == 1:
+            # 本机 slot1 的会话存在**不带后缀**的 TG_SESSION_STRING 里（1 号是基号）。
+            # 不补这一条，slot1 的 acct 租约永远看不见 —— 12:52 白下 1.4GB 就是这个洞。
+            ss = str(env.get("TG_SESSION_STRING") or "")
+        if ss:
+            k = SL.key_for(int(slot), SL.cred_of(ss))
+            if k and k not in keys:
+                keys.append(k)
+    except Exception:                                          # noqa: BLE001
+        pass
+    return keys
+
+
+def _slot_lease_holder(slot):
+    """这台机器上 slot:N 的凭据租约现在在谁手上（None = 可以用）。
+
+    2026-12-11（E493）：`_pick_upload_slot()` 原来只看 tg_pool 的实测吞吐，
+    于是挑了「最快」的号 —— 而那个号的 cred_lease 正被生产 pc_upload 持有，
+    pc_upload 直接 rc=9 拒绝（`SESSION_LEASED_ELSEWHERE`），换片白跑一趟下载。
+    实测 12:48 slot1 被 pc_upload-localhost-545450 占着、12:50 slot2 被
+    ...-531018 占着，两条 lane 各跑 18/29 分钟。选号必须先问租约。
+    E494b：键必须按凭据指纹查（见 `_lease_keys_for`），否则这条闸门看不见生产锁。
+    """
+    try:
+        import slot_lease as SL
+        c = SL.conn()
+        try:
+            now = time.time()
+            for k in _lease_keys_for(slot):
+                r = c.execute("select owner, host, expires from cred_leases where key=?",
+                              (k,)).fetchone()
+                if not r:
+                    continue
+                owner, host, exp = str(r[0] or ""), str(r[1] or ""), float(r[2] or 0)
+                if exp <= now:
+                    continue
+                m = re.search(r"-(\d+)$", owner)
+                pid = int(m.group(1)) if m else 0
+                if pid and host in ("", "localhost") and not SL.pid_alive(pid):
+                    continue                    # 持有者已死，只是租约没到期
+                return "%s@%s" % (owner, host or "?")
+        finally:
+            c.close()
+    except Exception:                                          # noqa: BLE001
+        return None
+    return None
+
+
+def _free_slots(local):
+    """本地号里租约空闲的那些（顺序保持 local 的原序）。"""
+    return [s for s in local if not _slot_lease_holder(s)]
+
+
 def _pick_upload_slot():
     req = int(os.environ.get("REPLACE_SLOT", "0") or 0)
     local, remote = _upload_slot_for_this_machine()
@@ -306,17 +378,33 @@ def _pick_upload_slot():
             "本机可用：%s（换 REPLACE_SLOT 或到对应节点上跑）"
             % (req, sorted(remote), local or "无"))
     if req:
+        holder = _slot_lease_holder(req)
+        if holder:
+            raise SystemExit("REPLACE_SLOT=%d 的凭据租约正被 %s 持有（上传会被 rc=9 拒绝）"
+                             % (req, holder))
         return req
-    best, best_mb = (local[0] if local else 1), -1.0
-    try:
-        sys.path.insert(0, RUNNER)
-        import tg_pool as TP
-        for r in TP.snapshot():
-            if int(r.get("slot") or 0) in local and float(r.get("mbps") or 0) > best_mb:
-                best, best_mb = int(r["slot"]), float(r.get("mbps") or 0)
-    except Exception:                                          # noqa: BLE001
-        pass
-    return best
+    wait_s = int(os.environ.get("REPLACE_SLOT_WAIT_S", "0") or 0)
+    t0 = time.time()
+    while True:
+        free = _free_slots(local)
+        if free:
+            best, best_mb = free[0], -1.0
+            try:
+                sys.path.insert(0, RUNNER)
+                import tg_pool as TP
+                for r in TP.snapshot():
+                    if int(r.get("slot") or 0) in free and float(r.get("mbps") or 0) > best_mb:
+                        best, best_mb = int(r["slot"]), float(r.get("mbps") or 0)
+            except Exception:                                  # noqa: BLE001
+                pass
+            return best
+        busy = ", ".join("slot%d=%s" % (s, _slot_lease_holder(s)) for s in local)
+        if time.time() - t0 >= wait_s:
+            raise SystemExit("本机 %s 个号的凭据租约都被生产上传占着（%s）；"
+                             "换片需要空闲号：等一轮或用 REPLACE_SLOT_WAIT_S=<秒> 排队"
+                             % (local, busy))
+        print("  等空闲上传号：%s（已等 %ds）" % (busy, int(time.time() - t0)), flush=True)
+        time.sleep(20)
 
 
 def _finish_staged(a, path, got, t0):
@@ -708,6 +796,77 @@ def _finish_coexist(a, path, got, t0):
     return 10
 
 
+class _SrcSt:
+    """给 gha_next3._source_url / _prime_playback 用的最小源对象。"""
+
+    def __init__(self, label, host, token, ua=""):
+        self.label, self.host, self.token, self.ua = label, host, token, ua
+
+
+def _guard_source(label):
+    """从 src_guard 的源表拿 (host, token) —— 生产 token 的唯一真源。
+
+    2026-12-11（E494）：`movie_source_probe._login` 自己拼 X-Emby-Authorization
+    （Client="probe"、DeviceId="probe"），对 `auth_via_header` 的源（lite = 用户
+    口中的 sntp）恒 401，于是换片路径对「有药的源」永远救不了；而 src_login /
+    src_guard 用 Hills UA + 固定 DeviceId 才拿得到 token。两套登录实现必然漂移，
+    所以这里改读 src_guard，取不到才退回旧实现。
+    """
+    try:
+        import src_guard as SG
+        d = (SG.Guard(verbose=False).sources or {}).get(label) or {}
+        if d.get("host") and d.get("token"):
+            return d
+    except Exception:                                          # noqa: BLE001
+        pass
+    return {}
+
+
+def _stream_plan(label, item_id, st):
+    """用生产唯一出口拼一个真能取到字节的直链。
+
+    lite 这类源：stream 端点绑播放会话（先 POST PlaybackInfo）且强制 MediaSourceId、
+    token 只能放 X-Emby-Authorization 头里 —— 与 gha_next3 的入库路径同一口径，
+    这里复用它的 _prime_playback / _source_url，不另写一份。
+    返回 (url, curl 附加参数, 是否建了播放会话)。
+    """
+    import gha_next3 as G3
+    msid = psid = ""
+    if G3._needs_playback_prime(label):
+        msid, psid = G3._prime_playback(st, item_id)
+    url = G3._source_url(st, item_id, msid)
+    if psid:
+        url += "&PlaySessionId=" + psid
+    hdr = _auth_header(st.token)
+    return url, ["-H", "X-Emby-Authorization: " + hdr], bool(msid)
+
+
+def _auth_header(token):
+    return ('Emby Client="Hills", Device="Windows", DeviceId="hills-embytg", '
+            'Version="1.5.1", Token="%s"' % (token or ""))
+
+
+def _pb_size(st, item_id):
+    """PlaybackInfo 自报的 Size/RunTimeTicks（换片的预算/体积闸用；拿不到返回 0）。"""
+    import json as _json
+    import urllib.request as _ur
+    base = (st.host or "").rstrip("/")
+    hdr = {"User-Agent": st.ua or SRC_UA, "X-Emby-Authorization": _auth_header(st.token),
+           "Content-Type": "application/json"}
+    try:
+        req = _ur.Request(base + "/Items/%s/PlaybackInfo" % item_id, method="POST",
+                          data=b"{}", headers=hdr)
+        import ssl
+        ctx = ssl._create_unverified_context()                 # noqa: SLF001
+        d = _json.loads(_ur.urlopen(req, timeout=25, context=ctx).read())
+        ms = (d.get("MediaSources") or [{}])[0]
+        return {"size": int(ms.get("Size") or 0),
+                "runtime": int(ms.get("RunTimeTicks") or 0) / 1e7,
+                "width": 0, "height": 0}
+    except Exception:                                          # noqa: BLE001
+        return {}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True, help="源站 label，如 aaa.yusen6.ccwu.cc")
@@ -746,21 +905,36 @@ def main():
         t0 = time.time()
         got = os.path.getsize(dst)
     else:
-        ses = P._login(src)
-        if not ses:
-            print("  登录 %s 失败" % a.src)
-            return 3
-        base, token = ses
-        d = P.detail_of(src, a.src_id) or {}
-        print("  源站详情：%s" % json.dumps({k: d.get(k) for k in
-              ("width", "height", "container", "path")}, ensure_ascii=False))
-        if not d:
-            print("  详情接口没返回（该源不支持），改为下载后本地校验时长")
-
-        # 2026-12-04：改用 stream 接口。实测 emby.chapanda.site / emby.bangumi.ca 的
-        # Download 返回 403「User does not have access to DownloadContent feature」，
-        # 而 /Videos/<id>/stream?Static=true 返回 206 正常出字节。
-        # 入库路径（tgpipe.pull）本来就走 stream，这里跟它对齐。
+        src_hdr = []
+        _gsrc = _guard_source(a.src)
+        if _gsrc:
+            st = _SrcSt(a.src, _gsrc["host"], _gsrc["token"], SRC_UA)
+            url, src_hdr, primed = _stream_plan(a.src, a.src_id, st)
+            d = _pb_size(st, a.src_id) or {}
+            print("  源入口：src_guard token（%s；直链不带 api_key=%s）" % (
+                "PlaybackInfo 会话" if primed else "header",
+                "否" if _gsrc else "是"))
+            print("  源站详情：%s" % json.dumps({k: d.get(k) for k in
+                  ("width", "height", "size")}, ensure_ascii=False))
+            base, token = _gsrc["host"], _gsrc["token"]
+            if not d.get("size"):
+                print("  详情接口没返回体积，改为下载后本地校验")
+        else:
+            ses = P._login(src)
+            if not ses:
+                print("  登录 %s 失败" % a.src)
+                return 3
+            base, token = ses
+            d = P.detail_of(src, a.src_id) or {}
+            print("  源站详情：%s" % json.dumps({k: d.get(k) for k in
+                  ("width", "height", "container", "path")}, ensure_ascii=False))
+            if not d:
+                print("  详情接口没返回（该源不支持），改为下载后本地校验时长")
+            # 2026-12-04：改用 stream 接口。实测 emby.chapanda.site / emby.bangumi.ca 的
+            # Download 返回 403「User does not have access to DownloadContent feature」，
+            # 而 /Videos/<id>/stream?Static=true 返回 206 正常出字节。
+            # 入库路径（tgpipe.pull）本来就走 stream，这里跟它对齐。
+            url = "%s/Videos/%s/stream?Static=true&api_key=%s" % (base, a.src_id, token)
         # 下载前必须问预算（换片路径不经过 runner 的 budget_gate）。
         need_gb = float((d or {}).get("size") or 0) / 1e9
         if not a.dry and not _budget_ok(max(need_gb, 0.5)):
@@ -774,10 +948,10 @@ def main():
                   "等 lane 腾出空间再来" % (_free_gb, max(need_gb, 0.1) * 1.2 + DISK_MARGIN_GB,
                                           max(need_gb, 0.1), DISK_MARGIN_GB))
             return 9
-        url = "%s/Videos/%s/stream?Static=true&api_key=%s" % (base, a.src_id, token)
+        url = url if _gsrc else "%s/Videos/%s/stream?Static=true&api_key=%s" % (base, a.src_id, token)
         print("  下载 → %s" % dst)
         if a.dry:
-            r = subprocess.run(["curl", "-sS", "-I", "-A", SRC_UA] + _proxy_args(a.src) + [url], capture_output=True, text=True)
+            r = subprocess.run(["curl", "-sS", "-I", "-A", SRC_UA] + src_hdr + _proxy_args(a.src) + [url], capture_output=True, text=True)
             print("  [dry] HEAD %s" % (r.stdout.strip().splitlines()[:1] or "无响应"))
             return 0
 
@@ -790,7 +964,7 @@ def main():
             _cap = int((d or {}).get("size") or 0)
         except Exception:
             _cap = 0
-        cmd = ["curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "5", "-A", SRC_UA] + _proxy_args(a.src) + [
+        cmd = ["curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "5", "-A", SRC_UA] + src_hdr + _proxy_args(a.src) + [
                "-o", dst]
         if _cap > 0:
             cmd += ["--max-filesize", str(int(_cap * 1.2))]

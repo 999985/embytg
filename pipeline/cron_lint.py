@@ -60,6 +60,12 @@ def job_text(j):
     return (j.get("prompt") or "").strip()
 
 
+def is_silent(j):
+    """是否静默：① prompt 明确写「静默」；② monitor-script 事件门控——
+    输出(精确字节)不变时整轮抑制 agent run，高频也不刷屏（wake_check.py 无时间戳）。"""
+    return ("静默" in job_text(j)) or bool(j.get("monitor_script"))
+
+
 def check_cron_expr(expr):
     m = CRON_RE.match(expr.strip())
     if not m:
@@ -147,7 +153,7 @@ def main():
         name = j.get("name", "?")
         sched = (j.get("schedule") or {}).get("expr")
         t = job_text(j)
-        silent = "静默" in t          # Hermes 无 silent 字段，按 prompt 语义判断
+        silent = is_silent(j)        # prompt 语义「静默」或 monitor-script 事件门控
         # 1) 脚本存在性
         for s in sorted(set(SCRIPT_RE.findall(t))):
             if s in ("main.py",):
