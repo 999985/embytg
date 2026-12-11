@@ -725,10 +725,24 @@ SIZE_ARG=""
 if [ "${TG_SLOW_SLOT_GATE:-1}" != "0" ]; then
   SLOW_VERDICT="$("$VENV" "$BASE/slow_slot.py" "$SLOT" 2>>"$BASE/logs/slow_slot.err" | head -1)"
   case "$SLOW_VERDICT" in
-    skip)
-      log "SLOW_SLOT_SKIP slot=$SLOT（本号实测过慢，让给快号；180s 后重试）"
+    skip|skip\ *)
+      # 2026-12-12（E510）：**skip 的等待时间由判据自己给。**
+      # 旧代码固定 `sleep 180`：slot6 的号 0.05MB/s、cap 恒 < 0.25GB 最小可干量，
+      # 于是每 3'45" 醒一次、必然再 skip —— 3.5 小时 54 轮、0 字节，每轮还各花
+      # 一次 LEASE_ACQUIRED + PROVISION(36 文件)。答案不会在 180 秒里变，
+      # 再问的时机应当是「样本过期 / 重测间隔满」那一刻（slow_slot 算好给我们）。
+      SLOW_WAIT=180
+      case "$SLOW_VERDICT" in
+        skip\ *) SLOW_WAIT="${SLOW_VERDICT#skip }" ;;
+      esac
+      case "$SLOW_WAIT" in ''|*[!0-9]*) SLOW_WAIT=180 ;; esac
+      [ "$SLOW_WAIT" -lt 120 ] && SLOW_WAIT=120
+      [ "$SLOW_WAIT" -gt 1800 ] && SLOW_WAIT=1800
+      log "SLOW_SLOT_SKIP slot=$SLOT（本号实测过慢，让给快号；${SLOW_WAIT}s 后再判）"
       ROUND_REASON=slow_slot_skip
-      sleep 180
+      # 空等期间把号还回去：别的机器要借这个号就能借（旧代码睡 180s 时也持有租约）
+      lease_release
+      sleep "$SLOW_WAIT"
       exit 0
       ;;
     "go "*)

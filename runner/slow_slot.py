@@ -33,7 +33,7 @@ E383（2026-12-06 18:20）：**删掉 floor/GOOD 让路，给真传不完的号�
     否则样本永远旧 → 永远 skip → 永远没有新样本（自我实现的预言）。
 
 用法（run_one.sh 调用）：`./venv/bin/python slow_slot.py <slot>`
-输出第一行：`skip` 或 `go [cap_gb]`；退出码恒 0。
+输出第一行：`skip <secs>`（secs = 下次值得再问的秒数，见 E510）或 `go [cap_gb]`；退出码恒 0。
 """
 import json
 import os
@@ -43,6 +43,51 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _probe_path(slot):
+    """(状态目录, 探针状态文件) —— 读写的唯一口径，避免两边各拼一份路径。"""
+    d = os.environ.get("SLOW_SLOT_PROBE_STATE") or os.path.join(HERE, "logs")
+    return d, os.path.join(d, "slow_slot_probe.%d.json" % slot)
+
+
+def _last_probe(slot):
+    """上一次「放最小片重测」的时刻（epoch 秒，没有则 0）。"""
+    _, p = _probe_path(slot)
+    try:
+        with open(p, encoding="utf-8") as fh:
+            return float((json.load(fh) or {}).get("ts") or 0)
+    except Exception:                                          # noqa: BLE001
+        return 0.0
+
+
+def _skip_wait(slot, sample_age, probe_sec, min_gap=1800.0):
+    """判 skip 之后，隔多久再问一次才可能得到不同答案（秒）。
+
+    E510（2026-12-12 03:5x）：**skip 的等待时间要等于「下一次有机会放行」。**
+    现场：slot6 的号实测 0.05MB/s → cap 0.24GB < 0.25GB 最小可干量，
+    `run_one.sh` 里固定 `sleep 180` → 每 3'45" 醒一次、必然再 skip，
+    3.5 小时 54 轮、0 字节，每轮还各花一次 LEASE_ACQUIRED + PROVISION(36 文件)。
+    E390 只修了「样本永远不过期」，没修「问的节奏」——同一个自我实现的预言
+    换了个位置：答案不变，问题却问了 480 次/天。
+
+    · 样本新鲜：等它过期（`_probe_due` 的唯一放行闸门）；
+    · 样本已过期：等上次重测间隔满（没有真实样本时用 min_gap）。
+    上下夹：>=SKIP_WAIT_MIN（探针就快到期时别拖）、<=SKIP_WAIT_MAX
+    （watch_lanes 判「无日志」是 45 分钟，20 分钟留一倍余量）。
+    """
+    now = time.time()
+    waits = []
+    if sample_age is not None and sample_age <= probe_sec:
+        waits.append(probe_sec - sample_age)
+    gap = probe_sec if sample_age is not None else min_gap
+    last = _last_probe(slot)
+    if last:
+        waits.append(max(0.0, gap - (now - last)))
+    wait = max(waits) if waits else 0.0
+    lo = float(os.environ.get("SLOW_SLOT_SKIP_WAIT_MIN", "120"))
+    hi = float(os.environ.get("SLOW_SLOT_SKIP_WAIT_MAX", "1200"))
+    return int(max(lo, min(hi, wait)))
 
 
 def _probe_due(slot, sample_age, probe_sec, min_gap=1800.0):
@@ -57,15 +102,9 @@ def _probe_due(slot, sample_age, probe_sec, min_gap=1800.0):
     """
     if probe_sec <= 0:
         return False, "重测已关闭"
-    d = os.environ.get("SLOW_SLOT_PROBE_STATE") or os.path.join(HERE, "logs")
-    p = os.path.join(d, "slow_slot_probe.%d.json" % slot)
     now = time.time()
-    last = 0.0
-    try:
-        with open(p, encoding="utf-8") as fh:
-            last = float((json.load(fh) or {}).get("ts") or 0)
-    except Exception:                                          # noqa: BLE001
-        last = 0.0
+    d, p = _probe_path(slot)
+    last = _last_probe(slot)
     have_real = sample_age is not None
     if have_real and sample_age <= probe_sec:
         return False, "真实样本未过期"
@@ -172,9 +211,10 @@ def main():
                   "放一次最小片重测，否则永远没有新样本"
                   % (slot, me, cap, min_viable, why), file=sys.stderr)
             return 0
-        print("skip")
-        print("  慢号让路：slot%d 实测 %.2fMB/s → 预算内只能传 %.2fGB < %.2fGB 最小可干量（%s）"
-              % (slot, me, cap, min_viable, why), file=sys.stderr)
+        wait = _skip_wait(slot, sample_age, probe_sec)
+        print("skip %d" % wait)
+        print("  慢号让路：slot%d 实测 %.2fMB/s → 预算内只能传 %.2fGB < %.2fGB 最小可干量（%s；%ds 后再判）"
+              % (slot, me, cap, min_viable, why, wait), file=sys.stderr)
         return 0
     print("go %.2f" % cap)
     return 0
