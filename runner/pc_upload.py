@@ -768,6 +768,13 @@ def md5_file(path):
 _LEASE = {}
 _LEASE_STARTED = {"v": False}
 LEASE_RENEW_SECS = int(os.getenv("PC_LEASE_RENEW_SECS") or 300)
+# 2026-12-11（每日深挖·产能）：**进程活着 ≠ 在上传。**
+# 实测 slot2 的一单 13:00 已完成（147MB, ok），pc_upload 进程却活到 13:37：
+# 收尾阶段卡住，pid_alive=True，keepalive 每 300s 继续续租。37 分钟里
+# 13:21/13:27/13:31 三条 claim 全在凭据闸门 rc=9，其中 191MB 那份被判
+# 「同字节失败两次」删掉重下。
+# 判据用「最后一段落地时间」：慢号 8MiB/0.05MB/s≈160s，900s 有 5 倍余量。
+LEASE_STALL_SECS = int(os.getenv("PC_LEASE_STALL_SECS") or 900)
 
 
 def _lease_keepalive():
@@ -794,6 +801,7 @@ def _lease_keepalive():
 
 def _lease_release_final():
     st = dict(_LEASE)
+    _LEASE.clear()          # 先摘状态：keepalive 见空即停，不会 release 后又续回来
     if not st:
         return
     try:
@@ -801,6 +809,29 @@ def _lease_release_final():
         _SL3.release(int(st["slot"]), st["owner"], cred=st.get("cred") or "")
     except Exception:                                      # noqa: BLE001
         pass
+
+
+def _lease_stall_watchdog():
+    """持有租约但长时间没有任何区段落地 → 释放租约并退出，把号让给下一条 lane。
+
+    2026-12-11 实测（slot2，13:00 完成 → 13:37 才松开）：进程收尾卡死仍在续租，
+    同槽 lane 连续 3 次 claim 在凭据闸门被打回 rc=9。闸门只看 pid 是否活着，
+    看不出「活着但没在传」；这里补上进度维度的判活。
+    """
+    while True:
+        time.sleep(30)
+        st = dict(_LEASE)
+        if not st:
+            continue
+        last = float(st.get("last_part") or st.get("held_at") or 0)
+        if last and (time.time() - last) > LEASE_STALL_SECS:
+            print("SESSION_LEASE_STALL slot=%s %.0fs 无区段落地（阈值 %ds）"
+                  "→ 释放租约退出，lane 可立即重试"
+                  % (st.get("slot"), time.time() - last, LEASE_STALL_SECS), flush=True)
+            _lease_release_final()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(7)
 
 
 def _lease_start_keepalive():
@@ -812,6 +843,7 @@ def _lease_start_keepalive():
         import threading
         atexit.register(_lease_release_final)
         threading.Thread(target=_lease_keepalive, daemon=True).start()
+        threading.Thread(target=_lease_stall_watchdog, daemon=True).start()
     except Exception:                                      # noqa: BLE001
         _LEASE_STARTED["v"] = False
 
@@ -910,7 +942,8 @@ def _lease_gate(session_slot, sess_str):
             raise SystemExit(9)
     # 2026-12-09（产能官）：记下自己这份租约，交给续约线程 + 退出释放。
     _LEASE.update({"slot": int(session_slot), "cred": _cred,
-                   "owner": _owner, "key": _key})
+                   "owner": _owner, "key": _key,
+                   "held_at": time.time(), "last_part": time.time()})
     _lease_start_keepalive()
     return True
 
@@ -1694,6 +1727,8 @@ def main():
                           "channel_id": store_ch,
                           "plain_size": length, "stored_size": length}
             done_bytes[0] += length
+            if _LEASE:
+                _LEASE["last_part"] = time.time()
             save()
             el = time.time() - t0
             print("  OK 区段 %d/%d -> msg=%d  %s  session=%s  累计 %.2f MB/s" % (
@@ -1851,6 +1886,13 @@ def main():
             ex.shutdown(wait=False, cancel_futures=True)
         os._exit(1)
     else:
+        # 2026-12-11（每日深挖·产能）：数据已全部落地（所有 future 已完成），
+        # 先把号让出去，再等 executor 收尾。原来 shutdown(wait=True) 撞上
+        # 僵死/重试中的 worker 时会一直攥着租约续期，后面的 claim 全被
+        # 凭据闸门 rc=9 打回（slot2 实测被占 17 分钟、3 条 claim 白跑）。
+        if _LEASE:
+            _lease_release_final()
+            print("SESSION_LEASE_RELEASED_EARLY（上传段全部落地，先让号）", flush=True)
         for ex in executors:
             ex.shutdown(wait=True)
 

@@ -1192,8 +1192,14 @@ if [ "$UPLOAD_OK" != "1" ]; then
   if [ -n "$MEDIA_NAME" ] && [ -f "$MEDIA_DIR/$MEDIA_NAME" ]; then
     mkdir -p "$KEEP_DIR"
     if [ -f "$KEEP_DIR/$MEDIA_NAME" ]; then
-      rm -f "$KEEP_DIR/$MEDIA_NAME"
-      log "KEEP_DROP name=$MEDIA_NAME (same bytes failed twice)"
+      # 2026-12-11（每日深挖·产能）：rc=9 = 凭据闸门拒绝，字节本身没被判坏；
+      # 这条路径删掉 keep 副本会让下一轮重下一整集（实测 191MB 白下）。
+      if [ "${UPLOAD_RC:-0}" = "9" ]; then
+        log "KEEP_LEASE_BUSY name=$MEDIA_NAME (rc=9，保留字节待重试)"
+      else
+        rm -f "$KEEP_DIR/$MEDIA_NAME"
+        log "KEEP_DROP name=$MEDIA_NAME (same bytes failed twice)"
+      fi
     else
       mv -f "$MEDIA_DIR/$MEDIA_NAME" "$KEEP_DIR/$MEDIA_NAME" 2>/dev/null \
         && log "KEEP_SAVE name=$MEDIA_NAME bytes=$(stat -c %s "$KEEP_DIR/$MEDIA_NAME" 2>/dev/null || echo 0)"

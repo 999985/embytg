@@ -611,13 +611,32 @@ def _finish_staged(a, path, got, t0):
 COEX_SUFFIX = " HQ"
 
 
+def _coexist_gate(a):
+    """coexist 车道闸：Emby 4.10.2.0 不做文件级多版本分组（E493 实测已证伪）。
+
+    返回 0 = 放行；12 = 拒跑（在任何下载/上传之前）。
+    复验平台行为才设 EMBYTG_COEXIST_FORCE=1（明知会产生重复卡片，需事后清理）。
+    """
+    if not getattr(a, "coexist", False):
+        return 0
+    if os.environ.get("EMBYTG_COEXIST_FORCE") == "1":
+        return 0
+    print("  ⛔ coexist 车道已停：Emby 4.10.2.0 不合并同集两文件（E493 实测 8 组命名全 2 条目）")
+    print("     替代路径只有「同路径换字节」(upgrade+drop_old，不可逆，需报批)；")
+    print("     确需复验平台行为：EMBYTG_COEXIST_FORCE=1（会产生重复卡片，需事后清理）。")
+    return 12
+
+
 def coexist_name(name):
     """同集「高画质并存」的新文件名：在版本段后面加 HQ。
 
-    Emby 认「主名 - 版本」：`… S01E15 - 标题 - 2160p`（版本 2160p）与
-    `… S01E15 - 标题 - 2160p HQ`（版本 2160p HQ）同属一集，理论上合并成一个
-    条目两个 MediaSource。**这只是假设，必须由端到端跑一遍 Emby 说话**
-    （BACKLOG：存量假 4K 剧集 1 集 coexist 验收）。
+    ⚠ 2026-12-11 14:2x 假设已被实测证伪（E493）：Emby 4.10.2.0 **不做**
+    「同文件夹两文件 = 一个条目两个 MediaSource」的分组。隔离实例里 8 组命名
+    （含官方文档那组 `… - 1080p` / `… - 720p`、带/不带集标题、带裸文件夹名、
+    `4K`/`2160p`/`UHD`、真片源识别到同 TMDB）全部得到 **2 条独立条目**；
+    `POST /Videos/MergeVersions?Ids=a,b` 回 204 但不合并，
+    `GET /Videos/{id}/AlternateSources` 直接 500。所以本函数只保留命名逻辑，
+    coexist 车道在 main() 里已被闸住（见 _coexist_gate）。
     """
     stem, ext = os.path.splitext(name)
     if stem.endswith(COEX_SUFFIX):
@@ -889,6 +908,14 @@ def main():
     ap.add_argument("--dst-name", default="",
                     help="--coexist 时新文件的文件名（默认旧名版本段后加 HQ）")
     a = ap.parse_args()
+
+    # coexist 车道闸（2026-12-11 E493）：Emby 4.10.2.0 不会把「同一集的两个文件」
+    # 合并成一个条目两个 MediaSource（隔离实例 8 组命名实测，含官方文档那组
+    # `… - 1080p` / `… - 720p`；MergeVersions API 空转）。跑下去只会得到两张
+    # 重复卡片 + 一次白下载，所以在下载之前就挡住。
+    _rc = _coexist_gate(a)
+    if _rc:
+        return _rc
 
     import movie_source_probe as P
     src = next((s for s in P.sources() if s.get("label") == a.src), None)

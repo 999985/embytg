@@ -693,8 +693,21 @@ def main():
     b = load(".gha_src_budget.json", {})
     lim = (b.get("limits") or {}).get("daily", 0)
     used = {k: (v.get("day") or 0) for k, v in (b.get("sources") or {}).items()}
-    rep["budget"] = {"daily_limit": lim, "used": used,
-                     "saturated": [k for k, v in used.items() if lim and v >= lim]}
+    # 2026-12-11（深挖·产能）：**「已用满」必须按该源真正的上限算。**
+    # 旧判据 `v >= lim`（lim=全局礼貌值 300）不看 sources[k].daily_cap：
+    # 本项目所有源都是 daily_cap=0（不限量，用户 2026-11-21 口径），
+    # 于是 bangumi=536、lite=377 被报成「源日配额已用满」——名字和 SQL 对不上，
+    # 与 M43 同一个错。真正会挡源的是 `_eff_cap_of()`（显式 daily_cap 或失败惩罚额度）。
+    _sat = []
+    for _k, _v in used.items():
+        _rec = (b.get("sources") or {}).get(_k) or {}
+        try:
+            _eff = GS._eff_cap_of(_rec, b.get("limits") or {}, time.time())
+        except Exception:                                  # noqa: BLE001
+            _eff = None
+        if _eff and _eff < 100000000 and _v >= _eff:
+            _sat.append(_k)
+    rep["budget"] = {"daily_limit": lim, "used": used, "saturated": _sat}
 
     # 5) Emby 增长（与上次快照比）—— 同时记台账键数：
     #    只有「Emby 掉了、台账没掉」才是异常；Emby 回落到台账 = 同 Path 重复条目
@@ -819,7 +832,7 @@ def main():
         # 真正的问题是「配额满了产能还没起来」，那已经被上面的 throughput_ok 抓住了。
         # 这里降级为提示：写进 notes，不进 problems，避免每天固定几条假 FAIL。
         sat = [str(x) for x in (rep["budget"]["saturated"] or [])]
-        notes.append("源日配额已用满（正常满负荷，次日 00:00 CST 重置）：%s"
+        notes.append("源已到有效上限（显式 daily_cap 或下载失败惩罚额度；次日 00:00 CST 重置）：%s"
                      % ",".join(sat[:3]))
     _surplus = rep.get("emby_surplus")
     _surplus = int(_surplus) if isinstance(_surplus, (int, float)) else None
@@ -854,7 +867,7 @@ def main():
           % (NO_FINISH_HOURS, rep["rate_3h_per_h"], rep["rate_24h_per_h"], dup_3h, dup_n,
              ("（今日最多 %s）" % ", ".join("%s×%d" % (s, n) for s, n in dup_top)) if dup_top else ""))
     print("  Emby 集数 %d（较上次快照 %s）" % (ep, ("%+d" % rep["emby_delta"]) if rep["emby_delta"] is not None else "n/a"))
-    print("  源配额：上限 %s/天；已用 %s；请求余额 %s 次（%s 源可用）"
+    print("  源配额：礼貌值 %s/天（daily_cap=0=不限）；已用 %s；请求余额 %s 次（%s 源可用）"
           % (rep["budget"]["daily_limit"],
              ", ".join("%s=%d" % kv for kv in list(used.items())[:4]) or "-",
              (_supply or {}).get("remaining", "?"),
