@@ -87,7 +87,13 @@ def start_cmd(unit):
     会把一个 disabled 的 unit 起起来，下次重启又悄悄没了。
     """
     q = shlex.quote(unit)
-    return "systemctl enable %s >/dev/null 2>&1 || true; systemctl start %s" % (q, q)
+    # 2026-12-11（E483）：**撞过 StartLimitBurst 的 unit 必须先 reset-failed。**
+    # mount 12-10 连崩 83 次后加了 StartLimitBurst=5，但恢复路径（watch_lanes /
+    # autofix / emby_watchdog）只发 start/restart —— 处于 start-limit-hit 的 unit
+    # 会被 systemd 直接拒绝（"start request repeated too quickly"），于是「已重启」
+    # 的日志写在 rc≠0 上，lane 实际停到窗口过去（最长 10 分钟）才被下一次拉起。
+    return ("systemctl reset-failed %s >/dev/null 2>&1 || true; "
+            "systemctl enable %s >/dev/null 2>&1 || true; systemctl start %s" % (q, q, q))
 
 
 def stop_cmd(unit, disable):

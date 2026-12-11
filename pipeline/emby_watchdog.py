@@ -62,6 +62,9 @@ def mount_probe(timeout=20):
 def mount_recover():
     """重启 mount 单元并等它真的可读。调用方必须已持 ops_lock。"""
     t0 = time.time()
+    # 2026-12-11（E483）：撞满 StartLimitBurst 后 systemd 拒绝 restart，必须先
+    # reset-failed 才能重新拉起；否则看门狗每一轮都拿到 rc≠0 却当「已重启」。
+    run("systemctl reset-failed embytg-mount", timeout=60)
     rc, out = run("systemctl restart embytg-mount", timeout=180)
     ok = False
     while time.time() - t0 < 150:

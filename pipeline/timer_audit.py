@@ -50,7 +50,7 @@ STATE = os.path.join(HERE, ".timer_audit.json")
 FAIL_RE = re.compile(r"Failed with result '([^']+)'")
 # 故意的 stop/restart：stop 走 SIGTERM，143 = 128+15。见 _failure_lines 的 E298 注释。
 SIGTERM_MARKS = ("status=143/n/a", "status=15/TERM", "code=killed, status=15")
-REASON_RE = re.compile(r"reason=([a-z_]+)")
+REASON_RE = re.compile(r"reason=([a-z_0-9]+)")
 CURSOR_RE = re.compile(r"cursor:\s*(\S+)")
 
 
@@ -210,9 +210,15 @@ def runner_stats(since_ts=None):
     pending = {}         # slot -> 已 EXIT、等 RUN_SUMMARY 判原因的单（E400）
     reasons = {}
 
-    def _settle(slot, reason=None):
-        """EXIT + 紧随的 RUN_SUMMARY(reason=…) 一起判定：策略放弃不算失败。
+    def _settle(slot, reason=None, result=None):
+        """EXIT + 紧随的 RUN_SUMMARY(reason=…,result=…) 一起判定。
 
+        2026-12-11（E483）：**RUN_SUMMARY 的 result= 才是权威判据。**
+        08:05 那轮把 11 条记为「整单失败」，其中 2 条是
+        `result=idle reason=lease_busy`（同机/跨机另一个进程持有这份 session，
+        run_one 按 E469 主动让路并显式写了 result=idle），旧代码只看 rc≠0+领到活
+        就计数，把「让路」报成失败。run_one 已经用 result 表达了这次跑是
+        ok/idle/fail，巡检没有理由再自推一遍。
         RUN_SUMMARY 缺席（进程被 kill / 日志截断）时退回旧语义：rc≠0 且领到活 = 失败。
         """
         nonlocal job_fail_new, job_done_new, job_reject_new
@@ -222,6 +228,8 @@ def runner_stats(since_ts=None):
         if since_ts and p["ts"] >= since_ts:
             job_done_new += 1
             if p["rc"] != 0 and p["work"]:
+                if result in ("ok", "idle"):
+                    return                                # 跑完/让路，不是失败
                 if reason and reason in POLICY_REASONS:
                     job_reject_new += 1
                 else:
@@ -253,10 +261,10 @@ def runner_stats(since_ts=None):
                 if slot and "CLAIMED" in line:
                     claimed[slot] = True
                 if slot and "RUN_SUMMARY" in line:
-                    rm = re.search(r"\brun=(\S+)\s+result=", line)
+                    rm = re.search(r"\brun=(\S+)\s+result=(\S+)", line)
                     p = pending.get(slot)
                     if p and rm and p["run"] == rm.group(1):
-                        _settle(slot, m.group(1) if m else None)
+                        _settle(slot, m.group(1) if m else None, rm.group(2))
                     continue
                 em = re.search(r"\bEXIT\s+(\S+)\s+rc=(\d+)", line)
                 if em:
@@ -327,7 +335,11 @@ LANE_HOLD_WARN_SEC = int(os.environ.get("TIMER_AUDIT_LANE_HOLD_SEC", 1200))
 # 这两类只记 job_reject；真正该看的「领到活却下载/上传失败」（download_rc_* /
 # zero_progress / upload_rc_*）仍然照报 —— 别把真故障一起静音。
 POLICY_REASONS = {"quality_rejected", "resume_scan_needs_user_session",
-                  "source_too_slow", "source_budget"}
+                  "source_too_slow", "source_budget",
+                  # 2026-12-11（E483）：pc_upload rc=9 = 凭据闸门拒绝（同一份 session
+                  # 已被别的进程持有）。run_one 在 stage=upload 时映射成 lease_busy，
+                  # 但其它 stage 仍会漏成 upload_rc_9 —— 语义相同，都是让路，不是失败。
+                  "upload_rc_9"}
 POLICY_SPIKE = int(os.environ.get("TIMER_AUDIT_POLICY_SPIKE", 8))
 
 

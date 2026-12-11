@@ -933,6 +933,11 @@ def fix_mount(apply):
                              ["systemctl", "show", "embytg-mount", "-p", "NRestarts", "--value"],
                              capture_output=True, text=True).stdout.strip()})
     if apply:
+        # 2026-12-11（E483）：先 reset-failed。mount 撞满 StartLimitBurst=5 后，
+        # systemd 会拒绝一切 start/restart（"start request repeated too quickly"），
+        # 恢复动作会「看起来执行了但没起来」。reset 是清 start-limit-hit 的唯一入口。
+        subprocess.run(["systemctl", "reset-failed", "embytg-mount"],
+                       capture_output=True, text=True, timeout=60)
         subprocess.run(["systemctl", "restart", "embytg-mount"],
                        capture_output=True, text=True, timeout=180)
         time.sleep(5)

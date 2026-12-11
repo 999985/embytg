@@ -27,6 +27,8 @@
 6. **没有**进程 argv 含该 run_id
 7. teldrive 没有该 rel、tg.db 没有该 state_key、resource_state 没有该 rel
 8. 不是洗版单（`old_rel` 为空）——洗版要动旧文件改名，只走 gha_finish 原路径
+9. 来自本机客户端清单（`_manifests.slotN/`，E486）时再加一道：文件名不在任何进程
+   argv 里（上传进程还活着就说明它自己会收尾）；窗口只认 24h，且已收尾的静默忽略
 
 ## 流程
 
@@ -71,6 +73,32 @@ MANIFEST_DIR = (os.getenv("TG_MANIFEST_DIR")
 # 按 20 万集推算就是每次巡检几分钟的纯 I/O 浪费，且随入库线性变慢（SCALING 九原则第 2 条）。
 # 收尾孤儿只在「刚跑完、客户端没来得及登记」这个窗口里有意义，因此只扫最近 N 小时。
 ORPHAN_WINDOW_H = os.getenv("TG_ORPHAN_WINDOW_H", "168")
+# 2026-12-11（E486）：客户端清单也要扫。控制面目录只收得到「scp 之后」的清单；
+# 客户端死在「上传 40/40 完成 → scp 之前」时清单只在本机 `_manifests.slotN/`，
+# 字节已在 TG、三处全缺，42 分钟无人收（E485 手工搬运才补上）。
+# 客户端清单**文件名是片名、没有 run_id**，且成功后不删除（每个 slot 只增不减），
+# 所以窗口比控制面短得多：只认 24h 内、且必须过下面三道闸门才动。
+CLIENT_WINDOW_H = os.getenv("TG_CLIENT_WINDOW_H", "24")
+CLIENT_DIRS_GLOB = (os.getenv("TG_CLIENT_MANIFEST_GLOB")
+                    # 节点多 lane 时 BASE 可能不是 /opt/embytg-runner（node2-qwen 上是
+                    # -3/-4/-5 三个根），所以匹配所有 runner 根；本机只有 /opt/embytg-runner。
+                    or "/opt/embytg-runner*/_manifests.slot*")
+# 2026-12-11（E486-b）：E486 只扫**本机**客户端清单；node2-qwen 的 slot3/4/5 在另一台机器
+# （`/opt/embytg-runner:{,-3,-4,-5}/_manifests.slotN`，实测 24h 内 240 份），控制面一份也看不到，
+# 那边死在收尾窗口时仍然是「字节在 TG、三处全缺、无人收」—— 同一个洞换了一台机器。
+# 做法：每轮用 node_registry 的 ssh 参数把窗口内的清单**镜像**回来（`_gha_manifests.remote/<node>/…`），
+# 判据复用同一个 `_scan_one()`；`TG_REMOTE_MANIFEST=off` 可关。
+REMOTE_ON = (os.getenv("TG_REMOTE_MANIFEST", "on") or "").strip().lower() not in (
+    "off", "0", "none", "no")
+REMOTE_MIRROR = (os.getenv("TG_REMOTE_MANIFEST_DIR")
+                 or os.path.join(HERE, "_gha_manifests.remote"))
+REMOTE_GLOB = (os.getenv("TG_REMOTE_MANIFEST_GLOB")
+               or "/opt/embytg-runner*/_manifests.slot*")
+REMOTE_STATE = (os.getenv("TG_REMOTE_MANIFEST_STATE")
+                or os.path.join(HERE, "logs", "remote_manifest_index.json"))
+REMOTE_SSH_TIMEOUT = int(os.getenv("TG_REMOTE_SSH_TIMEOUT", "45"))
+# 单轮最多拉多少份（防一次 ssh 卡住把巡检拖死；正常量级 24h 240 份/节点）
+REMOTE_MAX_PULL = int(os.getenv("TG_REMOTE_MAX_PULL", "400"))
 CLAIM_DIR = os.path.join(HERE, ".gha_claims")
 JOURNAL_DIR = os.path.join(HERE, ".gha_orphan_journal")
 LOG_PATH = os.path.join(HERE, "logs", "orphan_finish.log")
@@ -315,8 +343,427 @@ def manifest_paths(window_h=None):
     return [p for _, p in out], excluded
 
 
-def candidates(min_age_min, window_h=None, quiet=False):
-    """返回 (可收尾清单, 跳过清单)，每项含 run_id/path/manifest/reason。"""
+def client_manifest_dirs():
+    """本机上还没搬走的客户端清单目录（`_manifests.slotN/`）。
+
+    TG_CLIENT_MANIFEST_GLOB=off（或空）→ 关闭这一路，退回到只看控制面。
+    """
+    g = (CLIENT_DIRS_GLOB or "").strip()
+    if not g or g.lower() in ("off", "0", "none"):
+        return []
+    out = []
+    for d in sorted(glob.glob(g)):
+        if not os.path.isdir(d):
+            continue
+        if os.path.abspath(d) == os.path.abspath(MANIFEST_DIR):
+            continue
+        out.append(d)
+    return out
+
+
+def client_manifest_paths(window_h=None):
+    """窗口内的客户端清单：[(mtime, path, tag)]，tag=slotN（目录名去掉前缀）。
+
+    客户端目录**成功后不删**（每单一份，slot1 已 2000 份），所以：
+    · 只扫最近 CLIENT_WINDOW_H（默认 24h），比控制面 168h 短；
+    · 只认 `.json`，`.tmp/.bak/.chunk*` 这些半成品一律不碰（文件名是片名，
+      例句见 E485：`11号队员：新一代 S01E05 - 1080p.json.chunk71303168.bak`）。
+    """
+    win_h = CLIENT_WINDOW_H if window_h is None else window_h
+    try:
+        win_h = float(win_h) if float(win_h) > 0 else 24.0
+    except (TypeError, ValueError):
+        win_h = 24.0
+    cutoff = time.time() - win_h * 3600.0
+    out, excluded = [], 0
+    for d in client_manifest_dirs():
+        tag = os.path.basename(d.rstrip("/")).split("_manifests.", 1)[-1] or "client"
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                n = e.name
+                if not n.endswith(".json") or any(
+                        x in n for x in (".tmp", ".bak", ".chunk")):
+                    continue
+                try:
+                    st = e.stat()
+                except OSError:
+                    continue
+                if st.st_mtime < cutoff:
+                    excluded += 1
+                    continue
+                out.append((st.st_mtime, e.path, tag))
+    out.sort()
+    return out, excluded
+
+
+# --------------------------------------------------------------------------
+# E486-b：远程节点清单镜像（node2-qwen slot3/4/5）
+# --------------------------------------------------------------------------
+def remote_nodes():
+    """活跃非本机节点（node_registry 是唯一直源；退役节点永不返回）。"""
+    try:
+        import node_registry as NR
+    except Exception:                                  # noqa: BLE001
+        return []
+    return [n for n in NR.nodes() if not n.get("local") and n.get("ssh")]
+
+
+def remote_list(node, window_h=None, ssh_run=None):
+    """远端窗口内的清单：[(mtime, size, 绝对路径)]。失败抛异常（调用方决定是否放弃该节点）。
+
+    一条 `find` 搞定（比逐目录 ls 少 10 次往返）；`%T@` 是 epoch，`%s` 字节数。
+    """
+    win = CLIENT_WINDOW_H if window_h is None else window_h
+    try:
+        win_h = float(win) if float(win) > 0 else 24.0
+    except (TypeError, ValueError):
+        win_h = 24.0
+    cmd = ("find %s -maxdepth 1 -type f -name '*.json' -mmin -%d "
+           "-printf '%%T@\\t%%s\\t%%p\\n' 2>/dev/null"
+           % (REMOTE_GLOB, int(round(win_h * 60))))
+    run = ssh_run or _ssh_run
+    out = run(node, cmd)
+    rows = []
+    for line in (out or "").splitlines():
+        f = line.split("\t")
+        if len(f) != 3:
+            continue
+        p = f[2].strip()
+        if not p.endswith(".json") or any(
+                x in os.path.basename(p) for x in (".tmp", ".bak", ".chunk")):
+            continue
+        try:
+            rows.append((float(f[0]), int(f[1]), p))
+        except ValueError:
+            continue
+    rows.sort()
+    return rows
+
+
+def _ssh_run(node, cmd, timeout=None):
+    """在节点上跑一条命令，返回 stdout（失败抛 RuntimeError，调用方按「取不到」处理）。"""
+    args = str(node["ssh"]).split() + [cmd]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True,
+                           timeout=timeout or REMOTE_SSH_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError("ssh 失败：%s" % str(e)[:120])
+    if r.returncode != 0:
+        raise RuntimeError("ssh rc=%d %s" % (r.returncode, (r.stderr or "")[:160]))
+    return r.stdout or ""
+
+
+def remote_mirror_dir(node_name):
+    return os.path.join(REMOTE_MIRROR, node_name)
+
+
+def _mirror_target(node_name, remote_path):
+    """远端绝对路径 → 镜像里的本地路径（保留 -3/-4/-5 三个 runner 根，互不覆盖）。"""
+    rel = remote_path.lstrip("/")
+    return os.path.join(REMOTE_MIRROR, node_name, rel)
+
+
+def remote_pull(node, rows, ssh_run=None, popen=None):
+    """把 rows 里的清单一次 tar 流拉回镜像目录，保留远端 mtime。返回 (拉取数, 失败列表)。
+
+    用 tar 而不是逐份 scp：240 份 = 240 次往返，而 tar 是 1 条 ssh。
+    文件名（片名）含空格/中文，所以路径走 stdin 的 `-T -`，一行一个，不做 shell 引用。
+    """
+    if not rows:
+        return 0, []
+    rows = rows[:REMOTE_MAX_PULL]
+    rels = [p.lstrip("/") for _, _, p in rows]
+    cmd = "tar -cf - -C / -T - 2>/dev/null"
+    args = str(node["ssh"]).split() + [cmd]
+    started = time.time()
+    P = popen or subprocess.Popen
+    proc = P(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+             stderr=subprocess.DEVNULL)
+    try:
+        proc.stdin.write(("\n".join(rels) + "\n").encode())
+        proc.stdin.close()
+    except OSError:
+        pass
+    ok, bad = 0, []
+    import tarfile
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            for m in tf:
+                if not m.isfile():
+                    continue
+                name = m.name.lstrip("/")
+                if ".." in name.split("/"):
+                    bad.append(name)
+                    continue
+                dest = os.path.join(REMOTE_MIRROR, node["name"], name)
+                try:
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    fh = tf.extractfile(m)
+                    if fh is None:
+                        bad.append(name)
+                        continue
+                    data = fh.read()
+                    tmp = dest + ".tmp"
+                    with open(tmp, "wb") as w:
+                        w.write(data)
+                    os.replace(tmp, dest)          # 原子：扫描器不会读到半份
+                    ok += 1
+                except OSError:
+                    bad.append(name)
+    except Exception as e:                             # noqa: BLE001
+        bad.append("tar:%s" % str(e)[:120])
+    try:
+        proc.wait(timeout=30)
+    except subprocess.SubprocessError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    # tar 只带内容，不带 mtime 口径（python 侧写文件用的是当下时间）——
+    # 「太新 20 分钟」这道闸必须按**远端写入时刻**判，否则刚拉回来的孤儿要再等 20 分钟。
+    for mt, _sz, rp in rows:
+        dest = _mirror_target(node["name"], rp)
+        if os.path.exists(dest):
+            try:
+                os.utime(dest, (mt, mt))
+            except OSError:
+                pass
+    log_slow = time.time() - started
+    if log_slow > 20:
+        log("镜像 %s：%d 份耗时 %.0fs（ssh/tar 偏慢，检查隧道）"
+            % (node["name"], ok, log_slow))
+    return ok, bad
+
+
+def _read_state():
+    d = read_json(REMOTE_STATE)
+    return d if isinstance(d, dict) else {}
+
+
+def _write_state(st):
+    try:
+        os.makedirs(os.path.dirname(REMOTE_STATE), exist_ok=True)
+        tmp = REMOTE_STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+        os.replace(tmp, REMOTE_STATE)
+    except OSError:
+        pass
+
+
+def remote_sync(window_h=None, quiet=False, ssh_run=None):
+    """把各远程节点窗口内的清单镜像到 REMOTE_MIRROR，并清掉窗口外的旧镜像。
+
+    返回 {node: {listed, fetched, removed, error}}。ssh 取不到时**不删**该节点的镜像
+    （删了就等于把证据也扔了），只是本轮不新增。
+    """
+    summary = {}
+    if not REMOTE_ON:
+        return summary
+    state = _read_state()
+    for node in remote_nodes():
+        name = node["name"]
+        ent = state.setdefault(name, {})
+        try:
+            rows = remote_list(node, window_h, ssh_run=ssh_run)
+        except Exception as e:                          # noqa: BLE001
+            summary[name] = {"error": str(e)[:160], "listed": 0,
+                             "fetched": 0, "removed": 0}
+            if not quiet:
+                log("远程镜像 %s：取不到清单（%s），本轮跳过（镜像保留）"
+                    % (name, str(e)[:100]))
+            continue
+        want = {p.lstrip("/"): (round(mt, 3), sz) for mt, sz, p in rows}
+        todo = [(mt, sz, p) for mt, sz, p in rows
+                if ent.get(p.lstrip("/")) != [round(mt, 3), sz]]
+        fetched, bad = remote_pull(node, todo)
+        for p in want:
+            ent[p] = list(want[p])
+        # 清理：远端已不在窗口内的镜像文件（只删镜像目录内部）
+        removed = 0
+        root = remote_mirror_dir(name)
+        if os.path.isdir(root):
+            for dirpath, _dirs, files in os.walk(root):
+                for fn in files:
+                    full = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(full, os.path.join(REMOTE_MIRROR, name))
+                    if rel not in want:
+                        try:
+                            os.remove(full)
+                            removed += 1
+                        except OSError:
+                            continue
+                        ent.pop(rel, None)
+        summary[name] = {"listed": len(rows), "fetched": fetched,
+                         "removed": removed, "dedup": len(rows) - len(todo),
+                         "error": None}
+        if bad and not quiet:
+            log("远程镜像 %s：%d 份没拉成功（%s）" % (name, len(bad), bad[:3]))
+    _write_state(state)
+    return summary
+
+
+def remote_manifest_paths(window_h=None, quiet=True):
+    """镜像目录里的清单：[(mtime, path, tag)]，tag=`<node>:<slot>`。
+
+    与客户端清单同一套窗口（24h），tag 供 `_scan_one` 区分「本机客户端」与「远程节点」。
+    """
+    win = CLIENT_WINDOW_H if window_h is None else window_h
+    try:
+        win_h = float(win) if float(win) > 0 else 24.0
+    except (TypeError, ValueError):
+        win_h = 24.0
+    cutoff = time.time() - win_h * 3600.0
+    out, excluded = [], 0
+    if not REMOTE_ON or not os.path.isdir(REMOTE_MIRROR):
+        return out, excluded
+    try:
+        with os.scandir(REMOTE_MIRROR) as it:
+            nodes = [e.name for e in it
+                     if e.is_dir() and not e.name.startswith(".")]
+    except OSError:
+        return out, excluded
+    for node in sorted(nodes):
+        root = os.path.join(REMOTE_MIRROR, node)
+        for dirpath, dirnames, filenames in os.walk(root):
+            rel = os.path.relpath(dirpath, root)
+            level = 0 if rel == "." else rel.count(os.sep) + 1
+            # 远端结构是 <node>/opt/embytg-runner[-3]/-_manifests.slotN/ 四层，
+            # 但节点的 runner_root 可改，所以不写死层数：走到「目录名像清单目录」就收，
+            # 再深就不进了（清单目录下面没有子目录）。
+            if level >= 4:
+                dirnames[:] = []
+            base = os.path.basename(dirpath)
+            if not base.startswith("_manifests.slot"):
+                continue
+            dirnames[:] = []
+            tag = "%s:%s" % (node, base.split("_manifests.", 1)[-1])
+            for fn in filenames:
+                if not fn.endswith(".json") or any(
+                        x in fn for x in (".tmp", ".bak", ".chunk")):
+                    continue
+                full = os.path.join(dirpath, fn)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                if st.st_mtime < cutoff:
+                    excluded += 1
+                    continue
+                out.append((st.st_mtime, full, tag))
+    out.sort()
+    return out, excluded
+
+
+def remote_process_guard(node_name, ssh_run=None):
+    """该节点的 `ps -eo args`（判「进程还活着」）。取不到返回 None —— 不许当成「没进程」。"""
+    try:
+        import node_registry as NR
+    except Exception:                                  # noqa: BLE001
+        return None
+    node = NR.by_name(node_name)
+    if not isinstance(node, dict) or node.get("local") or not node.get("ssh"):
+        return None
+    try:
+        run = ssh_run or _ssh_run
+        return run(node, "ps -eo args 2>/dev/null") or ""
+    except Exception:                                  # noqa: BLE001
+        return None
+
+
+def _scan_one(p, run_id, source, min_age_min, now, runs, keys, rels, ps):
+    """对一份清单跑判据：返回 (item, reason)。
+
+    reason is None → 可收尾；item is None → 与收尾无关（没 done / 读不出）。
+    source=<slotN> 表示来自客户端目录：额外加「文件名还在进程 argv 里」这道闸。
+    source=<node>:<slotN> 表示来自**远程节点**镜像：argv 闸用该节点的 ps，
+    取不到 ps（ps=None）就不裁决 —— 「看不见进程」不等于「没有进程」。
+    """
+    d = read_json(p)
+    if not isinstance(d, dict) or not d.get("done"):
+        return None, None
+    item = {"run_id": run_id, "path": p, "manifest": d}
+    if source:
+        item["source"] = source
+    try:
+        if source:
+            # 客户端清单先过「是不是早就收尾过」这一道：目录里 6000+ 份历史清单，
+            # 已登记的直接静默（否则每轮都会以「画质不符」之类的理由刷一遍 skipped）。
+            _n, _rel = str(d.get("name") or ""), str(d.get("target_rel") or "")
+            _k = str(d.get("key") or "")
+            if not (_n and _rel and _k):
+                return None, None            # 半成品（upload 前写的），静默
+            if td_has_rel(_rel) or db_has_key(_k, _rel):
+                raise RuntimeError("tg.db 已登记")
+            if ps is None:
+                # 远程节点镜像：判活只能靠那台机器的 ps。取不到就不动（宁可晚一轮，
+                # 也不跟正在收尾的进程抢同一单）。
+                raise RuntimeError("取不到节点进程表（ssh 失败），不裁决")
+        if d.get("dead"):
+            raise RuntimeError("已标记 dead（probe_fails=%s）" % d.get("probe_fails"))
+        age_min = (now - os.path.getmtime(p)) / 60.0
+        item["age_min"] = round(age_min, 1)
+        if age_min < min_age_min:
+            raise RuntimeError("太新（%.0f < %d 分钟）" % (age_min, min_age_min))
+        if d.get("old_rel"):
+            raise RuntimeError("洗版单，留给 gha_finish 原路径")
+        if not (d.get("parts") or []):
+            raise RuntimeError("manifest 没有 parts")
+        w, h = int(d.get("actual_width") or 0), int(d.get("actual_height") or 0)
+        if w <= 0 or h <= 0:
+            raise RuntimeError("manifest 缺实测分辨率")
+        actual = F.quality_from_dims(w, h)
+        if str(d.get("quality") or "").lower() != actual:
+            raise RuntimeError("画质与实测不符：%s != %s"
+                               % (d.get("quality"), actual))
+        name, rel = str(d.get("name") or ""), str(d.get("target_rel") or "")
+        folders, key = str(d.get("folders") or ""), str(d.get("key") or "")
+        if not (name and rel and folders and key):
+            raise RuntimeError("manifest 缺 name/target_rel/folders/key")
+        if os.path.basename(rel) != name:
+            raise RuntimeError("name 与 target_rel 不一致")
+        if os.path.dirname(rel).replace("\\", "/") != folders:
+            raise RuntimeError("folders 与 target_rel 不一致")
+        item.update(parse_rel(rel, key))
+        item.update(name=name, target_rel=rel, folders=folders, key=key,
+                    size=sum(int(p["plain_size"]) for p in d["parts"]))
+        if run_id in runs:
+            raise RuntimeError("有活动 claim 指向该 run_id")
+        if key in keys:
+            raise RuntimeError("有活动 claim 指向该 state_key")
+        if rel in rels:
+            raise RuntimeError("有活动 claim 指向该 target_rel")
+        if run_id in ps:
+            raise RuntimeError("仍有进程在跑该 run_id")
+        if source and name in ps:
+            raise RuntimeError("仍有进程在跑该文件（argv 含 %s）" % name)
+        if td_has_rel(rel):
+            raise RuntimeError("teldrive 已有该文件")
+        if db_has_key(key, rel):
+            raise RuntimeError("tg.db 已登记")
+        return item, None
+    except Exception as e:                       # noqa: BLE001
+        return item, str(e)
+
+
+# 这些理由说明「本来就已经收尾过了」，不是异常 —— 客户端清单成功后不删除，
+# 每轮都会再看见一次，打进 skipped 会刷屏（slot1 有 2000 份）。
+ALREADY_DONE_REASONS = ("teldrive 已有该文件", "tg.db 已登记")
+
+
+def candidates(min_age_min, window_h=None, quiet=False, remote=True,
+               ssh_run=None):
+    """返回 (可收尾清单, 跳过清单)，每项含 run_id/path/manifest/reason。
+
+    三个来源：控制面 `_gha_manifests/`（168h）+ 本机客户端 `_manifests.slotN/`（24h）
+    + 远程节点清单镜像 `_gha_manifests.remote/<node>/…`（24h，E486-b）。
+    同一 (key, target_rel) 只裁决一次，控制面清单优先（它是 scp 成功的那份）。
+    remote=False 只看本机（排查/单测用）。
+    """
     runs, keys, rels = claim_guard()
     ps = process_guard()
     now = time.time()
@@ -325,61 +772,56 @@ def candidates(min_age_min, window_h=None, quiet=False):
     if excluded and not quiet:
         log("清单窗口：扫描 %d 份，跳过 %d 份（>%sh，TG_ORPHAN_WINDOW_H 可调）"
             % (len(paths), excluded, ORPHAN_WINDOW_H if window_h is None else window_h))
-    for p in paths:
-        d = read_json(p)
-        if not isinstance(d, dict) or not d.get("done"):
-            continue
-        if d.get("dead"):
-            item = {"run_id": os.path.basename(p)[:-5], "path": p,
-                    "manifest": d,
-                    "reason": "已标记 dead（probe_fails=%s）" % d.get("probe_fails")}
+    seen = set()                     # (key, target_rel) 已裁决
+    client_done = 0                  # 客户端清单里「本来就已收尾」的份数
+    _NO_PS = object()                # 「没给 override」≠「override 是 None」
+
+    def take(p, run_id, source, ps_override=_NO_PS):
+        nonlocal client_done
+        item, reason = _scan_one(p, run_id, source, min_age_min, now,
+                                 runs, keys, rels,
+                                 ps if ps_override is _NO_PS else ps_override)
+        if item is None:
+            return
+        pair = (item.get("key"), item.get("target_rel"))
+        if pair[0] and pair[1]:
+            if pair in seen:
+                return
+            seen.add(pair)
+        if reason:
+            if source and str(reason).startswith(ALREADY_DONE_REASONS):
+                client_done += 1
+                return
+            item["reason"] = reason
             skipped.append(item)
-            continue
-        run_id = os.path.basename(p)[:-5]
-        item = {"run_id": run_id, "path": p, "manifest": d}
-        age_min = (now - os.path.getmtime(p)) / 60.0
-        item["age_min"] = round(age_min, 1)
-        try:
-            if age_min < min_age_min:
-                raise RuntimeError("太新（%.0f < %d 分钟）" % (age_min, min_age_min))
-            if d.get("old_rel"):
-                raise RuntimeError("洗版单，留给 gha_finish 原路径")
-            if not (d.get("parts") or []):
-                raise RuntimeError("manifest 没有 parts")
-            w, h = int(d.get("actual_width") or 0), int(d.get("actual_height") or 0)
-            if w <= 0 or h <= 0:
-                raise RuntimeError("manifest 缺实测分辨率")
-            actual = F.quality_from_dims(w, h)
-            if str(d.get("quality") or "").lower() != actual:
-                raise RuntimeError("画质与实测不符：%s != %s"
-                                   % (d.get("quality"), actual))
-            name, rel = str(d.get("name") or ""), str(d.get("target_rel") or "")
-            folders, key = str(d.get("folders") or ""), str(d.get("key") or "")
-            if not (name and rel and folders and key):
-                raise RuntimeError("manifest 缺 name/target_rel/folders/key")
-            if os.path.basename(rel) != name:
-                raise RuntimeError("name 与 target_rel 不一致")
-            if os.path.dirname(rel).replace("\\", "/") != folders:
-                raise RuntimeError("folders 与 target_rel 不一致")
-            item.update(parse_rel(rel, key))
-            item.update(name=name, target_rel=rel, folders=folders, key=key,
-                        size=sum(int(p["plain_size"]) for p in d["parts"]))
-            if run_id in runs:
-                raise RuntimeError("有活动 claim 指向该 run_id")
-            if key in keys:
-                raise RuntimeError("有活动 claim 指向该 state_key")
-            if rel in rels:
-                raise RuntimeError("有活动 claim 指向该 target_rel")
-            if run_id in ps:
-                raise RuntimeError("仍有进程在跑该 run_id")
-            if td_has_rel(rel):
-                raise RuntimeError("teldrive 已有该文件")
-            if db_has_key(key, rel):
-                raise RuntimeError("tg.db 已登记")
+        else:
             ok.append(item)
-        except Exception as e:                       # noqa: BLE001
-            item["reason"] = str(e)
-            skipped.append(item)
+
+    for p in paths:
+        take(p, os.path.basename(p)[:-5], None)
+    cpaths, cexcluded = client_manifest_paths(window_h)
+    if cexcluded and not quiet:
+        log("客户端清单窗口：扫描 %d 份，跳过 %d 份（>%sh，TG_CLIENT_WINDOW_H 可调）"
+            % (len(cpaths), cexcluded, CLIENT_WINDOW_H if window_h is None else window_h))
+    for _, p, tag in cpaths:
+        take(p, "%s__%s" % (tag, os.path.basename(p)[:-5]), tag)
+    if remote:
+        rpaths, rexcluded = remote_manifest_paths(window_h)
+        if rpaths or rexcluded:
+            if not quiet:
+                log("远程清单镜像：扫描 %d 份，跳过 %d 份（>%sh）"
+                    % (len(rpaths), rexcluded,
+                       CLIENT_WINDOW_H if window_h is None else window_h))
+            node_ps = {}
+            for _, p, tag in rpaths:
+                node = tag.split(":", 1)[0]
+                if node not in node_ps:
+                    node_ps[node] = remote_process_guard(node, ssh_run=ssh_run)
+                take(p, "%s__%s" % (tag.replace(":", "_"),
+                                    os.path.basename(p)[:-5]), tag,
+                     ps_override=node_ps[node])
+    if client_done and not quiet:
+        log("客户端清单：%d 份已收尾（teldrive/tg.db 已在），忽略" % client_done)
     return ok, skipped
 
 
@@ -473,14 +915,31 @@ def main():
     ap.add_argument("--window-h", type=float, default=None,
                     help="只扫最近 N 小时的清单（默认读 TG_ORPHAN_WINDOW_H=168；"
                          "0=不限，仅排查时用）")
+    ap.add_argument("--no-remote", action="store_true",
+                    help="不连远程节点拉清单镜像（只看本机；node_registry 读不到时也自动如此）")
     a = ap.parse_args()
 
+    rsum = {}
+    if REMOTE_ON and not a.no_remote:
+        try:
+            rsum = remote_sync(a.window_h, quiet=a.json)
+        except Exception as e:                          # noqa: BLE001
+            # 镜像失败不许挡住本机扫描（本机孤儿比远程更常见）
+            log("远程清单镜像失败：%s（继续扫本机）" % str(e)[:200])
+            rsum = {"error": str(e)[:200]}
     ok, skipped = candidates(a.min_age_min, a.window_h, quiet=a.json)
     if a.json:
         _excluded = manifest_paths(a.window_h)[1]
         print(json.dumps({
             "window_h": (ORPHAN_WINDOW_H if a.window_h is None else a.window_h),
             "window_excluded": _excluded,
+            "client_window_h": (CLIENT_WINDOW_H if a.window_h is None
+                                else a.window_h),
+            "client_dirs": client_manifest_dirs(),
+            "client_window_excluded": client_manifest_paths(a.window_h)[1],
+            "remote_sync": rsum,
+            "remote_mirror": REMOTE_MIRROR if REMOTE_ON else None,
+            "remote_scanned": len(remote_manifest_paths(a.window_h)[0]),
             "orphans": [{k: v for k, v in i.items() if k != "manifest"}
                         for i in ok],
             "skipped": [{k: v for k, v in i.items() if k != "manifest"}
@@ -489,6 +948,16 @@ def main():
         }, ensure_ascii=False, indent=1))
         return 0
     log("== 收尾孤儿扫描：可收尾 %d，跳过 %d ==" % (len(ok), len(skipped)))
+    if rsum and not a.json:
+        for _n, _s in sorted(rsum.items()):
+            if not isinstance(_s, dict):
+                continue
+            if _s.get("error"):
+                log("远程镜像 %s：取不到（%s）" % (_n, str(_s.get("error"))[:80]))
+            else:
+                log("远程镜像 %s：清单 %d 份，新拉 %d，清理 %d，未变 %d"
+                    % (_n, _s.get("listed", 0), _s.get("fetched", 0),
+                       _s.get("removed", 0), _s.get("dedup", 0)))
     for i in ok:
         log("  CAND %s %.1fGiB age=%.0fmin %s"
             % (i["name"], i["size"] / 2 ** 30 if i.get("size") else
