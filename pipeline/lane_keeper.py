@@ -45,7 +45,11 @@ for D in %s; do
   base=/opt/embytg-runner-$D
   [ -d "$base" ] || { echo "slot$D 目录不存在"; continue; }
   n=0; keep=""
-  for p in $(pgrep -f 'start_lane\.sh' 2>/dev/null); do
+  # 只数真正的 `bash .../start_lane.sh`（argv 恰好两个）。
+  # pgrep -f 会把 `bash -c "...start_lane.sh..."` 这种包装器也算进来，
+  # 于是「1 个真进程 + 1 个包装器」被误判成重复，去重时杀掉真进程，
+  # 下一轮又拉起 → 每 5 分钟抖一次（2026-12-11 实测）。
+  for p in $(ps -eo pid=,args= | awk '$2 ~ /bash$/ && $3 ~ /start_lane\.sh$/ {print $1}'); do
     c=$(readlink /proc/$p/cwd 2>/dev/null)
     [ "$c" = "$base" ] || continue
     n=$((n+1)); [ -z "$keep" ] && keep=$p
@@ -55,7 +59,7 @@ for D in %s; do
     cd "$base" && setsid bash start_lane.sh >> "$base/logs/slot$D.out" 2>&1 < /dev/null &
     echo "slot$D 拉起(原本 0 个)"
   elif [ "$n" -gt 1 ]; then
-    for p in $(pgrep -f 'start_lane\.sh' 2>/dev/null); do
+    for p in $(ps -eo pid=,args= | awk '$2 ~ /bash$/ && $3 ~ /start_lane\.sh$/ {print $1}'); do
       c=$(readlink /proc/$p/cwd 2>/dev/null); [ "$c" = "$base" ] || continue
       [ "$p" = "$keep" ] || { kill -9 $p 2>/dev/null; }
     done

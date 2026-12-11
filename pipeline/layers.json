@@ -13,6 +13,7 @@
   "gateway_watch.py",
   "improve_guard.py",
   "invariant_audit.py",
+  "lane_keeper.py",
   "metrics_snapshot.py",
   "naming_health.py",
   "nfo_name_to_emby.py",
