@@ -347,6 +347,15 @@ def source_catalog(guard, label):
 # 2026-11-14（E077）：单源最多占队列的这个比例，防止大源垄断。
 PER_SOURCE_SHARE = 0.35
 
+# 2026-12-11（E499）：名额按源的**实际产能**分配，而不是所有源一律 0.35。
+# 事故（产能官 17:0x 实测）：队列 3000 条里 mirror 1050 + ct 768 = 61% 是
+# 「领了只回 hint_source_busy」的废条目，而 24h 真实出片 203 集的
+# live.chapanda.sbs 只有 14 条名额。均摊名额与产能无关 → 61% 的领活机会
+# 排在最不会出片的源上。改成「24h 真实出片数」归一化，自调、不写死。
+QUEUE_SRC_FLOOR = int(os.environ.get("EMBYTG_QUEUE_SRC_FLOOR") or 24)
+QUEUE_YIELD_WINDOW = float(os.environ.get("EMBYTG_QUEUE_YIELD_WINDOW") or 86400)
+QUEUE_MIN_DEPTH = int(os.environ.get("EMBYTG_QUEUE_MIN_DEPTH") or 800)
+
 # 2026-11-14（E079）：源的实测优先级。数值越大越优先。
 # 由人工实测下载速度后写入 config/source_priority.json；
 # 文件不存在时全部为 0（退回旧行为，只按集数排）。
@@ -397,6 +406,87 @@ def load_source_priority():
 UNKNOWN_EPISODES = 12
 
 
+def source_yield_24h(db_path=None):
+    """{source_label: 最近 24h 真实入库集数}，唯一来源是 tg.db 的 source_stat。
+
+    为什么不用 `config/source_priority.json`：那是人手写的速度表，会腐烂
+    （E225 已记录）；`source_stat` 是每次下载成功/失败的运行记录，
+    改完源就自动变，不需要有人回来调参 —— 用户要的「加一个源就自动生效」。
+    """
+    import sqlite3
+    try:
+        db = sqlite3.connect(db_path or os.path.join(HERE, "tg.db"), timeout=10)
+        try:
+            rows = db.execute(
+                "select src, count(*) from source_stat "
+                "where ts > ? and result = 'ok' group by src",
+                (time.time() - QUEUE_YIELD_WINDOW,),
+            ).fetchall()
+        finally:
+            db.close()
+        return {str(k): int(v) for k, v in rows if k and v}
+    except Exception:                                      # noqa: BLE001
+        return {}
+
+
+def allocate_source_caps(labels, weights, total_cap, floor, max_share):
+    """按产能权重分配队列名额 → {source_label: 名额}。
+
+    · 每个源至少 floor 条（探针位：今天零产出也还能被试到，产出后名额自动涨）；
+    · 其余按 24h 出片数归一化；单源硬上限 total_cap*max_share（防垄断不变式）；
+    · 产能数据全空时返回 {} —— 调用方退回旧的均摊口径，绝不在无数据时乱分。
+    """
+    floor = max(1, int(floor))
+    total_cap = max(1, int(total_cap))
+    max_cap = max(1, int(total_cap * max_share))
+    labels = list(dict.fromkeys(labels))
+    w = {l: max(0, int((weights or {}).get(l) or 0)) for l in labels}
+    if not any(w.values()):
+        return {}
+    # 小队列时 floor 不能把总和撑爆（floor×n 不得超过总名额）
+    floor = max(1, min(floor, total_cap // max(1, len(labels))))
+    caps = {l: min(floor, max_cap) for l in labels}
+    remaining = max(0, total_cap - sum(caps.values()))
+    W = sum(w.values())
+    # 单次按比例分配，**不做水填回流**：被硬上限截掉的额度就空着。
+    # 回流会把「高产源用不完的名额」送给低产源，等于把 E499 想删的空转名额
+    # 原样加回来（测试 test_surplus_not_refilled 钉住这一点）。
+    for l in sorted(labels):
+        if not w[l] or remaining <= 0:
+            continue
+        caps[l] += min(int(remaining * w[l] / W), max_cap - caps[l])
+    return caps
+
+
+def load_cap_dead_sources(now=None):
+    """今日「有效额度已用尽」的源集合 —— 建队时直接跳过。
+
+    判据只有一个入口 `gha_state._eff_cap_of()`（与领活时同一口径，含失败惩罚），
+    不自己写第二套阈值。理由：队列每 2 小时重建，给一个今天已经发不出请求的源
+    发 1050 条名额，等于把 1050 次领活机会丢进 `hint_source_busy`。
+    """
+    try:
+        import gha_state as _GS
+        now = float(now or time.time())
+        with _GS._budget_lock():
+            d = _GS._load_budget_unlocked()
+        limits = d.get("limits") or {}
+        out = set()
+        for label in list((d.get("sources") or {}).keys()):
+            rec = _GS._source_record(d, label, now)
+            try:
+                cap = _GS._eff_cap_of(rec, limits, now)
+            except Exception:                              # noqa: BLE001
+                continue
+            if cap is None:
+                continue
+            if float(rec.get("day") or 0) >= float(cap):
+                out.add(str(label))
+        return out
+    except Exception:                                      # noqa: BLE001
+        return set()
+
+
 def build(limit=2000, apply=False):
     existing_tmdb, existing_titles = existing_library()
     guard = SG.Guard(verbose=False)
@@ -425,6 +515,8 @@ def build(limit=2000, apply=False):
         except Exception:                                  # noqa: BLE001
             _disabled = set()
         _noqueue = load_queue_ineligible()
+        # 2026-12-11（E499）：今天有效额度已用尽的源不进队列（含失败惩罚后的额度）。
+        _capdead = load_cap_dead_sources()
         for label in sorted(guard.states):
             if label in _disabled:
                 stats[label] = {"disabled": True}
@@ -432,6 +524,10 @@ def build(limit=2000, apply=False):
             if label in _noqueue:
                 stats[label] = {"queue_ineligible": True,
                                 "why": "目录只有条目没有集（元数据源），进队列只会空转"}
+                continue
+            if label in _capdead:
+                stats[label] = {"cap_dead": True,
+                                "why": "今日有效额度已用尽（_eff_cap_of），建队不发名额"}
                 continue
             try:
                 items, _cat = source_catalog(guard, label)
@@ -542,20 +638,48 @@ def build(limit=2000, apply=False):
 
     rows = sorted(deduped.values(), key=_sort_key)
     total_cap = max(1, int(limit))
-    per_src_cap = max(1, int(total_cap * PER_SOURCE_SHARE))
+    per_src_cap = max(1, int(total_cap * PER_SOURCE_SHARE))   # 单源硬上限（防垄断）
+    # 2026-12-11（E499）：名额 = 按 24h 真实出片归一化，而不是所有源一律 0.35。
+    # `per_src_cap` 仍作为硬上限；产能数据为空时退回旧的均摊口径（_caps={}）。
+    _caps = allocate_source_caps(
+        [r.get("source_label") or "?" for r in rows],
+        source_yield_24h(), total_cap, QUEUE_SRC_FLOOR, PER_SOURCE_SHARE)
     picked, overflow, per_count = [], [], {}
     for row in rows:
         lab = row.get("source_label") or "?"
-        if per_count.get(lab, 0) < per_src_cap:
+        cap = _caps.get(lab, per_src_cap) if _caps else per_src_cap
+        if per_count.get(lab, 0) < cap:
             picked.append(row)
             per_count[lab] = per_count.get(lab, 0) + 1
         else:
             overflow.append(row)
         if len(picked) >= total_cap:
             break
-    # 名额没用满（源不够多）就用溢出池按原优先级回填
-    if len(picked) < total_cap:
-        picked.extend(overflow[:total_cap - len(picked)])
+    # 有产能数据时不按 limit 硬填：高产能源供给不足就留一个浅一点的队列，
+    # 拿低产源凑数等于把领活机会丢进 hint_source_busy（E499 的整条理由）。
+    # 回填时仍守**加权名额**（不是 0.35 硬上限），只有跌破深度保险丝时才放宽到硬上限。
+    _cap_lookup = _caps or {}
+    _target = total_cap if not _caps else min(total_cap, max(QUEUE_MIN_DEPTH,
+                                                            sum(_caps.values())))
+    for row in overflow:
+        if len(picked) >= _target:
+            break
+        lab = row.get("source_label") or "?"
+        if per_count.get(lab, 0) >= _cap_lookup.get(lab, per_src_cap):
+            continue
+        picked.append(row)
+        per_count[lab] = per_count.get(lab, 0) + 1
+    if _caps and len(picked) < QUEUE_MIN_DEPTH:
+        # 深度保险丝：加权名额用完还不够深 → 放宽到单源硬上限，只在必要时用
+        _target = min(total_cap, QUEUE_MIN_DEPTH)
+        for row in overflow:
+            if len(picked) >= _target:
+                break
+            lab = row.get("source_label") or "?"
+            if per_count.get(lab, 0) >= per_src_cap:
+                continue
+            picked.append(row)
+            per_count[lab] = per_count.get(lab, 0) + 1
     rows = picked
     # 2026-11-21: interleave by source so the queue head is not monopolized by one source
     _buckets = {}
@@ -574,6 +698,9 @@ def build(limit=2000, apply=False):
         "source": "source-library-catalog",
         "candidate_total": len(candidates),
         "selected": len(rows),
+        "selected_by_source": per_count,
+        "source_caps": _caps,
+        "queue_floor": QUEUE_SRC_FLOOR,
         "episode_total": sum(int(x.get("episode_count") or 0) for x in rows),
         "sources": stats,
         "session": guard.summary(),

@@ -420,6 +420,12 @@ run_summary() {
       # 日检把 no_job 当失败统计，误报「AWS 窗口内失败 5 次」，掩盖真正的上传失败。
       case "$reason" in
       no_job|idle|lease_busy|capacity_full|quota_rest) res="idle" ;;
+      # E500：**主动让路/按闸门等待也是 idle。** E483 的口径是「result 表达这轮
+      # 干了什么」，可 slow_slot_skip（慢号让路）、disk_wait（装不下不领）、
+      # budget_pause/paused（额度/暂停）仍被写成 result=fail：slot2 实测每 180s
+      # 一条 `result=fail reason=slow_slot_skip`，6 小时 30 条，把「按设计不干活」
+      # 混进失败率里。它们都是 exit 0 的正常状态，与 no_job 同类。
+      slow_slot_skip|disk_wait|budget_pause|paused) res="idle" ;;
       esac
       log "RUN_SUMMARY mode=$MODE run=${RUN_KEY:-none} result=$res bytes=$bytes secs=$secs mbps=$mbps attempts=${UPLOAD_ATTEMPTS:-0} reason=$reason"
       }

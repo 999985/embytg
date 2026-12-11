@@ -1904,6 +1904,17 @@ def main():
         len(parts), nreg, human(got), human(total),
         "OK" if mani["done"] else "不完整", el), flush=True)
     print("MANIFEST=%s" % mani_path)
+    # E500（2026-12-11）：把整集实测平均吞吐记进池表。slow_slot 的预算判据
+    # 要的是「这一集能不能在 budget 内传完」，证据只能是整集 bytes/secs；
+    # 用最后一段（32MiB/8MiB，含 TG 尾部延迟）代表整轮，会把已经传完一整集
+    # 的限速号判成「干不动」并让它每 3 分钟空转一次（见 tg_pool.report_job）。
+    if mani.get("done") and el > 0:
+        try:
+            _sn5 = session_slot_no(SESSIONS, active_sessions, a.session_slot)
+            if _sn5:
+                TP.report_job(_sn5, got, el)
+        except Exception:                              # noqa: BLE001
+            pass
 
 
 if __name__ == "__main__":

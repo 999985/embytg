@@ -665,6 +665,125 @@ def scan_shipped(node, window):
     return st, (level, code, msg, extra)
 
 
+# ── runner 代码一致性：**检到漂移当场部署**，只有修不好才发告警 ──────────────
+# 2026-12-11 18:00（复盘官 E498）：24h 内 4 条 P2 runner_code_drift 全是同一个文件
+# （node2-qwen 的 budget_gate.py），而 logs/autofix.jsonl 显示 00:32 / 04:21 / 06:14 / 06:17
+# 四次都已被 autofix 推好并「复核 parity PASS」——2–6 分钟的窗口而已。
+# 结构问题：检查每 15 分钟一轮，处置最远隔 30 分钟（autofix 的 :05/:35），
+# 检测器只会「喊」，真正会修的处置手在另一半时间里；于是**每一次正常的
+# runner 代码改动都必然先变成一条 P2**（今日 4 条，占全部告警的 31%），
+# 而其中没有一条指向「修不好」的真问题。
+# 判据（本函数）：
+#   ① 先就地调 autofix.fix_code_drift —— 唯一处置手，自带 120s 稳定闸/原子部署/复核；
+#   ② 部署后重比，**仍然漂移**才发 P2，并把 fixer 的 blocked 原因写进正文；
+#   ③ ops_lock 抢不到 = 另一个写者正在改/部署同一批文件 → 本轮不判漂移、不发告警
+#      （同一件事两个写者各报一条，正是假告警的第二种来源）。
+def _parity_heal(lock_owner):
+    """就地部署。返回 {fixed, blocked, skipped}；skipped 非空 = 本轮不判漂移。"""
+    lockp = os.path.join(HERE, "ops_lock.py")
+    got = True
+    if os.path.isfile(lockp):
+        try:
+            r = subprocess.run(
+                [sys.executable, lockp, "acquire", "--owner", lock_owner,
+                 "--why", "runner 代码漂移就地部署", "--ttl", "900"],
+                capture_output=True, text=True, timeout=60)
+            got = (r.returncode == 0)
+        except Exception:                                      # noqa: BLE001
+            got = False
+    if not got:
+        return {"fixed": [], "blocked": [],
+                "skipped": "ops_lock 被占用（另一写者正在部署），本轮不判漂移"}
+    try:
+        import autofix as AF
+        r = AF.fix_code_drift(True)
+        return {"fixed": r.get("fixed") or [], "blocked": r.get("blocked") or []}
+    except Exception as e:                                     # noqa: BLE001
+        return {"fixed": [], "blocked": ["fix_code_drift 异常：%s" % str(e)[:120]]}
+    finally:
+        if os.path.isfile(lockp):
+            try:
+                subprocess.run([sys.executable, lockp, "release", "--owner", lock_owner],
+                               capture_output=True, text=True, timeout=60)
+            except Exception:                                  # noqa: BLE001
+                pass
+
+
+def _old_drift(bad, max_age=1800):
+    """锁被占用时：哪些漂移文件**已经改了超过 max_age**（默认 30 分钟 = autofix 一轮）。
+
+    锁忙 → 本轮不判漂移，但那是**有界**盲区：部署手最远隔 30 分钟（:05/:35）就会动一次。
+    文件若是 30 分钟前就与节点不一致、至今没人对齐，就不能再拿「有人在部署」解释了。
+    控制面缺这个文件（无从部署）同样算真问题。
+    """
+    base_dir = None
+    try:
+        import runner_parity as RP
+        base_dir = getattr(RP, "LOCAL_DIR", None)
+    except Exception:                                         # noqa: BLE001
+        pass
+    base_dir = base_dir or "/opt/embytg-runner"
+    out = []
+    for _n, r in (bad or {}).items():
+        for f in (r.get("missing") or []) + (r.get("stale") or []):
+            p = os.path.join(base_dir, f)
+            try:
+                if time.time() - os.path.getmtime(p) > max_age:
+                    out.append(f)
+            except OSError:
+                out.append(f)
+    return sorted(set(out))
+
+
+def parity_scan(nodes=None, heal=True, lock_owner="client-logscan"):
+    """比 runner 代码一致性，漂移就地部署。返回 (report, findings)。"""
+    out = {"nodes": {}, "healed": [], "note": ""}
+    findings = []
+    try:
+        import runner_parity as RP
+    except Exception as e:                                     # noqa: BLE001
+        out["note"] = "import runner_parity 失败：%s" % str(e)[:120]
+        return out, findings
+    _nodes = nodes if nodes is not None else [
+        (n, p) for n, p in NODES.items() if n not in OPTIONAL]
+    try:
+        rep = RP.compare(nodes=_nodes, retry_secs=5)
+    except Exception as e:                                     # noqa: BLE001
+        out["note"] = "compare 失败：%s" % str(e)[:120]
+        return out, findings
+    bad = RP.drift(rep)
+    healed = {}
+    if bad and heal:
+        healed = _parity_heal(lock_owner)
+        if healed.get("skipped"):
+            out["note"] = healed["skipped"]
+            # 有界盲区：锁忙只在「文件改了 30 分钟以上仍没对齐」时照报（见 _old_drift）。
+            if not _old_drift(bad):
+                bad = {}
+            else:
+                out["note"] += "；%s 已超 30 分钟未对齐" % ",".join(_old_drift(bad))
+        else:
+            try:
+                rep = RP.compare(nodes=_nodes, retry_secs=3)
+                bad = RP.drift(rep)
+            except Exception as e:                             # noqa: BLE001
+                out["note"] = "部署后复核失败：%s" % str(e)[:120]
+    out["nodes"] = {n: {"missing": r["missing"], "stale": r["stale"],
+                        "error": r["error"]} for n, r in rep.items()}
+    out["healed"] = healed.get("fixed") or []
+    if healed.get("blocked"):
+        out["heal_blocked"] = healed["blocked"]
+    if bad:
+        msg = "runner 代码漂移：" + "; ".join(
+            "%s 缺%s 旧%s" % (n, ",".join(r["missing"]) or "-",
+                              ",".join(r["stale"]) or "-")
+            for n, r in bad.items())
+        if healed.get("blocked"):
+            msg += "｜处置未成功：%s" % "；".join(healed["blocked"])[:200]
+        findings.append(("P2", "runner_code_drift", msg[:400], {"nodes": bad}))
+    return out, findings
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--window", type=int, default=1800)
@@ -719,26 +838,20 @@ def main():
     # 控制面把判据修好、测试全绿，但 AWS 上的 tg_pool.py 还是旧版，
     # `report(..., cap=True)` 抛 TypeError 被吞 → 池子永远学不到真实速率 →
     # 拿 4.05MB/s 的旧值选 486MiB 分片，13 分钟一次 ZERO_PROGRESS，产出 0。
-    # 每 15 分钟的这轮扫描顺手比一次 md5，漂移当场进告警队列。
+    # 每 15 分钟的这轮扫描顺手比一次 md5；**漂移就地部署**（E498），
+    # 只有部署后仍不一致才告警 —— 详见 parity_scan() 的 docstring。
     try:
-        import runner_parity as RP
         _nodes = [(n, p) for n, p in NODES.items()
                   if (not only or n in only) and n not in OPTIONAL]
-        # retry_secs=5：改完 runner 代码到推到各节点之间必然有几秒「控制面新、节点旧」。
-        # 2026-12-11 00:29 / 02:15 两条 P2 runner_code_drift 就是 E476/E477 落在推送窗口里
-        # 的假漂移（事后两边 md5 一致）。真漂移持续数分钟以上，5 秒重比只吃掉假阳。
-        _rep = RP.compare(nodes=_nodes, retry_secs=5)
-        _bad = RP.drift(_rep)
-        if _bad:
-            findings.append((
-                "P2", "runner_code_drift",
-                "runner 代码漂移：" + "; ".join(
-                    "%s 缺%s 旧%s" % (n, ",".join(r["missing"]) or "-",
-                                     ",".join(r["stale"]) or "-")
-                    for n, r in _bad.items()),
-                {"nodes": _bad}))
-        report["parity"] = {n: {"missing": r["missing"], "stale": r["stale"],
-                                "error": r["error"]} for n, r in _rep.items()}
+        _p, _f = parity_scan(nodes=_nodes)
+        findings.extend(_f)
+        report["parity"] = _p["nodes"]
+        if _p.get("healed"):
+            report["parity_healed"] = _p["healed"]
+        if _p.get("heal_blocked"):
+            report["parity_heal_blocked"] = _p["heal_blocked"]
+        if _p.get("note"):
+            report["parity_note"] = _p["note"]
     except Exception as e:                                      # noqa: BLE001
         report["parity"] = {"error": str(e)[:120]}
 
@@ -780,6 +893,12 @@ def main():
             print("   [%s] %-16s %s" % (s["level"], s["code"], s["msg"][:88]))
     else:
         print("  ✓ 无异常")
+    # E498：漂移被就地推平 / 因别的写者正在部署而不判——两种都不该出现在告警区，
+    # 但要让值班的人看得见「节点已经对齐了」，否则会以为检查没跑。
+    if report.get("parity_healed"):
+        print("  ⚙ 漂移已就地部署：%s" % "、".join(report["parity_healed"])[:160])
+    if report.get("parity_note"):
+        print("  · %s" % report["parity_note"][:160])
     return 0
 
 

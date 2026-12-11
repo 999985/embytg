@@ -116,6 +116,12 @@ def main():
         _e = ((_d.get("nodes") or {}).get(str(slot)) or {})
         _upd = float(_e.get("updated") or 0)
         _sts = float(_e.get("sample_ts") or 0)
+        # E500（2026-12-11）：整集平均吞吐作为**速率证据**，优先于最后一段。
+        # 现场：slot2 用 4549s 传完 278MB（整集 0.061MB/s，预算内），最后一段
+        # 只有 0.042 → cap 0.19GB < 0.25 → 判 skip，之后每 180s 醒一次不领活，
+        # 6 小时 30 个零字节轮。整集 bytes/secs 才是预算判据的物理量。
+        _job = float(_e.get("job_mbps") or 0)
+        _jts = float(_e.get("job_ts") or 0)
         if _sts:
             sample_age = max(0.0, time.time() - _sts)
         elif _upd:
@@ -141,10 +147,22 @@ def main():
     # 代价不对称：上限估高 = 一次整集下载 + 一条 P1；估低 = 只领小片。
     # 所以新鲜样本取 min(EWMA, 最近实测)；估低的一轮传成功后 mbps/last_mbps
     # 立刻被真实值覆盖，不会把快号长期关在笼子里。
-    if not stale_hit and 0 < last < me:
-        print("  slot%d 池表 %.2fMB/s 滞后于最近实测 %.2fMB/s → 按 %.2f 算上限"
-              % (slot, me, last, last), file=sys.stderr)
-        me = last
+    # E500：证据优先级 = 整集平均（新鲜时）> 最后一段。整集样本过期或不存在
+    # 时才退回 last_mbps —— 单段速率含 TG 尾部延迟，用它代表整轮会把「已经
+    # 传完一整集」的号判成干不动。
+    _evid = last
+    _evid_src = "最近一段"
+    try:
+        _fresh_sec = float(os.environ.get("SLOW_SLOT_JOB_EVIDENCE_SEC", str(6 * 3600)))
+    except (TypeError, ValueError):
+        _fresh_sec = 6 * 3600.0
+    if _job > 0 and _jts > 0 and (time.time() - _jts) <= _fresh_sec:
+        _evid = _job
+        _evid_src = "最近整集平均（%.1fh 前）" % ((time.time() - _jts) / 3600.0)
+    if not stale_hit and 0 < _evid < me:
+        print("  slot%d 池表 %.2fMB/s 滞后于%s %.2fMB/s → 按 %.2f 算上限"
+              % (slot, me, _evid_src, _evid, _evid), file=sys.stderr)
+        me = _evid
     cap = me * max(60.0, budget) * margin / 1000.0
     if cap < min_viable:
         due, why = _probe_due(slot, sample_age, probe_sec)

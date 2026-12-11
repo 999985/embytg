@@ -138,6 +138,11 @@ def _entry(d, slot):
     e.setdefault("ok", 0)              # 累计成功区段
     e.setdefault("cooldown_until", 0.0)
     e.setdefault("last_mbps", 0.0)
+    # E500（2026-12-11）：最近一次**完整成功**上传的整集平均吞吐。
+    # last_mbps 是最后一个区段的速率（含 TG 尾部延迟，噪声大）；预算判据问的是
+    # 「这一集能不能在 budget 内传完」，对应的证据只能是整集 bytes/secs。
+    e.setdefault("job_mbps", 0.0)
+    e.setdefault("job_ts", 0)
     return e
 
 
@@ -185,6 +190,43 @@ def report(slot, ok, mbps=None, err=None, cap=False):
     with _get_lock():
         with _cross_lock():
             return _report_locked(slot, ok, mbps, err, cap)
+
+
+def report_job(slot, nbytes, secs, ts=None):
+    """记一次**整集**上传的实测平均吞吐（E500）。
+
+    为什么需要它（2026-12-11 18:2x 现场）：slot2 是 0.06MB/s 的限速号，
+    15:52 用 4549s 传完 278MB（整集平均 0.061MB/s，**在 6000s 预算内**），
+    但最后一个区段只跑到 0.042MB/s → slow_slot 的 min(EWMA, last) 把速率
+    估成 0.042 → cap 0.19GB < 0.25GB 最小可干量 → 判 skip。此后它每 180s
+    醒一次、一次都不领（6 小时 30 个零字节轮），要等 3h 样本过期才放一次
+    探针 —— 「传完了证明能干，却被判不能干」，自我实现的预言。
+
+    预算判据的物理量就是「整集 bytes ÷ 整集秒数」，直接记这一个数，
+    不用单个区段去代表整轮。只写 job_* 两格，不碰 EWMA/sample_ts：
+    分片/并发仍按 EWMA 走，那是**单段**决策，噪声容忍度不同。
+    """
+    try:
+        nb = float(nbytes or 0)
+        sc = float(secs or 0)
+    except (TypeError, ValueError):
+        return None
+    if nb <= 0 or sc <= 0:
+        return None
+    mb = nb / 1e6 / sc
+    with _get_lock():
+        with _cross_lock():
+            d = _load()
+            e = _entry(d, slot)
+            e["job_mbps"] = round(mb, 4)
+            # ts 只给「从历史 RUN_SUMMARY 回填」用：时刻必须是那次上传的真实
+            # 收尾时刻，否则等于把旧样本伪装成新样本，slow_slot 的 6h 新鲜度
+            # 判据就失效了。
+            e["job_ts"] = int(ts or _now())
+            e["job_bytes"] = int(nb)
+            e["job_secs"] = int(sc)
+            _save_unlocked(d)
+            return e
 
 
 @contextlib.contextmanager
