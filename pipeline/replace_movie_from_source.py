@@ -612,31 +612,59 @@ COEX_SUFFIX = " HQ"
 
 
 def _coexist_gate(a):
-    """coexist 车道闸：Emby 4.10.2.0 不做文件级多版本分组（E493 实测已证伪）。
+    """coexist 车道准入 —— 2026-12-11 18:5x 第五问后**不再拦**（旧闸判据是错的）。
 
-    返回 0 = 放行；12 = 拒跑（在任何下载/上传之前）。
-    复验平台行为才设 EMBYTG_COEXIST_FORCE=1（明知会产生重复卡片，需事后清理）。
+    E493 14:2x 的「平台不做文件级多版本」是按 **admin 条目数** 判的，判据本身错了：
+      ① admin 视图里同 PUK 确实是 2 行（这是设计，+1 行不是重复卡片）；
+      ② **用户作用域 `/Items` 只返回 1 条 = 1 张卡**（隔离实例 viewer 视图实测）；
+      ③ 两个条目各自的 `/Items/{id}/PlaybackInfo` 都返回 **2 个 MediaSource**，
+         最高码率/最高档排第一。
+    机制侧证据：生产库 PUK 实测 `… S01E01 - 2160p.mp4` → `…-001 - 0001`（版本段被剥掉），
+    两版本因此同 PUK。详见 ADVANCE.md「2026-12-11 18:5x B1 第五问」。
+
+    所以这里只打一行提示，验收交给 `_finish_coexist` 的 PlaybackInfo 判据
+    （`coexist_merged`）。保留 rc 语义：恒 0 = 放行。
     """
     if not getattr(a, "coexist", False):
         return 0
-    if os.environ.get("EMBYTG_COEXIST_FORCE") == "1":
-        return 0
-    print("  ⛔ coexist 车道已停：Emby 4.10.2.0 不合并同集两文件（E493 实测 8 组命名全 2 条目）")
-    print("     替代路径只有「同路径换字节」(upgrade+drop_old，不可逆，需报批)；")
-    print("     确需复验平台行为：EMBYTG_COEXIST_FORCE=1（会产生重复卡片，需事后清理）。")
-    return 12
+    print("  coexist：同 PUK 合并只在**用户视图**成立（admin +1 行、PlaybackInfo 2 个 "
+          "MediaSource）——验收看 PlaybackInfo，不看 admin 条目数。", flush=True)
+    return 0
+
+
+def coexist_merged(rel_old, rel_new, sources, user_items=None):
+    """coexist 验收的唯一判据（纯函数，单测钉住）。
+
+    sources    = `/Items/{id}/PlaybackInfo` 的 MediaSources 列表（每项带 Path）
+    user_items = 用户作用域里该集返回的条目数；None = 不查（admin token 查不出用户视图）
+    返回 (ok, 说明)。判据三条：≥2 个 MediaSource、两条路径都在、用户视图 1 条。
+    """
+    def _norm(p):
+        p = (p or "").replace("\\", "/")
+        if p.startswith("/mnt/embytg/"):
+            p = p[len("/mnt/embytg/"):]
+        return "/" + p.strip("/")
+
+    sources = sources or []
+    if len(sources) < 2:
+        return False, "MediaSources=%d（<2）" % len(sources)
+    want = {_norm(rel_old), _norm(rel_new)}
+    got = {_norm(s.get("Path")) for s in sources}
+    if not want <= got:
+        return False, "缺版本：%s" % sorted(want - got)
+    if user_items is not None and user_items != 1:
+        return False, "用户视图 %d 条（应 1 张卡）" % user_items
+    return True, "1 张卡 / %d 个版本" % len(sources)
 
 
 def coexist_name(name):
     """同集「高画质并存」的新文件名：在版本段后面加 HQ。
 
-    ⚠ 2026-12-11 14:2x 假设已被实测证伪（E493）：Emby 4.10.2.0 **不做**
-    「同文件夹两文件 = 一个条目两个 MediaSource」的分组。隔离实例里 8 组命名
-    （含官方文档那组 `… - 1080p` / `… - 720p`、带/不带集标题、带裸文件夹名、
-    `4K`/`2160p`/`UHD`、真片源识别到同 TMDB）全部得到 **2 条独立条目**；
-    `POST /Videos/MergeVersions?Ids=a,b` 回 204 但不合并，
-    `GET /Videos/{id}/AlternateSources` 直接 500。所以本函数只保留命名逻辑，
-    coexist 车道在 main() 里已被闸住（见 _coexist_gate）。
+    ⚠ 命名规则本身已被 14:2x + 18:5x 两次实验确认可用：Emby 4.10.2.0 的 PUK 会剥掉
+    版本段（`… S01E01 - 2160p` → `…-001 - 0001`），同目录两个版本 → 同 PUK →
+    **用户视图 1 张卡**、PlaybackInfo 2 个 MediaSource（高画质排第一）。
+    14:2x 的「整条证伪」是按 admin 条目数误判的，见 `_coexist_gate` 的说明。
+    命名仍按「版本段后加 HQ」保持档位可读；验收一律走 `coexist_merged`。
     """
     stem, ext = os.path.splitext(name)
     if stem.endswith(COEX_SUFFIX):
@@ -677,6 +705,21 @@ def _range_206(rel, timeout=60):
             except Exception as e:                             # noqa: BLE001
                 return False, "stream:%s" % str(e)[:60]
     return False, "no media source for rel"
+
+
+def _playback_info(item_id):
+    """`POST /Items/{id}/PlaybackInfo` —— coexist 验收的唯一证据来源。
+
+    admin 的 `/Items` 列表对同 PUK 返回 2 行（设计如此），只有 PlaybackInfo
+    会把该条目的**所有版本**列在 MediaSources 里（高画质/高码率排第一）。
+    """
+    import urllib.request as ur
+    b, t = _emby_url()
+    body = json.dumps({"DeviceProfile": {"MaxStreamingBitrate": 120000000}}).encode()
+    req = ur.Request("%s/Items/%s/PlaybackInfo?api_key=%s" % (b, item_id, t),
+                     data=body, headers={"Content-Type": "application/json"}, method="POST")
+    with ur.urlopen(req, timeout=60) as f:
+        return json.loads(f.read())
 
 
 def _finish_coexist(a, path, got, t0):
@@ -781,29 +824,31 @@ def _finish_coexist(a, path, got, t0):
     if led != got:
         print("  ! 台账 size=%s != %d" % (led, got), flush=True)
         return 8
-    # ⑤ Emby 说话：同一 PUK 应合并成 1 个条目 2 个 MediaSource
+    # ⑤ Emby 说话：同 PUK 在**用户视图**合并成 1 张卡，PlaybackInfo 列出 2 个版本。
+    # 2026-12-11 18:5x：判据从「两条路径返回同一个 item Id」改成「PlaybackInfo 里两个
+    # 版本都在」——admin 视图对同 PUK 本来就 2 行（设计），拿 Id 相等当判据会把好车道判死
+    # （E494 端到端回滚就是这么误判的）。见 _coexist_gate 的说明。
     time.sleep(2)
     old_items = _emby_items(rel_old)
     new_items = _emby_items(rel_new)
-    print("  Emby：旧路径 %d 条 / 新路径 %d 条" % (len(old_items), len(new_items)), flush=True)
-    for it in old_items + new_items:
-        print("    %s | MediaSources=%d | %s" % (
-            it.get("Name"), len(it.get("MediaSources") or []), it.get("Id")), flush=True)
-    if len(old_items) == 1 and len(new_items) == 1 and old_items[0]["Id"] == new_items[0]["Id"]:
-        ms = old_items[0].get("MediaSources") or []
-        print("  合并：1 条目 / %d 个版本" % len(ms), flush=True)
+    print("  Emby：旧路径 %d 行 / 新路径 %d 行（admin 视图，+1 行是设计）"
+          % (len(old_items), len(new_items)), flush=True)
+    pb = None
+    if new_items:
+        try:
+            pb = _playback_info(new_items[0]["Id"])
+        except Exception as e:                                 # noqa: BLE001
+            print("  ! PlaybackInfo 取不到：%s" % str(e)[:80], flush=True)
+    ok, why = coexist_merged(rel_old, rel_new, (pb or {}).get("MediaSources") or [])
+    print("  合并判据：%s（%s）" % ("OK" if ok else "FAIL", why), flush=True)
+    if ok:
         for rel in (rel_old, rel_new):
-            ok2, why = _range_206(rel)
+            ok2, why2 = _range_206(rel)
             print("  起播 %s：%s %s" % (rel.rsplit("/", 1)[-1][-24:],
-                                       "OK" if ok2 else "FAIL", why), flush=True)
-        if len(ms) < 2:
-            print("  ! 合并了但只有 %d 个 MediaSource（Emby 可能只登记了一个文件）" % len(ms),
-                  flush=True)
-            return 9
+                                       "OK" if ok2 else "FAIL", why2), flush=True)
         print("== coexist 完成（旧片保留）：%s ==" % new_name, flush=True)
         return 0
-    print("  ! Emby 没合并：两条独立条目 = 同集重复（C6 会算 PUK 重复）。"
-          "撤掉新文件，回滚到原状态。", flush=True)
+    print("  ! 未合并（%s）：撤掉新文件，回滚到原状态。" % why, flush=True)
     d = subprocess.run([sys.executable, os.path.join(HERE, "drop_old.py"),
                         "--path", rel_new, "--force"], capture_output=True, text=True)
     print("  回滚：%s" % " ".join((d.stdout or "").split())[-160:], flush=True)

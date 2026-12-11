@@ -1253,6 +1253,23 @@ select count(*) from tree
     # 看起来像测试崩了，实际是体检自己超时（真红了反而看不见）。按 SCALING 原则改成
     # 环境变量可覆盖，并把超时原因写进明细。
     _test_timeout = int(os.environ.get("EMBYTG_TEST_TIMEOUT", "600"))
+    # 2026-12-11（本巡检，实测）：4.70 报过 3 个 ERROR 全是**假红** —— 另一个 agent 当时
+    # 正在改 runner_parity/watch_lanes 并提交，套件读到的源码/行为是半截状态；
+    # 同一份套件单独跑、连跑 5 次全绿。套件断言的是「生产代码此刻长什么样」（读源码文本、
+    # 起进程看 /proc），所以它和写者天然互斥：CRON_COMMON §10 的单写者对读侧同样成立。
+    # 没拿到锁也照跑（宁可红也不能不测），但把「无锁」写进明细，红的时候人一眼能分清真假。
+    _LOCK_OWNER = "daily_ops-tests"
+    _lock_wait = int(os.environ.get("EMBYTG_TEST_LOCK_WAIT", "420"))
+    _lock_cmd = "%s %s" % (sys.executable, os.path.join(HERE, "ops_lock.py"))
+    _locked = False
+    try:
+        _lk_rc, _lk_out = sh("%s wait --owner %s --why '回归套件（断言生产代码当前状态）' "
+                             "--ttl 900 --hold proc --timeout %d --interval 5"
+                             % (_lock_cmd, _LOCK_OWNER, _lock_wait),
+                             timeout=_lock_wait + 120)
+        _locked = _lk_rc == 0
+    except Exception:                                           # noqa: BLE001
+        _locked = False
     try:
         _rc, _out = sh("%s -m unittest discover -s %s"
                        % (sys.executable, os.path.join(HERE, "tests")),
@@ -1265,6 +1282,8 @@ select count(*) from tree
                        if "timed out" in _why[0] else "无输出")
         else:
             _detail = " | ".join(_tail[-2:])
+        if not _locked:
+            _detail += "（无锁运行：当时有写者持锁，红了先当假红复核）"
         line(_ok, "回归测试", _detail)
         if not _ok:
             for l in (_out or "").splitlines():
@@ -1272,6 +1291,12 @@ select count(*) from tree
                     line(False, "失败用例", l[:80])
     except Exception as e:                                          # noqa: BLE001
         line(False, "回归测试", str(e)[:60])
+    finally:
+        if _locked:
+            try:
+                sh("%s release --owner %s" % (_lock_cmd, _LOCK_OWNER), timeout=60)
+            except Exception:                                       # noqa: BLE001
+                pass
 
     # 4.695) 配额效率历史（2026-11-14 新增）
     # 核心指标 = 每出一集花多少次源站请求。它是 10 万集目标的唯一硬约束，
