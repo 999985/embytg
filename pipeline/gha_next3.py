@@ -278,6 +278,37 @@ class BadSource(RuntimeError):
         self.key = str(key or "")
 
 
+# 2026-12-11（每日深挖·产能）：**一次运行内也要有上限。**
+# 实测 slot1 15:15 那一轮：lite.cn2gias.uk 连续 6 条都是
+# source_preflight_not_video（探针 total=0 magic=BAD），而 escalated 恒 False
+# （30 分钟内有过成功下载 → 按设计不升级源级），于是同一轮把 6 个尝试名额
+# 全烧在同一个坏响应上，最后 no_candidate 收场：121s + 6 次请求、零产出。
+# 源级冷却会误伤健康源（lite 一天 100 次成功），但「**本轮**不再试它」是零成本的：
+# 同源条目 continue 跳过，别的源照常跑；下一轮（约 2 分钟后）它自动回到候选。
+PREFLIGHT_RUN_SKIP = int(os.environ.get("EMBYTG_PREFLIGHT_RUN_SKIP") or 2)
+
+
+def _note_preflight_run_skip(label, reason, escalated, counter, skip_labels,
+                             allowed, limit=None):
+    """记一次预检失败，返回 (skip_labels, allowed, 本轮是否已跳过该源)。
+
+    只处理「不是视频」这一类条目级缺陷；escalated=True 说明已经升级为源级
+    冷却（由调用方统一过滤），这里不重复记。
+    """
+    if escalated or not str(reason or "").startswith("source_preflight_not_video"):
+        return skip_labels, allowed, False
+    label = str(label or "")
+    if not label:
+        return skip_labels, allowed, False
+    n = int(counter.get(label, 0)) + 1
+    counter[label] = n
+    lim = PREFLIGHT_RUN_SKIP if limit is None else int(limit)
+    if n < lim:
+        return skip_labels, allowed, False
+    skip_labels.add(label)
+    return skip_labels, [x for x in allowed if x != label], True
+
+
 # 2026-11-14（E075）：本次进程持有的 TG session 租约 (slot, run_id) 或 None。
 # 领片成功 → 交给 claim（由 gha_cancel/gha_finish 归还）；
 # 领片失败 / 异常 → 由 finally 里的 release_held_lease() 立刻归还。
@@ -4211,6 +4242,8 @@ def main():
         return 0
     _aset = set(_allowed_now)
     _skip_labels = set()          # 本轮升级为源级失败的源（预检连败），后续条目直接跳过
+    # 本轮每源预检「不是视频」的连败计数；封顶逻辑与理由见 _note_preflight_run_skip。
+    _run_pf_fail = {}
     if _aset:
         items = sorted(items, key=lambda _x: 0 if _x.get("source_label") in _aset else 1)
     attempts = 0
@@ -4272,6 +4305,14 @@ def main():
                           % (e.label[:60], _consec, _escalated), file=sys.stderr)
                 else:
                     GS.record_source_failure(e.label, e.reason)
+                _skip_labels, _allowed_now, _run_skipped = _note_preflight_run_skip(
+                    e.label, e.reason, _escalated, _run_pf_fail,
+                    _skip_labels, _allowed_now)
+                if _run_skipped:
+                    print("source preflight run-local skip source=%s"
+                          "（本轮第 %d 次不是视频，余下条目不再试它）"
+                          % (e.label[:60], _run_pf_fail.get(e.label, 0)),
+                          file=sys.stderr)
             except Exception as record_error:              # noqa: BLE001
                 print("source failure record failed: %s" % (
                     str(record_error)[:160]), file=sys.stderr)
