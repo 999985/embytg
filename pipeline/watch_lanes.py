@@ -365,7 +365,11 @@ def check_remote_nodes(stale_min=45):
                  #    拿回来解析会差 8 小时（实测把 8 分钟报成 488 分钟）。
                  # 进程判据：节点上 lane 由 ensure_lanes.sh 拉起的是 run_one.sh。
                  # 方括号法 [r] 避免 pgrep 匹配到 ssh 命令自身。
-                 "pgrep -c -f '[r]un_one.sh'; "
+                 # 2026-12-12（E450 快照改名）**不能写死 run_one.sh**：原子替换后
+                 # 在飞实例的 argv 是 `bash .../work/.run_one.snap.slot4.<pid>.sh`，
+                 # 字面 `run_one.sh` 恒为 0 → 每轮误报「整机产能停摆」（实测 02:55
+                 # 老模式 old=0 / 新模式 new=6，同时 runner.log age=16s 仍在出活）。
+                 "pgrep -c -f '[r]un_one'; "
                  "L=$(grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} ' /opt/embytg-runner-4/logs/runner.log | tail -1 | cut -c1-19); "
                  "if [ -n \"$L\" ]; then echo $(( $(date +%s) - $(date -d \"$L\" +%s 2>/dev/null || date +%s) )); else echo -1; fi"],
                 capture_output=True, text=True, timeout=25)

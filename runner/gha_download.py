@@ -58,6 +58,32 @@ MAX_ETA_SEC = int(os.getenv("TG_MAX_DOWNLOAD_ETA_SEC", "7200"))
 DOWNLOAD_RETRIES = max(1, int(os.getenv("TG_DOWNLOAD_RETRIES", "3")))
 RETRY_BASE = max(0, int(os.getenv("TG_DOWNLOAD_RETRY_BASE", "30")))
 RETRY_CAP = max(RETRY_BASE, int(os.getenv("TG_DOWNLOAD_RETRY_CAP", "90")))
+RETRY_429_SEC = max(0, int(os.getenv("TG_DOWNLOAD_429_WAIT_SEC", "120")))
+RETRY_429_CAP = max(RETRY_429_SEC, int(os.getenv("TG_DOWNLOAD_429_WAIT_CAP", "600")))
+
+
+class SourceHTTPError(RuntimeError):
+    """源站返回非 200/206（含 429 限流）。
+
+    2026-12-12：这里原先是 `raise SystemExit(...)`。SystemExit 不是 Exception
+    子类，外层 `for attempt in range(...)` 的 `except Exception` 捕不到它 ——
+    一次瞬时 429（源站限流，几十秒内就恢复）直接把整轮 claim 判死 rc=1。
+    实测 02:16 / 02:26 两轮 lite.cn2gias.uk 429，白丢 25 分钟才靠第三轮重领回来。
+    改成普通异常让重试循环接管；429 另外等得更久（Retry-After 优先）。
+    """
+
+    def __init__(self, status, retry_after=0):
+        super().__init__("源返回 HTTP %s" % status)
+        self.status = int(status)
+        self.retry_after = float(retry_after or 0)
+
+
+def retry_wait(attempt, exc):
+    """第 attempt 次失败后要睡多久。429 单独抬高（限流是按时间窗放的）。"""
+    wait = min(RETRY_BASE * attempt, RETRY_CAP)
+    if isinstance(exc, SourceHTTPError) and exc.status == 429:
+        wait = max(wait, min(RETRY_429_CAP, exc.retry_after or RETRY_429_SEC))
+    return wait
 
 
 class SourceTooSlow(RuntimeError):
@@ -590,7 +616,11 @@ def download_full(job, target, expect):
         r = s.get(job["source_url"], headers=headers, stream=True,
                   timeout=(60, 300), allow_redirects=True, verify=False)
         if r.status_code not in (200, 206):
-            raise SystemExit("源返回 HTTP %s" % r.status_code)
+            try:
+                _ra = float((r.headers.get("Retry-After") or "").strip() or 0)
+            except ValueError:
+                _ra = 0.0
+            raise SourceHTTPError(r.status_code, _ra)
         if have and r.status_code == 200:
             have = 0
         if r.status_code == 206:
@@ -746,7 +776,11 @@ def download_missing_ranges(job, target, total, chunk, existing):
                 return download_full(job, target, total)
             if r.status_code != 206:
                 r.close()
-                raise SystemExit("缺片 Range 返回 HTTP %s" % r.status_code)
+                try:
+                    _ra = float((r.headers.get("Retry-After") or "").strip() or 0)
+                except ValueError:
+                    _ra = 0.0
+                raise SourceHTTPError(r.status_code, _ra)
             content_range = (r.headers.get("Content-Range") or "").strip()
             if content_range and not content_range.startswith(
                     "bytes %d-%d/" % (start, end)):
@@ -903,7 +937,7 @@ def main():
                 print("DOWNLOAD_FAILED after %d attempts: %r" % (attempt, e),
                       file=sys.stderr)
                 return 2
-            wait = min(RETRY_BASE * attempt, RETRY_CAP)
+            wait = retry_wait(attempt, e)
             print("DOWNLOAD_RETRY %d/%d in %ss: %r" % (
                 attempt, DOWNLOAD_RETRIES, wait, e), file=sys.stderr, flush=True)
             time.sleep(wait)
