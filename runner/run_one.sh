@@ -264,7 +264,16 @@ LOCKF="/run/lock/embytg-runner-slot${SLOT}.lock"
 # 只在「被持有 + 一个 run_one 进程都没有」时才删 —— 单纯看文件存在会误删
 # 并发启动时的合法锁（两个 run_one 同时起，会各自锁到不同 inode 上）。
 if [ -e "$LOCKF" ] && ! flock -n "$LOCKF" true 2>/dev/null; then
-  _others=$(pgrep -f "run_one\.sh" 2>/dev/null | grep -vc "^$$\$" || true)
+  # 2026-12-11：原来数的是「全机所有 run_one」，而 qwen 一台跑 4 条 lane，
+  # 只要别的槽在跑，_others 就永远 >0 —— 本槽的泄漏锁永远清不掉，
+  # 于是 slot6 每轮秒退 "already active" 空转（加新槽时实测）。
+  # 改成只数**本槽目录**下的 run_one：别的槽与我无关。
+  _others=0
+  for _p in $(pgrep -f "run_one\.sh" 2>/dev/null); do
+    [ "$_p" = "$$" ] && continue
+    _c=$(readlink "/proc/$_p/cwd" 2>/dev/null || true)
+    [ "$_c" = "$BASE" ] && _others=$((_others + 1))
+  done
   if [ "${_others:-0}" -eq 0 ]; then
     rm -f "$LOCKF" 2>/dev/null || true
   fi

@@ -58,6 +58,11 @@ def pending_path(env_path):
     return os.path.join(os.path.dirname(os.path.abspath(env_path)), ".login_pending.json")
 
 
+def half_path(env_path):
+    """发起验证码时的半成品 session（同一把 auth key，第二段必须复用）。"""
+    return os.path.join(os.path.dirname(os.path.abspath(env_path)), ".pending_session")
+
+
 def session_path(env_path):
     return os.path.join(os.path.dirname(os.path.abspath(env_path)), ".session.pending")
 
@@ -83,16 +88,23 @@ async def do_send(env, phone):
     from telethon import TelegramClient
     from telethon.sessions import StringSession
 
+    # 2026-12-11 根因：验证码绑定在「发起请求的那把 auth key」上。
+    # 旧的两段式每次新建 StringSession → 第二段换了一把 key → TG 一律
+    # 回 PHONE_CODE_EXPIRED（哪怕只隔 48 秒）。所以这里必须把半成品
+    # session 落盘，--code 复用同一把，登录才成立。
     client = TelegramClient(StringSession(), int(env["TG_API_ID"]), env["TG_API_HASH"])
     await client.connect()
     try:
         sent = await client.send_code_request(phone)
+        _write_private(half_path(env["_path"]), client.session.save())
         _write_private(pending_path(env["_path"]),
                        json.dumps({"phone": phone,
                                    "phone_code_hash": sent.phone_code_hash,
                                    "type": type(sent.type).__name__,
                                    "ts": int(time.time())}, ensure_ascii=False))
-        print("✔ 验证码已发出：phone=%s type=%s" % (phone, type(sent.type).__name__))
+        print("✔ 验证码已发出：phone=%s type=%s at %s"
+              % (phone, type(sent.type).__name__, time.strftime("%H:%M:%S")))
+        print("  ⚠ 每次补发都会让上一条码作废 —— 请只认**最新一条**。")
         print("  收到码后：tg_login.py --env %s --code <验证码> --install" % env["_path"])
         return 0
     finally:
@@ -113,7 +125,11 @@ async def do_code(env, code):
         print("✘ 没有 pending 记录：先在同一台机器、同一个 --env 上跑 --send")
         return 2
 
-    client = TelegramClient(StringSession(), int(env["TG_API_ID"]), env["TG_API_HASH"])
+    half = _read_private(half_path(env["_path"]))
+    if not half:
+        print("✘ 没有半成品 session（--send 那一步没留下钥匙）：重新 --send 一次")
+        return 2
+    client = TelegramClient(StringSession(half), int(env["TG_API_ID"]), env["TG_API_HASH"])
     await client.connect()
     try:
         try:
@@ -125,6 +141,11 @@ async def do_code(env, code):
                 return 3
             # 2026-12-11 实测：人隔几分钟再给码就会过期（PhoneCodeExpiredError），
             # 旧流程到这里就死。现在自动补发一次，让用户只重新看一次码即可。
+            if os.environ.get("TG_LOGIN_NO_RESEND") == "1":
+                print("！验证码已过期（%s）。当前设置了 TG_LOGIN_NO_RESEND=1，"
+                      "**不补发**，避免把用户手上那条新码又作废。" % name)
+                print("  需要新码请显式跑 --send。")
+                return 5
             if "PhoneCodeExpired" in name or "CodeExpired" in name:
                 try:
                     sent = await client.send_code_request(phone)
