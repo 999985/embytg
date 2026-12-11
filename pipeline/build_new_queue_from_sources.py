@@ -286,6 +286,27 @@ def _catalog_merge(pool, items):
             bag.pop(sid, None)
 
 
+def load_queue_ineligible():
+    """config/source_policy.json 里 queue_eligible=false 的源。
+
+    2026-12-11：emos.enic65.eu.org 的目录是 6 万条 vl-* 虚拟条目，**一条都不带集**
+    （RecursiveItemCount/ChildCount 全 0，Episodes 200+0，PlaybackInfo 空）。
+    旧逻辑给它 UNKNOWN_EPISODES=12 的兜底集数，于是它按优先级拿到 35% 名额
+    （3000 条队列里 1050 条），而每一轮点它 = 8 次源搜索 + 0 产出，
+    new lane 的 10 次尝试名额被吃光后报 NOJOB（实测 16:32–16:35 三轮全空）。
+    判据落在**源**上、写进配置：进队列前就挡住，不是事后调阈值。
+    """
+    try:
+        import json as _json
+        with open(os.path.join(HERE, "config", "source_policy.json"),
+                  encoding="utf-8") as fh:
+            d = _json.load(fh) or {}
+    except Exception:                                      # noqa: BLE001
+        return set()
+    return {str(k) for k, v in d.items()
+            if isinstance(v, dict) and v.get("queue_eligible") is False}
+
+
 def source_catalog(guard, label):
     """取一个源的目录：池子 + 本轮窗口，返回 (items, stats)。
 
@@ -403,9 +424,14 @@ def build(limit=2000, apply=False):
             _disabled = {l for l, r in _conf.items() if r.get("disabled")}
         except Exception:                                  # noqa: BLE001
             _disabled = set()
+        _noqueue = load_queue_ineligible()
         for label in sorted(guard.states):
             if label in _disabled:
                 stats[label] = {"disabled": True}
+                continue
+            if label in _noqueue:
+                stats[label] = {"queue_ineligible": True,
+                                "why": "目录只有条目没有集（元数据源），进队列只会空转"}
                 continue
             try:
                 items, _cat = source_catalog(guard, label)
