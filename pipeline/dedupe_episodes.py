@@ -94,6 +94,8 @@ def main():
     ap.add_argument("--min-age-min", type=int, default=30,
                     help="组内任一文件落地不足 N 分钟则跳过（默认 30，防撞正在收尾的 job）")
     a = ap.parse_args()
+    print("== %s dedupe_episodes %s min_age=%d" % (
+        time.strftime("%Y-%m-%d %H:%M:%S"), "--apply" if a.apply else "--dry-run", a.min_age_min))
 
     groups = load()
     dups = {k: v for k, v in groups.items() if len(v) > 1}
