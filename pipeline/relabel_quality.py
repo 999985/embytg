@@ -33,6 +33,13 @@ NAME_RE = re.compile(r"-\s*(2160p|1080p|720p|SD)(?=[.\s]|$)")
 def log(msg):
     line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
     print(line)
+    # 2026-12-12：stdout 已是这份日志时不要写第二遍（单元 StandardOutput=append 同一路径），
+    # 判据同 stall_watch.py；实测同秒重复行见 test_e505_log_double_write.py。
+    try:
+        if os.stat(LOG).st_ino == os.fstat(sys.stdout.fileno()).st_ino:
+            return
+    except Exception:                                      # noqa: BLE001
+        pass
     try:
         with open(LOG, "a", encoding="utf-8") as f:
             f.write(line + "\n")

@@ -301,6 +301,30 @@ def main():
         time.sleep(1)
     else:
         print("  ⚠ 挂载上仍可见（缓存未过期），10 分钟内别跑 resource_state --scan")
+    # ⑥ 删后自检（M51 规则② / E504）：同集**其它版本**的同名侧车必须仍可读，
+    # 缺失就按标准写法（nfo_std 唯一写入器）当场重建。
+    # 事故：2026-12-11 22:30:04 并存版本 `…2160p HQ.nfo` 被一次经挂载的删除带走
+    # （teldrive 日志 DELETE /api/v1/files/d20dc0d7，UA=rclone），23:35 才被
+    # naming_health 发现——1.5 小时盲区。这里把它压到秒级。
+    try:
+        import sidecar_selfcheck as SSC
+        _sib = SSC.audit_group(rel, apply=True)
+        if _sib["checked"] and (_sib["missing"] or _sib["unfixable"]):
+            print("  同集其它版本侧车自检：查 %d / 缺 %d / 已重建 %d / 修不了 %d"
+                  % (_sib["checked"], len(_sib["missing"]), len(_sib["repaired"]),
+                     len(_sib["unfixable"])))
+            for _m in _sib["missing"]:
+                print("    ✗ %s（%s）" % (os.path.basename(_m["rel"]), _m["reason"]))
+            if _sib["unfixable"]:
+                try:
+                    import alert
+                    alert.alert("P1", "sidecar_missing",
+                                "drop_old 删后自检：%d 条同集版本侧车缺失且重建失败（%s）"
+                                % (len(_sib["unfixable"]), _sib["unfixable"][0]))
+                except Exception:                            # noqa: BLE001
+                    pass
+    except Exception as _e:                                  # noqa: BLE001
+        print("  ⚠ 侧车自检跳过：%s" % str(_e)[:80])
     print("  已删除 %s（原 %dMB）" % (name, my_mb))
     return 0
 

@@ -348,6 +348,23 @@ def zero_streak(lane):
     return total, hard, fsd
 
 
+def _fail_breakdown(lane, limit=3):
+    """把一条 lane 的失败分布缩成文案尾巴：「（DL_RC2×3 / zero_progress×1）」。
+
+    E505：领片 3 次 0 成功必须自己说清死在哪一阶段。优先用 failed_since_done
+    （当前这一串失败），空则退回窗口总数；都没有就返回空串（旧探针兼容）。
+    """
+    fsd = lane.get("failed_since_done")
+    if not isinstance(fsd, dict) or not fsd:
+        fsd = lane.get("failed")
+    if not isinstance(fsd, dict) or not fsd:
+        return ""
+    items = sorted(((k, v) for k, v in fsd.items() if v), key=lambda kv: -kv[1])[:limit]
+    if not items:
+        return ""
+    return "（%s）" % " / ".join("%s×%d" % (k, v) for k, v in items)
+
+
 def judge(node, d, window, findings):
     if d.get("error"):
         if node in OPTIONAL:
@@ -450,9 +467,13 @@ def judge(node, d, window, findings):
             _ended = lane.get("claimed", 0)
         if (int(_ended or 0) >= 3 and lane.get("done", 0) == 0
                 and not lane.get("in_flight") and not budget_paused()):
+            # E505（2026-12-12）：把失败原因带进文案。旧文案只有「领 3 次、0 次成功」，
+            # runner-6 缺 gha_download.py 时告警看不出是下载阶段全挂（DL_RC2×3），
+            # 还得登节点翻 runner.log 才知道；判据该自己说清楚。
+            _why = _fail_breakdown(lane)
             findings.append(("P1", "claim_no_done",
-                             "%s slot%s 领 %d 次、0 次成功" %
-                             (node, slot, lane.get("claimed", 0)),
+                             "%s slot%s 领 %d 次、0 次成功%s" %
+                             (node, slot, lane.get("claimed", 0), _why),
                              {"node": node, "slot": slot}))
 
         # crash-loop（2026-12-05）：systemd 反复拉起一个很快退出的进程时，

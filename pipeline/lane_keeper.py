@@ -9,17 +9,34 @@
 supervisord 只管容器里的 app/xvfb，不管网关 lane。
 
 本脚本每 5 分钟（systemd timer，独立于 Hermes）：
-  1) 读 config/nodes.json（唯一真源）拿每个远程节点的 lanes；
-  2) ssh 过去数「本槽目录下的 start_lane.sh 进程」；
-  3) 0 个 → 拉起一个；>1 个 → 只留最早的那个，其余 kill；
-  4) 一切正常就静默。
+  1) 读 config/nodes.json（唯一真源）拿每个远程节点、每个 **master**；
+  2) ssh 过去数「cwd 等于 master 目录、且**父进程不是 start_lane 自己**的
+     start_lane.sh 进程」（= 根进程，见 E506）；
+  3) 根 0 个 → 拉起一个；正常就静默；多个根 → **只报不杀**。
 
-判据用 **cwd 等于该槽目录**，不用命令行匹配（否则会数到别的槽）。
+2026-12-12（E506）「保活变杀手」：node2 的 start_lane.sh 是**多槽版**
+（`for s in 3 4 5; do run_slot $s & done`），三个后台 subshell 的 argv 与父进程
+完全一样（都是 `bash start_lane.sh`）、cwd 也继承 → 旧判据按 cwd 数出「runner-4
+里有 4 个」，判定重复并 `kill -9` 掉 3 个，被杀的正是**正在跑 run_one 的 subshell**：
+run_one 收到 TERM → 杀掉自己的 python 子进程（E448）→ 下载/上传返回 rc=143 →
+claim 被 cancel（source_download_failed）→ 每 5 分钟烧一次在飞的活。
+实测 16:22/16:25 slot4、slot5 连续 download_rc_143，slot4 一小时「领 4 次、0 次成功」。
+同时旧的「0 个就拉起」在 runner-3/runner-5 这类**不持有 master 的目录**上永远成立，
+于是又起一份多槽 master → 同一批槽两份 worker 抢锁。
+
+所以两个判据都改了：
+  · **只数根进程**（ppid 不在 start_lane 集合里），subshell 不再算一份；
+  · **不再 kill**：杀一个内含在飞 run_one 的 master，代价（丢在飞的分片 + 烧 claim）
+    远大于留一份重复（重复那份抢不到租约，只会 idle）。重复只打印等人工收敛；
+  · **master 清单来自 nodes.json 的 lane_masters**（目录 → 覆盖的槽），没写的
+    节点退回「每个槽目录各一个 master」的旧行为。多槽 master 只会在自己的目录里
+    被拉起一次，不会再对 runner-3/runner-5 各拉一份。
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -29,47 +46,103 @@ SSH = ["ssh", "-i", "/root/.ssh/nodes_ed25519", "-p", "2202",
        "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10"]
 REMOTE = "root@127.0.0.1"
 
+# 只认 `bash <...>/start_lane.sh`（argv 恰好两段）；`bash -c "...start_lane.sh..."`
+# 这类包装器不算（2026-12-11 实测会被误判成重复）。
 
-def sh(argv, timeout=90):
+
+def sh(argv, timeout=120):
     try:
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout).stdout
     except Exception:                                          # noqa: BLE001
         return ""
 
 
-def remote_lanes(lanes):
-    """在远程机上核对每个槽的 start_lane 进程数，必要时修正。"""
-    # 一次性 ssh，把判断和修正都做在远端，减少往返
+def parse_survey(out):
+    """把 survey 输出解析成 [(pid, ppid, cwd)]，只留根进程（subshell 归并到父）。
+
+    返回 (roots, all_procs)。roots 里的 ppid 不在 start_lane 集合内——
+    也就是「一个 master（含它派的 subshell）」只算一个。
+    """
+    procs = []
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0] == "proc":
+            try:
+                procs.append((int(parts[1]), int(parts[2]), parts[3]))
+            except ValueError:
+                continue
+    pids = {p[0] for p in procs}
+    roots = [p for p in procs if p[1] not in pids]
+    return roots, procs
+
+
+def masters_of(node):
+    """节点该有几个 master：优先 nodes.json 的 lane_masters，否则每槽一个目录。"""
+    got = node.get("lane_masters")
+    if isinstance(got, list) and got:
+        out = []
+        for m in got:
+            d = (m or {}).get("dir")
+            if not d:
+                continue
+            out.append({"dir": d, "slots": list(m.get("slots") or [])})
+        if out:
+            return out
+    return [{"dir": "/opt/embytg-runner-%s" % s, "slots": [s]}
+            for s in (node.get("lanes") or [])]
+
+
+def survey(dirs):
+    """一次 ssh：列出这些目录下所有 start_lane.sh 的 pid/ppid/cwd，以及目录/在离线标记。"""
     script = r'''
 for D in %s; do
-  base=/opt/embytg-runner-$D
-  [ -d "$base" ] || { echo "slot$D 目录不存在"; continue; }
-  n=0; keep=""
-  # 只数真正的 `bash .../start_lane.sh`（argv 恰好两个）。
-  # pgrep -f 会把 `bash -c "...start_lane.sh..."` 这种包装器也算进来，
-  # 于是「1 个真进程 + 1 个包装器」被误判成重复，去重时杀掉真进程，
-  # 下一轮又拉起 → 每 5 分钟抖一次（2026-12-11 实测）。
+  base="$D"
+  [ -d "$base" ] || { echo "missing $base"; continue; }
+  [ -f "$base/.lane_offline" ] && echo "offline $base"
   for p in $(ps -eo pid=,args= | awk '$2 ~ /bash$/ && $3 ~ /start_lane\.sh$/ {print $1}'); do
     c=$(readlink /proc/$p/cwd 2>/dev/null)
     [ "$c" = "$base" ] || continue
-    n=$((n+1)); [ -z "$keep" ] && keep=$p
+    echo "proc $p $(ps -o ppid= -p $p | tr -d ' ') $c"
   done
-  if [ "$n" -eq 0 ]; then
-    [ -f "$base/.lane_offline" ] && { echo "slot$D offline(设计如此)"; continue; }
-    cd "$base" && setsid bash start_lane.sh >> "$base/logs/slot$D.out" 2>&1 < /dev/null &
-    echo "slot$D 拉起(原本 0 个)"
-  elif [ "$n" -gt 1 ]; then
-    for p in $(ps -eo pid=,args= | awk '$2 ~ /bash$/ && $3 ~ /start_lane\.sh$/ {print $1}'); do
-      c=$(readlink /proc/$p/cwd 2>/dev/null); [ "$c" = "$base" ] || continue
-      [ "$p" = "$keep" ] || { kill -9 $p 2>/dev/null; }
-    done
-    echo "slot$D 去重(原 $n 个，留 $keep)"
-  else
-    echo "slot$D ok"
-  fi
 done
-''' % " ".join(str(x) for x in lanes)
+''' % " ".join('"%s"' % d for d in dirs)
     return sh(SSH + [REMOTE, script], timeout=120)
+
+
+def start_master(d):
+    """拉起一个 master（目录里必须有 start_lane.sh）。"""
+    script = ('cd "%s" || exit 1; [ -f .lane_offline ] && exit 0; '
+              'setsid bash start_lane.sh >> logs/slot.out 2>&1 < /dev/null & echo started' % d)
+    return sh(SSH + [REMOTE, script], timeout=60)
+
+
+def remote_node(node):
+    """核对一个远程节点的 master，必要时拉起。返回要打印的行（正常时为空）。"""
+    name = node.get("name")
+    wants = masters_of(node)
+    dirs = [m["dir"] for m in wants]
+    out = survey(dirs)
+    roots, _all = parse_survey(out)
+    missing = set(re.findall(r"^missing (\S+)$", out or "", re.M))
+    offline = set(re.findall(r"^offline (\S+)$", out or "", re.M))
+    lines = []
+    for m in wants:
+        d = m["dir"]
+        if d in missing:
+            lines.append("%s: %s 目录不存在" % (name, d))
+            continue
+        here = [r for r in roots if r[2] == d]
+        if len(here) == 0:
+            if d in offline:
+                continue          # 计划内停机，不吵
+            start_master(d)
+            lines.append("%s: %s 拉起(原本 0 个根)" % (name, d))
+        elif len(here) > 1:
+            # E506：不杀。杀的可能是正跑 run_one 的 master/subshell，
+            # 代价是丢在飞的分片 + claim 被 cancel；重复那份会撞租约后 idle。
+            lines.append("%s: %s 有 %d 个 master（pid %s）→ 只报不杀，需收敛"
+                         % (name, d, len(here), ",".join(str(r[0]) for r in here)))
+    return lines
 
 
 def main():
@@ -82,17 +155,10 @@ def main():
     for n in d.get("nodes", []):
         if n.get("local"):
             continue
-        lanes = n.get("lanes") or []
-        if not lanes:
+        if not (n.get("lanes") or n.get("lane_masters")):
             continue
-        out = remote_lanes(lanes)
-        for ln in out.splitlines():
-            ln = ln.strip()
-            if not ln:
-                continue
-            if ln.endswith("ok") or "offline" in ln:
-                continue          # 正常不吵
-            print("%s: %s" % (n.get("name"), ln))
+        for ln in remote_node(n):
+            print(ln)
             bad.append(ln)
     if bad:
         return 2

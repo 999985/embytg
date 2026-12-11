@@ -28,6 +28,7 @@
   "relabel_quality.py",
   "runner_report.py",
   "self_audit.py",
+  "sidecar_selfcheck.py",
   "status_now.py",
   "teldrive_session_guard.py",
   "verify_improvements.py",

@@ -110,6 +110,16 @@ PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql",
 def log(msg):
     line = "%s %s" % (time.strftime("%F %T"), msg)
     print(line, flush=True)
+    # 2026-12-12：stdout 已经指向这份日志时不要再写一遍。
+    # 这些单元都是 StandardOutput=append:<本文件>，而 log() 又 open(LOG,'a')
+    # 写一次 —— 实测同一秒同一行出现 2 遍（env_guard 49.6%、series_nfo_heal
+    # 49.9%、orphan_finish 52.4% 的行是同秒重复），排障时要先分辨噪声。
+    # 判据同 stall_watch.py：stdout 与日志文件同 inode 就跳过文件写入。
+    try:
+        if os.stat(LOG_PATH).st_ino == os.fstat(sys.stdout.fileno()).st_ino:
+            return
+    except Exception:                                      # noqa: BLE001
+        pass
     try:
         os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
         with open(LOG_PATH, "a", encoding="utf-8") as f:

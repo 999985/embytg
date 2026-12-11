@@ -62,11 +62,19 @@ select lv2.lib||'|'||lv2.n2 from lv2
 
 
 def log(msg):
-    os.makedirs(os.path.dirname(LOG_F), exist_ok=True)
     line = "%s %s" % (time.strftime("%F %T"), msg)
+    os.makedirs(os.path.dirname(LOG_F), exist_ok=True)
+    # 2026-12-12：stdout 已是这份日志时不要写第二遍（单元 StandardOutput=append 同一路径）。
+    # 实测同一秒同一行出现 2 遍（49.9% 的行），判据同 stall_watch.py。
+    try:
+        if os.stat(LOG_F).st_ino == os.fstat(sys.stdout.fileno()).st_ino:
+            print(line, flush=True)
+            return
+    except Exception:                                      # noqa: BLE001
+        pass
     with open(LOG_F, "a", encoding="utf-8") as fh:
         fh.write(line + "\n")
-    print(line)
+    print(line, flush=True)
 
 
 def mount_alive():

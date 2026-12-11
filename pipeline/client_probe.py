@@ -157,6 +157,36 @@ def lane_logs():
 
 TS = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[slot(\d+)\] (.*)$")
 
+# 下载阶段的硬失败也是失败（2026-12-12 E505）。
+# 事故：runner-6 是新建 lane，root 里没有指向控制面的脚本软链，每一单都在 14–30 秒
+# 内 `DOWNLOAD failed rc=2`（gha_download.py 不存在）退出。可是 failed{} 只认
+# `UPLOAD_FAILED` —— 下载阶段一条都没有 → upload_fail / upload_zero 判据全哑，
+# 唯一还能响的是 claim_no_done：白领 3 次（~20 分钟）、报一句「领 3 次、0 次成功」
+# 还不带原因，得让人去翻节点日志才知道是缺文件。
+# 不算失败的三种收尾（都是按设计让路，不是故障）：
+#   rc=3 / 124 —— 源太慢，主动放弃（cancel_claim source_too_slow）
+#   rc=5       —— 真画质探针拒绝，宁可不收（cancel_claim quality_rejected）
+_DL_QUIET_RC = {"3", "124", "5"}
+
+
+def fail_key(msg):
+    """把一行失败事件映射成 failed{} 的键；None = 这一行不算失败。
+
+    下载与上传共用一张表：judge 的 upload_fail（窗口内 ≥5 次 P1）与
+    upload_zero（零进展连败 P2，键受 ZERO_REASONS 限制）都读 failed{}/failed_since_done，
+    所以下载硬失败必须进同一张表，否则那条 lane 出事时判据一声不响。
+    """
+    if msg.startswith("UPLOAD_FAILED"):
+        m = re.search(r"reason=(\w+)", msg)
+        return m.group(1) if m else "UNKNOWN"
+    if msg.startswith("DOWNLOAD resume scan failed"):
+        return "DL_RESUME"
+    if msg.startswith("DOWNLOAD failed"):
+        m = re.search(r"rc=(-?\d+)", msg)
+        rc = m.group(1) if m else "?"
+        return None if rc in _DL_QUIET_RC else "DL_RC%s" % rc
+    return None
+
 
 def parse_log(path, since):
     rows = []
@@ -226,6 +256,12 @@ def summarize(rows, remote=(), order_rows=None):
             d["failed"][k] = d["failed"].get(k, 0) + 1
             d["failed_since_done"][k] = d["failed_since_done"].get(k, 0) + 1
             d["last_fail_ts"] = t
+        elif msg.startswith("DOWNLOAD"):
+            k = fail_key(msg)          # E505：下载硬失败进同一张表
+            if k:
+                d["failed"][k] = d["failed"].get(k, 0) + 1
+                d["failed_since_done"][k] = d["failed_since_done"].get(k, 0) + 1
+                d["last_fail_ts"] = t
 
     # E464：用全历史事件重算「最后一次 DONE」与「其后的失败」。
     if order_rows is not None:
@@ -236,11 +272,11 @@ def summarize(rows, remote=(), order_rows=None):
             if msg.startswith("DONE"):
                 last_done[slot] = t
                 since_done[slot] = {}
-            elif msg.startswith("UPLOAD_FAILED"):
-                m = re.search(r"reason=(\w+)", msg)
-                k = m.group(1) if m else "UNKNOWN"
-                s = since_done.setdefault(slot, {})
-                s[k] = s.get(k, 0) + 1
+            else:
+                k = fail_key(msg)      # E505：下载与上传同表；非失败行返回 None
+                if k:
+                    s = since_done.setdefault(slot, {})
+                    s[k] = s.get(k, 0) + 1
         for slot, d in lanes.items():
             if slot in last_done:
                 d["last_done_ts"] = last_done[slot]

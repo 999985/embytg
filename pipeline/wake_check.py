@@ -21,12 +21,31 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOGS = os.path.join(HERE, "logs")
 MOUNT_HINT = "/opt/embytg/mnt/embytg"
+# 良性 SIGTERM 不能进「叫醒信号」：门控是「本轮输出 vs 上轮输出」，把它写进输出照样会
+# 叫醒一次。所以只落一条带时间戳的日志（状态文件去重，同一批只记一次），输出保持不动。
+BENIGN_STATE = os.environ.get("WAKE_BENIGN_STATE", os.path.join(HERE, "state", "wake_benign.json"))
+BENIGN_LOG = os.environ.get("WAKE_BENIGN_LOG", os.path.join(HERE, "logs", "wake_benign.log"))
+
+# E298 的 SIGTERM 判据只有一份实现（timer_audit）。这里**引用**它，不再抄一遍：
+# 抄一份的后果就是今天这次误唤醒 —— timer_audit 认得 `status=15/TERM` 是「故意的停」，
+# wake_check 只看 `systemctl --failed` 的输出，同一个事实两处结论相反。
+try:
+    sys.path.insert(0, HERE)
+    from timer_audit import SIGTERM_MARKS as _TM, UNIT_SUFFIX_RE as _UNIT_RE
+    SIGTERM_MARKS = tuple(_TM)
+    _unit_re = _UNIT_RE
+except Exception:                                              # noqa: BLE001
+    SIGTERM_MARKS = ("status=143/n/a", "status=15/TERM", "code=killed, status=15")
+    _unit_re = re.compile(r"^[A-Za-z0-9@:_.\-\\]+\.(?:service|timer|socket|mount|target"
+                          r"|path|slice|scope|automount|device|swap)$")
 
 
 def sh(cmd, timeout=8):
@@ -64,9 +83,83 @@ def unhandled_alerts():
     return sorted(ids)
 
 
+def parse_failed(raw):
+    """`systemctl --failed` 输出 → 单元名列表（**每行只取第一个**单元名）。
+
+    两个坑都在这里一起解决：
+      · `--no-legend` **不去掉**失败单元前的 `●`（E492：旧代码取 $1 拿到 `●`，
+        单元名被丢掉，正好在最该报的时候漏报）→ 先剥标记再判；
+      · 单元行后面还跟着 `loaded failed failed <描述>`，描述里可能又出现别单元名，
+        所以**只认每行的第一个**匹配 token，不扫全行。
+    单元名语法复用 `timer_audit.UNIT_SUFFIX_RE`（一份实现，不抄第二份）。
+    """
+    out = []
+    for line in (raw or "").splitlines():
+        for tok in line.split():
+            name = tok.strip("●*×").strip()
+            if _unit_re.match(name):
+                out.append(name)
+                break
+    return sorted(set(out))
+
+
 def failed_units():
-    out = sh("systemctl --failed --no-legend --plain 2>/dev/null", 8)
-    return sorted({ln.split()[0] for ln in out.splitlines() if ln.split()})
+    return parse_failed(sh("systemctl --failed --no-legend --plain 2>/dev/null", 8))
+
+
+def unit_type(unit):
+    return (sh("systemctl show -p Type --value %s 2>/dev/null" % shlex.quote(unit), 6) or "").strip()
+
+
+def unit_journal(unit, n=60):
+    return sh("journalctl -u %s -n %d --no-pager -o cat 2>/dev/null" % (shlex.quote(unit), n), 6)
+
+
+def unit_timer_active(unit):
+    """同名的 `<base>.timer` 是否还在等下一次（timer 驱动的 oneshot 会自愈）。"""
+    base = unit[:-len(".service")] if unit.endswith(".service") else unit
+    t = base + ".timer"
+    out = (sh("systemctl show -p ActiveState -p SubState --value %s 2>/dev/null"
+              % shlex.quote(t), 6) or "").split()
+    return len(out) >= 2 and out[0] == "active" and out[1] in ("waiting", "running")
+
+
+def benign_oneshot_sigterm(tail, type_, timer_active=False):
+    """「被 SIGTERM 结束、之后又成功跑过一轮的 oneshot」不是故障（E506）。
+
+    2026-12-12 00:20 现场：`embytg-sidecarcheck.service`（Type=oneshot）00:18:11 起、
+    00:20:14 被 `code=killed, status=15/TERM` 结束 → `systemctl --failed` 里有它 →
+    wake_check 把整条 cron 叫醒，而 00:22:55 它已经重跑成功（scanned=836 missing=0）。
+    timer_audit 早就按 E298 把这类 SIGTERM 判成「故意的停」，两处结论相反。
+
+    判据必须**同时**满足三条，少一条就照报（宁可误报也不许把真崩写成正常）：
+      ① 该单元是 oneshot（长驻服务被 SIGTERM 打死是真事故）；
+      ② 最后一条 `Failed with result` 前后 6 行里有 SIGTERM 痕迹（status=15/TERM 等）；
+      ③ 那条失败**之后** journal 里还有一次收尾/复跑（Finished / Deactivated
+         successfully / Started）；或它由**还在跑的 timer** 驱动（下一次到点自己会跑）。
+         两条都不成立的，仍算失败。
+    另外 `Timed out` 前必须照报：超时是「跑不完」，不是「被人停掉」。
+    """
+    if (type_ or "").strip() != "oneshot":
+        return False
+    lines = (tail or "").splitlines()
+    idx = None
+    for i, line in enumerate(lines):
+        if "Failed with result" in line:
+            idx = i
+    if idx is None:
+        return False
+    near_lines = lines[max(0, idx - 6):idx + 1]
+    near = " ".join(near_lines)
+    # 超时行在 systemd 里写在 kill **之前**，但不同版本/包装器可能落在后面，两边都看
+    if "timed out" in (near + " ".join(lines[idx + 1:idx + 3])).lower():
+        return False                       # 超时不是「故意的停」
+    if not any(k in near for k in SIGTERM_MARKS):
+        return False
+    if any(("Finished" in ln or "Deactivated successfully" in ln
+            or ln.strip().startswith("Started ")) for ln in lines[idx + 1:]):
+        return True
+    return bool(timer_active)
 
 
 def mount_state():
@@ -108,9 +201,56 @@ def stale_claims():
     return "stale" if n else "ok"
 
 
-def main():
+def real_failed(units=None, type_fn=None, journal_fn=None, timer_fn=None):
+    """failed_units 里**真正需要动手**的那些（滤掉 oneshot 的 SOP 内 SIGTERM）。"""
+    units = failed_units() if units is None else units
+    type_fn = type_fn or unit_type
+    journal_fn = journal_fn or unit_journal
+    timer_fn = timer_fn or unit_timer_active
+    real, benign = [], []
+    for u in units:
+        try:
+            if benign_oneshot_sigterm(journal_fn(u), type_fn(u), timer_fn(u)):
+                benign.append(u)
+            else:
+                real.append(u)
+        except Exception:                                      # noqa: BLE001
+            real.append(u)          # 判据取不到证据 → 按失败算（不许静默放行）
+    return real, benign
+
+
+def note_benign(benign, state=None, log=None):
+    """良性 SIGTERM 只落日志、不进输出（进了输出就会叫醒一次，等于没修）。"""
+    state = state or BENIGN_STATE
+    log = log or BENIGN_LOG
+    benign = sorted(benign or [])
+    try:
+        try:
+            with open(state, encoding="utf-8") as f:
+                last = sorted(json.load(f) or [])
+        except Exception:                                      # noqa: BLE001
+            last = None
+        if last == benign:
+            return False
+        if benign or last:
+            os.makedirs(os.path.dirname(log), exist_ok=True)
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("%s benign_sigterm=%s\n"
+                        % (time.strftime("%F %T"), ",".join(benign) or "-"))
+        os.makedirs(os.path.dirname(state), exist_ok=True)
+        tmp = state + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(benign, f)
+        os.replace(tmp, state)
+    except Exception:                                          # noqa: BLE001
+        return False
+    return True
+
+
+def main(state=None, log=None):
     a = unhandled_alerts()
-    u = failed_units()
+    u, benign = real_failed()
+    note_benign(benign, state, log)     # 只留痕，不进输出
     print("alerts=%s" % (",".join(a) if a else "-"))
     print("failed=%s" % (",".join(u) if u else "-"))
     print("mount=%s" % mount_state())
