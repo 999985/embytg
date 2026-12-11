@@ -188,13 +188,46 @@ def main():
             print("  无候选：可用源都没有这一集的版本")
         out.append(rec)
     p = os.environ.get("LOWQ_PROBE_OUT") or "/opt/embytg/pipeline/logs/lowq_probe.json"
+    _now = int(__import__("time").time())
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        json.dump({"ts": int(__import__("time").time()), "ratio": RATIO, "probes": out},
+        json.dump({"ts": _now, "ratio": RATIO, "probes": out},
                   open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
         print("\n结果已写 %s" % p)
     except Exception as e:                                      # noqa: BLE001
         print("写日志失败: %s" % e, file=sys.stderr)
+    # 2026-12-11（E493）：探测结果**累积**成库存表，而不是每次覆盖。
+    # 745 集要逐剧探（102 部剧），探过一轮再探一轮就是把源站请求白烧一遍；
+    # state/fake4k_probe.json 按 rel 记 {ts, mbps, medicine, cands}，
+    # 「有药/无药」一眼可查，7 天后才重探（源站会变，永久缓存也会骗人）。
+    try:
+        INV = os.environ.get("LOWQ_PROBE_INV") or \
+            "/opt/embytg/pipeline/state/fake4k_probe.json"
+        inv = {}
+        if os.path.exists(INV):
+            try:
+                inv = json.load(open(INV, encoding="utf-8")) or {}
+            except Exception:                                   # noqa: BLE001
+                inv = {}
+        os.makedirs(os.path.dirname(INV), exist_ok=True)
+        for rec in out:
+            j = rec.get("job") or {}
+            rel = j.get("rel") or ""
+            if not rel:
+                continue
+            best = None
+            for c in rec.get("cands") or []:
+                if best is None or (c.get("mbps") or 0) > (best.get("mbps") or 0):
+                    best = c
+            inv[rel] = {"ts": _now, "cur_mbps": j.get("mbps"),
+                        "medicine": bool(best), "best": best,
+                        "n_cands": len(rec.get("cands") or [])}
+        tmp = INV + ".tmp"
+        json.dump(inv, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=0)
+        os.replace(tmp, INV)
+        print("库存表已更新 %s（%d 条）" % (INV, len(inv)))
+    except Exception as e:                                      # noqa: BLE001
+        print("写库存表失败: %s" % e, file=sys.stderr)
 
 
 if __name__ == "__main__":

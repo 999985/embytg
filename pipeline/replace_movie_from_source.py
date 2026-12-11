@@ -520,6 +520,194 @@ def _finish_staged(a, path, got, t0):
     return 0
 
 
+COEX_SUFFIX = " HQ"
+
+
+def coexist_name(name):
+    """同集「高画质并存」的新文件名：在版本段后面加 HQ。
+
+    Emby 认「主名 - 版本」：`… S01E15 - 标题 - 2160p`（版本 2160p）与
+    `… S01E15 - 标题 - 2160p HQ`（版本 2160p HQ）同属一集，理论上合并成一个
+    条目两个 MediaSource。**这只是假设，必须由端到端跑一遍 Emby 说话**
+    （BACKLOG：存量假 4K 剧集 1 集 coexist 验收）。
+    """
+    stem, ext = os.path.splitext(name)
+    if stem.endswith(COEX_SUFFIX):
+        raise SystemExit("名字已带 %s：%s" % (COEX_SUFFIX.strip(), name))
+    return stem + COEX_SUFFIX + ext
+
+
+def _ep_key(name):
+    """文件名里的 SxxExx（判「真的是同一集」用，防把文件塞进错集）。"""
+    m = re.search(r"[Ss](\d{1,2})[Ee](\d{1,4})", name)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _range_206(rel, timeout=60):
+    """从 Emby 拉 1KB，验证客户端能起播（206 + 有字节）。"""
+    import urllib.request as ur
+    import urllib.parse as up
+    b, t = _emby_url()
+    q = up.urlencode({"Recursive": "true", "IncludeItemTypes": "Movie,Episode",
+                      "Fields": "Path,MediaSources", "Limit": "20",
+                      "Path": "/mnt/embytg/" + rel.lstrip("/")})
+    try:
+        items = json.loads(ur.urlopen("%s/Items?%s&api_key=%s" % (b, q, t),
+                                      timeout=timeout).read()).get("Items") or []
+    except Exception as e:                                     # noqa: BLE001
+        return False, "items:%s" % str(e)[:60]
+    for it in items:
+        for ms in (it.get("MediaSources") or []):
+            if (ms.get("Path") or "") != "/mnt/embytg/" + rel.lstrip("/"):
+                continue
+            u = "%s/Videos/%s/stream?Static=true&MediaSourceId=%s&api_key=%s" % (
+                b, it["Id"], ms.get("Id"), t)
+            req = ur.Request(u, headers={"Range": "bytes=0-1023"})
+            try:
+                with ur.urlopen(req, timeout=timeout) as f:
+                    n = len(f.read())
+                return True, "206/%d bytes" % n
+            except Exception as e:                             # noqa: BLE001
+                return False, "stream:%s" % str(e)[:60]
+    return False, "no media source for rel"
+
+
+def _finish_coexist(a, path, got, t0):
+    """把新片以**另一个版本名**入库，旧片一个字节都不动（低画质不删）。
+
+    与 _finish_staged 的区别：不换名、不删旧、没有 .dup。失败只回滚自己刚写的东西，
+    旧文件始终可播 —— 所以这是**可逆**的验证路径。
+    """
+    import repair_from_tg as R
+    import read_verify as RV
+    import emby_scan as ES
+
+    meta = R.probe(path)
+    print("  校验 %s 秒 / %sx%s / %s" % (meta.get("duration"), meta.get("width"),
+                                        meta.get("height"), meta.get("vcodec")), flush=True)
+    if not meta.get("duration"):
+        raise SystemExit("ffprobe 读不出时长（不继续）")
+
+    folder = a.folder.rstrip("/")
+    old_name = a.name
+    new_name = getattr(a, "dst_name", "") or coexist_name(old_name)
+    rel_old = folder + "/" + old_name
+    rel_new = folder + "/" + new_name
+    mime = MIME.get(os.path.splitext(new_name)[1].lower(), "application/octet-stream")
+
+    # 闸 1：老片必须在（否则不是 coexist，是新建）；新名必须不在（否则会覆盖别人的行）
+    if not _parts_of(old_name)[0]:
+        raise SystemExit("老文件没有分片行：%s" % rel_old)
+    if _parts_of(new_name)[0]:
+        raise SystemExit("新名已存在（先人工确认）：%s" % rel_new)
+    # 闸 2：同一集（SxxExx 一致），防把 E15 的流塞进 E16
+    if _ep_key(old_name) != _ep_key(new_name):
+        raise SystemExit("新旧名不是同一集：%s vs %s" % (old_name, new_name))
+
+    # ① 上传（直接正式名 —— 新名本来就不存在，没有「旧片被顶掉」的窗口）
+    import tg_common as Y
+    uenv = os.environ.copy()
+    for _k, _v in Y.load_env().items():
+        uenv.setdefault(_k, _v)
+    _slot = _pick_upload_slot()
+    _local, _remote = _upload_slot_for_this_machine()
+    for _n in _remote:
+        uenv.pop("TG_SESSION_STRING_%d" % _n, None)
+    print("  上传会话 slot=%d（本机 %s，远程 %s 已摘除）" % (_slot, _local, sorted(_remote)),
+          flush=True)
+    cmd = [sys.executable, os.path.join(RUNNER, "pc_upload.py"), path,
+           "--name", new_name, "--chunk-mib", str(getattr(a, "chunk", 64)),
+           "--jobs", str(a.jobs), "--session-slot", str(_slot),
+           "--store-ch", str(R.STORE_CH)]
+    print("  上传（并存名 %s，%d 并发）…" % (new_name[-40:], a.jobs), flush=True)
+    r = subprocess.run(cmd, cwd=RUNNER, capture_output=True, text=True, env=uenv)
+    if r.returncode != 0:
+        print((r.stdout or "")[-400:], (r.stderr or "")[-300:], flush=True)
+        raise SystemExit("上传失败 rc=%d（旧片未动）" % r.returncode)
+    man = None
+    for line in (r.stdout or "").splitlines():
+        if line.startswith("MANIFEST="):
+            man = line.split("=", 1)[1].strip()
+    if not man or not os.path.exists(man):
+        raise SystemExit("没拿到 manifest（旧片未动）")
+    with open(man, encoding="utf-8") as f:
+        mf = json.load(f)
+    tparts = [{"part_no": int(p["part_no"]),
+               "channel_id": int(p.get("channel_id") or R.STORE_CH),
+               "message_id": int(p["message_id"]),
+               "plain_size": int(p["plain_size"])} for p in mf["parts"]]
+
+    print("  登记并存名 …", flush=True)
+    rg = _register(folder, new_name, tparts, mime)
+    if rg.returncode not in (0, 3):
+        print((rg.stdout or "")[-300:], (rg.stderr or "")[-300:], flush=True)
+        _drop_rows(new_name)
+        raise SystemExit("并存名登记失败（旧片未动）")
+    _vfs(folder)
+    if not _wait_mount(rel_new, got):
+        _drop_rows(new_name)
+        raise SystemExit("并存文件挂载不可见（旧片未动）")
+    ok, err, ms = RV.verify(rel_new)
+    print("  并存读回：%s %s（%d ms）" % ("OK" if ok else "FAIL", err, ms), flush=True)
+    if not ok:
+        _drop_rows(new_name)
+        raise SystemExit("并存文件读不回来（已撤登记，旧片未动）")
+
+    # ② 侧车：同集同元数据，直接复制旧 NFO（不重刮，避免第二个条目元数据漂移）
+    old_base = os.path.splitext(os.path.join(MNT, rel_old))[0]
+    new_base = os.path.splitext(os.path.join(MNT, rel_new))[0]
+    for suf in (".nfo", "-thumb.jpg", ".srt"):
+        if os.path.exists(old_base + suf):
+            try:
+                shutil.copy2(old_base + suf, new_base + suf)
+            except OSError as e:
+                print("  侧车复制失败 %s：%s" % (suf, str(e)[:60]), flush=True)
+
+    # ③ 只刷这一条叶子（禁止整季/整剧刷新：MISTAKES E-系列，Series 级 Refresh 会造重复条目）
+    sc = ES.scan_paths([os.path.join(MNT, rel_new)])
+    print("  送扫：%s" % {k: v for k, v in (sc or {}).items()
+                          if k in ("Created", "Refreshed", "PathNotFound")}, flush=True)
+    _rescan_ledger()
+
+    # ④ 台账闸（新文件自己那一行）
+    led = _ledger_size(rel_new)
+    if led != got:
+        print("  ! 台账 size=%s != %d" % (led, got), flush=True)
+        return 8
+    # ⑤ Emby 说话：同一 PUK 应合并成 1 个条目 2 个 MediaSource
+    time.sleep(2)
+    old_items = _emby_items(rel_old)
+    new_items = _emby_items(rel_new)
+    print("  Emby：旧路径 %d 条 / 新路径 %d 条" % (len(old_items), len(new_items)), flush=True)
+    for it in old_items + new_items:
+        print("    %s | MediaSources=%d | %s" % (
+            it.get("Name"), len(it.get("MediaSources") or []), it.get("Id")), flush=True)
+    if len(old_items) == 1 and len(new_items) == 1 and old_items[0]["Id"] == new_items[0]["Id"]:
+        ms = old_items[0].get("MediaSources") or []
+        print("  合并：1 条目 / %d 个版本" % len(ms), flush=True)
+        for rel in (rel_old, rel_new):
+            ok2, why = _range_206(rel)
+            print("  起播 %s：%s %s" % (rel.rsplit("/", 1)[-1][-24:],
+                                       "OK" if ok2 else "FAIL", why), flush=True)
+        if len(ms) < 2:
+            print("  ! 合并了但只有 %d 个 MediaSource（Emby 可能只登记了一个文件）" % len(ms),
+                  flush=True)
+            return 9
+        print("== coexist 完成（旧片保留）：%s ==" % new_name, flush=True)
+        return 0
+    print("  ! Emby 没合并：两条独立条目 = 同集重复（C6 会算 PUK 重复）。"
+          "撤掉新文件，回滚到原状态。", flush=True)
+    d = subprocess.run([sys.executable, os.path.join(HERE, "drop_old.py"),
+                        "--path", rel_new, "--force"], capture_output=True, text=True)
+    print("  回滚：%s" % " ".join((d.stdout or "").split())[-160:], flush=True)
+    _rescan_ledger()
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    return 10
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True, help="源站 label，如 aaa.yusen6.ccwu.cc")
@@ -537,6 +725,10 @@ def main():
                     help="走旧的 repair_from_tg._finish（先删旧再上传，仅排障用）")
     ap.add_argument("--limit-rate", default="",
                     help="curl 限速（如 700k），避免换片把产线带宽吃干")
+    ap.add_argument("--coexist", action="store_true",
+                    help="高画质并存：新片以另一个版本名入库，旧片不删（剧集假 4K 用）")
+    ap.add_argument("--dst-name", default="",
+                    help="--coexist 时新文件的文件名（默认旧名版本段后加 HQ）")
     a = ap.parse_args()
 
     import movie_source_probe as P
@@ -672,6 +864,10 @@ def main():
     _A.jobs = a.jobs
     _A.chunk = a.chunk_mib
     _A.dry = False
+    _A.dst_name = a.dst_name
+
+    if a.coexist:
+        return _finish_coexist(_A, dst, got, t0)
 
     if a.legacy_finish:
         import repair_from_tg as R

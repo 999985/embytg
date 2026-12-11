@@ -65,6 +65,14 @@ MOUNT_RETRY_N = int(os.environ.get("RV_MOUNT_RETRY_N", "3"))
 # 模式（限条数、争用类失败不记账）。
 REVERIFY_DAYS = float(os.environ.get("RV_REVERIFY_DAYS", "7"))
 
+# E493（2026-12-11）：幽灵行清理的宽限。read_verify 是 append 语义：删片/改名
+# 只有 drop_old.py 与 pertitle_migrate.py 会同步这张表，其余删台账的路径
+# （requeue_dead / pertitle_normalize / upgrade_episodes / quarantine_broken /
+# clean_dup_items / replace_movie_from_source / series_yearfix）都不清 →
+# 实测 29742 行 vs 台账 25829 行（27% 对不上）。宽限期防止把「刚验完、
+# 台账还没登记」的入库行误删（那只是多一次重验，不是丢数据，但没必要）。
+GHOST_GRACE_MIN = float(os.environ.get("RV_GHOST_GRACE_MIN", "120"))
+
 # E411：Errno 5（EIO）不是「这一条坏了」的证据。rclone 在挂载被重活占满、
 # 后端分片暂时取不到时会对**整片目录**回 EIO（12-07 20:53–21:12 国漫 9 条
 # 一轮全是 EIO，事后 dd 每条都读得出）。这类错误要和单文件损坏分开：
@@ -348,17 +356,49 @@ def uploads_active(scan=None):
     return _match_proc(scan, UPLOAD_MARKS)
 
 
+def prune_ghosts(c, grace_min=None, chunk=500):
+    """删掉台账里已不存在的 read_verify 行，返回删除条数。
+
+    判据只有一条，与 verify() 的 ENOENT 分支（E299）完全一致：
+    **不在 resource_state 里 = 没有字节可验**。放宽限是为了放过
+    「刚验完、台账还没写进去」的入库行（replace_movie_from_source 先验 tmp
+    再登记，中间有几十秒窗口）。
+
+    为什么必须在挑活之前清：兜底复查分支按 `ok_at ASC` 最久优先挑，
+    幽灵行的 ok_at 停在删片那天，永远排在最前面 —— 实测
+    `targets(c,'backfill',60)` 里 16 条是幽灵（27%），canary 每轮 60 条的
+    预算三成花在死路径上，真片子的 7 天复查被挤后。
+    """
+    grace = GHOST_GRACE_MIN if grace_min is None else grace_min
+    cut = int(time.time() - grace * 60)
+    total = 0
+    while True:
+        rows = c.execute(
+            "SELECT v.path FROM read_verify v WHERE NOT EXISTS "
+            "(SELECT 1 FROM resource_state r WHERE r.rel = v.path) "
+            "AND coalesce(v.ok_at, 0) < ? LIMIT ?", (cut, chunk)).fetchall()
+        if not rows:
+            break
+        c.executemany("DELETE FROM read_verify WHERE path=?", rows)
+        c.commit()
+        total += len(rows)
+    return total
+
+
 def targets(c, mode, n):
     if mode == "retry":
         # 只重试视频：read_verify 里可能残留侧车（.nfo/-poster.jpg）的记录，
         # 那些是早先手工验过的；读不出来也不代表字节丢了（2026-12-02 E297 更正：
         # 当时归因为「挂载刷新滞后」，实为 hash_enabled=true 让 close 报 EIO，已修），
         # 收进 C5 会让「读不出」这个数字失去意义（实测 6 → 32 条）。
+        # E493：JOIN 台账 —— 幽灵行（文件已删）没有字节可重试，
+        # 挑出来只会白占一个重试名额（它会被 verify() 的 ENOENT 分支删掉）。
         rows = c.execute(
-            "SELECT path FROM read_verify WHERE fail_at>ok_at AND ("
-            " path LIKE '%.mp4' OR path LIKE '%.mkv' OR path LIKE '%.ts'"
-            " OR path LIKE '%.mov' OR path LIKE '%.m4v') "
-            "ORDER BY fail_at DESC LIMIT ?", (n,)).fetchall()
+            "SELECT v.path FROM read_verify v JOIN resource_state r ON r.rel=v.path "
+            "WHERE v.fail_at>v.ok_at AND ("
+            " v.path LIKE '%.mp4' OR v.path LIKE '%.mkv' OR v.path LIKE '%.ts'"
+            " OR v.path LIKE '%.mov' OR v.path LIKE '%.m4v') "
+            "ORDER BY v.fail_at DESC LIMIT ?", (n,)).fetchall()
         return [(r[0], False) for r in rows]
     # 刚失败过的 6 小时内不再重验：坏文件每条要 25–60 秒（读超时），
     # 不排除的话每 20 分钟一轮都会把它们重新挑出来，200 条的预算全耗在
@@ -378,8 +418,11 @@ def targets(c, mode, n):
     # 全部验过一轮 → 只挑**已到期**的（ok_at 早于复查窗口）。
     # E421：不带 ok_at 条件的「最久没验的 N 条」永远非空，unit 就永不休息。
     cut = int(time.time() - REVERIFY_DAYS * 86400)
-    rows = c.execute("SELECT path FROM read_verify WHERE ok_at>0 AND ok_at<? "
-                     "ORDER BY ok_at ASC LIMIT ?", (cut, n)).fetchall()
+    # E493：JOIN 台账。这里是幽灵行唯一的入口（它们 ok_at 最老、排最前），
+    # 不 JOIN 就等于每轮拿三成名额给已经不存在的文件。
+    rows = c.execute(
+        "SELECT v.path FROM read_verify v JOIN resource_state r ON r.rel=v.path "
+        "WHERE v.ok_at>0 AND v.ok_at<? ORDER BY v.ok_at ASC LIMIT ?", (cut, n)).fetchall()
     return [(r[0], True) for r in rows]     # 到期复查：按次轮转单窗口（E426）
 
 
@@ -406,6 +449,8 @@ def main():
     ap.add_argument("--backfill", type=int, default=0)
     ap.add_argument("--retry", action="store_true")
     ap.add_argument("--stats", action="store_true")
+    ap.add_argument("--prune-ghosts", action="store_true",
+                    help="清掉台账里已不存在的 read_verify 行（E493），只报条数")
     # 2026-12-03：这个参数从来没被实现过（代码里搜不到使用处），
     # 1/4/6 三档实测吞吐完全一样（899 / 934 / 933 条/轮）——瓶颈是挂载冷读延迟。
     # 保留参数只为兼容旧调用，显式提示，免得再有人以为加并发能提速。
@@ -428,6 +473,13 @@ def main():
         ok, err, ms = verify(a.rel, c)
         print(("OK  " if ok else "FAIL") + " %s (%d ms) %s" % (a.rel[-50:], ms, err))
         return 0 if ok else 1
+
+    if a.prune_ghosts:
+        # E493：一次性/排障用；日常由 backfill 每轮自动清。
+        n = prune_ghosts(c)
+        print("幽灵行 %d 条（台账里已无此路径）已清" % n, flush=True)
+        c.close()
+        return 0
 
     if a.stats:
         s = stats(c)
@@ -459,6 +511,10 @@ def main():
         cap = max(1, min(n, a.contended_max))
         print("上传在跑（%s）→ canary 模式：本轮最多 %d 条，争用类失败不记账"
               % (contended, cap), flush=True)
+    # E493：挑活之前先清幽灵行 —— 否则它们按 ok_at 最久优先占住名额。
+    ghosts = prune_ghosts(c)
+    if ghosts:
+        print("清掉幽灵行 %d 条（台账里已无此路径）" % ghosts, flush=True)
     todo = targets(c, "retry" if a.retry else "backfill", cap)
     if not todo:
         row = c.execute("SELECT min(ok_at) FROM read_verify WHERE ok_at>0").fetchone()

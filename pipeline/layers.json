@@ -10,6 +10,7 @@
   "daily_ops.py",
   "docs_lint.py",
   "env_guard.py",
+  "gateway_watch.py",
   "improve_guard.py",
   "invariant_audit.py",
   "metrics_snapshot.py",
@@ -20,6 +21,7 @@
   "ops1_autopilot.py",
   "ops1_selfcheck.py",
   "ops1_selfwake.py",
+  "patrol_guard.py",
   "poster_repair.py",
   "probe_chain.py",
   "relabel_quality.py",
@@ -27,7 +29,8 @@
   "self_audit.py",
   "status_now.py",
   "teldrive_session_guard.py",
-  "verify_improvements.py"
+  "verify_improvements.py",
+  "wake_check.py"
  ],
  "generated": "2026-12-10",
  "legacy": [
