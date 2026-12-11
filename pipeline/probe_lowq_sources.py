@@ -15,7 +15,9 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
+import time
 
 HERE = "/opt/embytg/pipeline"
 sys.path.insert(0, HERE)
@@ -136,6 +138,228 @@ def cur_mbps_of(rel):
     return 0.0
 
 
+# ── E496（2026-12-11 16:1x 指挥官）：什么算「药」 ────────────────────────────
+# 现场：库存表 `medicine` 原本是 `bool(best)`，而 best 只按**码率最高**挑，
+# 于是两条真实条目被标成「有药」，可它们都不是升级：
+#   · 诡秘之主 S01E09（库里 2160p 1.6Mbps）→ best = **1080p** 8.12Mbps（1920x816）：
+#     码率涨了、分辨率降一档，客户端看到的是 1080p，与「上最高画质」正好相反；
+#   · 猎罪现场 S01E18（cur_mbps=0 未取到）→ best = 2160p 1.27Mbps：与现值同档同量级，
+#     换过去等于白花一次 2GB 下载。
+# 这两个错判会被 745 集的批量直接消费（死胡同名单 / 候选清单），
+# 所以判据必须落在「同档或更高档 + 达到该档兜底线 + ≥1.3× 现值」三条同时成立。
+# 判档口径不另造一套：真身取台账 width/height 交给 quality_gate.tier()，
+# 取不到才退到文件名画质段；竖屏按短边（与 lowq_replace_batch.tier_of 同）。
+FLOOR_MBPS = {"2160p": 2.0, "1440p": 2.0, "1080p": 0.8, "720p": 0.4, "sd": 0.2}
+_RANK = {"sd": 0, "720p": 1, "1080p": 2, "1440p": 3, "2160p": 4}
+_NAMETIER = ((re.compile(r"2160|4k|uhd", re.I), "2160p"),
+             (re.compile(r"1440", re.I), "1440p"),
+             (re.compile(r"1080", re.I), "1080p"),
+             (re.compile(r"720", re.I), "720p"))
+
+
+def tier_of(w, h):
+    """宽高 → 画质档（竖屏按短边）；判不出返回 ""。"""
+    w, h = int(w or 0), int(h or 0)
+    if not w and not h:
+        return ""                       # 没有分辨率就没有档，别让 QG.tier 兜成 sd
+    if h > w:
+        w, h = h, w
+    try:
+        return QG.tier(w, h) or ""
+    except Exception:                                          # noqa: BLE001
+        return ""
+
+
+def label_tier(name):
+    """文件名/标签里的画质段 → 档；判不出返回 ""。"""
+    fn = str(name or "").rsplit("/", 1)[-1]
+    for rx, t in _NAMETIER:
+        if rx.search(fn):
+            return t
+    return ""
+
+
+def cur_tier_of(rel):
+    """库里这一集当前是哪个档：台账 width/height 优先，文件名画质段兜底。"""
+    try:
+        con = sqlite3.connect("file:%s/tg.db?mode=ro" % HERE, uri=True, timeout=15)
+        try:
+            r = con.execute("select width,height from resource_state where rel=?",
+                            (rel,)).fetchone()
+        finally:
+            con.close()
+        t = tier_of(r[0], r[1]) if r else ""
+        if t:
+            return t
+    except Exception:                                          # noqa: BLE001
+        pass
+    return label_tier(rel)
+
+
+def cur_mbps_best(rel, stored=0.0):
+    """现值码率 → (mbps, 来源)。库存里存 0 时从本地事实补（零源站请求）。
+
+    E496 现场：6 条真实记录里 4 条 cur_mbps=0，于是「≥1.3× 现值」这条判据
+    **静默失效**——同档同量级的候选照样被判成 medicine。码率是可本地复算的
+    （.lowq_library / 台账 size/dur），没有理由让它当 0 用。
+    """
+    try:
+        s = float(stored or 0)
+    except (TypeError, ValueError):
+        s = 0.0
+    if s > 0:
+        return s, "stored"
+    m = 0.0
+    try:
+        m = float(cur_mbps_of(rel) or 0)
+    except Exception:                                          # noqa: BLE001
+        m = 0.0
+    return (m, "local") if m > 0 else (0.0, "none")
+
+
+def judge(cur_mbps, cur_tier, cand):
+    """单条候选是不是药 → (bool, 原因)。三条判据都过才算。"""
+    t = tier_of(cand.get("w") or 0, cand.get("h") or 0) or label_tier(cand.get("label"))
+    if not t:
+        return False, "no_tier"
+    if cur_tier and _RANK.get(t, -1) < _RANK.get(str(cur_tier).lower(), -1):
+        return False, "downgrade"
+    m = float(cand.get("mbps") or 0)
+    if m < FLOOR_MBPS.get(t, 0.4):
+        return False, "below_floor"
+    if cur_mbps and float(cur_mbps) > 0 and m < float(cur_mbps) * RATIO:
+        return False, "not_better"
+    return True, "ok"
+
+
+def summarise(cur_mbps, cur_tier, cands):
+    """候选列表 → (verdict, best_upgrade, n_upgrade, 拒绝原因直方图, best_any)。
+
+    verdict 就是给批量/死胡同名单用的结论：
+      medicine 有真升级 / no_candidate 源侧没有 / downgrade_only 只有更低档 /
+      below_floor 都不够该档兜底线 / not_better 没到 1.3× 现值 / unknown 判不出档。
+    """
+    best = best_any = None
+    up = 0
+    rej = {}
+    for c in cands or []:
+        if best_any is None or (c.get("mbps") or 0) > (best_any.get("mbps") or 0):
+            best_any = c
+        ok, why = judge(cur_mbps, cur_tier, c)
+        if ok:
+            up += 1
+            if best is None or (c.get("mbps") or 0) > (best.get("mbps") or 0):
+                best = c
+        else:
+            rej[why] = rej.get(why, 0) + 1
+    n = len(cands or [])
+    if best:
+        v = "medicine"
+    elif not n:
+        v = "no_candidate"
+    elif rej.get("downgrade"):
+        v = "downgrade_only"
+    elif rej.get("below_floor"):
+        v = "below_floor"
+    elif rej.get("not_better"):
+        v = "not_better"
+    else:
+        v = "unknown"
+    return v, best, up, rej, best_any
+
+
+INV_DEFAULT = "/opt/embytg/pipeline/state/fake4k_probe.json"
+# E496 DoD③：库存是「源侧事实」的缓存，不是永久真理 —— 7 天后必须重探。
+# 没有这条 TTL，745 集的批量会把一轮探测结果当成永久结论：源站后来补了真 4K
+# 也永远看不见；反过来，每晚重探同一批死胡同又白烧源站请求（电影侧
+# lowq_reject 已经踩过这个坑，口径一致：7 天）。
+INV_TTL_DAYS = float(os.environ.get("LOWQ_PROBE_TTL_DAYS") or 7)
+REJECT_VERDICTS = ("no_candidate", "downgrade_only", "below_floor", "not_better")
+
+
+def inv_path():
+    return os.environ.get("LOWQ_PROBE_INV") or INV_DEFAULT
+
+
+def load_inv(path=None):
+    """读库存表；坏文件/不存在都返回 {}（探测侧不能因为缓存坏了就停）。"""
+    p = path or inv_path()
+    try:
+        d = json.load(open(p, encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:                                          # noqa: BLE001
+        return {}
+
+
+def inv_due(rel, inv, now=None, ttl_days=None):
+    """库存里这条还要不要探 → (due, why)。why ∈ missing / stale / fresh:<verdict>。
+
+    TTL 以**探测时刻 ts** 计，不以 rejudge 时刻计：重判只换判据，不刷新源侧事实。
+    """
+    now = time.time() if now is None else float(now)
+    ttl = float(ttl_days if ttl_days is not None else INV_TTL_DAYS) * 86400.0
+    v = (inv or {}).get(rel)
+    if not isinstance(v, dict):
+        return True, "missing"
+    ts = float(v.get("ts") or 0)
+    if ts <= 0 or now - ts >= ttl:
+        return True, "stale"
+    vd = v.get("verdict") or ("medicine" if v.get("medicine") else "unknown")
+    return False, "fresh:%s" % vd
+
+
+def inv_lists(inv, now=None, ttl_days=None):
+    """库存 → 三份**互斥**名单，供批量车道直接消费（判据只认 verdict，不认 bool(best)）。
+
+    candidates：verdict=medicine 且档位已验 —— 唯一可以拿去换片的名单；
+    deadends  ：verdict 属确定性拒绝 —— TTL 内不再探测、也不进候选；
+    unverified：unknown / tier_unverified —— 既不能当药也不能当死胡同，先重探。
+    过期行哪份都不进（due 里列出）。
+    """
+    now = time.time() if now is None else float(now)
+    out = {"candidates": [], "deadends": [], "unverified": [], "due": []}
+    for rel, v in (inv or {}).items():
+        if not isinstance(v, dict):
+            out["due"].append((rel, "missing"))
+            continue
+        due, why = inv_due(rel, inv, now, ttl_days)
+        if due:
+            out["due"].append((rel, why))
+            continue
+        vd = v.get("verdict") or ""
+        # cur_unverified：现值码率拿不到 → 1.3× 那条判据没生效，结论同样「别信」
+        _doubt = bool(v.get("tier_unverified") or v.get("cur_unverified"))
+        if vd == "medicine" and not _doubt:
+            out["candidates"].append(rel)
+        elif vd in REJECT_VERDICTS and not _doubt:
+            out["deadends"].append(rel)
+        else:
+            out["unverified"].append(rel)
+    for k in ("candidates", "deadends", "unverified"):
+        out[k].sort()
+    out["due"].sort()
+    return out
+
+
+def select_due(low, inv, n, now=None, ttl_days=None):
+    """按 mbps 升序的待探清单 → 只留**库存不新鲜**的前 n 条（跳过有账的）。
+
+    返回 (jobs, skipped)。skipped 只用于一行日志：跳过的每一条都零源站请求。
+    """
+    jobs = []
+    skipped = {"fresh_medicine": 0, "fresh_deadend": 0}
+    for x in low or []:
+        rel = x.get("rel") or ""
+        due, why = inv_due(rel, inv, now, ttl_days)
+        if not due:
+            skipped["fresh_medicine" if why.endswith("medicine") else "fresh_deadend"] += 1
+            continue
+        jobs.append(x)
+        if n and len(jobs) >= n:
+            break
+    return jobs, skipped
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rel")
@@ -146,7 +370,97 @@ def main():
     ap.add_argument("--top", type=int, default=0, help="从 .lowq_library.json 取最低码率 N 条")
     ap.add_argument("--all-sources", action="store_true")
     ap.add_argument("--cap-sources", type=int, default=0)
+    ap.add_argument("--rejudge", action="store_true",
+                    help="只按库存表里已存的 best 重判「有药/没药」（零源站请求），修正旧口径留下的错判")
+    ap.add_argument("--plan", action="store_true",
+                    help="零请求：按库存表+TTL 列出「候选/死胡同/不可信/该重探」四份名单")
+    ap.add_argument("--plan-json", action="store_true", help="--plan 的机器可读输出")
+    ap.add_argument("--ignore-inventory", action="store_true",
+                    help="--top 不跳过库存内新鲜的条目（名单丢了/源站大更新时用）")
+    ap.add_argument("--ttl-days", type=float, default=0.0,
+                    help="库存新鲜期（默认 LOWQ_PROBE_TTL_DAYS=7 天）")
     a = ap.parse_args()
+
+    if a.plan:
+        # E496 DoD①/③：批量车道要的两份名单（候选 / 死胡同）和「谁该重探」，
+        # 必须从**同一份判据**长出来，不能各自再写一遍 bool(best)。
+        inv = load_inv()
+        L = inv_lists(inv, ttl_days=a.ttl_days or None)
+        low = []
+        try:
+            low = json.load(open(LOW, encoding="utf-8"))
+        except Exception:                                      # noqa: BLE001
+            pass
+        known = len(inv)
+        need = [x.get("rel") or "" for x in low if inv_due(x.get("rel") or "", inv, ttl_days=a.ttl_days or None)[0]]
+        if a.plan_json:
+            print(json.dumps({"inv": known, "ttl_days": a.ttl_days or INV_TTL_DAYS,
+                              "candidates": L["candidates"], "deadends": L["deadends"],
+                              "unverified": L["unverified"],
+                              "due": [r for r, _ in L["due"]],
+                              "lowq_total": len(low), "lowq_due": need},
+                             ensure_ascii=False, indent=1))
+        else:
+            print("库存 %d 条 / TTL %.0f 天 / .lowq_library %d 条"
+                  % (known, a.ttl_days or INV_TTL_DAYS, len(low)))
+            print("候选 medicine(档已验) %d / 死胡同 %d / 不可信 %d / 该重探 %d"
+                  % (len(L["candidates"]), len(L["deadends"]),
+                     len(L["unverified"]), len(L["due"])))
+            for tag, key in (("候选", "candidates"), ("死胡同", "deadends")):
+                for rel in L[key][:10]:
+                    print("  %s %s" % (tag, rel))
+            print("  .lowq_library 里库存不新鲜/未探的 %d 条" % len(need))
+        return
+
+    if a.rejudge:
+        # E496：旧口径（best 只按码率挑 + medicine=bool(best)）在库存表里留下了错判。
+        # 这里不发任何源站请求，只用已存的 best 重跑新判据，把 medicine/verdict/cur_tier 补齐。
+        INV = os.environ.get("LOWQ_PROBE_INV") or \
+            "/opt/embytg/pipeline/state/fake4k_probe.json"
+        inv = json.load(open(INV, encoding="utf-8")) if os.path.exists(INV) else {}
+        flip = 0
+        for rel, v in list(inv.items()):
+            t = cur_tier_of(rel)
+            # E496：库存里 cur_mbps=0 的行让 1.3× 判据静默失效；这里用本地事实补，
+            # 补不到就打 cur_unverified（名单侧不再当候选）。
+            cur, csrc = cur_mbps_best(rel, v.get("cur_mbps") or 0)
+            cands = v.get("cands")
+            if isinstance(cands, list) and cands:
+                # 有完整候选明细：与探测路径**同一个** summarise，重判可反复跑（幂等）
+                verdict, keep, up, rej, any_ = summarise(cur, t, cands)
+            else:
+                # 旧行没有候选明细：拿 best（升级件）/best_any（最高码率件）重判一次。
+                # 这条退路只会把行判到「不是药」那一侧，绝不会凭空造出 medicine。
+                probe_c = v.get("best") or v.get("best_any")
+                n = int(v.get("n_cands") or 0)
+                if probe_c:
+                    ok, why = judge(cur, t, probe_c)
+                    verdict = "medicine" if ok else ("downgrade_only" if why == "downgrade" else why)
+                    keep = probe_c if ok else None
+                    up = 1 if ok else 0
+                    rej = {} if ok else {why: 1}
+                    any_ = v.get("best_any") or probe_c
+                else:
+                    verdict, keep, up, rej, any_ = ("no_candidate" if not n else "unknown"), None, 0, {}, None
+            if bool(v.get("medicine")) != bool(keep):
+                flip += 1
+            v.update({"cur_tier": t, "cur_mbps": cur, "cur_src": csrc,
+                      "medicine": bool(keep), "best": keep,
+                      "best_any": any_ or v.get("best_any"),
+                      "n_upgrade": up, "reject": rej,
+                      "verdict": verdict, "tier_unverified": not bool(t),
+                      "cur_unverified": not bool(cur),
+                      "rejudged_ts": int(time.time())})
+            inv[rel] = v
+        tmp = INV + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(inv, fh, ensure_ascii=False, indent=0)
+        os.replace(tmp, INV)
+        print("重判 %d 条，medicine 翻转 %d 条 → %s" % (len(inv), flip, INV))
+        for rel, v in sorted(inv.items()):
+            print("  %-6s %-18s %s" % (v.get("medicine"), v.get("verdict"),
+                                       rel.split("/")[-1][:60]))
+        return
 
     jobs = []
     if a.rel:
@@ -159,18 +473,29 @@ def main():
         if cur <= 0:
             cur = cur_mbps_of(a.rel)
         jobs.append({"series": s, "season": se, "ep": ep, "tmdb": tmdb,
-                     "mbps": cur, "rel": a.rel})
+                     "mbps": cur, "rel": a.rel,
+                     # E496：现值档位与现值码率同源，判「药」要它
+                     "tier": cur_tier_of(a.rel)})
     elif a.series and a.ep:
         jobs.append({"series": a.series, "season": a.season, "ep": a.ep,
-                     "tmdb": 0, "mbps": a.cur_mbps})
+                     "tmdb": 0, "mbps": a.cur_mbps, "tier": ""})
     elif a.top:
         low = json.load(open(LOW, encoding="utf-8"))
         low.sort(key=lambda x: float(x.get("mbps") or 0))
-        for x in low[:a.top]:
+        # E496 DoD③：库存里 7 天内已判过的条目不再重探 —— 否则每晚把同一批死胡同
+        # 重探一遍（电影侧 lowq_replace_batch 的同族问题，口径同为 7 天）。
+        _inv = {} if a.ignore_inventory else load_inv()
+        _sel, _skipped = select_due(low, _inv, a.top, ttl_days=a.ttl_days or None)
+        if _skipped["fresh_medicine"] or _skipped["fresh_deadend"]:
+            print("跳过 %d 条库存新鲜（无药 %d / 有药 %d，TTL %.0f 天内不重探；--ignore-inventory 可强制）"
+                  % (sum(_skipped.values()), _skipped["fresh_deadend"],
+                     _skipped["fresh_medicine"], a.ttl_days or INV_TTL_DAYS))
+        for x in _sel:
             # E389：清单现在带 season（多季剧原先一律按 S01 探，S04 的集永远探错季）
             jobs.append({"series": x["series"], "season": int(x.get("season") or 1), "ep": int(x["ep"]),
                          "tmdb": 0, "mbps": float(x.get("mbps") or 0),
-                         "rel": x.get("rel")})
+                         "rel": x.get("rel"),
+                         "tier": cur_tier_of(x.get("rel") or "")})
     else:
         raise SystemExit("give --rel / --series+--ep / --top N")
 
@@ -221,6 +546,15 @@ def main():
         if not rows:
             # 空结果不是异常：它就是「没有药」这个结论本身，必须让人一眼看到。
             print("  无候选：可用源都没有这一集的版本")
+        # E496：把「有药/没药」当场判出来，别让人从码率表里自己猜档位。
+        _v, _best, _up, _rej, _any = summarise(j.get("mbps") or 0,
+                                               j.get("tier") or "", rec["cands"])
+        print("  判据: %s  cur_tier=%s  n_cands=%d  n_upgrade=%d%s"
+              % (_v, j.get("tier") or "?", len(rec["cands"]), _up,
+                 ("  拒绝=" + json.dumps(_rej, ensure_ascii=False)) if _rej else ""))
+        rec["verdict"] = _v
+        rec["n_upgrade"] = _up
+        rec["reject"] = _rej
         out.append(rec)
     p = os.environ.get("LOWQ_PROBE_OUT") or "/opt/embytg/pipeline/logs/lowq_probe.json"
     _now = int(__import__("time").time())
@@ -250,13 +584,26 @@ def main():
             rel = j.get("rel") or ""
             if not rel:
                 continue
-            best = None
-            for c in rec.get("cands") or []:
-                if best is None or (c.get("mbps") or 0) > (best.get("mbps") or 0):
-                    best = c
+            # E496：库存表的 medicine 必须是「真升级」，不是「有候选」。
+            # 旧口径 bool(best) + 按码率挑 best 会把 1080p 当 2160p 的药（见 judge）。
+            _v, best, _up, _rej, _any = summarise(j.get("mbps") or 0,
+                                                  j.get("tier") or "",
+                                                  rec.get("cands") or [])
             inv[rel] = {"ts": _now, "cur_mbps": j.get("mbps"),
-                        "medicine": bool(best), "best": best,
-                        "n_cands": len(rec.get("cands") or [])}
+                        "cur_src": "stored" if j.get("mbps") else "none",
+                        "cur_tier": j.get("tier") or "",
+                        "medicine": bool(best), "best": best, "best_any": _any,
+                        "n_cands": len(rec.get("cands") or []),
+                        # 候选明细一起存：--rejudge 必须能**幂等**重跑（只留 best 的话
+                        # 第一次重判把 best 清成 None，第二次就退化成 unknown）
+                        "cands": rec.get("cands") or [],
+                        "n_upgrade": _up, "reject": _rej,
+                        # 档位判不出来的（--series 模式无 rel、台账也无宽高）不许当批量依据
+                        "tier_unverified": not bool(j.get("tier")),
+                        "cur_unverified": not bool(j.get("mbps")),
+                        # verdict 直接当死胡同名单的依据：no_candidate / downgrade_only /
+                        # below_floor / not_better 都不该再被逐日重探（7 天 TTL 到期再看）。
+                        "verdict": _v}
         tmp = INV + ".tmp"
         json.dump(inv, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=0)
         os.replace(tmp, INV)

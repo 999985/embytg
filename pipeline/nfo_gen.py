@@ -86,6 +86,29 @@ def has_han(text):
     return bool(HAN_RE.search(text or ""))
 
 
+def _han_chars(s):
+    return {ch for ch in (s or "") if "\u3400" <= ch <= "\u9fff"}
+
+
+def _warn_identity(dirpath, tmdb_id, tmdb_name, folder):
+    """把「TMDB 名与目录名毫无交集」的绑定记下来，供人工复核。
+
+    2026-12-11（巡检）：目录 `冬城猎凶 (2026) {tmdb=1}` 拿到的是 TMDB id=1
+    （冰上恋人 / Pride 2004），tvshow.nfo 被写成 `<title>冰上恋人</title>`，
+    post_ingest ⑤ Series 身份直接 FAIL。判据必须在这里挡住：目录名是入库时
+    确认过的身份，TMDB 名字只在「确实是同一部剧」时才能覆盖它。
+    """
+    rec = {"ts": time.strftime("%F %T"), "dir": dirpath, "tmdb": tmdb_id,
+           "tmdb_name": tmdb_name, "folder": folder}
+    try:
+        os.makedirs(HERE_LOGS, exist_ok=True)
+        with open(os.path.join(HERE_LOGS, "nfo_gen_identity_warns.jsonl"),
+                  "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def tv_display_title(md, dirpath):
     """TMDB 中文名优先；缺中文译名时用中文目录名兜底，避免写进英文标题。
 
@@ -93,6 +116,11 @@ def tv_display_title(md, dirpath):
     zh-CN name 与 original_name 都是 `罚罪0`，而真实剧名是《罚罪2》续集）。
     0 不是合法的季号后缀，这种名字只可能是上游改坏的数据；目录名是入库时
     人工/TODB 确认过的，优先用它。判据收紧到「只差一个尾数 0」，不做模糊匹配。
+
+    2026-12-11：再加一道「身份闸」——TMDB 名字与目录名都是中文却完全没有
+    共同汉字时，判定为**绑错作品**（实测 tmdb=1 把《冰上恋人》写进了
+    《冬城猎凶》的 tvshow.nfo，Emby 身份校验 FAIL）。绑定不成立时以目录名
+    为准，并把这次可疑绑定写进 logs/nfo_gen_identity_warns.jsonl。
     """
     tmdb_name = clean_title(md.get("name"))
     original_name = clean_title(md.get("original_name"))
@@ -102,6 +130,15 @@ def tv_display_title(md, dirpath):
         if m and folder.startswith(m.group(1)) \
                 and folder[len(m.group(1)):].isdigit():
             return folder
+        tmdb_id = int(md.get("id") or 0)
+        if has_han(folder):
+            if tmdb_id and tmdb_id < 2:
+                _warn_identity(dirpath, tmdb_id, tmdb_name, folder)
+                return folder
+            if not (_han_chars(tmdb_name) & _han_chars(folder)) \
+                    and not (tmdb_name in folder or folder in tmdb_name):
+                _warn_identity(dirpath, tmdb_id, tmdb_name, folder)
+                return folder
         return tmdb_name
     if has_han(folder):
         return folder
