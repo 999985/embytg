@@ -498,6 +498,13 @@ cleanup() {
   if [ "$CLAIM_ACTIVE" = "1" ] && [ "$KEEP_CLAIM" != "1" ]; then
     cancel_claim "runner_exit_rc_${rc}"
   fi
+  # 2026-12-11：非 0 退出要能定位到底哪一行。12-10 18:25 slot2 那次
+  # `KEEP_SIZE_MISMATCH` 之后同一秒 rc=2 退出，日志里没有任何 disallow 线索，
+  # 四个 exit 2 站点（bad slot / no session / bad_lane / …）都没打日志，
+  # 于是只能靠猜。trap 里 $BASH_COMMAND 是「触发 trap 的那条命令」，够定位。
+  if [ "$rc" != "0" ]; then
+    log "EXIT_CMD rc=$rc stage=${ROUND_STAGE:-?} cmd=$(printf '%s' "${BASH_COMMAND:-?}" | tr '\n' ' ' | cut -c1-120)"
+  fi
   log "EXIT ${RUN_KEY:-none} rc=$rc"
   run_summary
   # 2026-11-24（E202）：这里原本是 `trap cleanup EXIT`，把上面第 93 行的

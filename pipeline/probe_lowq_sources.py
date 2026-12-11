@@ -165,7 +165,13 @@ def main():
             q = c["quality"]
             m = mbps_of(c)
             ratio = (m / j["mbps"]) if j["mbps"] else 0
-            item = {"source": c["label"], "label": q.get("label"),
+            # 2026-12-11（E490）：两条取候选的路径返回的形状不同 ——
+            # collect_all() 给 {"label": …}，SP.resolve_candidates() 给 {"st": <源对象>}。
+            # 旧代码只认前者，默认路径（不加 --all-sources）一有候选就 KeyError: 'label'，
+            # 于是「存量假 4K 到底有没有药」这个问题**从来没被这个工具回答过**。
+            _src = (c.get("label") or getattr(c.get("st"), "label", "")
+                    or c.get("source") or "")
+            item = {"source": _src, "label": q.get("label"),
                     "w": q.get("width"), "h": q.get("height"),
                     "size_gb": round(int(c["size"]) / 1e9, 2),
                     "dur_s": round(float((c.get("episode") or {}).get("duration") or 0), 1),
@@ -177,8 +183,11 @@ def main():
                 item["size_gb"], item["dur_s"], item["mbps"], item["ratio"], item["vcodec"]))
         if errs:
             print("  源侧备注: %s" % "; ".join("%s=%s" % e for e in errs[:8]))
+        if not rows:
+            # 空结果不是异常：它就是「没有药」这个结论本身，必须让人一眼看到。
+            print("  无候选：可用源都没有这一集的版本")
         out.append(rec)
-    p = "/opt/embytg/pipeline/logs/lowq_probe.json"
+    p = os.environ.get("LOWQ_PROBE_OUT") or "/opt/embytg/pipeline/logs/lowq_probe.json"
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
         json.dump({"ts": int(__import__("time").time()), "ratio": RATIO, "probes": out},
