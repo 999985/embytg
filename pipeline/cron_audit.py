@@ -41,8 +41,14 @@ def load_jobs():
         return []
 
 
-def scan_output(job_id):
-    """扫一个 job 的历史输出，返回 (轮次, 门控跳过, 静默, 动手, 最近非静默摘要)。"""
+def scan_output(job_id, no_agent=False):
+    """扫一个 job 的历史输出，返回 (轮次, 门控跳过, 静默, 动手, 最近非静默摘要)。
+
+    no_agent 脚本作业的输出**不是** "## Response" 段：正文直接跟在 header 的
+    `---` 分隔线后面（例：Emby 每日简报 每天 60+ 行日报）。旧实现只认
+    "## Response"，把所有脚本任务的正文都记成「静默」—— 实测 Emby 每日简报
+    7 轮全有内容却被记 7 静默/0 动手，等于把干了活的判成没干活（假 FAIL 的翻版）。
+    """
     d = os.path.join(OUT, job_id)
     if not os.path.isdir(d):
         return 0, 0, 0, 0, ""
@@ -60,15 +66,29 @@ def scan_output(job_id):
         if "no_change (agent run suppressed)" in txt:
             skipped += 1
             continue
-        m = re.search(r"##\s*Response\s*\n(.*)$", txt, re.S)
-        body = (m.group(1) if m else "").strip()
-        if not body:
+        if re.search(r"^\*\*Status:\*\*\s*silent", txt, re.M) or \
+                re.search(r"^Status:\s*silent", txt, re.M):
             silent += 1
-        elif body.strip("[] \n") in ("SILENT", "静默"):
+            continue
+        body = ""
+        m = re.search(r"##\s*Response\s*\n(.*)$", txt, re.S)
+        if m:
+            body = m.group(1)
+        else:
+            # 脚本作业：正文在 header 之后的第一个 `---` 分隔线后面
+            parts = re.split(r"^---\s*$", txt, maxsplit=1, flags=re.M)
+            if len(parts) == 2:
+                body = parts[1]
+        body = body.strip()
+        if not body or body.strip("[] \n") in ("SILENT", "静默"):
             silent += 1
         else:
             acted += 1
-            last_action = " ".join(body.split())[:150]
+            if no_agent or m is None:
+                lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+                last_action = (lines[-1] if lines else "")[:150]
+            else:
+                last_action = " ".join(body.split())[:150]
     return total, skipped, silent, acted, last_action
 
 
@@ -90,14 +110,15 @@ def main():
     now = time.time()
     print("=== Hermes cron 调度体检 %s ===" % time.strftime("%F %H:%M"))
     print("口径：空转率=(门控跳过+静默)/总轮次；「动手」= 输出既非静默也非 no_change")
-    print("注：no_agent 脚本任务静默是设计（有事才输出），不参与空转考核")
+    print("注：no_agent 脚本任务的正文在 header 的 --- 之后（不是 ## Response），已按真实内容计动手；"
+          "它们只看「有没有干活」，不参与空转考核")
     rows = []
     minute_count = Counter()
     for j in jobs:
         jid = j.get("id") or j.get("job_id") or ""
         name = (j.get("name") or "")[:26]
         sched = sched_text(j.get("schedule"))
-        total, skipped, silent, acted, last = scan_output(jid)
+        total, skipped, silent, acted, last = scan_output(jid, bool(j.get("no_agent")))
         idle = skipped + silent
         rate = (idle / total * 100.0) if total else 0.0
         rows.append({

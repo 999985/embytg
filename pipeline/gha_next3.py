@@ -210,6 +210,7 @@ CHARGE_FREE_WHY = {
     "hint_no_episodes",                                   # 源成功列集但 0 集（E233）
     "hint_parked_source",                                 # 该源对这部剧已明确无集（E239）
     "hint_fetch_failed",                                  # 点名源当次取不到（30min 后重试）
+    "ep_backoff",                                         # 按集失败记忆冷却中（E516）
 }
 NEW_BUILDER = os.path.join(HERE, "build_three_queues.py")
 NEW_REFRESH = os.path.join(HERE, ".gha_new_refresh.json")
@@ -2613,6 +2614,7 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
     _below_stock = 0
     _bad_quality = 0
     _bad_size = 0
+    _backoff_skipped = 0
     if by_ep:
         _veto_keys = [k for k in by_ep if _VETO.denied(item2.get("tmdb"), k[0], k[1])]
         if _veto_keys:
@@ -2620,9 +2622,34 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
             _bad_quality = _veto_skipped
             for _k in _veto_keys:
                 by_ep.pop(_k, None)
+    # 2026-12-12（E516）：**按集失败记忆同样要在探测之前生效。**
+    # 旧代码只在落 claim 前拿 `_jk` 做一次原始字符串比对，而 job 是 try_new
+    # 先搜源站、先过预检才造出来的 —— 拦在 claim 只是「不落 claim」，请求已经付了；
+    # 且键有两种格式（state_key / fill-ep），fill 写的那 206 条在 new 车道永远不匹配。
+    # 这里按 (tmdb, season, ep) 归一、整集摘掉：不搜源站、不预检、不四连查。
+    # 尾部若一集不剩，返回 charge-free 的 `ep_backoff`（不是 series_complete ——
+    # 那会冻 7 天，冷却到期也不会自己回来）。
+    if by_ep:
+        _blk_idx = GS.episode_blocked_index()
+        _blk_rows = [k for k in by_ep
+                     if k[1] in _blk_idx.get((int(item2.get("tmdb") or 0), k[0]), {})]
+        if _blk_rows:
+            _backoff_skipped = len(_blk_rows)
+            for _k in _blk_rows:
+                by_ep.pop(_k, None)
+            print("new: 按集退避跳过 %d 集 %s（%s，0 次探测）"
+                  % (_backoff_skipped, series_name[:30],
+                     ", ".join("S%dE%d" % (a, b) for a, b in _blk_rows[:6])),
+                  file=sys.stderr, flush=True)
+    if not by_ep and _backoff_skipped:
+        return item2, None, "ep_backoff"
     if by_ep:
         _miss = [k for k in by_ep if k not in _have_keys]
         if not _miss:
+            # 有集被「按集退避」摘掉时不能说 series_complete（7 天冻整部剧），
+            # 否则冷却到期后也不会自己回来 —— 交给 charge-free 的 ep_backoff。
+            if _backoff_skipped:
+                return item2, None, "ep_backoff"
             return item2, None, "series_complete"
         # 2026-11-13 二次修正：Emby 索引滞后于 teldrive 入库。刚 finish 的集
         # 在库里已经有 state_key/resource_state，但 Emby 还没建条目，于是这里
@@ -3047,6 +3074,25 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
     if missing and len(missing) < _before:
         print("fill: 跳过 %d 集已确认在库（按集冷却中）"
               % (_before - len(missing)), file=sys.stderr, flush=True)
+    # 2026-12-12（E516）：**按集失败记忆在 fill 上也要生效。**
+    # 旧判据只读 `.gha_new_done.json`（fill_ep_present / fill_no_source 那类「不用再试」
+    # 的冷却），而预检「不是视频」写的是 `.gha_ep_fail.json` —— 两张表、两种键、
+    # 互不相认。实测该表 725 条 preflight 记录累计 7383 次白探（单集最高 899 次，
+    # 冷却写着 30 天却每轮都被重撞，代价是源站请求 + lane 墙钟）。
+    # 现在按 (tmdb, season, ep) 归一判一次，两种历史键格式都算冷却。
+    try:
+        _tmdb_i = int(item.get("tmdb"))
+    except (TypeError, ValueError):
+        _tmdb_i = 0
+    if _tmdb_i:
+        _blk = GS.episode_blocked_index().get((_tmdb_i, _season), {})
+        if _blk:
+            _bskip = sorted(int(e) for e in missing if int(e) in _blk)
+            if _bskip:
+                missing = [int(e) for e in missing if int(e) not in _blk]
+                print("fill: 按集退避跳过 %d 集 %s S%d %s（失败记忆冷却中，0 次重探）"
+                      % (len(_bskip), item.get("series"), _season, _bskip[:8]),
+                      file=sys.stderr, flush=True)
     # 2026-12-03（E3xx）：**差集判断，逐集探测只留给真未知的集。**
     # 与 pick_new_episode 的口径一致：state_key 里登记过的集不可能是「缺」，
     # 逐集 episode_anywhere() 只会确认一遍、记一条 duplicate、再把每集 4 次查询
@@ -4434,7 +4480,10 @@ def main():
         # new2/new3 这类是实时搜源站生成 job，不经过 items 列表。
         # 所以必须在落 claim 前最后拦一次，否则下不动的集会无限重领。
         _jk = str(job.get("key") or job.get("video_id"))
-        if _jk in GS.episode_blocked_set():
+        # 2026-12-12（E516）：按集冷却的键有两种历史格式（state_key / fill-ep），
+        # 原始字符串比对只认「写它的人用的那一种」——fill 写的 206 条在 new 车道上
+        # 永远匹配不到，同一集照样被领走。先按原文精确判，再按 (tmdb,s,e) 归一判。
+        if _jk in GS.episode_blocked_set() or GS.episode_blocked_canonical(_jk):
             skip_reasons["ep_backoff"] = skip_reasons.get("ep_backoff", 0) + 1
             attempts += 1
             continue

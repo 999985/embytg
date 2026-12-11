@@ -1952,6 +1952,68 @@ def episode_blocked_set():
             if isinstance(v, dict) and now < float(v.get("next_check") or 0)}
 
 
+# 2026-12-12（自醒，E516）：**同一张按集失败表被写成了两种键格式，读侧只认其中一种。**
+# 证据：`.gha_ep_fail.json` 1002 条 = `tv|id:<tmdb>|(<s>, <e>)|<quality>` 796 条
+# （new 车道 / gha_cancel 写）+ `fill-ep:<tmdb>:S<s>:E<e>` 206 条（fill 车道写）；
+# 而 fill 车道的跳过判据走的是**另一张表** `.gha_new_done.json`（`new_done_hot_set()`），
+# 于是 `.gha_ep_fail` 的 `next_check` 在 fill 上完全不生效 —— 725 条
+# `source_preflight_not_video` 累计 **7383 次**白探（单集最高 899 次，30 天冷却躺着被重撞）；
+# new 车道的 claim 闸 `_jk in episode_blocked_set()` 用**原始字符串**比对，fill 写的
+# `fill-ep:` 键永远匹配不上 → 同一集在两条车道都能绕过冷却。
+# 修法：键归一成 (tmdb, season, ep) 再判，两种历史格式都能读，一次解析后按 mtime 缓存
+# （缓存必须有失效机制：mtime+size 变或 60s TTL）。
+_EP_ID_RE = re.compile(
+    r"^(?:tv\|id:(\d+)\|\(\s*(\d+)\s*,\s*(\d+)\s*\)"
+    r"|fill-ep:(\d+):S(\d+):E(\d+))")
+
+
+def parse_ep_identity(video_id):
+    """把两种历史键格式归一成 (tmdb, season, ep)；解析不了返回 None。"""
+    m = _EP_ID_RE.match(str(video_id or "").strip())
+    if not m:
+        return None
+    try:
+        if m.group(1) is not None:
+            return int(m.group(1)), int(m.group(2)), int(m.group(3))
+        return int(m.group(4)), int(m.group(5)), int(m.group(6))
+    except (TypeError, ValueError):
+        return None
+
+
+_EP_BLOCK_CACHE = {"sig": None, "ts": 0.0, "idx": {}}
+
+
+def episode_blocked_index():
+    """{(tmdb, season): {ep: rec}} —— 仍在冷却期的集，两种键格式都算。"""
+    now = time.time()
+    try:
+        st = os.stat(EP_FAIL)
+        sig = (st.st_mtime, st.st_size)
+    except OSError:
+        return {}
+    c = _EP_BLOCK_CACHE
+    if c["sig"] == sig and now - c["ts"] < 60:
+        return c["idx"]
+    idx = {}
+    for k, v in _ep_fail_load().items():
+        if not isinstance(v, dict) or now >= float(v.get("next_check") or 0):
+            continue
+        ident = parse_ep_identity(k)
+        if not ident:
+            continue
+        idx.setdefault((ident[0], ident[1]), {})[ident[2]] = v
+    c["sig"], c["ts"], c["idx"] = sig, now, idx
+    return idx
+
+
+def episode_blocked_canonical(video_id):
+    """这一集（任一历史键格式）现在是否在冷却期。"""
+    ident = parse_ep_identity(video_id)
+    if not ident:
+        return False
+    return ident[2] in episode_blocked_index().get((ident[0], ident[1]), {})
+
+
 def clear_episode_failure(video_id):
     """这一集成功了 —— 清掉它的失败记录。"""
     vid = str(video_id or "").strip()

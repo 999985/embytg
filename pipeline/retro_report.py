@@ -116,7 +116,7 @@ def throughput(hours=24, now=None, db=None):
 
 _ELAPSED_RE = re.compile(r"\belapsed=([0-9.]+)s")
 
-# 2026-12-12（E514，复盘官）：**窗口化**。旧实现把整份日志（含 12-09 一次
+# 2026-12-12（E515，复盘官）：**窗口化**。旧实现把整份日志（含 12-09 一次
 # 收尾批次的 3995 部）当成「今天的单部成本」，报告中位恒为 39.0 秒 ——
 # 而那批迁移 12-09 22:19 就结束了，今天窗口内一条都没有。
 # 后果：复盘官按「单部成本高 → 找最贵的一步」去优化 pertitle_migrate 的
@@ -127,7 +127,7 @@ _ELAPSED_RE = re.compile(r"\belapsed=([0-9.]+)s")
 MIGRATE_WINDOW_H = float(os.environ.get("RETRO_MIGRATE_WINDOW_H", "24"))
 
 
-def _stat_block(cost, ok, fail, reasons, fail_elapsed):
+def _stat_block(cost, ok, fail, reasons, fail_elapsed, elapsed_only=None):
     return {
         "ok": ok, "fail": fail,
         "fail_rate": round(100.0 * fail / max(ok + fail, 1), 1),
@@ -136,7 +136,10 @@ def _stat_block(cost, ok, fail, reasons, fail_elapsed):
         "p90_sec": round(sorted(cost)[min(len(cost) - 1, int(0.9 * len(cost)))], 1) if cost else None,
         "cost_n": len(cost),
         "fail_median_sec": round(statistics.median(fail_elapsed), 1) if fail_elapsed else None,
-        "total_h": round(sum(cost) / 3600.0, 2) if cost else None,
+        # total_h 只累加自报的 elapsed=：墙钟差回落时它是「行间距之和」，
+        # 报成累计耗时会让「累计 46 小时」这种数字失真（E515 回归钉住）。
+        "total_h": (round(sum(elapsed_only) / 3600.0, 2)
+                    if elapsed_only else None),
         "top_reasons": reasons.most_common(5),
     }
 
@@ -209,7 +212,7 @@ def migrate_stats(window_h=None):
             prev = ts
     cost = cost_elapsed or wall
     src = "elapsed" if cost_elapsed else ("wallclock" if wall else "none")
-    out = _stat_block(cost, ok, fail, reasons, fail_elapsed)
+    out = _stat_block(cost, ok, fail, reasons, fail_elapsed, elapsed_only=cost_elapsed)
     out.update({
         "window_h": win,
         "cost_src": src,
