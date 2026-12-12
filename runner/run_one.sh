@@ -681,7 +681,7 @@ if [ "$SLOT" = "1" ]; then
         FINISH_OK=1
         break
       fi
-      # 2026-12-12（E528）：43 = 画质门槛的**确定性**拒绝。字节已经 ffprobe 量过，
+      # 2026-12-12（E529）：43 = 画质门槛的**确定性**拒绝。字节已经 ffprobe 量过，
       # 重跑拿到同一份文件、同一个结论 —— 再循环 4 轮只会白等，最后隔离 claim
       # 发一条要人处置的 P1（实测源站只给 720p 的新增剧）。就地收尾。
       [ "$FINISH_RC" -eq 43 ] && break
@@ -1365,7 +1365,7 @@ for attempt in 1 2; do
     FINISH_OK=1
     break
   fi
-  # 43 = 画质门槛确定性拒绝（见 resume 分支同名注释，E528）
+  # 43 = 画质门槛确定性拒绝（见 resume 分支同名注释，E529）
   [ "$FINISH_RC" -eq 43 ] && break
   log "FINISH attempt $attempt failed (rc=$FINISH_RC); see $WORK/finish.log"
   [ "$attempt" -eq 1 ] && sleep 30

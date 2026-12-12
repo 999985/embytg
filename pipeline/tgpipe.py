@@ -1187,6 +1187,54 @@ def _has(idx, anchors, qual, tail=()):
     return False
 
 
+_UPG_SIZES = {"v": None}
+
+
+def existing_sizes():
+    """(anchor, qual, tail) → 库内该片该档的**最大体积**。
+
+    2026-12-12 用户口径：「如果存在可以对比画质，好的可以替换；以后定时任务同理，
+    可替换或多版本。」同集时长相同，体积比 ≈ 码率比，所以体积足够判「谁更好」，
+    不必等 Emby 出 MediaStreams（那条路要等扫描，判在入库前根本拿不到）。
+    """
+    if _UPG_SIZES["v"] is not None:
+        return _UPG_SIZES["v"]
+    out = {}
+    try:
+        rows = sql("select name, size from teldrive.files where kind='file' and status='active'")
+    except Exception as e:
+        print("# existing_sizes: 查询失败，本轮跳过比画质 " + str(e)[:60], file=sys.stderr)
+        rows = ""
+    for line in (rows or "").splitlines():
+        n, _, szs = line.rpartition("|")
+        if not n or n.lower().endswith(".nfo"):
+            continue
+        try:
+            sz = int(szs or 0)
+        except ValueError:
+            continue
+        if sz <= 0:
+            continue
+        qual = _file_qual(n)
+        if qual == "*":
+            continue
+        mid = None
+        mm = re.search(r"tmdb(?:id)?[-=](\d+)", n, re.I)
+        if mm:
+            mid = mm.group(1)
+        title = re.split(r"\s*[（(]\d{4}|\s*[{[]tmdb|\s+S\d{2}E\d{2}", n)[0]
+        nt = norm_title(title)
+        anchors = (["id:" + mid] if mid else []) + (["n:" + nt] if nt else [])
+        sem = re.search(r"S(\d{2})E(\d{2})", n)
+        tail = (int(sem.group(1)), int(sem.group(2))) if sem else ()
+        for a in anchors:
+            k = (a,) + tail + (qual,)
+            if sz > out.get(k, 0):
+                out[k] = sz
+    _UPG_SIZES["v"] = out
+    return out
+
+
 # ---------------- 扫描 ----------------
 async def scan_channels(names, limit, state, full=False):
     from telethon import TelegramClient
@@ -1330,6 +1378,7 @@ def dedupe(items, state, idx=None):
     if idx is None:
         idx = existing_index()
     mv_idx, ep_idx = idx
+    sizes = existing_sizes()          # 「存在就比画质」用的体积索引（进程内缓存一次）
     # state 里已登记条目的锚点集合：即使库内文件被删/改名也不会重复上片
     st_mv, st_ep = set(), set()
     for v in state["keys"].values():
@@ -1392,10 +1441,36 @@ def dedupe(items, state, idx=None):
         # 主 key 用最强锚点（TMDB ID 优先），保证跨批次/跨年/跨改名也判重
         key = f'{it["kind"]}|{anchors[0]}|{tail}|{qual}'
         it["key"] = key
+        def _try_upgrade(why):
+            """该条是否值得当升级收下：体积 ≥ 旧文件×1.3 才收，且只记一条候选。"""
+            try:
+                import upgrade_probe as _up
+                ok, new, old = _up.compare(it, sizes, anchors, qual, tail)
+            except Exception as e:
+                print("# 比画质失败(%s)：%s" % (why, str(e)[:60]), file=sys.stderr)
+                return False
+            if not ok:
+                return False
+            _up.record(it, new, old, why)
+            it["upgrade"] = True
+            return True
+
         if key in state["keys"] or key in seen:
+            # 同批次重复（key in seen）永不升级，否则同一轮会自己跟自己比。
+            if key not in seen and _try_upgrade("本管线已有"):
+                seen.add(key)
+                kept.append(it)
+                continue
             it["skip"] = "本管线已有"
             continue
         if _has(cur, anchors, qual, tail) or _has(st_cur, anchors, qual, tail):
+            # 2026-12-12 用户口径：「存在就比画质，好的可以替换或多版本；以后定时任务同理」。
+            # 同集同档但新文件明显更大 → 不再一律丢弃，标 upgrade 放行，
+            # 由 apply 落地成 <原名>-HQ 与旧片并存（旧片一个字节都不删）+ mtime 回拨。
+            if _try_upgrade("库内已有同画质"):
+                seen.add(key)
+                kept.append(it)
+                continue
             it["skip"] = "库内已有同画质"
             continue
         _mine = _qr.get(qual, 0)
@@ -1586,6 +1661,13 @@ async def apply(items, state, dry=False, c=None, dst=None):
                       f'（{it.get("qual")} 但码率过低）', flush=True)
                 continue
             folder, fname = file_name(it)
+            # 2026-12-12 用户口径：「存在就比画质，好的可以替换或多版本」。
+            # 同集同档但新文件明显更好（dedupe 已按体积比 1.3 判过）→ 加 -HQ 后缀并存：
+            # 旧片一个字节都不删，多版本由 Emby 的 PUK 折叠挂成一个条目；
+            # 再回拨新片 mtime，让折叠后默认播的是这一份（COEXIST_MTIME_BACKOFF_S）。
+            if it.get("upgrade"):
+                _stem, _ext = os.path.splitext(fname)
+                fname = _stem + "-HQ" + _ext
             parts = it.get("parts") or [it["msg"]]
             lib = it.get("lib") or ("其他片" if it["kind"] == "movie" else "国产剧")
         except Exception as e:
@@ -1673,6 +1755,33 @@ async def apply(items, state, dry=False, c=None, dst=None):
                 it["_landed"] = [f"/mnt/embytg/Movies/{lib}/{folder}/{nm}" for nm in sent_names]
             else:
                 it["_landed"] = [f"/mnt/embytg/TV/{lib}/{folder}/Season {it['season']:02d}/{fname}"]
+            # 多版本要「新的成为 Default」：Emby 的 DateCreated 取文件 mtime，
+            # 同 PUK 组里**最早**那条做卡片且 Type=Default（隔离实例实测）。新片天然更晚，
+            # 不回拨的话折叠后客户端默认播的还是旧低画质。只改 mtime，字节零改动。
+            # 旧片一个都不删 —— 用户口径「低画质不删，好画质并存入库」。
+            if it.get("upgrade"):
+                _bk = int(os.environ.get("COEXIST_MTIME_BACKOFF_S", "3600") or 0)
+                try:
+                    _p = _host_media_path(it["_landed"][0])
+                    # 刚 register 完 VFS 还没刷出新文件（实测 ENOENT），等一下再动手，
+                    # 否则回拨必然失败 → 折叠后默认播的还是旧片。
+                    for _w in range(6):
+                        if os.path.exists(_p):
+                            break
+                        time.sleep(2)
+                    _d, _bn = os.path.dirname(_p), os.path.basename(_p)
+                    _ep = ("E%02d" % it["episode"]) if it.get("kind") != "movie" else ""
+                    _sib = [os.stat(os.path.join(_d, x)).st_mtime for x in os.listdir(_d)
+                            if x != _bn and x.lower().endswith((".mp4", ".mkv", ".m4v"))
+                            and (_ep in x if _ep else True)]
+                    if _sib and _bk > 0:
+                        _tgt = min(_sib) - _bk
+                        os.utime(_p, (_tgt, _tgt))
+                        print("  多版本：新片 mtime 回拨到 %d（旧片最早 %d，回拨 %ds）"
+                              % (_tgt, min(_sib), _bk), flush=True)
+                except OSError as e:
+                    print("  ! 回拨 mtime 失败（Default 可能仍是旧片）：%s" % str(e)[:70],
+                          file=sys.stderr)
             # 2026-11-14（E084）：转存必须**同步写 NFO**，否则 Emby 拿文件名当分集标题。
             # 实测：转存的《百年孤独 S02E01》在客户端显示「百年孤独 S02E01 - 2160p」，
             # 而下载上传那条路显示真实分集名。原因是 tgpipe 全程不生成 NFO，

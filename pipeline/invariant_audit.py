@@ -301,6 +301,7 @@ def collect():
     bad = {}
     keys = {}
     landed_of = {}
+    pending_unprobed = set()
     now = time.time()
     for rel, w, h, size, dur, landed, kind, note, tmdb in rows:
         k = norm_key(rel)
@@ -327,6 +328,10 @@ def collect():
         ik = identity_key(rel, "episode", tmdb) if kind == "episode" else None
         if ik:
             keys.setdefault(ik, []).append((rel, w, h, size, dur))
+            # E530：档位未知且仍在探测宽限内 —— 这份文件的画质档还不可信，
+            # 不能拿它参与 A7 的「档位是否互不重复」判定。
+            if (w == 0 or h == 0) and (not landed or (now - landed) <= PROBE_GRACE):
+                pending_unprobed.add(rel)
         p = os.path.join(MNT, rel)
         _exists = os.path.exists(p)
         _mt = 0.0
@@ -341,11 +346,37 @@ def collect():
             bad.setdefault("A6_no_nfo", set()).add(k)
     # A7 同身份键：只有「合法多版本形状」才放行（同目录 + 档位互不重复），
     # 其余（同 Path 重复 / 跨目录同集 / 同档两份）仍算重复键。
-    for _ik, v in keys.items():
-        if len(v) > 1 and classify_identity_group(v) == "dup":
-            bad.setdefault("A7_dup_key", set()).update(norm_key(p[0]) for p in v)
+    bad.setdefault("A7_dup_key", set()).update(
+        a7_dup_rels(keys, pending_unprobed))
 
     return bad, landed_of
+
+
+def a7_dup_rels(keys, pending_unprobed=()):
+    """A7 判据本体：返回该报「重复键」的 rel 集合（抽出来才能单测）。
+
+    `keys` = {身份键: [(rel, w, h, size, dur), …]}。
+    `pending_unprobed` = 档位未知且还在探测宽限内的 rel（E530）：整组只要有一份
+    这样的文件，dup 结论就不成立 —— `classify_identity_group` 对 w/h=0 一律
+    判 dup（保守、不放行），而升级件刚落地时探针还没量宽高，这一条会把手洗的
+    合法多版本误报成重复键 P1（12-12 14:55 实测 A7 新增 6 条，其中 4 条在
+    20 分钟内被探针自证为 version）。与 A3 同一口径：宽限内不判，下一轮再判。
+    """
+    pending = set(pending_unprobed or ())
+    out = set()
+    for _ik, v in keys.items():
+        if len(v) < 2:
+            continue
+        rels = [p[0] for p in v]
+        # 宽限只保护「档位未知」这一种不确定；同 Path 重复、跨目录同身份是真错挂，
+        # 与探针无关，必须照报（否则会吞掉真重复）。
+        if (len(set(rels)) == len(rels)
+                and len({os.path.dirname(r) for r in rels}) == 1
+                and any(r in pending for r in rels)):
+            continue
+        if classify_identity_group(v) == "dup":
+            out.update(norm_key(p[0]) for p in v)
+    return out
 
 
 def load_base():

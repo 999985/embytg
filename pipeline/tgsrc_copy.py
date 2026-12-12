@@ -197,8 +197,29 @@ def upload_budget(size_bytes, mbps, jobs):
         per_chunk = 1800
     else:
         per_chunk = int(min(2700, max(1800, (chunk / 1e6) / max(0.05, mbps) * 1.8 + 180)))
-    budget = per_chunk + 420
-    return max(900, min(3600, budget))
+    # 2026-12-12（磁盘/清理轮）：旧预算只按「一个区段」推算 —— 1.66GB@0.57MB/s 需要
+    # 约 2900s，预算却恒定 900s，探针每轮准点 SIGKILL，E209 连续两轮被判「上传超时/死号」，
+    # 1.66GB 文件滞留在 media.emos（白占盘 + 每轮多烧一次源站下载）。
+    # 现在按 体积 ÷ 实际并发折算吞吐 估总时长；慢≠死，传得完就给够预算，仍受窗口剩余钳制。
+    try:
+        _sz = float(size_bytes or 0)
+    except (TypeError, ValueError):
+        _sz = 0.0
+    try:
+        _ej = max(1, int(jobs))
+        if RUNNER not in sys.path:
+            sys.path.append(RUNNER)
+        import pc_upload as _pu                              # noqa: WPS433
+        _ej = max(1, int(_pu.jobs_for_rate(mbps, jobs)))
+    except Exception:                                        # noqa: BLE001
+        _ej = 1                      # 算不出来就按单 worker 保守估，宁可预算偏大
+    if _sz > 0 and mbps > 0:
+        _need = (_sz / 1e6) / max(0.05, mbps * _ej) * 1.5 + 300
+    else:
+        _need = 0
+    budget = max(per_chunk + 420, _need)
+    _cap = int(os.environ.get("EMOS_UPLOAD_MAX_S", "5400") or 5400)
+    return max(900, min(_cap, budget))
 
 
 def load_env(path=ENV):
@@ -290,12 +311,14 @@ def upload(env, slot, path):
         _sz = 0
     _jobs = int(os.environ.get("TG_UPLOAD_JOBS", "8") or 8)
 
+    _progress_seen = [False]          # 已有区段落地 = 号活着；探针的使命到此为止
+
     def _budget_now():
         _b = upload_budget(_sz, slot_mbps(slot), _jobs)
         # 探针预算：第一个「没验证过今天还活着」的号，只给 EMOS_PROBE_S（默认 600s）。
         # 落地任何区段=活着，继续给它整预算；一个字节都没落地=死号，立刻换下一个。
         _p = int(os.environ.get("EMOS_PROBE_S", "0") or 0)
-        if _p > 0:
+        if _p > 0 and not _progress_seen[0]:
             _b = min(_b, _p)
         # 2026-11-24：夜间窗口（EMOS_DEADLINE=epoch）不能把单次上传预算开到窗口之外，
         # 否则 systemd 到点 SIGTERM 连人带文件一起砍，日志里连「完成 x/y」都等不到。
@@ -338,6 +361,15 @@ def upload(env, slot, path):
                 _prog = max(int(_m.group(1)), _exist)
             elif _exist:
                 _prog = _exist
+            # 2026-12-12：超时但**有区段落地** = 慢但活着，不是死号。探针的目的只是
+            # 「第一次判断这个号今天还活不活」，落地过就该解除钳制、按体积预算续传
+            # （manifest 跨轮续传，已落地的区段不重传）。旧代码一律 raise →
+            # 1.66GB@0.57MB/s 永远在 900s 被杀，E209 两轮 0 产出 + 1.66G 滞留。
+            if _prog and _prog > 0 and not _progress_seen[0]:
+                _progress_seen[0] = True
+                print("  超时但有 %d 个区段落地 = 号活着（慢≠死）→ 解除探针钳制，"
+                      "按体积预算续传" % _prog, flush=True)
+                continue
             raise UploadTimeout("上传超时（%ds，%.2fGB，slot%s）" % (_budget, _sz / 1e9, slot),
                                 progress=_prog)
         out = (r.stdout or "") + (r.stderr or "")
