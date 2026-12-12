@@ -324,7 +324,18 @@ def write_journal(job, stage, extra=None):
     return path
 
 
+def _coexist():
+    """2026-12-12 用户政策：「升级画质是多版本同存画质，不必要更换，除非是广告才删」。
+
+    1 = 升级后旧片保留原名、新片以 -hq/-HQ 后缀并存（Emby 按 PUM/PUK 折叠成一个
+    条目多版本，诛仙 S01E03 已实测 2 个 MediaSource）；0 = 回到旧行为（旧片改名 .dup）。
+    """
+    return os.environ.get("UPGRADE_COEXIST", "1") == "1"
+
+
 def rename_old_to_dup(job):
+    if _coexist():
+        return "", "coexist"
     old_rel = str(job.get("old_rel") or "")
     if not old_rel:
         raise RuntimeError("upgrade 缺少 old_rel")
@@ -366,6 +377,21 @@ def restore_dup(job):
         os.rename(src, dst)
         moved.append(os.path.basename(dst))
     return "restored:%d" % len(moved)
+
+
+def _dup_to_drop(job, dup_rel):
+    """本轮该删的旧版路径；coexist 模式或保留开关下**一律不删**。
+
+    2026-12-13（E546）：9a42c24 把升级改成「旧片保留、多版本同存」，但收尾还用
+    `dup_rel or old_rel + ".dup"` 兜底 —— coexist 下 dup_rel 留空，兜底仍指向历史
+    遗留的 .dup 文件，于是「并存」车道还是会把旧低画质删掉（用户口径：只有广告才删）。
+    判据只留这一处：coexist 就是不删，非 coexist 才回到 E198 的清理。
+    """
+    if _coexist() or os.environ.get("EMBYTG_KEEP_DUP") == "1":
+        return ""
+    if dup_rel:
+        return dup_rel
+    return (str(job.get("old_rel") or "") + ".dup") if job.get("old_rel") else ""
 
 
 def drop_superseded_dup(job, dup_rel):
@@ -949,7 +975,7 @@ def main():
                 job["pre_dup"] = True
                 save_claim(claim_path, job)
 
-            if job.get("pre_dup"):
+            if job.get("pre_dup") and not _coexist():
                 write_journal(job, "before_pre_dup")
                 _, action = rename_old_to_dup(job)
                 pre_dup_renamed = True
@@ -1012,9 +1038,9 @@ def main():
                 int(manifest["actual_height"]), timeout=180,
                 allow_missing=emby_pending)
 
-            dup_rel = (old_rel + ".dup") if job.get("pre_dup") else ""
+            dup_rel = (old_rel + ".dup") if (job.get("pre_dup") and not _coexist()) else ""
             if job.get("upgrade"):
-                if not job.get("pre_dup"):
+                if not job.get("pre_dup") and not _coexist():
                     write_journal(job, "before_old_rename", {"new_file_id": fid})
                     _, action = rename_old_to_dup(job)
                     write_journal(job, "old_renamed", {
@@ -1025,6 +1051,10 @@ def main():
                     if not wait_td_path_present(old_rel + ".dup", 180):
                         raise RuntimeError("旧文件 .dup 未进入 teldrive")
                     dup_rel = old_rel + ".dup"
+                elif _coexist() and old_rel:
+                    # 并存模式：旧片原样留着，只记一行日志方便对账
+                    write_journal(job, "coexist_keep_old",
+                                  {"new_file_id": fid, "old_rel": old_rel})
                 wait_mount_file(target, 120)
                 refresh_episode(job)
                 r2 = run([sys.executable, os.path.join(HERE, "post_ingest.py"),
@@ -1054,10 +1084,11 @@ def main():
             # 洗完就把旧版字节删掉（E198）：改名只是让 Emby 看不见，
             # 不删会一直占 TG 配额，还让 Emby 集数 > 文件数（对账常驻 False）。
             # 放在 resource_state --scan 之后：drop_old 的体积安全闸要读到新文件台账行。
+            # E546：删不删只由 _dup_to_drop 一处判；coexist 模式下恒为 ""（旧片保留）。
             if job.get("upgrade"):
-                drop_superseded_dup(job, dup_rel or
-                                    ((str(job.get("old_rel") or "") + ".dup")
-                                     if job.get("old_rel") else ""))
+                _drop = _dup_to_drop(job, dup_rel)
+                if _drop:
+                    drop_superseded_dup(job, _drop)
 
             con = sqlite3.connect("file:%s?mode=ro" % A.TGDB, uri=True, timeout=30)
             keyrow = con.execute("select k from state_key where k=?",

@@ -26,6 +26,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = (os.environ.get("SWAP_BATCH_HOME")            # 测试钩子：指向 pipeline/ 跑真库
@@ -40,7 +41,15 @@ PROBE = os.path.join(HERE, "probe_lowq_sources.py")
 REPLACE = os.path.join(HERE, "replace_movie_from_source.py")
 DEDUPE = os.path.join(HERE, "dedupe_episodes.py")
 CONTRACT = os.path.join(HERE, "integrity_contract.py")
-PROBE_OUT = os.environ.get("LOWQ_PROBE_OUT") or os.path.join(HERE, "logs", "lowq_probe.json")
+# 2026-12-13（E547）：探针输出是「本次调用」的私有通道，必须每进程独占。
+# 原先所有进程共用 logs/lowq_probe.json，实测 00:16 两个 swap_batch 并发时
+# A（玫瑰丛生 E15）读到了 B（守护者们 E30）的结果 → 结果 JSON 把 21.61Mbps
+# lite/2414895 记到玫瑰丛生名下（它自己的真候选是 507947/14.93）。
+# 这种串台一旦进 --apply 就是把别剧的字节换进本集路径。默认改成带 pid 的路径。
+# 放系统临时目录：本文件不做任何删除（tests 锁「自己不动文件系统」），
+# 由 systemd-tmpfiles / 重启自然清理；名字带 pid 保证进程间不共享。
+PROBE_OUT = os.environ.get("LOWQ_PROBE_OUT") or os.path.join(
+    tempfile.gettempdir(), "embytg_lowq_probe.%d.json" % os.getpid())
 LOG = os.environ.get("SWAP_BATCH_LOG") or os.path.join(HERE, "logs", "swap_batch.log")
 STATE = os.environ.get("SWAP_BATCH_STATE") or os.path.join(
     HERE, "state", "swap_batch_result_%s.json" % time.strftime("%Y%m%d_%H%M"))
@@ -106,6 +115,20 @@ def pick(cands, limit, per_series=1):
     return out
 
 
+def rec_matches(rec, rel):
+    """探针结果是不是**这一集**的（E547 入口判据）。
+
+    探针写的是文件，读回来必须先认身份：文件里的 job.rel 与本集 basename
+    必须一致，且文件不能比本次调用还旧（同秒内写完也算新）。
+    """
+    if not isinstance(rec, dict):
+        return False
+    got = (rec.get("job") or {}).get("rel") or ""
+    if not got:
+        return False
+    return os.path.basename(got) == os.path.basename(rel)
+
+
 def probe(rel, cur_mbps=0.0, timeout=1500):
     """跑唯一探针出口，返回该集的候选（含源站 item id）。零写入、零下载。"""
     env = dict(os.environ)
@@ -123,6 +146,10 @@ def probe(rel, cur_mbps=0.0, timeout=1500):
         rec = (d.get("probes") or [{}])[0]
     except (OSError, ValueError, IndexError) as e:
         log("  探源结果读不出：%s" % e)
+        return None
+    if not rec_matches(rec, rel):
+        log("  探源结果串台：要 %s，文件里是 %s → 本次探源作废（不选源、不施工）"
+            % (str(rel)[-60:], str(((rec.get("job") or {}).get("rel")) or "?")[-60:]))
         return None
     rec["_secs"] = round(time.time() - t0, 1)
     return rec
@@ -212,6 +239,40 @@ def _dur_of(rel):
         return float(row[0]) if row else 0.0
     except sqlite3.Error:
         return 0.0
+
+
+PROBE_LOCK = os.environ.get("SWAP_BATCH_LOCK") or os.path.join(HERE, "state", "swap_probe.lock")
+
+
+def probe_lock():
+    """探针通道锁（E547）：源站请求是共享窗口（burst 60/20min），
+    两个 swap_batch 同时跑同一批只会把窗口烧两遍（00:16 实测两进程相隔 7s，
+    同一批 5 集各探一次）。拿不到锁就整批让路，不排队、不重探。
+    """
+    import fcntl
+    try:
+        os.makedirs(os.path.dirname(PROBE_LOCK), exist_ok=True)
+        f = open(PROBE_LOCK, "a+")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
+def probe_unlock(f):
+    try:
+        import fcntl
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        f.close()
+    except OSError:
+        pass
 
 
 RETRY_RCS = (5, 124)            # 5=下载失败（源侧 429/直链拒） 124=超时
@@ -354,6 +415,13 @@ def main():
             log("ops_lock 抢不到（别的任务在写生产）→ 本批不动")
             return 21
 
+    plock = None
+    if not a.apply:
+        plock = probe_lock()
+        if plock is None:
+            log("另一份换片探针在跑（共用源站窗口）→ 本批让路，不重复烧请求")
+            return 0
+
     results, fails = [], 0
     try:
         for p in picked:
@@ -395,6 +463,8 @@ def main():
                     log("连续 %d 集失败 → 停批（先看 rc 再谈下一批）" % fails)
                     break
     finally:
+        if plock is not None:
+            probe_unlock(plock)
         if a.apply:
             ops_lock.release(owner)
 

@@ -560,7 +560,7 @@ def main():
                       "cur_unverified": not bool(cur),
                       "rejudged_ts": int(time.time())})
             inv[rel] = v
-        tmp = INV + ".tmp"
+        tmp = "%s.%d.tmp" % (INV, os.getpid())   # E547：并发探针不许共写同一个 tmp
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(inv, fh, ensure_ascii=False, indent=0)
         os.replace(tmp, INV)
@@ -684,8 +684,14 @@ def main():
     _now = int(__import__("time").time())
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        json.dump({"ts": _now, "ratio": RATIO, "probes": out},
-                  open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        # 2026-12-13（E547）：原子写。原先直接 open(p,"w") 先截断再写 1–2 MB，
+        # 并发读者（swap_batch）在窗口里读到半截 JSON，靠 ValueError 兜成
+        # 「探源失败」，或者在更早的窗口读到**上一个进程**的内容（串台）。
+        tmp = "%s.%d.tmp" % (p, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"ts": _now, "ratio": RATIO, "probes": out},
+                      f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
         print("\n结果已写 %s" % p)
     except Exception as e:                                      # noqa: BLE001
         print("写日志失败: %s" % e, file=sys.stderr)
@@ -744,7 +750,7 @@ def main():
                         "dead_why": _old.get("dead_why") or "",
                         # 观测到的源侧证据：listed=0 = 这轮没问成，不是「没有」
                         "no_answer": _v == "unverified" and not (rec.get("cands") or [])}
-        tmp = INV + ".tmp"
+        tmp = "%s.%d.tmp" % (INV, os.getpid())   # E547：并发探针不许共写同一个 tmp
         json.dump(inv, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=0)
         os.replace(tmp, INV)
         print("库存表已更新 %s（%d 条）" % (INV, len(inv)))

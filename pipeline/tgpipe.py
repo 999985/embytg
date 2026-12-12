@@ -1129,18 +1129,66 @@ def _gen_movie_nfo(it, media_path):
                                      it.get("year") or "")
 
 
+_LIB_TIER = {"v": None}
+_QUAL_RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "sd": 0}
+
+
+def _lib_tier_map():
+    """库内「文件名 → 实测档位」索引（resource_state 的 width/height，全量 ffprobe 过）。
+
+    为什么要它（E547，2026-12-13 画质官）：
+      `_file_qual()` 原来只看文件名，而库里 1152 条**低标**（名 720p、实测
+      1920x808 / 1440x1080 = 1080p，11-18 之前 height-first 命名留下的）+
+      715 条 4:3 与其它三把尺子不一致。去重守卫「库里已有更高画质」读的正是
+      这个名字档位：库内明明是 1080p 却报 720p，源站再出一条 1080p 同一集时
+      判不出「已有」→ 整条白下一遍（用户最恨的重复下载/返工）。
+      实测分辨率是唯一真源（probed_at 全量非空），名字降为兜底。
+    """
+    if _LIB_TIER["v"] is not None:
+        return _LIB_TIER["v"]
+    out = {}
+    try:
+        import sqlite3
+        from quality_gate import qual_from_dims          # 无循环依赖
+        db = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg.db")
+        con = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=15)
+        try:
+            for rel, w, h in con.execute(
+                    "select rel, width, height from resource_state "
+                    "where coalesce(width,0)>0 and coalesce(height,0)>0"):
+                nm = (rel or "").rsplit("/", 1)[-1]
+                if nm:
+                    out[nm] = qual_from_dims(w, h).lower()
+        finally:
+            con.close()
+    except Exception as e:                                # noqa: BLE001
+        print("# _lib_tier_map: 实测分辨率读不到，退回文件名判档 " + str(e)[:80],
+              file=sys.stderr)
+    _LIB_TIER["v"] = out
+    return out
+
+
 def _file_qual(n):
-    """从库内文件名解析画质；无法判定时返回 '*'（通配，宁可不上也不重复）。"""
+    """库内文件画质：**实测分辨率优先，名字兜底**；无法判定时返回 '*'（通配，宁可不上也不重复）。
+
+    E547：只升不降 —— 实测档更低时保留名字档。假 4K 存量由 A2/洗版清，
+    不在这道守卫里悄悄把「名 2160p 实 1080p」降成 1080p 去放行新候选。
+    """
     m = re.search(r"(2160p|1080p|720p)", n, re.I)
     if m:
-        return m.group(1).lower()
-    if re.search(r"2160|4K", n, re.I):
-        return "2160p"
-    if "1080" in n:
-        return "1080p"
-    if "720" in n:
-        return "720p"
-    return "*"
+        q = m.group(1).lower()
+    elif re.search(r"2160|4K", n, re.I):
+        q = "2160p"
+    elif "1080" in n:
+        q = "1080p"
+    elif "720" in n:
+        q = "720p"
+    else:
+        q = "*"
+    t = _lib_tier_map().get(n)
+    if t and (q == "*" or _QUAL_RANK.get(t, -1) > _QUAL_RANK.get(q, -1)):
+        return t
+    return q
 
 
 def _stream_qual(x):
