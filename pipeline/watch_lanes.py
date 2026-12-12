@@ -35,6 +35,7 @@ import sys
 import time
 
 LOOP_LOG = "/opt/embytg-runner/logs/loop.log"
+RUNNER_LOG = "/opt/embytg-runner/logs/runner.log"   # 本机 lane 共享追加日志（多写者）
 ENV_FILE = "/opt/embytg-runner/runner.env"
 DOCS_NODES = "/opt/embytg/docs/NODES.md"   # TG_NODE_SLOTS 的唯一真源（人读/人改的那一行）
 UNITS = {
@@ -445,6 +446,32 @@ def repair_remote_nodes(dry=False):
     return []
 
 
+def scan_runner_log_syntax(path=None, tail_n=400):
+    """E450 判据：最近 tail_n 行里有没有 bash 语法错误。
+
+    返回 (alerts, notes)。**必须读 bytes 再 replace 解码**：runner.log 是多写者
+    共享追加（本机 slot1/slot2 各自 `>>`，子进程 stdout 也进同一个文件），bash 的
+    4096 字节缓冲会在汉字中间切断，实测 320 行坏字节。原来用
+    `subprocess.run(..., text=True)` 严格 utf-8 解码：坏行一旦落进窗口就抛
+    UnicodeDecodeError，被 `except: pass` 吞掉 → 判据静默变绿（2026-12-13 E551）。
+    """
+    import subprocess as _sp
+    path = path or RUNNER_LOG
+    alerts, notes = [], []
+    try:
+        _r = _sp.run(["tail", "-n", str(tail_n), path], capture_output=True, timeout=10)
+        _tail = (_r.stdout or b"").decode("utf-8", "replace")
+        if _r.returncode != 0:
+            notes.append("runner.log 尾读失败 rc=%d，本轮 E450 语法检查无证据（不算干净）"
+                         % _r.returncode)
+        if "syntax error near unexpected token" in _tail or "syntax error: unexpected end of file" in _tail:
+            alerts.append("runner.log 出现 bash 语法错误（多半是热改运行中的脚本，E450）——"
+                          "正在跑的 lane 可能上传完不登记")
+    except Exception as e:                                   # noqa: BLE001
+        notes.append("E450 语法检查异常：%s" % str(e)[:80])
+    return alerts, notes
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true")
@@ -514,18 +541,12 @@ def main():
 
     # E450：热改正在运行的 bash 脚本 → 语法错误 → 上传完不登记（静默吃字节）。
     # 这类事故日志里只有一行 syntax error，没有任何指向「你改了文件」的线索，
-    # 所以必须显式盯：最近 2 小时日志里出现 bash 语法错误就报 P1。
-    try:
-        _tail = ""
-        import subprocess as _sp
-        _r = _sp.run(["tail", "-n", "400", "/opt/embytg-runner/logs/runner.log"],
-                     capture_output=True, text=True, timeout=10)
-        _tail = _r.stdout or ""
-        if "syntax error near unexpected token" in _tail or "syntax error: unexpected end of file" in _tail:
-            alert.append("runner.log 出现 bash 语法错误（多半是热改运行中的脚本，E450）——"
-                         "正在跑的 lane 可能上传完不登记")
-    except Exception:                                        # noqa: BLE001
-        pass
+    # 所以必须显式盯：最近 400 行出现 bash 语法错误就报 P1。
+    # 2026-12-13（E551）：判据抽成 scan_runner_log_syntax()，读 bytes 再 replace
+    # 解码 —— 共享日志里的坏字节不许把判据变成「静默通过」。
+    _e450_alerts, _e450_notes = scan_runner_log_syntax()
+    alert.extend(_e450_alerts)
+    notes.extend(_e450_notes)
 
     try:
         _rb = check_remote_nodes()

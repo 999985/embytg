@@ -100,6 +100,15 @@ LOCK = os.path.join(HERE, ".gha_next.lock")
 #   ③ timer_audit 读这个文件，持有超时 = 告警（不再等人去 fuser）。
 LANE_LOCK_MAX_SEC = int(os.getenv("EMBYTG_LANE_LOCK_MAX_SEC", "1200"))
 LANE_LOCK_BEAT_SEC = int(os.getenv("EMBYTG_LANE_LOCK_BEAT_SEC", "15"))
+# 2026-12-13 04:2x（巡检 04:05）：claim 写完后的「豁免」不能是无限期。
+# 证据：03:06–03:36 slot1、03:10–03:40 slot2 两端都等满 --lock-wait 1800s 才拿到
+#   `reason=busy`，而它的两道旁路都不成立（lane 分片不存在；看门狗 1200s 会杀）。
+#   推论只有一条：持锁进程 stage=claim_written（emit 之后）后卡住没退，看门狗
+#   因为「claim 已写盘，别打断 runner」整段豁免 → fill 锁被一个卡死进程占 30 分钟，
+#   同 lane 的 8 条 slot 全部 0 字节空转（近 3h 产能只剩 21%，daily_ops FAIL）。
+#   正确做法：claim 写盘到进程退出之间只该有毫秒级工作，给 60s 宽限够了；
+#   超过宽限说明它卡在退出路径上，claim 文件已在盘上，可以安全退出把锁交回。
+LANE_LOCK_CLAIM_GRACE_SEC = int(os.getenv("EMBYTG_LANE_LOCK_CLAIM_GRACE_SEC", "60"))
 _STAGE = {"name": "init"}
 
 
@@ -125,8 +134,12 @@ def _start_lock_watchdog(lane):
                                "max_sec": LANE_LOCK_MAX_SEC}, fh)
             except Exception:                            # noqa: BLE001
                 pass
-            # claim 已经写盘后再退出只会让 runner 空等，那时宁可让它跑完。
-            if held > LANE_LOCK_MAX_SEC and st != "claim_written":
+            # claim 写盘后给 60s 宽限（emit→退出是毫秒级）；超过仍不退＝卡在退出路径，
+            # claim 文件已在盘上，安全退出交锁。否则卡死进程会让整条 lane 等满 1800s。
+            over = held > LANE_LOCK_MAX_SEC and st != "claim_written"
+            over_claimed = (st == "claim_written"
+                            and held > LANE_LOCK_MAX_SEC + LANE_LOCK_CLAIM_GRACE_SEC)
+            if over or over_claimed:
                 print("  ! lane=%s 锁持有 %ds 超过上限 %ds（stage=%s）"
                       " → 主动退出把锁交回池子"
                       % (lane, held, LANE_LOCK_MAX_SEC, st),

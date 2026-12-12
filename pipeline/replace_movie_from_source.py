@@ -1290,6 +1290,31 @@ def swap_gate(mbps_old, mbps_hq, tier, ratio=None):
     return ok, why, need
 
 
+def preupload_quality_gate(rel, w, h, mbps_new):
+    """并存/换字节车道在**上传之前**对实测字节判画质。返回 (ok, why, need)。
+
+    E549（2026-12-13）：候选的「声明质量」可能在施工时已不存在/已过时 —— lite 老 id
+    从探针列表里消失，字节却仍是 206。闸门必须立在**实测**上：
+      ① 档位不降：实测 dims 的档位（`quality_gate.tier`，E505 后与命名同一把尺）
+         不得低于库内那一份；
+      ② 码率够高：`swap_gate`（max(该档兜底线, 旧片 × COEX_RATIO)）—— 与
+         coexist_need_mbps / C6 / 探针 RATIO 同一个函数、同一个数，不另立口径。
+    位置同样重要：必须在 pc_upload 之前，7GB 传完才发现不够高是最贵的位置。
+    """
+    import quality_gate as QG
+    old_mbps, old_tier = _rs_quality(rel)
+    if w and h:
+        t_new = QG.tier(int(w), int(h))
+        if QG.rank_of_dims(int(w), int(h)) < QG.rank_of_label(old_tier):
+            return (False, "实测档位 %s < 库内 %s（%dx%d）" % (t_new, old_tier or "?", int(w), int(h)),
+                    0.0)
+    else:
+        # 分辨率读不出时不猜档位：用库内档位判码率（宁严不松），并说明来源。
+        t_new = old_tier or "2160p"
+    ok, why, need = swap_gate(old_mbps, mbps_new, t_new)
+    return ok, why, need
+
+
 # 同剪辑闸（E541，2026-12-12 20:xx）：码率倍数不能代替「同一版内容」。
 # 实测 swap_gate 对剑来 5 组 `-HQ` 放行 4 组，可它们比旧侧长 357–499s（另一版剪辑），
 # 一旦换字节，用户默认播的就换了内容。745 批量从源站拿的候选也会带同样问题，
@@ -1828,6 +1853,29 @@ def main():
             except OSError:
                 pass
             return 14
+        # E549：声明质量可能在施工时已过时（药还在、只是探针列表里没有它）。
+        # 闸门立到**实测字节**上，仍在**上传之前**。
+        _w = _h = 0
+        try:
+            for _s in (info.get("streams") or []):
+                _sw, _sh = int(_s.get("width") or 0), int(_s.get("height") or 0)
+                if _sw and _sh:                     # 取第一条有分辨率的流（音频流宽高为 0）
+                    _w, _h = _sw, _sh
+                    break
+        except (TypeError, ValueError):
+            _w = _h = 0
+        _mbps_new = got * 8.0 / 1e6 / max(dur, 1.0)
+        _qok, _qwhy, _qneed = preupload_quality_gate(a.rel, _w, _h, _mbps_new)
+        print("  实测画质：%.2f Mbps%s（需 ≥ %.2f）→ %s"
+              % (_mbps_new, (" / %dx%d" % (_w, _h)) if (_w and _h) else "（分辨率未知）",
+                 _qneed, "放行" if _qok else "拒绝"), flush=True)
+        if not _qok:
+            print("  ⛔ 不换（%s），删除临时副本" % _qwhy)
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+            return 13
 
     class _A:
         pass

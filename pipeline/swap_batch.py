@@ -283,6 +283,12 @@ def probe_unlock(f):
 
 RETRY_RCS = (5, 124)            # 5=下载失败（源侧 429/直链拒） 124=超时
 RETRY_S = float(os.environ.get("SWAP_BATCH_RETRY_S") or 180)
+# E549（2026-12-13）：rc=9 = 凭据租约在「取号 → 上传」之间被产线抢走
+# （`SESSION_LEASE_DENIED` / 取号处 SystemExit 的「本机号都被占着」）。它不是源侧
+# 失败，不许记死链、也不该让整集放弃 —— 正确行为是**换号重跑**（重新排队取号）。
+SLOT_BUSY_RC = 9
+SLOT_RETRY_S = float(os.environ.get("SWAP_SLOT_RETRY_S") or 180)
+SLOT_RETRIES = int(os.environ.get("SWAP_SLOT_RETRIES") or 3)
 # 死链记忆：同一 (源, id) 下不动的直链，24h 内不再让批量去撞（lowq_reject 的 dead_links=1 天同口径）。
 INV = os.environ.get("LOWQ_PROBE_INV") or os.path.join(HERE, "state", "fake4k_probe.json")
 DEAD_TTL_S = float(os.environ.get("SWAP_DEAD_TTL_H") or 24) * 3600.0
@@ -379,10 +385,12 @@ def run_episode(rel, cand, jobs=4, timeout=7200, attempts=2):
     env = os.environ.copy()
     env.setdefault("REPLACE_SLOT_WAIT_S", str(int(os.environ.get("SWAP_SLOT_WAIT_S", "1800") or 0)))
     rc, tail = None, ""
-    for i in range(max(1, attempts)):
+    src_try = slot_try = 0
+    while True:
+        src_try += 1
         t0 = time.time()
         try:
-            run_cmd = _detached(cmd, "-%d" % (i + 1))
+            run_cmd = _detached(cmd, "-%d" % src_try)
             r = subprocess.run(run_cmd, capture_output=True, text=True, timeout=timeout, env=env)
             rc = r.returncode
             tail = "\n".join([l for l in (r.stdout or "").splitlines() if l.strip()][-4:])
@@ -392,12 +400,20 @@ def run_episode(rel, cand, jobs=4, timeout=7200, attempts=2):
                     tail = (tail + "\n" + err[0]) if tail else err[0]
         except subprocess.TimeoutExpired:
             rc, tail = 124, "timeout"
-        log("  施工 attempt %d rc=%d 用时 %.0fs" % (i + 1, rc, time.time() - t0))
-        if rc not in RETRY_RCS or i + 1 >= max(1, attempts):
+        log("  施工 attempt %d rc=%d 用时 %.0fs" % (src_try, rc, time.time() - t0))
+        if rc == SLOT_BUSY_RC and slot_try < SLOT_RETRIES:
+            # 取号没抢到 ≠ 源坏了（E549）：字节可能已在本地（--reuse-local 时零下载），
+            # 换个号重跑只是重新排队，代价是等待。不计入源侧尝试次数。
+            slot_try += 1
+            src_try -= 1
+            log("    rc=9 凭据被产线抢走 → 换号重跑（%d/%d，%.0fs 后）"
+                % (slot_try, SLOT_RETRIES, SLOT_RETRY_S))
+            time.sleep(SLOT_RETRY_S)
+            continue
+        if rc not in RETRY_RCS or src_try >= max(1, attempts):
             return rc, tail
         log("    rc=%d 属源侧/超时 → %.0fs 后重试一次" % (rc, RETRY_S))
         time.sleep(RETRY_S)
-    return rc, tail
 
 
 def try_candidates(rel, rec, jobs=4):
@@ -421,6 +437,51 @@ def try_candidates(rel, rec, jobs=4):
             continue
         break
     return rc, tail, used
+
+
+def pinned_cand(rel, src, src_id, mbps=0.0):
+    """显式指定的候选（`--src/--src-id`）：验活 + 取体积，不依赖「这一轮探针列了它」。
+
+    E549（2026-12-13）：02:37 那轮 lite 2414895 没被源站列进候选（n_cands=1，只剩
+    已记死的 cf），而 02:38 直接 `stream_alive` 它是 206 —— 药还在，卡在「探针列表」
+    这一环。显式指定是运营者的判断，但必须留下可证伪的证据：
+      ① 直链 `Range 0-1023` 必须真出字节（活）；未验（401/429/5xx/超时）默认不施工
+         —— 那是「没问成」，不是「药可用」。**唯一例外**：本地已有体积对得上（≤2%）
+         的副本，此时施工零下载，验活不再是必要条件，日志里要写明依据；
+      ② 体积能问到就带上（`--reuse-local` 的体积判据靠它）；问不到只是不能复用本地，
+         不阻止下载（施工侧下载完有体积上限与 ffprobe 时长闸）。
+    质量不在这里判：档位/码率由施工侧对**实测字节**判（`preupload_quality_gate`，rc=13），
+    这里拿不到宽高，不许拿源站标签冒充档位。
+    """
+    import stream_alive as SA
+    out = {"source": src, "id": str(src_id), "mbps": float(mbps or 0), "alive": None}
+    # 先取元数据：PlaybackInfo 不吃 stream 并发额度（实测 lite 429 时 size 照样能问到），
+    # 而「本地副本能不能复用」的体积判据要用它。
+    try:
+        import replace_movie_from_source as R
+        g = R._guard_source(src)
+        if g:
+            st = R._SrcSt(src, g["host"], g["token"], R.SRC_UA)
+            d = R._pb_size(st, src_id) or {}
+            out["size"] = int(d.get("size") or 0)
+            out["dur_s"] = float(d.get("runtime") or 0)
+            if not out["mbps"] and out["size"] and out["dur_s"]:
+                out["mbps"] = out["size"] * 8 / 1e6 / out["dur_s"]
+    except Exception as e:                     # noqa: BLE001
+        log("  体积/时长取不到（%s）→ 不复用本地副本，按需下载" % str(e)[:80])
+    al = SA.probe(src, src_id)
+    out.update({"alive": al.get("ok"), "alive_why": al.get("why"),
+                "alive_status": al.get("status")})
+    if al.get("ok") is not True:
+        # 验活的目的是「不白下载」。本地已有体积对得上的副本时，字节就在盘上，
+        # 直链此刻 429 不影响施工（零下载）—— 但必须在日志里说清依据。
+        if _local_copy_ok(rel, out):
+            out["local_ok"] = True
+            return out, ("直链未验活（%s，status=%s），但本地副本与源侧自报 %d 字节相差 ≤2%%"
+                         " → 复用本地施工（零下载）"
+                         % (al.get("why"), al.get("status"), out.get("size") or 0))
+        return None, "显式候选未验活：%s（status=%s）" % (al.get("why"), al.get("status"))
+    return out, "显式候选已验活（%s / %s 字节）" % (al.get("why"), al.get("bytes"))
 
 
 def dedupe_deletable(stdout):
@@ -465,8 +526,17 @@ def main():
     ap.add_argument("--apply", action="store_true", help="真施工（抢 ops_lock）")
     ap.add_argument("--jobs", type=int, default=4, help="pc_upload 并发（默认 4）")
     ap.add_argument("--rel", default="", help="只做这一集（调试用）")
+    ap.add_argument("--src", default="",
+                    help="显式指定源（与 --src-id 一起用，跳过探针候选列表；E549）")
+    ap.add_argument("--src-id", default="", help="显式指定源站 item id")
+    ap.add_argument("--src-mbps", type=float, default=0.0,
+                    help="显式候选码率（可选；闸门只把它当参考，最终按实测字节判）")
     a = ap.parse_args()
 
+    pinned = bool(a.src or a.src_id)
+    if pinned and not (a.src and a.src_id and a.rel):
+        log("--src/--src-id 必须同时给，并且配 --rel（显式指定只做这一集）")
+        return 2
     if a.rel:
         cands = [(_rel_mbps(a.rel), a.rel)]
     else:
@@ -502,6 +572,30 @@ def main():
         for p in picked:
             rel = p["rel"]
             log("== %s" % rel)
+            if pinned:
+                # E549：显式指定的候选不走「探针列表」（药还在、只是这一轮没被列出来）。
+                # 但必须现场验活，且质量由施工侧对实测字节判（rc=13）。
+                cand, why = pinned_cand(rel, a.src, a.src_id, a.src_mbps)
+                if not cand:
+                    log("  无药（%s）→ 跳过，不改任何东西" % why)
+                    results.append({"rel": rel, "rc": "no_medicine", "why": why})
+                    continue
+                log("  %s；码率 %s Mbps%s"
+                    % (why, ("%.2f" % cand["mbps"]) if cand.get("mbps") else "未知",
+                       ("；体积 %.2f GB" % (cand["size"] / 1e9)) if cand.get("size") else ""))
+                if a.probe_only:
+                    results.append({"rel": rel, "rc": "probe_ok", "src": cand.get("source"),
+                                    "id": cand.get("id"), "mbps": cand.get("mbps")})
+                    continue
+                rc, tail = run_episode(rel, cand, jobs=a.jobs)
+                results.append({"rel": rel, "rc": rc, "src": cand.get("source"),
+                                "id": cand.get("id"), "tail": tail})
+                if rc != 0:
+                    fails += 1
+                if fails >= 2:
+                    log("连续 %d 集失败 → 停批（先看 rc 再谈下一批）" % fails)
+                    break
+                continue
             rec = probe(rel, p.get("mbps") or 0)
             if not rec:
                 results.append({"rel": rel, "rc": "probe_fail"})
