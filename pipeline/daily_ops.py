@@ -508,6 +508,104 @@ def prewarm_rv_liveness():
         pass
 
 
+# --------------------------------------------------------------------------
+# A24/E522（2026-12-12）：续传分片「没验过」必须有人看
+# --------------------------------------------------------------------------
+def resume_manifest_dirs():
+    """续传清单的三个来源：控制面 / 本机客户端 / 远程镜像（与收尾扫描器同源）。
+
+    目录常量一律取自 `gha_orphan_finish`（它是这些路径的唯一定义处），
+    本函数只负责把它们列出来 —— 加节点、改 BASE 都不需要改这里。
+    """
+    dirs = []
+    try:
+        import gha_orphan_finish as GOF
+    except Exception:                                          # noqa: BLE001
+        return [("control", os.path.join(HERE, "_gha_manifests"))]
+    dirs.append(("control", GOF.MANIFEST_DIR))
+    for d in GOF.client_manifest_dirs():
+        tag = os.path.basename(os.path.abspath(d).rstrip("/")).split("_manifests.", 1)[-1]
+        dirs.append((tag or "client", d))
+    try:
+        for name in sorted(os.listdir(GOF.REMOTE_MIRROR)):
+            p = os.path.join(GOF.REMOTE_MIRROR, name)
+            if os.path.isdir(p):
+                dirs.append((name, p))
+    except OSError:
+        pass
+    return dirs
+
+
+def scan_resume_unverified(dirs, window_h=24.0, now=None):
+    """窗口内有 `resume_unverified` 的清单 = 那批分片只过了静态判据，死活未知。
+
+    E519 之前这条降级完全静默（连网验活抛错被 `except` 吞掉）；pc_upload 现在把原因
+    写进清单，但**没有任何巡检读它** —— 「观测不到写成正常」。这里把它变成日检的一行。
+
+    返回 (findings, scanned, skipped)：
+      findings = [(name, reason, where, copies)]，同一单在控制面/客户端/镜像各一份时
+      按 name 合并，原因取更长（更具体）的那条；
+      scanned  = 窗口内读到的清单数（含读不出的）；skipped = 读不出的份数。
+    """
+    now = time.time() if now is None else now
+    cutoff = now - float(window_h) * 3600.0
+    seen, scanned, skipped = {}, 0, 0
+    for tag, d in dirs:
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                n = e.name
+                if not n.endswith(".json") or any(
+                        x in n for x in (".tmp", ".bak", ".chunk")):
+                    continue
+                try:
+                    st = e.stat()
+                except OSError:
+                    continue
+                if st.st_mtime < cutoff:
+                    continue
+                scanned += 1
+                try:
+                    with open(e.path, encoding="utf-8") as f:
+                        obj = json.load(f)
+                except (OSError, ValueError):
+                    skipped += 1
+                    continue
+                if not isinstance(obj, dict):
+                    skipped += 1
+                    continue
+                reason = obj.get("resume_unverified")
+                if not reason:
+                    continue
+                name = str(obj.get("name") or n[:-5])
+                seen.setdefault(name, []).append((str(reason), "%s:%s" % (tag, n)))
+    out = []
+    for name, hits in seen.items():
+        hits.sort(key=lambda x: -len(x[0]))
+        out.append((name, hits[0][0], hits[0][1], len(hits)))
+    out.sort()
+    return out, scanned, skipped
+
+
+def resume_verdict(dirs, window_h=24.0, now=None):
+    """把扫描结果折成日检那一行：(ok, detail)。扫描与措辞分开，便于单测。"""
+    hits, scanned, skipped = scan_resume_unverified(dirs, window_h, now=now)
+    if hits:
+        detail = ("%d 单续传只过静态判据（分片死活未知）：%s" % (
+            len(hits),
+            "；".join("%s（%s，%d 份清单）" % (nm, rs or "-", k)
+                     for nm, rs, _p, k in hits[:4])
+            + ("…" if len(hits) > 4 else "")))
+    else:
+        detail = "%dh 内 %d 份清单全部连网验过" % (int(window_h), scanned)
+    if skipped:
+        detail += "｜%d 份读不出（已跳过）" % skipped
+    return (not hits), detail
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
@@ -1802,6 +1900,14 @@ select count(*) from tree
                 if _skip else ""))
     except Exception as e:                                          # noqa: BLE001
         line(False, "runner 代码一致", str(e)[:60])
+
+    # 5.06) 续传验活（A24/E519）：分片死活未知的清单必须在日检里露头
+    sec("5.06) 续传验活（A24）")
+    try:
+        _rv_ok, _rv_detail = resume_verdict(resume_manifest_dirs(), 24)
+        line(_rv_ok, "续传分片已验活", _rv_detail)
+    except Exception as e:                                          # noqa: BLE001
+        line(False, "续传分片已验活", str(e)[:60])
 
     # 5.5) 流量（本机已停用，仅手工兜底时参考）
     sec("5.5) 本机流量闸门")

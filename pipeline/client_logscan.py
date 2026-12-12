@@ -57,6 +57,17 @@ ALERT = os.path.join(HERE, "alert.py")
 
 # 客户端上报的日志落点：<SHIP_DIR>/<host>/<YYYY-MM-DD>/*.gz（client_logship.py 写的）
 SHIP_DIR = os.environ.get("EMBYTG_SHIP_DIR", "/opt/embytg/logs/clients")
+# 2026-12-12 E524：日志回传停摆要**早于 6h** 被发现。
+# 事故链（12-12 03:00）：node_logship 每 30 分钟推一次；那个客户端的
+# client_logship.py 消失，ship 停了 3.5 小时。FACTS 的判据是
+# 「心跳 - 最后上报 > 6h」，而 client_logscan 的 scan_shipped 只会对着
+# 「今日无上报」空目录统计错误签名（扫不到任何东西，也就不产告警）——
+# 结果是：客户端日志真空 3.5h，告警 0 条，只有人主动读 FACTS 才发现。
+# 判据改成「2×上报周期 + 1×余量」= 90min，并且**变成告警项** ship_stale，
+# 不再依赖人肉推断。周期与阈值都可 env 覆盖（不写死两份口径）。
+SHIP_PERIOD_S = int(os.environ.get("EMBYTG_SHIP_PERIOD_S", "1800"))
+SHIP_STALE_S = int(os.environ.get("EMBYTG_SHIP_STALE_S",
+                                  str(SHIP_PERIOD_S * 3)))
 
 # 上报日志里的错误签名：显示名 → 正则。按优先级排列，同一行只算**第一个**命中的
 # 签名 —— `UPLOAD_FAILED ... reason=ZERO_PROGRESS` 这种把整条记录算成一个事件，
@@ -594,6 +605,57 @@ def _file_ts(path):
         return None
 
 
+def ship_last_seen(node):
+    """该节点上报目录最后的**到达**时间（文件 mtime 与目录 mtime 取最大）。
+
+    与 ops_facts.node_last_seen 同口径：客户端链路保留源端 mtime（文件）或
+    落盘时间（目录），只看文件会把「还在推」误报成「早断了」（2026-12-04
+    AWS 假失联就是这么来的）。目录不存在返回 None —— 「从没上报过」由
+    FACTS 的「未取到」负责说，不在这里重复报。
+    """
+    base = os.path.join(SHIP_DIR, node)
+    if not os.path.isdir(base):
+        return None
+    newest = 0.0
+    for root, _dirs, files in os.walk(base):
+        try:
+            newest = max(newest, os.path.getmtime(root))
+        except OSError:
+            pass
+        for f in files:
+            try:
+                newest = max(newest, os.path.getmtime(os.path.join(root, f)))
+            except OSError:
+                pass
+    return newest or None
+
+
+def scan_ship_staleness(node, now=None):
+    """回传停摆判据（E524）：最后到达 > SHIP_STALE_S → P1 ship_stale。
+
+    只对**常驻数据面节点**调用。间歇节点（OPTIONAL）想传才传，停了不是故障。
+    返回 (stats, finding|None)；stats 进 report["ship_stale"]，让每轮 JSON 都
+    带着「最后一分钟到哪」这个数字，翻历史就能看出断点，不用再猜。
+    """
+    now = time.time() if now is None else now
+    last = ship_last_seen(node)
+    st = {"last": last, "age_s": None, "stale_s": SHIP_STALE_S,
+          "period_s": SHIP_PERIOD_S}
+    if last is None:
+        return st, None
+    age = now - last
+    st["age_s"] = int(age)
+    if age <= SHIP_STALE_S:
+        return st, None
+    msg = ("%s 日志回传停了 %d 分钟（阈值 %d = 上报周期 %d 分钟 × 3）："
+           "这段时间客户端的上传失败/异常日志看不到，错误扫描等于扫空气"
+           % (node, int(age // 60), SHIP_STALE_S // 60, SHIP_PERIOD_S // 60))
+    extra = {"node": node, "last": int(last), "age_s": int(age),
+             "stale_s": SHIP_STALE_S, "period_s": SHIP_PERIOD_S,
+             "ship_dir": os.path.join(SHIP_DIR, node)}
+    return st, ("P1", "ship_stale", msg, extra)
+
+
 def scan_shipped(node, window):
     """读 <SHIP_DIR>/<node>/<今天>/*.gz，统计窗口内命中的错误签名。
 
@@ -857,6 +919,13 @@ def main():
     # 上报日志（client_logship.py 推上来的 .gz）：探针只能看现状，
     # 历史上「哪个 lane 反复 send 失败 / ZERO_PROGRESS」只有日志里有。
     shipped = {}
+    # 已经 unreachable / lane 死掉的节点不再补一条「回传停了」——同一个根因
+    # 不重复叫人起床（E524：一个节点一轮最多一条 P1）。
+    _bad_nodes = set()
+    for _lv, _code, _msg, _extra in findings:
+        if isinstance(_extra, dict) and _extra.get("node"):
+            _bad_nodes.add(_extra["node"])
+    stale = {}
     for node in NODES:
         if only and node not in only:
             continue
@@ -864,7 +933,14 @@ def main():
         shipped[node] = st
         if finding:
             findings.append(finding)
+        if node in OPTIONAL:
+            continue                      # 间歇节点：想传才传，停了不是故障
+        sst, sf = scan_ship_staleness(node)
+        stale[node] = sst
+        if sf and node not in _bad_nodes:
+            findings.append(sf)
     report["shipped"] = shipped
+    report["ship_stale"] = stale
 
     # runner 代码一致性（2026-12-05，slot3 零进展连环的直接成因）：
     # 控制面把判据修好、测试全绿，但 AWS 上的 tg_pool.py 还是旧版，
@@ -912,6 +988,11 @@ def main():
         bad = sum(sum((l.get("failed") or {}).values()) for l in lanes)
         print("  %-7s 磁盘 %3dG  lane %d 条  窗口内失败 %d 次" %
               (node, d.get("disk_free_gb", 0), len(lanes), bad))
+    for node, st in (report.get("ship_stale") or {}).items():
+        if st.get("age_s") is None:
+            continue
+        print("  %-7s 回传最后到达 %d 分钟前（阈值 %d 分钟）"
+              % (node, st["age_s"] // 60, SHIP_STALE_S // 60))
     for node, st in shipped.items():
         if st.get("error") and not st.get("files"):
             print("  %-7s 上报日志 %s" % (node, st["error"]))

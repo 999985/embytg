@@ -39,6 +39,13 @@ def sh(cmd, timeout=15):
 
 MISS = []
 
+# 2026-12-12 E524：与 client_logscan.SHIP_STALE_S 同源同口径，默认 3×上报周期
+# （30min → 90min）。原来的 6h 太宽：03:00 断链、3.5h 真空，FACTS 还在说
+# 「最后上报 03:00」而不给判据，读的人得自己算才知道回传停了。
+SHIP_PERIOD_S = int(os.environ.get("EMBYTG_SHIP_PERIOD_S", "1800"))
+SHIP_STALE_S = int(os.environ.get("EMBYTG_SHIP_STALE_S",
+                                  str(SHIP_PERIOD_S * 3)))
+
 
 def classify_landings(rows, event_rels, day0):
     """把 resource_state 当日 `landed_at` 的行分成三类（A24 口径）。
@@ -346,8 +353,15 @@ def main():
             miss("%-6s 未取到（该节点没有任何上报文件）" % node)
             continue
         tail = ""
-        if newest and hb and hb - newest > 6 * 3600:
-            tail = "（日志回传停了，心跳正常：节点在跑，只是看不到它的日志）"
+        if newest and hb and hb - newest > SHIP_STALE_S:
+            _gap = int((hb - newest) // 60)
+            tail = ("（日志回传停了 %d 分钟，心跳正常：节点在跑，只是看不到它的日志）"
+                    % _gap)
+            # 单列进「未取到」自检（MISS 里的条目在末尾统一打印）：这条不是
+            # 推测，是「看不到」的观测缺口，读 FACTS 的模型与人都在自检行看到。
+            # 这里不调 miss()——tail 已经把同一件事写在同一行了，重复打印是噪音。
+            MISS.append("%s 日志回传停摆 %dmin（阈值 %dmin）"
+                        % (node, _gap, SHIP_STALE_S // 60))
         print("  %-6s %s%s" % (node, "｜".join(bits), tail))
     if _orphan:
         _desc = []

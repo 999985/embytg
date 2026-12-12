@@ -109,7 +109,16 @@ def identity_key(rel, kind, tmdb):
 
 
 COEX_SUFFIX = " HQ"          # 并存车道自己起的版本后缀（replace_movie_from_source.coexist_name）
+# 同路径换字节车道的**降级侧**标记（B1 第六问，2026-12-12）：HQ 字节写回原文件名，
+# 旧低画质那份改名带标记。原文件名不能动（Emby 卡片认 Path），所以高码率那份
+# 拿不到 ` HQ` 后缀 —— 判据必须能对称地认出「降级侧被显式标记」这一形状，
+# 否则换字节车道每做一集，旧片都会被 dedupe_episodes 当成真重复删掉。
+COEX_LOW_SUFFIXES = (" 低码", " 旧")
 COEX_MIN_RATIO = 1.3         # 同档并存的最小码率倍数（与 E496「有药」同一口径）
+
+
+def _stem(rel):
+    return os.path.splitext(os.path.basename(rel))[0]
 
 
 def _line_mbps(size, dur):
@@ -130,20 +139,24 @@ def _deliberate_same_tier_coexist(paths):
     能区分「同一档的重复下载」与「同一档里换成了真 4K」。
     三条同时成立才放行（缺一条按重复算，宁可误报）：
       ① 恰好两份；
-      ② 文件名里恰好一份带 COEX_SUFFIX（并存车道起的名字，重复下载不会这么叫）；
-      ③ 两份都有 size/dur，带 HQ 的那份码率 ≥ 另一份 × COEX_MIN_RATIO。
+      ② 文件名里恰好一份带 COEX_SUFFIX（并存车道起的名字，重复下载不会这么叫）
+         —— **或者**恰好一份带 COEX_LOW_SUFFIXES 里的降级标记（换字节车道：
+         HQ 留在原名、旧片改名），两种情况互斥；
+      ③ 两份都有 size/dur，高码率那份 ≥ 另一份 × COEX_MIN_RATIO。
     """
     if len(paths) != 2:
         return False
-    hq = [p for p in paths
-          if os.path.splitext(os.path.basename(p[0]))[0].endswith(COEX_SUFFIX)]
-    if len(hq) != 1:
+    stems = [_stem(p[0]) for p in paths]
+    hq = [i for i, s in enumerate(stems) if s.endswith(COEX_SUFFIX)]
+    low = [i for i, s in enumerate(stems) if s.endswith(COEX_LOW_SUFFIXES)]
+    if len(hq) == 1 and not low:
+        hi, lo = hq[0], 1 - hq[0]
+    elif len(low) == 1 and not hq:
+        hi, lo = 1 - low[0], low[0]
+    else:
         return False
-    other = [p for p in paths if p is not hq[0]]
-    if len(other) != 1:
-        return False
-    mh = _line_mbps(hq[0][3], hq[0][4]) if len(hq[0]) >= 5 else 0.0
-    mo = _line_mbps(other[0][3], other[0][4]) if len(other[0]) >= 5 else 0.0
+    mh = _line_mbps(paths[hi][3], paths[hi][4]) if len(paths[hi]) >= 5 else 0.0
+    mo = _line_mbps(paths[lo][3], paths[lo][4]) if len(paths[lo]) >= 5 else 0.0
     if mh <= 0 or mo <= 0:
         return False
     return mh >= mo * COEX_MIN_RATIO

@@ -920,6 +920,24 @@ def probe_source(job):
             r = s.get(url, headers=headers, stream=True,
                       timeout=(window, window), allow_redirects=True, verify=False)
             try:
+                # E522（2026-12-12 复盘官）：**429 concurrency_limit 不是「这一集不是视频」。**
+                # 实测 lite.cn2gias.uk 的 stream 在用户并发额度占满时回
+                # `429 {"ErrorCode":"concurrency_limit","Message":"The playback concurrency
+                # limit has been reached."}`；旧代码走 else→total=0→读 body→head 是 JSON→
+                # magic_ok=False→raise source_preflight_not_video→按 cls=src 给**这一集**
+                # 记 1/2/4/8/16/30 天冷却。`.gha_ep_fail.json` 里 1032 条、749 条仍在冷却、
+                # 124 条躺在 30 天。同一 URL 在额度空出来后 206 + `ftypisom`（真 mp4）。
+                # 判据：非 200/206 一律不碰「这一集」的账 —— 这是请求/额度问题。
+                if r.status_code not in (200, 206):
+                    body = b''
+                    try:
+                        body = next(r.iter_content(256), b'')[:256]
+                    except Exception:                       # noqa: BLE001
+                        body = b''
+                    _key = str(job.get('key') or '')
+                    if r.status_code == 429 or b'concurrency_limit' in body:
+                        raise BadSource(label, 'source_busy:429', _key)
+                    raise BadSource(label, 'source_http:%d' % r.status_code, _key)
                 if r.status_code == 206:
                     match = re.search(r'/\s*(\d+)\s*$', r.headers.get('Content-Range') or '')
                     total = int(match.group(1)) if match else 0
@@ -939,6 +957,10 @@ def probe_source(job):
                 r.close()
     except requests.exceptions.Timeout:
         timed_out = True
+    except BadSource:
+        # E522：BadSource 是给上层的「这批字节不是视频/源忙」判据，不能被
+        # SOURCE_SIZE_PROBE_FAILED 的兜底吞掉（吞掉就等于 return 0,False → 又记 not_video）。
+        raise
     except Exception as exc:
         print('SOURCE_SIZE_PROBE_FAILED source=%s error=%r' % (label, exc),
               file=sys.stderr, flush=True)
@@ -950,6 +972,13 @@ def probe_source(job):
             raise BadSource(label, 'source_too_slow:%.2fMB/s' % rate)
     if timed_out and got == 0:
         raise BadSource(label, 'source_too_slow:no_data_%ds' % int(window))
+    # E522：2xx 但头是 JSON/HTML（WAF 页、登录页、错误 JSON）不是「文件不是视频」。
+    # 只把「真的是二进制但魔数不认识」留给 not_video（那才可能是 iso/zip/私有容器）。
+    if not magic_ok(head) and head.lstrip()[:1] in (b'{', b'<'):
+        _key = str(job.get('key') or '')
+        if b'concurrency_limit' in head:
+            raise BadSource(label, 'source_busy:200concurrency', _key)
+        raise BadSource(label, 'source_bad_answer:markup', _key)
     if total < 20 * 1024 * 1024 or total > 12 * 1024 * 1024 * 1024:
         print('SOURCE_SIZE_PROBE_IGNORED total=%d magic=%s source=%s' % (
             total, 'OK' if magic_ok(head) else 'BAD', label),
@@ -4496,7 +4525,15 @@ def main():
                     print("source preflight item-level source=%s consec=%d escalated=%s"
                           % (e.label[:60], _consec, _escalated), file=sys.stderr)
                 else:
-                    GS.record_source_failure(e.label, e.reason)
+                    if str(e.reason).startswith("source_busy"):
+                        # E522（2026-12-12）：429 concurrency_limit 是**我们自己的并发额度
+                        # 占满**（lite 一个用户同时几路 stream），既不是这一集缺片，也不是
+                        # 源坏了。落源级 10~30 分钟冷却会打死最好用的源；落集级更是 1~30 天
+                        # 的错误账。只在本轮跳过它：同轮余下条目换别的源，下一轮自然回到候选。
+                        print("source busy(429) 本轮跳过 source=%s key=%s"
+                              % (e.label[:60], (e.key or "")[:60]), file=sys.stderr)
+                    else:
+                        GS.record_source_failure(e.label, e.reason)
                 _skip_labels, _allowed_now, _run_skipped = _note_preflight_run_skip(
                     e.label, e.reason, _escalated, _run_pf_fail,
                     _skip_labels, _allowed_now)

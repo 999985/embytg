@@ -202,6 +202,51 @@ def _emby_items(rel):
         return (json.loads(f.read()) or {}).get("Items") or []
 
 
+def _emby_verify_uid(cache={}):
+    """验收用的**用户身份** —— 只看用户视图，不看 admin 视图。
+
+    admin 的 `/Items` 对同 PUK 返回 2 行（设计），admin 自己永远看不到「用户那张卡」。
+    取法：config `emby_verify_uid`（可换号，不写死）→ 否则 `/Users` 里第一个非管理员。
+    2026-12-12 E522：判据查错条目就是因为缺这一步。
+    """
+    from embytg_conf import cfg
+    uid = cfg("emby_verify_uid")
+    if uid:
+        return str(uid)
+    if cache.get("uid"):
+        return cache["uid"]
+    import urllib.request as ur
+    b, t = _emby_url()
+    with ur.urlopen("%s/Users?api_key=%s" % (b, t), timeout=30) as f:
+        us = json.loads(f.read()) or []
+    for u in us:
+        if not (u.get("Policy") or {}).get("IsAdministrator"):
+            cache["uid"] = str(u.get("Id"))
+            return cache["uid"]
+    raise RuntimeError("找不到非管理员用户（emby_verify_uid 未配）")
+
+
+def _emby_user_items(rel, uid=None):
+    """用户作用域里这一集的条目 —— 用户真实点击的那条（同 PUK 折叠后只有 1 条）。"""
+    import urllib.parse as up
+    import urllib.request as ur
+    b, t = _emby_url()
+    uid = uid or _emby_verify_uid()
+    q = up.urlencode({"Recursive": "true", "IncludeItemTypes": "Movie,Episode",
+                      "Fields": "Path,MediaSources", "Limit": "20",
+                      "Path": "/mnt/embytg/" + rel.lstrip("/")})
+    with ur.urlopen("%s/Users/%s/Items?%s&api_key=%s" % (b, uid, q, t), timeout=60) as f:
+        return (json.loads(f.read()) or {}).get("Items") or []
+
+
+def _default_source_path(pb):
+    """PlaybackInfo 里 `Type=Default` 那条的 Path（用户点开会播的那条）。"""
+    for s in (pb or {}).get("MediaSources") or []:
+        if str(s.get("Type") or "").lower() == "default":
+            return s.get("Path")
+    return None
+
+
 def _emby_delete(rel):
     import urllib.request as ur
     try:
@@ -635,29 +680,49 @@ def _coexist_gate(a):
     return 0
 
 
-def coexist_merged(rel_old, rel_new, sources, user_items=None):
+def _norm_rel(p):
+    p = (p or "").replace("\\", "/")
+    if p.startswith("/mnt/embytg/"):
+        p = p[len("/mnt/embytg/"):]
+    return "/" + p.strip("/")
+
+
+def coexist_merged(rel_old, rel_new, sources, user_items=None,
+                   default_path=None, visible_id=None, queried_id=None):
     """coexist 验收的唯一判据（纯函数，单测钉住）。
 
-    sources    = `/Items/{id}/PlaybackInfo` 的 MediaSources 列表（每项带 Path）
-    user_items = 用户作用域里该集返回的条目数；None = 不查（admin token 查不出用户视图）
-    返回 (ok, 说明)。判据三条：≥2 个 MediaSource、两条路径都在、用户视图 1 条。
-    """
-    def _norm(p):
-        p = (p or "").replace("\\", "/")
-        if p.startswith("/mnt/embytg/"):
-            p = p[len("/mnt/embytg/"):]
-        return "/" + p.strip("/")
+    2026-12-12 13:xx（E522，生产三条实测）：**判据原来查错了条目**。
+    同 PUK 折叠后，`/Items/{新条目id}/PlaybackInfo` 只是把「它自己那条文件」排第一
+    ——查谁都返回自己 Default，所以「Default=HQ 成立」是自证（与 M53 同型）。
+    用户实际拿到的是 `/Users/{uid}/Items` 返回的**那一条**（numeric id 最小 = 旧条目），
+    它的 Default 是旧低画质路径。实测 147992/153217 两条：Default=0.91/1.30Mbps。
 
+    所以判据改成：**必须查询用户可见条目**（`visible_id`），并要求它的
+    `Type=Default` 源路径 == 新片 HQ 路径。查的不是用户可见条目 → 直接判自证。
+
+    sources      = 用户可见条目 `/Items/{id}/PlaybackInfo` 的 MediaSources
+    user_items   = 用户作用域里该集返回的条目数；None = 不查
+    default_path = MediaSources 里 `Type=Default` 那一项的 Path
+    visible_id   = `/Users/{uid}/Items` 返回的条目 Id（用户真实点击的那条）
+    queried_id   = sources 实际来自哪个条目 Id
+    返回 (ok, 说明)。
+    """
     sources = sources or []
+    if visible_id is not None and queried_id is not None and str(visible_id) != str(queried_id):
+        return False, "自证：查的是条目 %s 而用户看到的是 %s" % (queried_id, visible_id)
     if len(sources) < 2:
         return False, "MediaSources=%d（<2）" % len(sources)
-    want = {_norm(rel_old), _norm(rel_new)}
-    got = {_norm(s.get("Path")) for s in sources}
+    want = {_norm_rel(rel_old), _norm_rel(rel_new)}
+    got = {_norm_rel(s.get("Path")) for s in sources}
     if not want <= got:
         return False, "缺版本：%s" % sorted(want - got)
     if user_items is not None and user_items != 1:
         return False, "用户视图 %d 条（应 1 张卡）" % user_items
-    return True, "1 张卡 / %d 个版本" % len(sources)
+    if default_path is None:
+        return False, "拿不到 Type=Default 的路径（不判成立）"
+    if _norm_rel(default_path) != _norm_rel(rel_new):
+        return False, "用户卡片默认=%s（应为 HQ）" % _norm_rel(default_path).rsplit("/", 1)[-1]
+    return True, "1 张卡 / %d 个版本 / 默认=HQ" % len(sources)
 
 
 def coexist_name(name):
@@ -902,13 +967,28 @@ def _finish_coexist(a, path, got, t0):
     new_items = _emby_items(rel_new)
     print("  Emby：旧路径 %d 行 / 新路径 %d 行（admin 视图，+1 行是设计）"
           % (len(old_items), len(new_items)), flush=True)
+    # ⑥ 判据必须站在**用户视图**上看（E522）：同 PUK 折叠后用户只有 1 条卡，
+    #    那条的 own source 是 Default；查新条目 id 只会读到「它自己排第一」，属自证。
+    vis, vis_err = [], ""
+    try:
+        vis = _emby_user_items(rel_old) or _emby_user_items(rel_new)
+    except Exception as e:                                     # noqa: BLE001
+        vis_err = str(e)[:80]
+        print("  ! 用户视图查不到：%s" % vis_err, flush=True)
     pb = None
-    if new_items:
+    qid = None
+    if vis:
+        qid = str(vis[0].get("Id"))
         try:
-            pb = _playback_info(new_items[0]["Id"])
+            pb = _playback_info(qid)
         except Exception as e:                                 # noqa: BLE001
             print("  ! PlaybackInfo 取不到：%s" % str(e)[:80], flush=True)
-    ok, why = coexist_merged(rel_old, rel_new, (pb or {}).get("MediaSources") or [])
+    dflt = _default_source_path(pb)
+    print("  用户可见：id=%s / %d 条 / 默认源=%s"
+          % (qid, len(vis), (dflt or "?").rsplit("/", 1)[-1][-40:]), flush=True)
+    ok, why = coexist_merged(rel_old, rel_new, (pb or {}).get("MediaSources") or [],
+                             user_items=(len(vis) if vis else None),
+                             default_path=dflt, visible_id=qid, queried_id=qid)
     print("  合并判据：%s（%s）" % ("OK" if ok else "FAIL", why), flush=True)
     if ok:
         for rel in (rel_old, rel_new):
@@ -917,6 +997,12 @@ def _finish_coexist(a, path, got, t0):
                                        "OK" if ok2 else "FAIL", why2), flush=True)
         print("== coexist 完成（旧片保留）：%s ==" % new_name, flush=True)
         return 0
+    if "自证" not in why and "默认=" in why:
+        # 并存成立、但用户卡片默认还在旧片：**不删字节**（低画质不删 + 已花的 4GB 留着，
+        # 下一轮「同路径换字节」就地把它翻成 Default），返回专用 rc=11。
+        print("  ! 并存已入库但用户默认仍是旧片（%s）：保留新旧两份，不改动，rc=11。" % why,
+              flush=True)
+        return 11
     print("  ! 未合并（%s）：撤掉新文件，回滚到原状态。" % why, flush=True)
     d = subprocess.run([sys.executable, os.path.join(HERE, "drop_old.py"),
                         "--path", rel_new, "--force"], capture_output=True, text=True)
