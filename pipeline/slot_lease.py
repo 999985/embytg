@@ -238,6 +238,72 @@ def live_local_acct_conflict(c, slot, now=None, owner=""):
     return None
 
 
+def _pid_of_owner(owner):
+    m = re.search(r"(\d+)$", str(owner or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _pid_ppid(pid):
+    try:
+        with open("/proc/%d/stat" % int(pid), encoding="utf-8", errors="ignore") as f:
+            s = f.read()
+        return int(s.rsplit(")", 1)[1].split()[1])
+    except Exception:                                          # noqa: BLE001
+        return 0
+
+
+def _is_descendant_of(owner, ancestor):
+    """owner 的进程是不是 ancestor 的子孙（夜窗的 pc_upload 子进程要能用自己的号）。"""
+    pid = _pid_of_owner(owner)
+    anc = _pid_of_owner(ancestor)
+    if not pid or not anc or pid == anc:
+        return pid == anc and pid != 0
+    seen = set()
+    cur = pid
+    while cur and cur not in seen:
+        seen.add(cur)
+        if cur == anc:
+            return True
+        if cur <= 1:
+            break
+        cur = _pid_ppid(cur)
+    return False
+
+
+def _reserve_holder(slot):
+    """gha_state 预约旗（.gha_slots/slotN.lock.reserve）的持有者；没有/过期/持有者已死 → None。
+
+    2026-12-12（夜窗 2/12 事故）：emos_night 立旗后，本机固定槽 lane（run_one.sh 直接
+    调 slot_lease acquire）**根本看不见这面旗**，继续领同一个号 → 夜窗整晚在
+    「预约号正被上一集使用，等 20s」里空转。旗是控制面唯一的「这号我要用」声明，
+    所有领号路径都必须看它。
+    """
+    try:
+        sys.path.insert(0, "/opt/embytg/pipeline")
+        import gha_state as _GS
+    except Exception:                                          # noqa: BLE001
+        return None
+    try:
+        pth = _GS._slot_reserve_path(int(slot))
+        with open(pth, encoding="utf-8") as f:
+            d = json.load(f) or {}
+        holder = str(d.get("holder") or "")
+        exp = float(d.get("ts") or 0) + float(d.get("ttl") or 0)
+    except Exception:                                          # noqa: BLE001
+        return None
+    if not holder or time.time() >= exp:
+        return None
+    pid = _pid_of_owner(holder)
+    if pid:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return None                                        # 立旗的进程没了 → 旗不挡
+        except Exception:                                      # noqa: BLE001
+            pass
+    return holder
+
+
 def acquire(slot, owner, ttl=DEFAULT_TTL, note="", cred=""):
     key = key_for(slot, cred)
     host = socket.gethostname()
@@ -247,6 +313,10 @@ def acquire(slot, owner, ttl=DEFAULT_TTL, note="", cred=""):
         try:
             _reap(c)
             now = time.time()        # 重试时重新取，TTL 不能被退避时间吃掉
+            # 预约旗优先：旗有效期内的号不许别人领（立旗者本人及其子进程除外）。
+            _rsv = _reserve_holder(int(slot))
+            if _rsv and str(_rsv) != str(owner) and not _is_descendant_of(owner, _rsv):
+                return False, ("slot:%d" % int(slot), _rsv, host, now, now + ttl)
             row = c.execute("select owner, expires from cred_leases where key=?", (key,)).fetchone()
             ok = False
             if row is None:

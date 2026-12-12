@@ -111,7 +111,12 @@ def _failure_lines(txt, unit=None):
         m = pat.search(line)
         if not m:
             continue
-        if m.group(1) == "exit-code":
+        # 2026-12-12（E506 残留）：`code=killed, status=15/TERM` 的系统日志里，
+        # systemd 写的是 `Failed with result 'signal'`，不是 'exit-code'。旧判据只
+        # 放行 'exit-code'，于是同一个良性 SIGTERM 在 wake_check 里（E506 已修）
+        # 是良性的、在巡检里仍是「新失败」——08:05 的「sidecarcheck×1」就是这么来的。
+        # E298 的语义是「SIGTERM = 故意的停/重启」，与 result 的用词无关。
+        if m.group(1) in ("exit-code", "signal"):
             near = " ".join(lines[max(0, i - 6):i])
             if any(k in near for k in SIGTERM_MARKS):
                 continue

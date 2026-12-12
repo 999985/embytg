@@ -519,6 +519,26 @@ def slot_order(rows):
                                  -rows.get(n, (0.0, False))[0], n))
 
 
+RUNNER_DIR = "/opt/embytg-runner"
+
+
+def _eff_jobs(mb, jobs):
+    """该号「实际会用几个并发」——与 pc_upload 的 jobs_for_rate 同一口径。
+
+    2026-12-12 夜窗事故（2/12）：闸门一律按 mb × jobs(8) 估算，把实测 0.52MB/s 的
+    限速号算成 4.2MB/s 过 2.5 闸门 → 预约它 → 实际上传只有 0.56MB/s，
+    1.66GB 在 900s 探针里只传 29/50 段 → 判超时/死号，整夜只落 2 集。
+    限速的瓶颈是按连接分配的额度，多开连接不增加总量，只把同一份额度切碎。
+    """
+    try:
+        if RUNNER_DIR not in sys.path:
+            sys.path.append(RUNNER_DIR)
+        import pc_upload as _pu                                  # noqa: WPS433
+        return max(1, int(_pu.jobs_for_rate(mb, jobs)))
+    except Exception:                                            # noqa: BLE001
+        return max(1, int(jobs or 1))
+
+
 def acquire_slot(run_id, jobs):
     """领一个「够快」的空闲号。
 
@@ -538,23 +558,38 @@ def acquire_slot(run_id, jobs):
     jobs = max(1, int(jobs or 1))
 
     def _wait_reserved(n, tag):
-        """等 lane 交班把预约号让出来（20s 一探，窗口预算不足即收手）。"""
+        """等 lane 交班把预约号让出来（20s 一探，窗口预算不足即收手）。
+
+        2026-12-12（今夜 2/12）：判据原来是 gha_state 的 slot 文件，可本机固定槽
+        lane「一次 run 持 3h」——预约旗只让它不再领新活，文件却挂到 TTL，夜窗于是
+        整晚卡在「预约号正被上一集使用，等 20s」。真正会挡住上传的是 cred_leases
+        （pc_upload 的 rc=9 闸门）：它空了就能上，slot 文件拿不到也不阻塞。
+        """
+        _env = None
         while True:
-            if GS.slot_lease(n, run_id, ttl=10800):
+            try:
+                if _env is None:
+                    _env = TC.load_env()
+                _busy = TC._cred_busy(n, _env)
+            except Exception:                                   # noqa: BLE001
+                _busy = None
+            if not _busy:
+                GS.slot_lease(n, run_id, ttl=10800)   # 拿得到就拿，拿不到不阻塞
                 print(tag % n, flush=True)
                 return n
             # 旗只保证「交完当前这集就不再领」，不抢别人正在传的那一集（会丢字节）。
             if _remaining() < 600:
-                print("  预约号 slot%d 仍被上一集占着，预算不足，本轮不起跑" % n, flush=True)
+                print("  预约号 slot%d 仍被上一集占着（%s），预算不足，本轮不起跑"
+                      % (n, _busy), flush=True)
                 return 0
-            print("  预约号 slot%d 正被上一集使用，等 20s" % n, flush=True)
+            print("  预约号 slot%d 正被上一集使用（%s），等 20s" % (n, _busy), flush=True)
             time.sleep(20)
 
     def _pick(rows):
-        """最优先的「够快」号（只按实测吞吐，不管此刻是否空闲）。"""
+        """最优先的「够快」号（按**实际并发**折算的吞吐，不管此刻是否空闲）。"""
         for _n in slot_order(rows):
             _mb = rows.get(_n, (0.0, False))[0] or 1.5
-            if _mb * jobs >= floor:
+            if _mb * _eff_jobs(_mb, jobs) >= floor:
                 return _n, _mb
         return 0, 0.0
 
@@ -578,14 +613,15 @@ def acquire_slot(run_id, jobs):
             if not GS.slot_lease(n, run_id, ttl=7200):
                 continue
             mb = rows.get(n, (0.0, False))[0] or 1.5
-            est = mb * jobs
+            _ej = _eff_jobs(mb, jobs)
+            est = mb * _ej
             if est >= floor:
-                print("  领到 slot%d（实测 %.2fMB/s×%d≈%.1fMB/s）"
-                      % (n, mb, jobs, est), flush=True)
+                print("  领到 slot%d（实测 %.2fMB/s×%d并发≈%.1fMB/s）"
+                      % (n, mb, _ej, est), flush=True)
                 return n
             GS.slot_release(n, run_id)
-            print("  slot%d 实测 %.2fMB/s×%d≈%.1f < %.1f，不占它"
-                  % (n, mb, jobs, est, floor), flush=True)
+            print("  slot%d 实测 %.2fMB/s×%d并发≈%.1f < %.1f，不占它"
+                  % (n, mb, _ej, est, floor), flush=True)
 
         # 有快号但被 lane 占着 → 立预约旗让它交班。轮询永远抢不到（见 docstring）。
         fast, fast_mb = _pick(rows)
@@ -596,13 +632,29 @@ def acquire_slot(run_id, jobs):
                 # 2026-11-26（E212）：自己立的旗自己撤。父进程（emos_night）只撤它
                 # 自己立的那面，子进程立的旗若没人撤，会挡 lane 到 TTL 到期。
                 atexit.register(GS.slot_unreserve, fast, run_id)
-                print("  没有空闲的快号 → 给 slot%d 立预约旗（实测 %.2fMB/s×%d≈%.1f），"
-                      "等 lane 交班" % (fast, fast_mb, jobs, fast_mb * jobs), flush=True)
+                print("  没有空闲的快号 → 给 slot%d 立预约旗（实测 %.2fMB/s×%d并发≈%.1f），"
+                      "等 lane 交班" % (fast, fast_mb, _eff_jobs(fast_mb, jobs),
+                                       fast_mb * _eff_jobs(fast_mb, jobs)), flush=True)
                 return _wait_reserved(fast, "  用预约号 slot%d（本窗口已立旗）")
 
         if _remaining() < 600:
             print("  窗口剩余不足 10 分钟，本轮不起跑", flush=True)
             return 0
+        # 2026-12-12（今夜 2/12）：整池都被夜高峰限速（最快 0.5MB/s < 2.5 闸门）时，
+        # 旧逻辑只会「等 10 分钟再试」一直空转到窗口末尾，best-effort 那 10 分钟什么都做不完。
+        # 慢 ≠ 死：探针按「本次新增区段」判死号、manifest 跨轮续传不丢字节，
+        # 0.5MB/s 在 330 分钟里仍能落 4-5 集。所以直接挑最快的**活号**开跑。
+        if os.environ.get("EMOS_ALLOW_SLOW") == "1" and _remaining() > 1200:
+            _slow_min = float(os.environ.get("EMOS_SLOW_MIN_MBPS", "0.3"))
+            _cand = sorted(((rows.get(n, (0.0, False))[0], n) for n in slot_order(rows)),
+                           reverse=True)
+            for _mb, _n in _cand:
+                if _mb < _slow_min:
+                    continue
+                if GS.slot_lease(_n, run_id, ttl=7200):
+                    print("  整池都慢（最快 %.2fMB/s < 闸门 %.1f）→ best-effort 用 slot%d，"
+                          "慢≠死，按续传跑" % (_mb, floor, _n), flush=True)
+                    return _n
         if deadline is not None and datetime.datetime.now() >= deadline:
             if os.environ.get("EMOS_ALLOW_SLOW") == "1":
                 # best-effort：闸门是「别把整夜押在慢号上」，不是「宁可不跑」。
@@ -790,6 +842,12 @@ def main():
                         parts = TC.upload(env, try_slot, dest)
                     except (Exception, SystemExit) as ex:
                         print("  slot%d 上传失败: %s" % (try_slot, str(ex)[:100]), flush=True)
+                        # 2026-12-12：凭据被 lane 占着 = 排队，不是号死。
+                        # 昨夜 E208 两次下载完 1.3GB 都在这判死，整晚 4 集 0 产出。
+                        if isinstance(ex, TC.SlotBusy):
+                            print("  slot%d 凭据被 lane 占着（排队，不是死号），换号不换集"
+                                  % try_slot, flush=True)
+                            break
                         # 探针判定用 manifest 增量：本次新增区段 = 慢但活着（续传不丢字节）；
                         # 0 新增 = 死号，换下一个。
                         _prog = _mani_parts(name) - _before

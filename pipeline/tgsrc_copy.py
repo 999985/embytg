@@ -49,6 +49,93 @@ class UploadTimeout(RuntimeError):
         self.progress = progress
 
 
+class SlotBusy(RuntimeError):
+    """该号的 TG 凭据正被**别的进程**持着（lane 在传），排一会儿队就能用。
+
+    2026-12-12 夜窗事故：pc_upload 上传前查 cred_leases（slot:N / acct:指纹），
+    被别的 owner 持着就 rc=9 拒绝；而 emos_import 把 rc=9 当「死号」→ 下载完
+    1.3GB 的集直接丢、换下一集，整晚 4 集 0 产出。凭据被占是排队，不是号死。
+    """
+
+
+def _cred_busy(slot, env=None):
+    """返回持有该 slot 凭据租约且仍然活着的 owner（None = 空闲）。
+
+    真源是 cred_leases：pc_upload 只认这张表，gha_state 的 slot 文件与它不是
+    同一份 →「slot_lease 成功但上传被拒 rc=9」就是两份锁打架的形状。
+    """
+    try:
+        sys.path.insert(0, "/opt/embytg/pipeline")
+        import slot_lease as _SL
+    except Exception:                                          # noqa: BLE001
+        return None
+    try:
+        _sess = session_for(env if env is not None else load_env(), slot)
+        _cred = _SL.cred_of(_sess) if _sess else ""
+    except Exception:                                          # noqa: BLE001
+        _cred = ""
+    keys = ["slot:%d" % int(slot)]
+    if _cred:
+        keys.append(_cred)
+    try:
+        c = _SL.conn()
+    except Exception:                                          # noqa: BLE001
+        return None
+    try:
+        for k in keys:
+            try:
+                r = c.execute("select owner, expires from cred_leases where key=?",
+                              (k,)).fetchone()
+            except Exception:                                  # noqa: BLE001
+                continue
+            if not r or float(r[1] or 0) <= time.time():
+                continue
+            owner = str(r[0] or "")
+            if _owner_is_me(owner, _SL):
+                continue
+            return owner
+    finally:
+        try:
+            c.close()
+        except Exception:                                      # noqa: BLE001
+            pass
+    return None
+
+
+def _owner_is_me(owner, SL=None):
+    """owner 里的 pid 就是本进程/本进程的子孙 → 不是别人，别自己挡自己。"""
+    m = re.search(r"(\d+)$", str(owner or ""))
+    if not m:
+        return False
+    pid = int(m.group(1))
+    if pid == os.getpid():
+        return True
+    try:
+        import psutil                                        # noqa: WPS433
+        me = psutil.Process(os.getpid())
+        kids = {c.pid for c in me.children(recursive=True)}
+        return pid in kids
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+def _owner_pid_alive(owner):
+    """持有者进程还在吗。判不出来 → 当活着（宁可多等，不可抢别人的号）。"""
+    m = re.search(r"(\d+)$", str(owner or ""))
+    if not m:
+        return True
+    pid = int(m.group(1))
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:                                        # noqa: BLE001
+        return True
+
+
 def _ensure_session_env():
     """tg_pool.discover_sessions() 只认环境变量，而调用方通常只有 runner.env 的键值，
     并没有 export。不补这一步，池子永远是空的（实测 snapshot() → []）。"""
@@ -202,42 +289,69 @@ def upload(env, slot, path):
     except OSError:
         _sz = 0
     _jobs = int(os.environ.get("TG_UPLOAD_JOBS", "8") or 8)
-    _budget = upload_budget(_sz, slot_mbps(slot), _jobs)
-    # 探针预算：第一个「没验证过今天还活着」的号，只给 EMOS_PROBE_S（默认 600s）。
-    # 落地任何区段=活着，继续给它整预算；一个字节都没落地=死号，立刻换下一个。
-    _probe = int(os.environ.get("EMOS_PROBE_S", "0") or 0)
-    if _probe > 0:
-        _budget = min(_budget, _probe)
-    # 2026-11-24：夜间窗口（EMOS_DEADLINE=epoch）不能把单次上传预算开到窗口之外，
-    # 否则 systemd 到点 SIGTERM 连人带文件一起砍，日志里连「完成 x/y」都等不到。
-    _dl = (os.environ.get("EMOS_DEADLINE") or "").strip()
-    if _dl:
+
+    def _budget_now():
+        _b = upload_budget(_sz, slot_mbps(slot), _jobs)
+        # 探针预算：第一个「没验证过今天还活着」的号，只给 EMOS_PROBE_S（默认 600s）。
+        # 落地任何区段=活着，继续给它整预算；一个字节都没落地=死号，立刻换下一个。
+        _p = int(os.environ.get("EMOS_PROBE_S", "0") or 0)
+        if _p > 0:
+            _b = min(_b, _p)
+        # 2026-11-24：夜间窗口（EMOS_DEADLINE=epoch）不能把单次上传预算开到窗口之外，
+        # 否则 systemd 到点 SIGTERM 连人带文件一起砍，日志里连「完成 x/y」都等不到。
+        _d = (os.environ.get("EMOS_DEADLINE") or "").strip()
+        if _d:
+            try:
+                _rem = float(_d) - time.time()
+            except ValueError:
+                _rem = None
+            if _rem is not None:
+                if _rem < 300:
+                    raise UploadTimeout("窗口预算不足 300s，不做上传（slot%s）" % slot)
+                _b = max(300, int(min(_b, _rem - 60)))
+        return _b
+
+    _lock_wait = float(os.environ.get("EMOS_LOCK_WAIT_S", "900") or 0)
+    _waited = 0.0
+    while True:
+        _holder = _cred_busy(slot, env)
+        if _holder and _owner_pid_alive(_holder) and _waited < _lock_wait:
+            _step = max(5.0, min(20.0, _lock_wait - _waited))
+            print("  slot%d 凭据正被 %s 持着（在传），排队等 %.0fs"
+                  % (slot, _holder, _step), flush=True)
+            time.sleep(_step)
+            _waited += _step
+            continue
+        _budget = _budget_now()
         try:
-            _rem = float(_dl) - time.time()
-        except ValueError:
-            _rem = None
-        if _rem is not None:
-            if _rem < 300:
-                raise UploadTimeout("窗口预算不足 300s，不做上传（slot%s）" % slot)
-            _budget = max(300, int(min(_budget, _rem - 60)))
-    try:
-        r = subprocess.run(cmd, env=env2, capture_output=True, text=True, timeout=_budget)
-    except subprocess.TimeoutExpired as _te:
-        _tail = ((_te.stdout or b"") if isinstance(_te.stdout, bytes) else (_te.stdout or ""))
-        if isinstance(_tail, bytes):
-            _tail = _tail.decode("utf-8", "ignore")
-        print("  上传超时（%ds，%.2fGB）：%s" % (_budget, _sz / 1e9, str(_tail)[-300:]), flush=True)
-        # 从输出里判断这次到底是「慢但活着」还是「一个字节都没落地」
-        _prog = None
-        _m = re.search(r"已完成\s*(\d+)", str(_tail))
-        _exist = len(re.findall(r"区段\s*\d+/\d+\s*已存在", str(_tail)))
-        if _m:
-            _prog = max(int(_m.group(1)), _exist)
-        elif _exist:
-            _prog = _exist
-        raise UploadTimeout("上传超时（%ds，%.2fGB，slot%s）" % (_budget, _sz / 1e9, slot),
-                            progress=_prog)
-    out = (r.stdout or "") + (r.stderr or "")
+            r = subprocess.run(cmd, env=env2, capture_output=True, text=True, timeout=_budget)
+        except subprocess.TimeoutExpired as _te:
+            _tail = ((_te.stdout or b"") if isinstance(_te.stdout, bytes) else (_te.stdout or ""))
+            if isinstance(_tail, bytes):
+                _tail = _tail.decode("utf-8", "ignore")
+            print("  上传超时（%ds，%.2fGB）：%s" % (_budget, _sz / 1e9, str(_tail)[-300:]), flush=True)
+            # 从输出里判断这次到底是「慢但活着」还是「一个字节都没落地」
+            _prog = None
+            _m = re.search(r"已完成\s*(\d+)", str(_tail))
+            _exist = len(re.findall(r"区段\s*\d+/\d+\s*已存在", str(_tail)))
+            if _m:
+                _prog = max(int(_m.group(1)), _exist)
+            elif _exist:
+                _prog = _exist
+            raise UploadTimeout("上传超时（%ds，%.2fGB，slot%s）" % (_budget, _sz / 1e9, slot),
+                                progress=_prog)
+        out = (r.stdout or "") + (r.stderr or "")
+        # 凭据被别的进程占着 = 排队，不是号死（2026-12-12：昨夜两条 1.3GB 白下载都死在这里）
+        if r.returncode == 9 or "SESSION_LEASED_ELSEWHERE" in out or "SESSION_LEASE_DENIED" in out:
+            if _waited < _lock_wait:
+                _step = max(5.0, min(20.0, _lock_wait - _waited))
+                print("  slot%d 凭据被别的进程占用（rc=%s），排队等它交接（已等 %.0fs）"
+                      % (slot, r.returncode, _waited), flush=True)
+                time.sleep(_step)
+                _waited += _step
+                continue
+            raise SlotBusy("slot%d 凭据被别的进程占用，等了 %.0fs 仍未交接" % (slot, _waited))
+        break
     mani = ""
     for line in out.splitlines():
         if line.startswith("MANIFEST="):
