@@ -56,7 +56,39 @@ def _wheel_from_env():
     return ("new",) * a + ("fill",) * b + ("upgrade",) * c
 
 
-# 口径（2026-12-13 用户原话「fill和upgrade还有new的政策很重要，要确保不浪费流量、
+def _budget_daily():
+    """当前自动日额度（GB）。budget_gate 每轮把它写进 state，这里只读。"""
+    for p in (os.getenv("EMBYTG_BUDGET_STATE"),
+              "/opt/embytg/pipeline/logs/.budget_gate_state.json"):
+        if not p:
+            continue
+        try:
+            with open(p, encoding="utf-8") as fh:
+                return float(json.load(fh).get("daily_gb") or 0)
+        except Exception:                                  # noqa: BLE001
+            continue
+    return 0.0
+
+
+def _wheel():
+    """月度额度紧张时自动冻结 upgrade，把份额全给 fill。
+
+    为什么：漏集是不可逆的（少一集），低画质是可逆的（以后随时能换）。
+    额度只剩 < TIGHT_GB/天 时，升级优先于补集就是拿不可逆换可逆。
+    """
+    if os.getenv("EMBYTG_LANE_WHEEL"):
+        return TARGET_WHEEL
+    try:
+        tight = float(os.getenv("EMBYTG_LANE_TIGHT_GB", "220"))
+    except ValueError:
+        tight = 220.0
+    daily = _budget_daily()
+    if daily and daily < tight:
+        return ("fill",) * 20
+    return TARGET_WHEEL
+
+
+# 2026-12-13 用户原话「fill和upgrade还有new的政策很重要，要确保不浪费流量、
 # 不漏集、画质要高」+「fill>upgrade>new，追新优先」）：
 #   new 0% / fill 60% / upgrade 40%。
 # new 车道已关闭（NEW_LANE_ON=0），轮盘里不再给它格子；份额给 fill（追更+补集）
@@ -177,7 +209,7 @@ def _order(data):
         return []
     pres = _pressure()
     _W = {"new": 1.0, "fill": 1.0, "upgrade": 0.05}
-    wheel = TARGET_WHEEL
+    wheel = _wheel()
     primary = wheel[int(data.get("rotation") or 0) % len(wheel)]
     # 主力 lane 必须真的能领：未完成、未冷却、队列非空（-1=读不到，仍算可用）
     if primary not in ready or _queue_len(primary) == 0:

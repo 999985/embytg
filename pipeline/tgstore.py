@@ -413,6 +413,31 @@ def set_pending_cursor(cursor, total=None):
             (json.dumps(cursor),)))
 
 
+def append_pending(items):
+    """追加待上片条目（不动已有行、不动 cursor）。
+
+    为什么需要：`save_json` 是整体重建（DELETE+INSERT），只能用于「全量扫描」。
+    频道补集（channel_fill）是**增量**喂料：扫到几集就补几集，重建会把正在
+    消费的队列冲掉（2026-11-19 的老事故）。这里只 INSERT，rowid 递增→排在 cursor 之后。
+    """
+    c = _get_conn()
+    n = 0
+
+    def _body(cc):
+        nonlocal n
+        for it in items or []:
+            pl = dict(it.get("payload") or it)
+            cc.execute(
+                "INSERT INTO pending(ch, prio, msg, payload) VALUES(?,?,?,?)",
+                (pl.get("ch"), int(pl.get("prio") or 99), int(pl.get("msg") or 0),
+                 json.dumps(pl, ensure_ascii=False)))
+            n += 1
+
+    with _lock:
+        _write_tx(c, _body)
+    return n
+
+
 def mark_pending_done(rowids):
     """按 rowid 标记已处理（done=1）。tgpipe 常驻循环用它替代 q['items'][i]['done']=1 + 全量重写。"""
     c = _get_conn()
