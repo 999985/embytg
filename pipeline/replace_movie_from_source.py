@@ -687,9 +687,72 @@ def _norm_rel(p):
     return "/" + p.strip("/")
 
 
+def _coexist_low_sibling(rel, db=None):
+    """同集降级侧那一份（` 低码`/` 旧`）的 (mbps, tier)；没有返回 None。
+
+    换字节车道的形状：HQ 字节写回**原名**，旧低画质改名带标记。这时 `_rs_quality(rel_old)`
+    读到的是 HQ 自己，`旧片×1.3` 会被自己抬高成「1.3×HQ」，判据永远 FAIL（E525 的老九门
+    E11 就是这样：17.14 Mbps 的地板 22.28）。基线必须取被显式标记的那份低码。
+    标记集合来自 `invariant_audit.COEX_LOW_SUFFIXES`（与 C6 同一真源）。
+    """
+    import quality_gate as QG
+    from invariant_audit import COEX_LOW_SUFFIXES
+    stem = os.path.splitext(os.path.basename(rel))[0]
+    folder = os.path.dirname(rel)
+    try:
+        c = sqlite3.connect(db or TGDB, timeout=10)
+    except sqlite3.Error:
+        return None
+    try:
+        rows = c.execute("select rel,size,dur_sec,width,height from resource_state "
+                         "where rel like ?", (folder + "/" + stem + "%",)).fetchall()
+    except sqlite3.Error:
+        rows = []
+    finally:
+        c.close()
+    best = None
+    for r_rel, size, dur, w, h in rows:
+        s2 = os.path.splitext(os.path.basename(r_rel))[0]
+        if not s2.startswith(stem):
+            continue
+        rest = s2[len(stem):]
+        if not any(rest.endswith(x) for x in COEX_LOW_SUFFIXES):
+            continue
+        dur = float(dur or 0)
+        m = QG.mbps(int(size or 0), dur) if dur > 0 else 0.0
+        if m <= 0:
+            continue
+        t = QG.tier(int(w or 0), int(h or 0))
+        if best is None or m < best[0]:
+            best = (m, t)
+    return best
+
+
+def coexist_need_mbps(rel_old, rel_new=None, db=None, baseline_rel=None):
+    """并存/换字节验收的**码率底线**：max(该档兜底线, 降级侧 × COEX_RATIO)。
+
+    与 C6 `_deliberate_same_tier_coexist`、`probe_lowq_sources.RATIO` 同一个口径
+    （改一处要改三处）。这条底线让判据**与文件名无关** —— 同一条判据同时验收
+    「HQ 另起一名」和「同路径换字节」（后者 HQ 住在旧名下，基线取 ` 低码` 那份）。
+    返回 (need_mbps, base_mbps, tier)；台账没行时 need 退到兜底线。
+    """
+    import quality_gate as QG
+    base_mbps, tier = _rs_quality(baseline_rel or rel_old, db)
+    if not base_mbps and rel_new and rel_new != rel_old:
+        base_mbps, tier = _rs_quality(rel_new, db)
+    if baseline_rel is None:
+        low = _coexist_low_sibling(rel_old, db)
+        if low and (not base_mbps or low[0] < base_mbps):
+            base_mbps, tier = low
+    floor = float(QG.STOCK_MIN_MBPS.get(tier) or 0.0)
+    if floor <= 0:
+        floor = float(getattr(QG, "STOCK_FLOOR_DEFAULT", 0.8) or 0.8)
+    return max(floor, base_mbps * COEX_RATIO), base_mbps, tier
+
+
 def coexist_merged(rel_old, rel_new, sources, user_items=None,
-                   default_path=None, visible_id=None, queried_id=None):
-    """coexist 验收的唯一判据（纯函数，单测钉住）。
+                   default_path=None, visible_id=None, queried_id=None, min_mbps=None):
+    """coexist / 换字节验收的唯一判据（纯函数，单测钉住）。
 
     2026-12-12 13:xx（E522，生产三条实测）：**判据原来查错了条目**。
     同 PUK 折叠后，`/Items/{新条目id}/PlaybackInfo` 只是把「它自己那条文件」排第一
@@ -697,31 +760,44 @@ def coexist_merged(rel_old, rel_new, sources, user_items=None,
     用户实际拿到的是 `/Users/{uid}/Items` 返回的**那一条**（numeric id 最小 = 旧条目），
     它的 Default 是旧低画质路径。实测 147992/153217 两条：Default=0.91/1.30Mbps。
 
-    所以判据改成：**必须查询用户可见条目**（`visible_id`），并要求它的
-    `Type=Default` 源路径 == 新片 HQ 路径。查的不是用户可见条目 → 直接判自证。
-
-    sources      = 用户可见条目 `/Items/{id}/PlaybackInfo` 的 MediaSources
-    user_items   = 用户作用域里该集返回的条目数；None = 不查
-    default_path = MediaSources 里 `Type=Default` 那一项的 Path
-    visible_id   = `/Users/{uid}/Items` 返回的条目 Id（用户真实点击的那条）
-    queried_id   = sources 实际来自哪个条目 Id
-    返回 (ok, 说明)。
+    判据（顺序即优先级，前一条不过就不看后面）：
+      ① 查的条目必须就是用户可见条目（否则「自证」直接 FAIL）；
+      ② 用户作用域 1 条卡、MediaSources ≥2；
+      ③ `Type=Default` 那一份的**码率** ≥ min_mbps（给了 min_mbps 时按它判，
+         名称不再参与 —— 这样同一条判据既管「HQ 另起一名」也管「同路径换字节」）；
+         没给 min_mbps 时退回旧的「默认路径 == rel_new」判据。
     """
     sources = sources or []
     if visible_id is not None and queried_id is not None and str(visible_id) != str(queried_id):
         return False, "自证：查的是条目 %s 而用户看到的是 %s" % (queried_id, visible_id)
+    if user_items is not None and user_items != 1:
+        return False, "用户视图 %d 条（应 1 张卡）" % user_items
     if len(sources) < 2:
         return False, "MediaSources=%d（<2）" % len(sources)
+
+    dfault = None
+    for s in sources:
+        if str(s.get("Type") or "").lower() == "default":
+            dfault = s
+            break
+    if dfault is None:
+        return False, "拿不到 Type=Default 的源（不判成立）"
+    dflt_path = _norm_rel(dfault.get("Path"))
+    dflt_mbps = float(dfault.get("Bitrate") or 0) / 1e6
+    short = dflt_path.rsplit("/", 1)[-1]
+
+    if min_mbps is not None:
+        if dflt_mbps + 1e-9 < float(min_mbps):
+            return False, "用户卡片默认 %.2f Mbps（需 ≥%.2f）：%s" % (dflt_mbps, min_mbps, short)
+        return True, "1 张卡 / %d 个版本 / 默认 %.2f Mbps ≥ %.2f" % (
+            len(sources), dflt_mbps, min_mbps)
+
     want = {_norm_rel(rel_old), _norm_rel(rel_new)}
     got = {_norm_rel(s.get("Path")) for s in sources}
     if not want <= got:
         return False, "缺版本：%s" % sorted(want - got)
-    if user_items is not None and user_items != 1:
-        return False, "用户视图 %d 条（应 1 张卡）" % user_items
-    if default_path is None:
-        return False, "拿不到 Type=Default 的路径（不判成立）"
-    if _norm_rel(default_path) != _norm_rel(rel_new):
-        return False, "用户卡片默认=%s（应为 HQ）" % _norm_rel(default_path).rsplit("/", 1)[-1]
+    if dflt_path != _norm_rel(rel_new):
+        return False, "用户卡片默认 %s（应为 HQ）" % short
     return True, "1 张卡 / %d 个版本 / 默认=HQ" % len(sources)
 
 
@@ -984,11 +1060,14 @@ def _finish_coexist(a, path, got, t0):
         except Exception as e:                                 # noqa: BLE001
             print("  ! PlaybackInfo 取不到：%s" % str(e)[:80], flush=True)
     dflt = _default_source_path(pb)
-    print("  用户可见：id=%s / %d 条 / 默认源=%s"
-          % (qid, len(vis), (dflt or "?").rsplit("/", 1)[-1][-40:]), flush=True)
+    need, old_mbps, tier = coexist_need_mbps(rel_old, rel_new)
+    print("  用户可见：id=%s / %d 条 / 默认源=%s（%s，底线 %.2f Mbps=旧片 %.2f×%s）"
+          % (qid, len(vis), (dflt or "?").rsplit("/", 1)[-1][-40:], tier or "?",
+             need, old_mbps, COEX_RATIO), flush=True)
     ok, why = coexist_merged(rel_old, rel_new, (pb or {}).get("MediaSources") or [],
                              user_items=(len(vis) if vis else None),
-                             default_path=dflt, visible_id=qid, queried_id=qid)
+                             default_path=dflt, visible_id=qid, queried_id=qid,
+                             min_mbps=need)
     print("  合并判据：%s（%s）" % ("OK" if ok else "FAIL", why), flush=True)
     if ok:
         for rel in (rel_old, rel_new):
@@ -997,7 +1076,7 @@ def _finish_coexist(a, path, got, t0):
                                        "OK" if ok2 else "FAIL", why2), flush=True)
         print("== coexist 完成（旧片保留）：%s ==" % new_name, flush=True)
         return 0
-    if "自证" not in why and "默认=" in why:
+    if "自证" not in why and ("需 ≥" in why):
         # 并存成立、但用户卡片默认还在旧片：**不删字节**（低画质不删 + 已花的 4GB 留着，
         # 下一轮「同路径换字节」就地把它翻成 Default），返回专用 rc=11。
         print("  ! 并存已入库但用户默认仍是旧片（%s）：保留新旧两份，不改动，rc=11。" % why,

@@ -920,7 +920,7 @@ def probe_source(job):
             r = s.get(url, headers=headers, stream=True,
                       timeout=(window, window), allow_redirects=True, verify=False)
             try:
-                # E522（2026-12-12 复盘官）：**429 concurrency_limit 不是「这一集不是视频」。**
+                # E526（2026-12-12 复盘官）：**429 concurrency_limit 不是「这一集不是视频」。**
                 # 实测 lite.cn2gias.uk 的 stream 在用户并发额度占满时回
                 # `429 {"ErrorCode":"concurrency_limit","Message":"The playback concurrency
                 # limit has been reached."}`；旧代码走 else→total=0→读 body→head 是 JSON→
@@ -958,7 +958,7 @@ def probe_source(job):
     except requests.exceptions.Timeout:
         timed_out = True
     except BadSource:
-        # E522：BadSource 是给上层的「这批字节不是视频/源忙」判据，不能被
+        # E526：BadSource 是给上层的「这批字节不是视频/源忙」判据，不能被
         # SOURCE_SIZE_PROBE_FAILED 的兜底吞掉（吞掉就等于 return 0,False → 又记 not_video）。
         raise
     except Exception as exc:
@@ -972,7 +972,7 @@ def probe_source(job):
             raise BadSource(label, 'source_too_slow:%.2fMB/s' % rate)
     if timed_out and got == 0:
         raise BadSource(label, 'source_too_slow:no_data_%ds' % int(window))
-    # E522：2xx 但头是 JSON/HTML（WAF 页、登录页、错误 JSON）不是「文件不是视频」。
+    # E526：2xx 但头是 JSON/HTML（WAF 页、登录页、错误 JSON）不是「文件不是视频」。
     # 只把「真的是二进制但魔数不认识」留给 not_video（那才可能是 iso/zip/私有容器）。
     if not magic_ok(head) and head.lstrip()[:1] in (b'{', b'<'):
         _key = str(job.get('key') or '')
@@ -3330,6 +3330,11 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                         # 条目级缺陷：退避这一集，源不动（第 N 次连败才升级，见 gha_state）
                         GS.record_preflight_failure(
                             _bs.label, ep_cool_key(item, _season, ep) or _bs.key, _bs.reason)
+                    elif str(_bs.reason).startswith("source_busy"):
+                        # E526：429 并发额度占满 = 我们自己几路在取流，不是源坏。
+                        # 记源级失败会把 lite 冷却 10~30 分钟，直接打死主力源；只换候选。
+                        print("fill: 源 %s 并发额度占满(429)，换下一个候选（E526）"
+                              % _bs.label, file=sys.stderr, flush=True)
                     else:
                         GS.record_source_failure(_bs.label, _bs.reason)
                 except Exception:                          # noqa: BLE001

@@ -20,6 +20,7 @@ import asyncio
 import json
 import os
 import re
+import time
 import sys
 import urllib.request
 
@@ -84,6 +85,34 @@ def write_movie_nfo(dir_path, name, tmdb, title, year):
     return p
 
 
+def _register_movie_tgdb(a, fid, part):
+    """电影直写 tg.db 台账（register_tgdb 经 pc_register --tgdb 只认季集，电影会拒）。"""
+    import sqlite3 as _s
+    mid, sz = part
+    rel = "%s/%s" % (a.dir.strip("/"), a.name)
+    path = "/opt/embytg/mnt/embytg/" + rel
+    now = int(time.time())
+    title = a.title or os.path.splitext(a.name)[0]
+    try:
+        c = _s.connect("/opt/embytg/pipeline/tg.db", timeout=30)
+        c.execute("""insert or replace into resource_state
+            (path,rel,lib,kind,title,tmdb,size,landed_at,probed_at,width,height,dur_sec,vcodec,acodec,subs,stage,note)
+            values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (path, rel, a.lib, "movie", title, int(a.tmdb or 0), sz, now, now,
+             0, 0, 0, "", "", 0, "ingested", "forward_import"))
+        val = {"ch": a.channel, "msg": mid, "name": a.name, "file_id": fid,
+               "parts": [mid], "src": "tmdb" if a.tmdb else "forward",
+               "mid": int(a.tmdb or 0), "lib": a.lib, "ts": now}
+        c.execute("insert or replace into state_key(k,val) values(?,?)",
+                  ("movie|n:%s|()|%s" % (a.title or title, os.path.splitext(a.name)[1]),
+                   json.dumps(val, ensure_ascii=False)))
+        c.commit(); c.close()
+        return True
+    except Exception as e:                                          # noqa: BLE001
+        print("  电影台账登记失败：%s" % str(e)[:120], flush=True)
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--channel", required=True)
@@ -128,12 +157,18 @@ def main():
 
         # 台账必须登记，**跟有没有 tmdb 无关**：不登记就会出现
         # 「teldrive 有行 / Emby 有条目 / 台账没有」——三方对不上，判重和巡检都看不见它。
-        ok = EI.register_tgdb(a.dir, fid, a.name,
-                              [{"part_no": 1, "message_id": r["message_id"],
-                                "plain_size": r["size"], "stored_size": r["size"],
-                                "channel_id": STORE_CH}],
-                              int(a.tmdb or 0), a.lib)
-        print("  tg.db 登记:", "OK" if ok else "失败")
+        # 2026-12-12 修两个 bug：
+        #   ① register_tgdb 期望 parts=[(message_id,size)] tuple，旧代码传 dict 列表 →
+        #      ValueError: too many values to unpack，登记永远失败、留半成品。
+        #   ② register_tgdb 走 pc_register --tgdb，那个入口强制要 Season/SxxExx，
+        #      电影（name 无季集）必然被拒。电影改为直接写 resource_state + state_key。
+        parts = [(int(r["message_id"]), int(r["size"]))]
+        if re.search(r'S\d{1,2}E\d{1,4}', a.name, re.I):
+            ok = EI.register_tgdb(a.dir, fid, a.name, parts, int(a.tmdb or 0), a.lib)
+            print("  tg.db 登记:", "OK" if ok else "失败")
+        else:
+            ok = _register_movie_tgdb(a, fid, parts[0])
+            print("  tg.db 登记(电影):", "OK" if ok else "失败")
         if not a.tmdb:
             # --force 强行入库的：明确标成 identity_unknown，巡检会跳过而不是天天报
             import sqlite3 as _s

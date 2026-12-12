@@ -183,6 +183,11 @@ CHANNELS = [
     ("tengxun4k", 4, "tv_hash"),      # 剧集，同集 4K + 1080
     ("luolimeimei", 5, "tv_book"),    # 剧集，单集带剧名
     ("yingshi9999", 7, "tv_album"),   # 剧集，相册 + 独立标题
+    # 2026-12-12 用户新增三个转存源（他一直在转存这几个频道的片）：
+    # 先按实测的发帖格式选解析器，并由 scan --why 逐条验证，不凭猜。
+    ("guomandianying12345", 8, "movie_hash"),   # 国漫电影：单文件电影，#片名 在首行
+    ("fanrenxiuxian12345", 9, "tv_hash"),       # 凡人修仙传：#剧名 EP203，4K/1080 混发
+    ("future21999999999", 10, "tv_hash"),       # 动漫交流：#剧名 EP107（也夹带评论链接噪声）
 ]
 
 # 2026-11-23：**这个变量从来没定义过。** 两处引用（扫描过滤 / 消费跳过），
@@ -537,6 +542,18 @@ def parse_episode(cap):
     t = cap.replace("\n", " ").strip()
     qual = "2160p" if re.search(r"#\s*4k|\b4K\b|2160p", t, re.I) else \
            ("1080p" if re.search(r"#\s*1080|1080p", t, re.I) else None)
+    # 2026-12-12 新增：`#剧名《英文名》EP203` 这类欧美/国漫发帖格式。
+    # 现有分支只认「第X集 / 相册区间 / 综艺日期」，于是 fanrenxiuxian12345、
+    # future21999999999 两个源整频道解析出 0 条（实测）。EP 号本身无歧义，
+    # 所以放在最前面先认，标题取 # 之后、到《 之前。
+    mep = re.search(r"(?<![A-Za-z])EP\s*(\d{1,4})(?!\d)", t, re.I)
+    if mep:
+        mt = re.match(r"^\s*#?\s*([^《#]+)", t)
+        title = clean_show_title(mt.group(1)) if mt else None
+        if title and len(title) >= 2:
+            n = int(mep.group(1))
+            return {"title": title, "season": 1, "ep_start": n, "ep_end": n,
+                    "qual": qual}
     # 相册打包标题：《剧名》/剧名. E21-30
     m = re.search(r"^\s*([^.。]+)[.。]\s*E(\d+)\s*[-–~]\s*E?(\d+)", t, re.I)
     if m:
