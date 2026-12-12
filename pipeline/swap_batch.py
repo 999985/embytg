@@ -155,12 +155,12 @@ def probe(rel, cur_mbps=0.0, timeout=1500):
     return rec
 
 
-def best_with_id(rec, rel, dead=None):
-    """从探针结果里挑「有 id 且过闸」的最佳候选（没有 id 的候选施工不了，跳过）。
+def passing_cands(rec, rel, dead=None):
+    """按序返回「有 id 且过闸」的全部候选（best_with_id 只取第一个）。
 
-    闸门用 `replace_movie_from_source` 的纯函数（swap_gate / swap_dur_gate），
-    不在这里写第二份判据（M68）：码率过闸但**不是同一剪辑**的候选必须在下载前就丢掉，
-    否则白下 4GB 再被 rc=13 拒（E541 实测剑来 5 组就是这种）。
+    E549：施工侧筛选不能只看第一名。实测 02:35 cf.sfcj.org 25.27 Mbps 排第一，
+    两试都 rc=5（分段拉取失败）→ mark_dead 后整集放弃，而同轮里 lite 21.61 Mbps
+    是探针验过 206 的活链，从没被尝试。候选顺序是「期望」，不是「唯一」。
     """
     job = rec.get("job") or {}
     cur = float(job.get("mbps") or 0)
@@ -168,24 +168,20 @@ def best_with_id(rec, rel, dead=None):
     ep_rel = job.get("rel") or rel
     import replace_movie_from_source as R          # 纯闸门函数：同一把尺（M68）
     if not (rec.get("cands") or []):
-        return None, "0 候选（这轮没问成或源侧没有）"
+        return [], "0 候选（这轮没问成或源侧没有）"
     cands = [c for c in (rec.get("cands") or []) if c.get("id")]
     if not cands:
-        return None, "候选无 id（探针未记录 src_id）"
-    # E544：探针带回来的可下载性三态。已实测取不到字节的排到最后（并在下面跳过），
-    # 已实测活的优先 —— 省掉一次「40–66s 失败下载 + 180s 重试」才发现坏链。
-    # None（没问成：无 token/429/5xx）保持原顺序，不当成坏。
+        return [], "候选无 id（探针未记录 src_id）"
     cands.sort(key=lambda c: (2 if c.get("alive") is False else
                               (0 if c.get("alive") is True else 1),
                               -(c.get("mbps") or 0)))
     dead = dead or {}
     live = [c for c in cands if _cand_key(c) not in dead]
     if not live:
-        return None, "候选全是死链记忆（%d 个，%dh 内不再撞）" % (len(cands), DEAD_TTL_S // 3600)
-    cands = live
-    why = "无候选过闸"
+        return [], "候选全是死链记忆（%d 个，%dh 内不再撞）" % (len(cands), DEAD_TTL_S // 3600)
+    out, why = [], "无候选过闸"
     dur_old = _dur_of(ep_rel)
-    for c in cands:
+    for c in live:
         if c.get("alive") is False:
             why = "候选直链实测取不到字节（%s）" % (c.get("alive_why") or "dead")
             continue
@@ -209,11 +205,24 @@ def best_with_id(rec, rel, dead=None):
             if not dok:
                 why = dwhy
                 continue
-            return c, w
-        # 源站列集没带 RunTimeTicks（实测 lite 只有 bitrate）→ 探针拿不到时长，
-        # 不在这里猜：放行并把「时长未知」带出去，由施工侧的同一把闸（rc=13）判。
-        return c, w + "（时长未取到，交施工侧同剪辑闸）"
-    return None, why
+            out.append(c)
+        else:
+            # 源站列集没带 RunTimeTicks（实测 lite 只有 bitrate）→ 探针拿不到时长，
+            # 不在这里猜：放行并把「时长未知」带出去，由施工侧的同一把闸（rc=13）判。
+            out.append(c)
+    return out, why
+
+
+def best_with_id(rec, rel, dead=None):
+    """从探针结果里挑「有 id 且过闸」的最佳候选（没有 id 的候选施工不了，跳过）。"""
+    out, why = passing_cands(rec, rel, dead)
+    if not out:
+        return None, why
+    c = out[0]
+    dur_new = float(c.get("dur_s") or 0)
+    if dur_new > 0:
+        return c, "过闸"
+    return c, "过闸（时长未取到，交施工侧同剪辑闸）"
 
 
 def _rel_mbps(rel):
@@ -323,6 +332,21 @@ def mark_dead(rel, cand, why):
         log("  死链记忆写不出：%s" % e)
 
 
+def _detached(cmd, unit_tag=""):
+    """把长任务放进**独立的 systemd scope** 里跑。
+
+    2026-12-13 02:19:54 实测：swap_batch 挂在 agent 的 background 进程上，
+    agent 的 `hermes-worker-proc_*.scope` 被回收时把整棵进程树 SIGTERM ——
+    一次 76 分钟、92/113 片的换片上传就是这么死的（rc=-15，5.9GB 白传）。
+    `systemd-run --scope` 生成的是 systemd 自己的单元，调用者退出不回收它。
+    """
+    import shutil
+    if shutil.which("systemd-run"):
+        return ["systemd-run", "--scope", "--collect", "--quiet",
+                "--unit=embytg-swap-%d%s" % (os.getpid(), unit_tag)] + cmd
+    return cmd
+
+
 def _local_copy_ok(rel, cand):
     """本地已下载副本能不能复用？只认「体积与源侧自报 size 相差 ≤2%」。
 
@@ -361,7 +385,8 @@ def run_episode(rel, cand, jobs=4, timeout=7200, attempts=2):
     for i in range(max(1, attempts)):
         t0 = time.time()
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+            run_cmd = _detached(cmd, "-%d" % (i + 1))
+            r = subprocess.run(run_cmd, capture_output=True, text=True, timeout=timeout, env=env)
             rc = r.returncode
             tail = "\n".join([l for l in (r.stdout or "").splitlines() if l.strip()][-4:])
             if rc != 0:
@@ -482,9 +507,22 @@ def main():
                     results.append({"rel": rel, "rc": "probe_ok", "src": cand.get("source"),
                                     "id": cand.get("id"), "mbps": cand.get("mbps")})
                     continue
-                rc, tail = run_episode(rel, cand, jobs=a.jobs)
-                if rc in RETRY_RCS:                      # 源侧失败：记死链，下一轮不再撞它
-                    mark_dead(rel, cand, tail.splitlines()[-1] if tail else "rc=%s" % rc)
+                rc, tail, cand = None, "", cand
+                # E549：第一名被源侧拒（rc=5/124）就换下一个过闸候选，而不是整集放弃
+                # —— 02:35 实测 cf.sfcj 排第一两试全失败，lite（探针验过 206）排在第二
+                # 就再没被尝试。候选顺序是「期望」，不是「唯一」。
+                for c in passing_cands(rec, rel, dead_map(rel)):
+                    if _cand_key(c) in dead_map(rel):
+                        continue
+                    if c is not cand:
+                        log("  换下一个候选 %s id=%s %.2f Mbps"
+                            % (c.get("source"), c.get("id"), c.get("mbps") or 0))
+                    cand = c
+                    rc, tail = run_episode(rel, cand, jobs=a.jobs)
+                    if rc in RETRY_RCS:                  # 源侧失败：记死链，换下一个
+                        mark_dead(rel, cand, tail.splitlines()[-1] if tail else "rc=%s" % rc)
+                        continue
+                    break
                 results.append({"rel": rel, "rc": rc, "src": cand.get("source"),
                                 "id": cand.get("id"), "tail": tail})
                 if rc != 0:

@@ -49,6 +49,25 @@ def fill_targets(limit, only=""):
     return out
 
 
+def allowed_channels():
+    """与定时器同一份白名单（TGPIPE_CHANNELS），默认排除 luolimeimei。
+
+    2026-12-13 实测：不排除它时，黑吃黑/紧急呼救的命中全来自 luolimeimei
+    —— 那个频道 4K 只有 1.0-1.3Mbps（假 4K），apply 全被画质闸拦掉，
+    等于白扫一遍。频道白名单必须和系统任务的 TGPIPE_CHANNELS 一致。
+    """
+    raw = (os.environ.get("TGPIPE_CHANNELS") or "").strip()
+    allow = {x.strip() for x in raw.split(",") if x.strip()} if raw else None
+    out = []
+    for uname, prio, style in T.CHANNELS:
+        if allow is not None:
+            if uname in allow:
+                out.append((uname, prio, style))
+        elif uname != "luolimeimei":
+            out.append((uname, prio, style))
+    return out
+
+
 async def search_series(c, name, cap_limit=120):
     """在 CHANNELS 里找这部剧的发帖，返回 {(season, ep): payload}。
 
@@ -58,7 +77,7 @@ async def search_series(c, name, cap_limit=120):
     """
     nt = T.norm_title(name)
     found = {}
-    for uname, prio, style in T.CHANNELS:
+    for uname, prio, style in allowed_channels():
         try:
             ent = await c.get_entity(uname)
         except Exception:                                   # noqa: BLE001

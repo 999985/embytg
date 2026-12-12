@@ -796,10 +796,18 @@ def verify(series_list, sample=10, strict_emby=False, only_file=None):
                     bad["emby_missing"].append(f)
                 elif mm and sid:
                     key = (int(mm.group(1)), int(mm.group(2)))
-                    if key not in emap:
+                    # 2026-12-13：coexist 多版本（2026-12-12 用户政策「升级=多版本同存」）下
+                    # 同一 (season, ep) 有 ≥2 个 Emby 条目（旧 1080p + 新 -HQ），emap[key]
+                    # 只保留最后一条 → 拿旧条的 Name 去比当前文件的 NFO，必然假红
+                    # （实测 熔城 S01E05 / 乡村爱情 S01E03：HQ 条目 Name 已正确，
+                    #   被拿 1080p 的「第 N 集」判成 name_mismatch → 验收永远 FAIL）。
+                    # 口径与 --only-file 分支一致：先按 Path 精确取本文件自己的条目。
+                    _own = emap_path.get(target_path)
+                    cur_name = _own.get("Name") if _own is not None else emap.get(key)
+                    if cur_name is None:
                         bad["emby_missing"].append(f)
-                    elif title and emap[key] != title:
-                        bad["name_mismatch"].append("%s: emby=%r nfo=%r" % (f[:26], emap[key], title))
+                    elif title and cur_name != title:
+                        bad["name_mismatch"].append("%s: emby=%r nfo=%r" % (f[:26], cur_name, title))
     return checked, bad
 
 
