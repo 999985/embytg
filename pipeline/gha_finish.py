@@ -40,6 +40,19 @@ AGENT = "embytg-pipeline"
 Q_RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "sd": 0}
 
 
+class QualityReject(RuntimeError):
+    """确定性拒绝：字节已经 ffprobe 量过，再跑几轮还是同一份文件同一个结论。
+
+    2026-12-12（E528）：`新增剧实测画质低于 1080p` / `补缺低于 720p` /
+    `洗版未提升` 这三条门槛原来和「临时故障」共用一条 rc=2，于是
+    `/opt/embytg-runner/run_one.sh` 的 resume 循环（4 轮 ×2 次）会把一个
+    「源站只有 720p」的正常结果重跑 8 次，最后隔离 claim 并发一条要人处置的
+    P1（实测 20261212_053216-slot7-new2-25d08c）。这类结论不需要重试，
+    也不需要人 —— 独立成 rc=43，由 runner 就地收尾（见 run_one.sh 同名注释）。
+    """
+
+
+
 def quality_from_dims(width, height):
     width, height = int(width or 0), int(height or 0)
     if height > width:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
@@ -547,12 +560,12 @@ def align_claim_with_manifest(job, manifest, claim_path):
                 and Q_RANK.get(actual, 0) == old_rank
                 and _old_size > 0 and _new_size >= 1.3 * _old_size)
             if not _same_rank_ok:
-                raise RuntimeError("洗版实测画质未提升：%s <= %s" % (
+                raise QualityReject("洗版实测画质未提升：%s <= %s" % (
                     actual, job.get("old_quality") or "sd"))
     elif str(job.get("lane") or "").startswith("new") and Q_RANK.get(actual, 0) < 2:
-        raise RuntimeError("新增剧实测画质低于 1080p：%s" % actual)
+        raise QualityReject("新增剧实测画质低于 1080p：%s" % actual)
     elif job.get("lane") == "fill" and Q_RANK.get(actual, 0) < 1:
-        raise RuntimeError("补缺实测画质低于 720p：%s" % actual)
+        raise QualityReject("补缺实测画质低于 720p：%s" % actual)
 
     changed = any((
         job.get("name") != name,
@@ -728,6 +741,71 @@ def register_from_manifest(job, manifest):
             raise RuntimeError("登记后仍找不到 teldrive 文件：%s" % rel)
         verify_td(fid, manifest)
     return fid
+
+
+def _ledger_has(rel):
+    """台账里这个 rel 已经有行？（读不出来就返回 True —— 绝不误删）"""
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % A.TGDB, uri=True, timeout=20)
+        try:
+            return bool(con.execute("select 1 from resource_state where rel=?",
+                                    (rel,)).fetchone())
+        finally:
+            con.close()
+    except Exception:                                    # noqa: BLE001
+        return True
+
+
+def reject_droppable(job, has_ledger):
+    """被画质门槛拒掉的这份上传件，能不能直接删。
+
+    洗版（upgrade）一律不删：新字节要落在旧片的路径上，target_rel 可能正是
+    旧片自己的名字，删了等于把库里唯一的版本删掉。台账已有行也不删（那是
+    已登记的东西）。其余（新增/补缺、没登记）删掉才真释放配额 —— 留着就是
+    teldrive 里的孤儿，会把 C1 的 teldrive / 台账差值越撑越大。
+    """
+    if not str((job or {}).get("target_rel") or ""):
+        return False
+    if job.get("upgrade"):
+        return False
+    return not has_ledger
+
+
+def reject_quality(job, err, claim_path=None):
+    """确定性画质拒绝的收尾：记源站侧退避 + 删掉没登记的上传件，返回 rc=43。"""
+    rel = str((job or {}).get("target_rel") or "")
+    msg = str(err)[:300]
+    note = ""
+    if reject_droppable(job, _ledger_has(rel)):
+        try:
+            r = subprocess.run([sys.executable, os.path.join(HERE, "drop_old.py"),
+                                "--path", rel, "--force"],
+                               capture_output=True, text=True, timeout=600)
+            note = "drop rc=%d %s" % (r.returncode,
+                                      " ".join((r.stdout or "").split())[-160:])
+        except Exception as e:                           # noqa: BLE001
+            note = "drop 失败（留孤儿，交给 ghostclean）：%s" % str(e)[:120]
+    elif rel:
+        note = "字节保留（洗版或台账已有该行）"
+    try:
+        # 与「源站缺片」同档（`ep_fail_class` 命中 source → 1 天起阶梯）：
+        # 源站只给得出低画质是源站侧的事实，不是这一集永久没戏。
+        GS.record_episode_failure(job.get("key") or job.get("video_id"),
+                                  "source_quality_low")
+    except Exception:                                    # noqa: BLE001
+        pass
+    if claim_path:
+        try:
+            d = json.load(open(claim_path, encoding="utf-8"))
+            d["reject_reason"] = msg
+            d["rejected_at"] = int(time.time())
+            save_claim(claim_path, d)
+        except Exception:                                # noqa: BLE001
+            pass
+    log_agent("reject", "画质门槛拒绝（确定性，不重试）：%s；rel=%s；%s" % (msg, rel, note))
+    print(json.dumps({"ok": False, "permanent": True, "reject": msg,
+                      "rel": rel, "drop": note}, ensure_ascii=False))
+    return 43
 
 
 def main():
@@ -993,6 +1071,8 @@ def main():
             except Exception:
                 pass
             return 0
+    except QualityReject as e:                             # 确定性拒绝，rc=43
+        return reject_quality(job, e, claim_path)
     except Exception as e:                                 # noqa: BLE001
         rollback = ""
         if pre_dup_renamed:

@@ -672,15 +672,32 @@ if [ "$SLOT" = "1" ]; then
     fi
     log "RESUME_FINISH cycle $RESUME_CYCLES/$MAX_RESUME_CYCLES"
     : >"$BASE/work/$CLAIM_RUN/resume.log"
+    FINISH_RC=0
     for attempt in 1 2; do
       printf '\n=== resume finish attempt %s ===\n' "$attempt" >>"$BASE/work/$CLAIM_RUN/resume.log"
-      if ssh_o "cd /opt/embytg/pipeline && timeout 3600 python3 gha_finish.py --run-id '$CLAIM_RUN' --manifest '$MANIFEST'" >>"$BASE/work/$CLAIM_RUN/resume.log" 2>&1; then
+      ssh_o "cd /opt/embytg/pipeline && timeout 3600 python3 gha_finish.py --run-id '$CLAIM_RUN' --manifest '$MANIFEST'" >>"$BASE/work/$CLAIM_RUN/resume.log" 2>&1
+      FINISH_RC=$?
+      if [ "$FINISH_RC" -eq 0 ]; then
         FINISH_OK=1
         break
       fi
-      log "RESUME_FINISH attempt $attempt failed; see $BASE/work/$CLAIM_RUN/resume.log"
+      # 2026-12-12（E528）：43 = 画质门槛的**确定性**拒绝。字节已经 ffprobe 量过，
+      # 重跑拿到同一份文件、同一个结论 —— 再循环 4 轮只会白等，最后隔离 claim
+      # 发一条要人处置的 P1（实测源站只给 720p 的新增剧）。就地收尾。
+      [ "$FINISH_RC" -eq 43 ] && break
+      log "RESUME_FINISH attempt $attempt failed (rc=$FINISH_RC); see $BASE/work/$CLAIM_RUN/resume.log"
       [ "$attempt" -eq 1 ] && sleep 30
     done
+    if [ "$FINISH_OK" != "1" ] && [ "$FINISH_RC" -eq 43 ]; then
+      log "RESUME_REJECT_PERMANENT $CLAIM_RUN（画质门槛不达标，不重试；gha_finish 已记退避/清上传件）"
+      policy note --lane "$(policy_lane "$CLAIM_LANE")" --result failed
+      cancel_claim quality_reject || true
+      ROUND_RESULT=ok
+      ROUND_REASON=quality_reject
+      CLAIM_ACTIVE=0
+      rm -rf -- "$MEDIA_DIR"
+      exit 0
+    fi
     if [ "$FINISH_OK" = "1" ]; then
       policy note --lane "$(policy_lane "$CLAIM_LANE")" --result done
       log "RESUME_FINISH DONE $CLAIM_RUN"
@@ -1339,15 +1356,29 @@ fi
 ROUND_STAGE=finish
 : >"$WORK/finish.log"
 FINISH_OK=0
+FINISH_RC=0
 for attempt in 1 2; do
   printf '\n=== finish attempt %s ===\n' "$attempt" >>"$WORK/finish.log"
-  if ssh_o "cd /opt/embytg/pipeline && timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest /opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >>"$WORK/finish.log" 2>&1; then
+  ssh_o "cd /opt/embytg/pipeline && timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest /opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >>"$WORK/finish.log" 2>&1
+  FINISH_RC=$?
+  if [ "$FINISH_RC" -eq 0 ]; then
     FINISH_OK=1
     break
   fi
-  log "FINISH attempt $attempt failed; see $WORK/finish.log"
+  # 43 = 画质门槛确定性拒绝（见 resume 分支同名注释，E528）
+  [ "$FINISH_RC" -eq 43 ] && break
+  log "FINISH attempt $attempt failed (rc=$FINISH_RC); see $WORK/finish.log"
   [ "$attempt" -eq 1 ] && sleep 30
 done
+if [ "$FINISH_OK" != "1" ] && [ "$FINISH_RC" -eq 43 ]; then
+  log "FINISH_REJECT_PERMANENT $RUN_KEY（画质门槛不达标，不重试；gha_finish 已记退避/清上传件）"
+  cancel_claim quality_reject || true
+  ROUND_RESULT=ok
+  ROUND_REASON=quality_reject
+  CLAIM_ACTIVE=0
+  rm -rf -- "$MEDIA_DIR"
+  exit 0
+fi
 if [ "$FINISH_OK" != "1" ]; then
   # 登记与 NFO 已完成，只差 Emby 扫描把新文件枚举出来时，不能一直占着
   # claim（全库扫描可能几十分钟到几小时，会把整条 lane 卡死）。释放

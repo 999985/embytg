@@ -1165,11 +1165,295 @@ def _pb_size(st, item_id):
         return {}
 
 
+# ---------- 同路径换字节（swap-path，2026-12-12 E528） ----------
+# 折叠规则不动、不停容器、不删库行，只做两次 teldrive 元数据改名（零上行零下载）：
+#   A(旧低画质) → A" 低码"；B(HQ) → A。于是「卡片是谁」不再重要：旧条目的 Path 没变，
+#   它自己的 source 变成 HQ，用户点开即高画质；旧字节仍在库内当第二版本，可回滚。
+# 四件套（M62）：文件 / Emby 行 / 台账行 / 判据。后两件由 vfs+targeted scan +
+#   resource_state --scan 全量重建完成（不手写影子账）。
+SWAP_STATE_DIR = os.path.join(HERE, "state", "swap")
+SWAP_LOW_SUFFIX = os.environ.get("COEX_SWAP_LOW_SUFFIX", " 低码")
+SWAP_LOW_MARKS = (" 低码", " 旧")
+
+
+def swap_pair(rel):
+    """给同集任一路径，返回 (旧低码 rel, HQ rel, 低码目标 rel)。纯函数。"""
+    folder, base = os.path.dirname(rel), os.path.basename(rel)
+    stem, ext = os.path.splitext(base)
+    for m in SWAP_LOW_MARKS:
+        if stem.endswith(m):
+            stem = stem[:-len(m)]
+            break
+    if stem.endswith(" HQ"):
+        stem = stem[:-3]
+    return (folder + "/" + stem + ext,
+            folder + "/" + stem + " HQ" + ext,
+            folder + "/" + stem + SWAP_LOW_SUFFIX + ext)
+
+
+def swap_gate(mbps_old, mbps_hq, tier, ratio=None):
+    """换字节准入：HQ 必须「够高」而不是「文件更大」。返回 (ok, why, need)。纯函数。
+
+    与 coexist_need_mbps / C6 / probe_lowq_sources 同一口径（max(兜底线, 旧×1.3)）。
+    """
+    import quality_gate as QG
+    r = COEX_RATIO if ratio is None else float(ratio)
+    floor = float(QG.STOCK_MIN_MBPS.get(tier or "") or 0.0)
+    if floor <= 0:
+        floor = float(getattr(QG, "STOCK_FLOOR_DEFAULT", 0.8) or 0.8)
+    need = max(floor, float(mbps_old or 0) * r)
+    ok = bool(mbps_hq) and float(mbps_hq) >= need and float(mbps_hq) > float(mbps_old or 0)
+    if ok:
+        why = "HQ %.2f Mbps ≥ 底线 %.2f（max(兜底 %.1f, 旧 %.2f×%.1f)）" % (
+            mbps_hq, need, floor, float(mbps_old or 0), r)
+    else:
+        why = "HQ %.2f Mbps < 底线 %.2f（旧 %.2f×%.1f，兜底 %.1f）" % (
+            mbps_hq, need, float(mbps_old or 0), r, floor)
+    return ok, why, need
+
+
+def _swap_state_path(rel):
+    import hashlib
+    h = hashlib.sha1(rel.encode("utf-8")).hexdigest()[:12]
+    return os.path.join(SWAP_STATE_DIR, h + ".json")
+
+
+def _swap_snapshot(old, hq, low):
+    st = {"ts": int(time.time()), "old": old, "hq": hq, "low": low,
+          "sizes": {}, "emby": {}}
+    for k, r in (("old", old), ("hq", hq)):
+        try:
+            st["sizes"][k] = os.path.getsize(os.path.join(MNT, r))
+        except OSError:
+            st["sizes"][k] = 0
+        try:
+            st["emby"][k] = [str(i.get("Id")) for i in _emby_items(r)]
+        except Exception:                                       # noqa: BLE001
+            st["emby"][k] = []
+    os.makedirs(SWAP_STATE_DIR, exist_ok=True)
+    p = _swap_state_path(old)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    return st, p
+
+
+def _swap_renames(old, hq, low):
+    t0 = time.time()
+    os.rename(os.path.join(MNT, old), os.path.join(MNT, low))
+    os.rename(os.path.join(MNT, hq), os.path.join(MNT, old))
+    hb = os.path.splitext(os.path.join(MNT, hq))[0]
+    lb = os.path.splitext(os.path.join(MNT, low))[0]
+    for suf in (".nfo", "-thumb.jpg", ".srt"):
+        if os.path.exists(hb + suf) and not os.path.exists(lb + suf):
+            try:
+                os.rename(hb + suf, lb + suf)
+            except OSError as e:                                # noqa: BLE001
+                print("  ! 侧车 %s 迁移失败：%s" % (suf, str(e)[:60]), flush=True)
+    print("  两次 rename 完成 %.2fs（teldrive 元数据改名，0 上行 0 下载）"
+          % (time.time() - t0), flush=True)
+
+
+def _swap_clean_ghost(hq):
+    """HQ 旧路径在 Emby 会剩一条幽灵（文件已改名）→ 只删库行，文件一个字节不碰。
+
+    铁律（E412）：绝不走 DELETE /Items/{id}（Emby 4.10 会级联软删磁盘文件）；
+    clean_ghost_movies 只删 library.db 行，且自带「盘上还在就不删」的闸。
+    """
+    p = os.path.join(MNT, hq)
+    try:
+        r = subprocess.run([sys.executable, os.path.join(HERE, "clean_ghost_movies.py"),
+                            "--apply", "--path", p], capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        print("  ! 幽灵清理超时（HQ 路径 %s 仍可能有库行）" % hq.rsplit("/", 1)[-1], flush=True)
+        return 1
+    lines = [l for l in (r.stdout or "").splitlines() if l.strip()]
+    print("  幽灵清理 rc=%d：%s" % (r.returncode, " | ".join(lines[-2:])[:200]), flush=True)
+    return r.returncode
+
+
+def _swap_scan(folder, old, low):
+    import emby_scan as ES
+    _vfs(folder)
+    sc = ES.scan_paths([os.path.join(MNT, old), os.path.join(MNT, low)], timeout=300)
+    print("  送扫：%s" % {k: v for k, v in (sc or {}).items()
+                          if k in ("Created", "Refreshed", "PathNotFound")}, flush=True)
+
+
+def _swap_probe_wait(old, want, timeout=None):
+    """等 Emby 把旧条目的 MediaInfo 重探成 HQ 字节。
+
+    2026-12-12 E528 实测：TargetedScan 返回 Refreshed 时 library.db 的 Size 已经是 HQ，
+    但进程内条目缓存要 1-3 分钟才换过来；读一次就判会假 FAIL（E15 第一次跑就是这样）。
+    所以这里按「查 → 不够就 Refresh FullRefresh → 再查」轮询，超时才判失败。
+    """
+    import emby_scan as ES
+    timeout = float(timeout or os.environ.get("SWAP_PROBE_WAIT_S", "600"))
+    t0, last, iid, kicked = time.time(), None, None, set()
+    while True:
+        its = _emby_items(old)
+        for it in its:
+            iid = str(it.get("Id"))
+            for m in it.get("MediaSources") or []:
+                last = int(m.get("Size") or 0)
+                if last == want:
+                    print("  Emby 探测跟上：%s size=%d（%.0fs）" % (iid, last, time.time() - t0),
+                          flush=True)
+                    return True, last
+        for it in its:
+            _i = str(it.get("Id"))
+            if _i in kicked:
+                continue
+            kicked.add(_i)
+            try:
+                ES._req("/Items/%s/Refresh?MetadataRefreshMode=FullRefresh" % _i, "POST")
+                print("  触发 FullRefresh：%s" % _i, flush=True)
+            except Exception:                                   # noqa: BLE001
+                pass
+        if time.time() - t0 > timeout:
+            return False, last
+        time.sleep(6)
+
+
+def _swap_verify(old, low, want_size, need):
+    """只认用户作用域：卡片 Default 必须是 HQ 字节，且两条路径都能 206。"""
+    ok = True
+    w_ok, got = _swap_probe_wait(old, want_size)
+    if not w_ok:
+        print("  ! Emby 探测未跟上：旧条目 size=%s（期望 %d）" % (got, want_size), flush=True)
+        return False
+    vis, qid, pb = [], None, None
+    try:
+        vis = _emby_user_items(old) or _emby_user_items(low)
+    except Exception as e:                                      # noqa: BLE001
+        print("  ! 用户视图查不到：%s" % str(e)[:80], flush=True)
+        ok = False
+    if vis:
+        qid = str(vis[0].get("Id"))
+        try:
+            pb = _playback_info(qid)
+        except Exception as e:                                  # noqa: BLE001
+            print("  ! PlaybackInfo 取不到：%s" % str(e)[:80], flush=True)
+    dflt = _default_source_path(pb)
+    srcs = (pb or {}).get("MediaSources") or []
+    dflt_ms = next((s for s in srcs if str(s.get("Type") or "").lower() == "default"), {})
+    dflt_size = int(dflt_ms.get("Size") or 0)
+    print("  用户可见：id=%s / %d 条 / 默认源=%s / 默认体积=%d（期望 %d）/ 码率=%s"
+          % (qid, len(vis), (dflt or "?").rsplit("/", 1)[-1][-40:], dflt_size, want_size,
+             dflt_ms.get("Bitrate")), flush=True)
+    m_ok, why = coexist_merged(old, low, srcs, user_items=(len(vis) if vis else None),
+                               default_path=dflt, visible_id=qid, queried_id=qid,
+                               min_mbps=need)
+    print("  合并判据：%s（%s）" % ("OK" if m_ok else "FAIL", why), flush=True)
+    ok = ok and m_ok and dflt_size == want_size
+    for rel in (old, low):
+        g, w = _range_206(rel)
+        print("  起播 %-30s %s %s" % (rel.rsplit("/", 1)[-1][-28:], "OK" if g else "FAIL", w),
+              flush=True)
+        ok = ok and g
+    print("  VERDICT %s" % ("PASS" if ok else "FAIL"), flush=True)
+    return ok
+
+
+def swap_run(rel, dry=False):
+    """对已并存的一对做同路径换字节；幂等（已换过就只验收）。"""
+    import quality_gate as QG                                     # noqa: F401
+    old, hq, low = swap_pair(rel)
+    pa, pb_, pl = (os.path.join(MNT, r) for r in (old, hq, low))
+    folder = os.path.dirname(old)
+    print("  swap：\n    A(旧)=%s\n    B(HQ)=%s\n    LOW  =%s"
+          % (old.rsplit("/", 1)[-1], hq.rsplit("/", 1)[-1], low.rsplit("/", 1)[-1]),
+          flush=True)
+
+    if os.path.exists(pl) and not os.path.exists(pb_) and os.path.getsize(pa) > os.path.getsize(pl):
+        print("  已是换字节状态（A=HQ 字节，LOW 在位）→ 只验收", flush=True)
+        mbps_old, tier = _rs_quality(low)
+        need, _b, _t = coexist_need_mbps(old, low)
+        _swap_clean_ghost(hq)
+        ok = _swap_verify(old, low, os.path.getsize(pa), need)
+        return 0 if ok else 10
+    if not (os.path.exists(pa) and os.path.exists(pb_)):
+        print("  ⛔ 缺文件：A=%s B=%s（不换）" % (os.path.exists(pa), os.path.exists(pb_)),
+              flush=True)
+        return 2
+    if os.path.exists(pl):
+        print("  ⛔ 目标名已存在：%s（不换）" % low, flush=True)
+        return 2
+    if _ep_key(os.path.basename(old)) != _ep_key(os.path.basename(hq)):
+        print("  ⛔ 不是同一集：%s vs %s（不换）" % (old, hq), flush=True)
+        return 2
+
+    mbps_old, _t0 = _rs_quality(old)
+    mbps_hq, tier = _rs_quality(hq)
+    ok, why, need = swap_gate(mbps_old, mbps_hq, tier)
+    print("  准入：%s → %s" % (why, "放行" if ok else "拒绝"), flush=True)
+    if not ok:
+        return 3
+    sa, sb = os.path.getsize(pa), os.path.getsize(pb_)
+    if dry:
+        print("  [dry] 将 rename A→LOW / B→A（%.2f GB / %.2f GB）" % (sa / 1e9, sb / 1e9),
+              flush=True)
+        return 0
+
+    st, sp = _swap_snapshot(old, hq, low)
+    print("  快照：%s" % sp, flush=True)
+    _swap_renames(old, hq, low)
+    _swap_scan(folder, old, low)
+    _swap_clean_ghost(hq)
+
+    ok2 = _swap_verify(old, low, sb, need)
+    _rescan_ledger()
+    led = _ledger_size(old)
+    if led != sb:
+        print("  ! 台账 size=%s != HQ %d（重建未跟上，见 %s）" % (led, sb, sp), flush=True)
+        ok2 = False
+    if ok2:
+        print("== swap 完成（旧低画质改名 `%s`，仍在库内）：%s =="
+              % (SWAP_LOW_SUFFIX.strip(), old.rsplit("/", 1)[-1]), flush=True)
+        return 0
+    print("  ! 验收失败：回滚用 --swap-rollback --rel \"%s\"（快照 %s）" % (old, sp), flush=True)
+    return 10
+
+
+def swap_rollback(rel, dry=False):
+    old, hq, low = swap_pair(rel)
+    pa, pb_, pl = (os.path.join(MNT, r) for r in (old, hq, low))
+    if not (os.path.exists(pa) and os.path.exists(pl)) or os.path.exists(pb_):
+        print("  不在换字节状态（A=%s LOW=%s B=%s），不动作"
+              % (os.path.exists(pa), os.path.exists(pl), os.path.exists(pb_)), flush=True)
+        return 2
+    if dry:
+        print("  [dry] 将 rename A→B / LOW→A", flush=True)
+        return 0
+    os.rename(pa, pb_)
+    os.rename(pl, pa)
+    hb = os.path.splitext(os.path.join(MNT, hq))[0]
+    lb = os.path.splitext(os.path.join(MNT, low))[0]
+    for suf in (".nfo", "-thumb.jpg", ".srt"):
+        if os.path.exists(lb + suf) and not os.path.exists(hb + suf):
+            try:
+                os.rename(lb + suf, hb + suf)
+            except OSError:                                     # noqa: BLE001
+                pass
+    print("  renames 已反向", flush=True)
+    _swap_scan(os.path.dirname(old), old, hq)
+    _rescan_ledger()
+    print("  rollback done：用户可见 %s" % [(i.get("Id"), i.get("Path", "").rsplit("/", 1)[-1])
+                                          for i in (lambda: _emby_user_items(old))()],
+          flush=True)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", required=True, help="源站 label，如 aaa.yusen6.ccwu.cc")
-    ap.add_argument("--src-id", required=True, help="该源上的 item id")
+    ap.add_argument("--src", default="", help="源站 label，如 aaa.yusen6.ccwu.cc")
+    ap.add_argument("--src-id", default="", help="该源上的 item id")
     ap.add_argument("--rel", required=True, help="要替换的库内路径")
+    ap.add_argument("--swap-path", action="store_true",
+                    help="（coexist 后）同路径换字节：HQ 写回旧名，旧低画质改名 ` 低码`")
+    ap.add_argument("--swap-only", action="store_true",
+                    help="不下载不上传：对已并存的一对做同路径换字节（--rel 给任一边）")
+    ap.add_argument("--swap-rollback", action="store_true",
+                    help="按快照撤销一次同路径换字节（只回滚文件与目录，台账走重建）")
     ap.add_argument("--min-minutes", type=float, default=0,
                     help="新文件最少分钟数（防拿更短的顶替）")
     ap.add_argument("--name", default="", help="上传用的文件名（默认取 rel 的文件名）")
@@ -1187,6 +1471,15 @@ def main():
     ap.add_argument("--dst-name", default="",
                     help="--coexist 时新文件的文件名（默认旧名版本段后加 HQ）")
     a = ap.parse_args()
+
+    # 换字节车道（E528）：不下载不上传，只对已并存的一对做改名 + 验收
+    if a.swap_rollback:
+        return swap_rollback(a.rel, dry=a.dry)
+    if a.swap_only:
+        return swap_run(a.rel, dry=a.dry)
+    if not (a.src and a.src_id):
+        print("  需要 --src/--src-id（或 --swap-only / --swap-rollback）")
+        return 2
 
     # coexist 车道闸（2026-12-11 E493）：Emby 4.10.2.0 不会把「同一集的两个文件」
     # 合并成一个条目两个 MediaSource（隔离实例 8 组命名实测，含官方文档那组
@@ -1356,7 +1649,13 @@ def main():
     _A.dst_name = a.dst_name
 
     if a.coexist:
-        return _finish_coexist(_A, dst, got, t0)
+        rc = _finish_coexist(_A, dst, got, t0)
+        # E528：并存成立但用户卡片仍是旧片（rc=11）时，就地换成同路径换字节；
+        # rc=0 时同样把 HQ 挪回旧名，避免「卡片还在旧条目的低画质」这类折叠不确定性。
+        if a.swap_path and rc in (0, 11):
+            print("  进入同路径换字节（--swap-path）…", flush=True)
+            return swap_run(a.rel)
+        return rc
 
     if a.legacy_finish:
         import repair_from_tg as R

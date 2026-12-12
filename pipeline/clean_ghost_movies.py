@@ -233,6 +233,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--json", dest="as_json", action="store_true")
+    ap.add_argument("--path", action="append", default=[],
+                    help="只处理这些路径（宿主或容器路径均可，可重复）—— 换字节车道用")
     a = ap.parse_args()
 
     if not os.path.ismount(HOST):
@@ -245,6 +247,17 @@ def main():
     ghosts, unsafe, recycled = classify(em, td, trash)
     raw_ghosts = list(ghosts)
     ghosts = filter_episode_ghosts(ghosts, em, td_paths=td)
+    if a.path:
+        # 换字节车道只清「刚被改掉的那个 HQ 路径」，不顺手清别人（并发车道也可能在飞）
+        def _key(p):
+            p = (p or "").rstrip("/")
+            if p.startswith(CONT):
+                return p[len(CONT):].lstrip("/")
+            if p.startswith(HOST):
+                return p[len(HOST):].lstrip("/")
+            return p
+        want = {_key(x) for x in a.path}
+        ghosts = [g for g in ghosts if _key(g[1]) in want]
     wait_new = [g for g in raw_ghosts if g not in ghosts]
 
     if a.as_json:
