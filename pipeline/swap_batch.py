@@ -205,11 +205,11 @@ def passing_cands(rec, rel, dead=None):
             if not dok:
                 why = dwhy
                 continue
-            out.append(c)
+            out.append(dict(c, _why=w))
         else:
             # 源站列集没带 RunTimeTicks（实测 lite 只有 bitrate）→ 探针拿不到时长，
             # 不在这里猜：放行并把「时长未知」带出去，由施工侧的同一把闸（rc=13）判。
-            out.append(c)
+            out.append(dict(c, _why=w + "（时长未取到，交施工侧同剪辑闸）"))
     return out, why
 
 
@@ -219,10 +219,7 @@ def best_with_id(rec, rel, dead=None):
     if not out:
         return None, why
     c = out[0]
-    dur_new = float(c.get("dur_s") or 0)
-    if dur_new > 0:
-        return c, "过闸"
-    return c, "过闸（时长未取到，交施工侧同剪辑闸）"
+    return c, (c.get("_why") or "过闸")
 
 
 def _rel_mbps(rel):
@@ -403,6 +400,29 @@ def run_episode(rel, cand, jobs=4, timeout=7200, attempts=2):
     return rc, tail
 
 
+def try_candidates(rel, rec, jobs=4):
+    """按序试施工：源侧失败（rc=5/124）就换下一个过闸候选。返回 (rc, tail, cand)。
+
+    E549：候选顺序是「期望」不是「唯一」。02:35 实测 cf.sfcj.org 25.27 Mbps 排第一、
+    两试全 rc=5，而同轮 lite 21.61 Mbps（探针验过 206）排在第二，旧逻辑整集放弃 ——
+    明明有药却报没药。这里把「换下一个」写成唯一行为。
+    """
+    rc, tail, used = None, "", None
+    for c in passing_cands(rec, rel, dead_map(rel))[0]:
+        if _cand_key(c) in dead_map(rel):
+            continue
+        if used is not None and c is not used:
+            log("  换下一个候选 %s id=%s %.2f Mbps"
+                % (c.get("source"), c.get("id"), c.get("mbps") or 0))
+        used = c
+        rc, tail = run_episode(rel, used, jobs=jobs)
+        if rc in RETRY_RCS:                          # 源侧失败：记死链，换下一个
+            mark_dead(rel, used, tail.splitlines()[-1] if tail else "rc=%s" % rc)
+            continue
+        break
+    return rc, tail, used
+
+
 def dedupe_deletable(stdout):
     """从 dedupe_episodes 的输出里取「可删 N 个真重复」；取不到返回 -1（不当作 0）。"""
     m = re.search(r"可删\s*(\d+)\s*个真重复", stdout or "")
@@ -507,22 +527,11 @@ def main():
                     results.append({"rel": rel, "rc": "probe_ok", "src": cand.get("source"),
                                     "id": cand.get("id"), "mbps": cand.get("mbps")})
                     continue
-                rc, tail, cand = None, "", cand
-                # E549：第一名被源侧拒（rc=5/124）就换下一个过闸候选，而不是整集放弃
-                # —— 02:35 实测 cf.sfcj 排第一两试全失败，lite（探针验过 206）排在第二
-                # 就再没被尝试。候选顺序是「期望」，不是「唯一」。
-                for c in passing_cands(rec, rel, dead_map(rel)):
-                    if _cand_key(c) in dead_map(rel):
-                        continue
-                    if c is not cand:
-                        log("  换下一个候选 %s id=%s %.2f Mbps"
-                            % (c.get("source"), c.get("id"), c.get("mbps") or 0))
-                    cand = c
-                    rc, tail = run_episode(rel, cand, jobs=a.jobs)
-                    if rc in RETRY_RCS:                  # 源侧失败：记死链，换下一个
-                        mark_dead(rel, cand, tail.splitlines()[-1] if tail else "rc=%s" % rc)
-                        continue
-                    break
+                rc, tail, cand = try_candidates(rel, rec, jobs=a.jobs)
+                if rc is None:                           # 候选全在死链记忆里，一个都没试
+                    log("  无药（候选全死）→ 跳过")
+                    results.append({"rel": rel, "rc": "no_medicine", "why": "候选全死链"})
+                    continue
                 results.append({"rel": rel, "rc": rc, "src": cand.get("source"),
                                 "id": cand.get("id"), "tail": tail})
                 if rc != 0:
