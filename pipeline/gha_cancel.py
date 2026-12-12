@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""gha_cancel.py — 按 run_key 释放三线 claim；可选记录源站失败。"""
+"""gha_cancel.py — 按 run_key 释放三线 claim；可选记录源站失败。
+
+取消 = 把这一集从「有人在干」变回「谁都能领」。它对**本机** claim 是安全的
+（本机看得见 work 目录与上传进程）；对**外部 lane** 不安全：控制面看不见它的
+work 目录、也看不见它的进程，唯一能证明它还在干的信号只有心跳。所以外部 lane
+心跳新鲜时默认拒绝取消（要停请显式 `--force`）。判据见 `live_external_claim()`。
+"""
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -21,10 +28,85 @@ SCAN_FAIL_WINDOW = 20 * 60      # 统计窗口：20 分钟
 SCAN_FAIL_TRIP = 5              # 窗口内 5 次 → 熔断
 
 
+_LOCAL_SLOT_CACHE = None
+
+
+def local_slots():
+    """本机 systemd 在管的 runner 槽位（判「消费方在不在本机」用，只查一次）。
+
+    不硬编码 slot 号：NODES.md §2 写明 slot 是**锁槽**不是机器编号，
+    以前写死「slot2–5 = 云盒」就因为云盒下线后 slot2/3 改在本机跑而判错。
+    """
+    global _LOCAL_SLOT_CACHE
+    if _LOCAL_SLOT_CACHE is None:
+        try:
+            import claim_reap as _CR
+            _LOCAL_SLOT_CACHE = set(_CR.local_slots())
+        except Exception:                                   # noqa: BLE001
+            _LOCAL_SLOT_CACHE = set()
+    return _LOCAL_SLOT_CACHE
+
+
+def caller_ip():
+    """谁在调这个脚本：sshd 给的对端 IP（本机直跑时为空）。
+
+    外部 lane 的 run_one.sh 是 `ssh` 到控制面执行本脚本的，sshd 会设 SSH_CLIENT；
+    控制面上的 agent/timer 直跑时没有这个变量 —— 这正是「自己取消自己」与
+    「第三方取消」唯一可证明的区别。
+    """
+    for k in ("SSH_CLIENT", "SSH_CONNECTION"):
+        parts = (os.environ.get(k) or "").split()
+        if parts:
+            return parts[0]
+    return ""
+
+
+def live_external_claim(job, caller=None, hb=None):
+    """这条 claim 是不是「外部 lane 正在干」——取消它等于砍掉在传的几个 G。
+
+    2026-12-13 05:0x 事故（M79）：PC 借 slot5 上传《乘风破浪的姐姐》S01E10
+    （5.78GB）。控制面看不见它的 work 目录（在 PC 上）、也看不见它的进程，
+    于是被判成「活槽位上的孤儿 claim」直接取消。判据必须是**能证明的东西**：
+
+      ① 消费方不在本机：claim 带 ext_ip（gha_next3 用 SSH_CLIENT 落的），
+         或 run_id 里的 slot 不在本机 systemd 在管的槽位里；
+      ② 心跳新鲜（hb=fresh）：run_one 每 30–60s 往控制面写一次，只有跑着的才写；
+      ③ 调用方不是那个消费方：SSH_CLIENT 的对端 IP ≠ ext_ip。
+         远端发起而 claim 没写 ext_ip 时（老 claim），认作消费方自己收尾。
+    三条同时成立才拒绝 —— 其余一律照旧放行，绝不因为「看不见」就当它死了。
+
+    返回 (blocked, detail)。
+    """
+    rid = str(job.get("run_id") or "")
+    ext_ip = str(job.get("ext_ip") or "")
+    m = re.search(r"-slot(\d+)-", rid)
+    slot = m.group(1) if m else ""
+    external = bool(ext_ip) or bool(slot and slot not in local_slots())
+    if not external:
+        return False, ""
+    if hb is None:
+        try:
+            hb = GS.hb_state(rid)
+        except Exception:                                   # noqa: BLE001
+            hb = "missing"
+    if hb != "fresh":
+        return False, ""
+    ip = caller_ip() if caller is None else caller
+    if ext_ip and ip and ip == ext_ip:
+        return False, ""                    # 消费方自己取消自己，永远放行
+    if not ext_ip and ip:
+        return False, ""                    # 远端发起、claim 没写来源：认作自己的收尾
+    return True, ("外部 lane 心跳新鲜 hb=fresh（slot=%s ext_ip=%s 调用方=%s）："
+                  "控制面看不见它的 work 目录与进程，取消会砍掉正在上传的字节；"
+                  "确认要停请加 --force" % (slot or "?", ext_ip or "?", ip or "本机"))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-id", required=True)
     ap.add_argument("--reason", default="cancelled")
+    ap.add_argument("--force", action="store_true",
+                    help="外部 lane 心跳新鲜时也强制取消（默认拒绝：取消可能砍掉在传的几个 G）")
     ap.add_argument("--source-failed", action="store_true",
                     help="源直链下载失败；累计连续失败并在两次后冷却 10 分钟")
     a = ap.parse_args()
@@ -39,6 +121,15 @@ def main():
             print(json.dumps({"ok": True, "reason": "no_claim"},
                              ensure_ascii=False))
             return 0
+        # 2026-12-13（M79）：**取消入口必须先分清「它是不是还在干」。**
+        # 放在所有副作用之前：拒绝时 claim / 租约 / 按集退避计数一个字节都不许动。
+        _blocked, _detail = live_external_claim(job)
+        if _blocked and not a.force:
+            print(json.dumps({"ok": False, "reason": "external_live_claim",
+                              "run_id": a.run_id, "detail": _detail,
+                              "force_hint": "--force"},
+                             ensure_ascii=False))
+            return 3
         # 2026-11-15（E109）：**TG 授权类失败要自动落闸门，不能等人。**
         #
         # 原来闸门只由人工写入（告警脚本），代码里没有落闸门的路径 ——

@@ -292,6 +292,29 @@ class BadSource(RuntimeError):
         self.key = str(key or "")
 
 
+class TooBig(RuntimeError):
+    """M80（2026-12-13）：**实测**体积超过本轮单集上限。
+
+    为什么它不能借用 BadSource：源没坏，它只是太大。
+
+      · 记源失败 → 好源被自冻 10~30 分钟（E549 已经踩过：rc=5 记死链冻 24h）；
+      · 记条目退避 → 这一集被冻 1~30 天，慢号一恢复就白等（上限是**本轮**的，
+        换到快号 / 换到余量够的时段自然就够大）。
+
+    事故原型（M79 的另一半，2026-12-12 20:54）：claim 上写着 slot5 单集上限
+    1.20GB，实际建出 5.78GB 的单 —— 闸门只卡了源站**声明**的体积，
+    而 make_job 自己后面又会用 probe 的实测体积覆盖它，覆盖完没人再比一次。
+    """
+
+    def __init__(self, label, reason, key="", cap_gb=None, actual_gb=None):
+        super().__init__(reason)
+        self.label = str(label or "")
+        self.reason = str(reason or "oversize_after_probe")[:200]
+        self.key = str(key or "")
+        self.cap_gb = float(cap_gb or 0.0)
+        self.actual_gb = float(actual_gb or 0.0)
+
+
 # 2026-12-11（每日深挖·产能）：**一次运行内也要有上限。**
 # 实测 slot1 15:15 那一轮：lite.cn2gias.uk 连续 6 条都是
 # source_preflight_not_video（探针 total=0 magic=BAD），而 escalated 恒 False
@@ -327,12 +350,17 @@ def make_job_first_ok(tries, make):
     for i, t in enumerate(tries):
         try:
             return make(t)
-        except BadSource as bs:
+        except (BadSource, TooBig) as bs:
             last = bs
             if i + 1 >= len(tries):
                 raise
-            print("new: %s 不是视频，换下一个候选（E519 %d/%d）"
-                  % (bs.label[:60], i + 2, len(tries)), file=sys.stderr, flush=True)
+            if isinstance(bs, TooBig):
+                print("new: %s 实测 %.2fGB > 本轮上限 %.2fGB，换下一个候选（M80 %d/%d）"
+                      % (bs.label[:60], bs.actual_gb, bs.cap_gb, i + 2, len(tries)),
+                      file=sys.stderr, flush=True)
+            else:
+                print("new: %s 不是视频，换下一个候选（E519 %d/%d）"
+                      % (bs.label[:60], i + 2, len(tries)), file=sys.stderr, flush=True)
     raise last or BadSource("", "source_preflight_no_alternates")
 
 
@@ -1406,8 +1434,14 @@ def upgrade_duplicate(item, target, quality, old_rel):
     return key, ""
 
 
-def valid_candidates(cands, min_bytes, max_bytes, item=None):
+def valid_candidates(cands, min_bytes, max_bytes, item=None, ctx=None):
     """体积/接口校验 + 画质闸门（quality_gate，两条线）。
+
+    `ctx`（E554，2026-12-13）：只用于**记账的身份前缀**（`剧名 (tmdb=…) SxEy`）。
+    原先 new 车道的假 4K 记录只写源站集名（「第 21 集」），一天里 4 条 flagged
+    记录没有任何一列能把它们对回剧集 —— 质量官无法逐条核实「真被拦住」。
+    `ctx` 不参与任何判据：判决仍只看 `candidate_verdict`（item 仍按调用方传入，
+    不许为了让日志好看而多传 item——那会改变时长兜底 → 改变判决）。
 
     * 假 4K（2160p 但 <2.0Mbps）**一票否决**，直接不进候选
     * 其余候选打两个标：`qg_admit`（达新源准入线）/ `qg_stock_ok`（不低于存量线）
@@ -1434,7 +1468,10 @@ def valid_candidates(cands, min_bytes, max_bytes, item=None):
                 # 只在没有更好选择时被选中，并在兜底账本标注 reason=fake_4k。
                 c["qg_fake4k"] = True
                 reasons.append("%s:fake_4k(%sMbps)" % (c["st"].label, admit.get("mbps")))
-                QG.log_reject("candidate", (c.get("episode") or {}).get("Name", ""),
+                _nm = (c.get("episode") or {}).get("Name", "")
+                if ctx:                                    # E554：记账必须能对回剧集
+                    _nm = "%s · %s" % (ctx, _nm) if _nm else str(ctx)
+                QG.log_reject("candidate", _nm,
                               c.get("size"), 0, admit.get("tier"), admit.get("mbps"), "fake_4k")
                 out.append(c)
                 continue
@@ -1469,7 +1506,10 @@ def _stock_ok(c, item=None):
 def fill_target(item, ep, cands, min_bytes, max_bytes):
     if not target_existing(item, ep):
         return None, "no_target"
-    good, reasons = valid_candidates(cands, min_bytes, max_bytes, item=item)
+    good, reasons = valid_candidates(cands, min_bytes, max_bytes, item=item,
+                                     ctx="%s (tmdb=%s) S%sE%s" % (
+                                         item.get("series"), item.get("tmdb"),
+                                         item.get("season"), ep))
 
     # 2026-11-30：fill 采用 best_pick 的标准档排序与兜底下限（与 upgrade 口径一致）。
     # 低于 FLOOR（2160p 3.0 / 1080p 1.5 / 720p 0.6）的候选被丢弃；
@@ -1728,7 +1768,10 @@ def upgrade_target(item, cands, min_bytes, max_bytes):
             print("upgrade: 跳过疑似插值版 %s E%s（%.2fMbps < 旧版 %.2fMbps 的 60%%）"
                   % (str(item.get("series"))[:18], item.get("ep"), _mbps, _cur_mbps),
                   file=sys.stderr, flush=True)
-    good, reasons = valid_candidates(good, min_bytes, max_bytes, item=item)
+    good, reasons = valid_candidates(good, min_bytes, max_bytes, item=item,
+                                     ctx="%s (tmdb=%s) S%sE%s" % (
+                                         item.get("series"), item.get("tmdb"),
+                                         item.get("season"), item.get("ep")))
     if not good:
         return None, "no_higher_quality" + ((":" + ",".join(reasons[:4])) if reasons else "")
     # 2026-12-08（用户红线：假 4K 不入库）：洗版也不许换成假 4K
@@ -2790,7 +2833,9 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
                 "st": s["st"], "episode": row["episode"], "size": row["size"],
                 "quality": row["quality"],
             })
-        _good0, _why = valid_candidates(cands, min_bytes, max_bytes)
+        _good0, _why = valid_candidates(cands, min_bytes, max_bytes,
+                                        ctx="%s (tmdb=%s) S%sE%s" % (
+                                            series_name, item2.get("tmdb"), season, ep))
         good = _order_by_standard(_good0)
         if not good:
             for _w in (_why or []):
@@ -3055,7 +3100,7 @@ def _needs_media_source_id(label):
 
 
 def make_job(lane, item, season, ep, target, candidate, key, store_ch, store_channels,
-             slot, run_id, upgrade=False):
+             slot, run_id, upgrade=False, cap_bytes=None):
     episode = candidate["episode"]
     quality = candidate["quality"]["label"]
     # 2026-12-10：多版本源（lite 同集多个 MediaSource）必须选码率最高的那个，
@@ -3132,6 +3177,19 @@ def make_job(lane, item, season, ep, target, candidate, key, store_ch, store_cha
         print("SOURCE_SIZE_CORRECTED reported=%d actual=%d source=%s" % (
             reported_size, actual_size, job.get("source_label") or "?"),
             file=sys.stderr, flush=True)
+    # 2026-12-13（M80）：**闸门必须卡在实测体积上。**
+    # 上面这段自己就在把声明体积换成实测体积 —— 换完不比一次，等于「声明小就放行」。
+    # 慢号会挑「源站写着 300MB」而实际 5.78GB 的集：领片过了、下载超时、
+    # 出口余量与磁盘预算全按 1.20GB 记的账，实际花掉 5.78GB。
+    if cap_bytes:
+        _cap_b = int(float(cap_bytes))
+        job["cap_gb"] = round(_cap_b / 1e9, 3)
+        _real = int(job.get("size") or 0)
+        if _cap_b > 0 and _real > _cap_b:
+            raise TooBig(job.get("source_label") or "",
+                         "oversize_after_probe:actual=%.2fGB>cap=%.2fGB"
+                         % (_real / 1e9, _cap_b / 1e9), key,
+                         cap_gb=_cap_b / 1e9, actual_gb=_real / 1e9)
     if upgrade:
         job["upgrade"] = True
         job["old_rel"] = item.get("current_rel")
@@ -3341,10 +3399,15 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
         while True:
             try:
                 return make_job("fill", item, item["season"], ep, target, c, key,
-                                store_ch, store_channels, slot, run_id)
-            except BadSource as _bs:
+                                store_ch, store_channels, slot, run_id,
+                                cap_bytes=max_bytes)
+            except (BadSource, TooBig) as _bs:
+                _oversize = isinstance(_bs, TooBig)
                 try:
-                    if str(_bs.reason).startswith("source_preflight_not_video"):
+                    if _oversize:
+                        # M80：源/条目都不记罚（上限是本轮的），只换候选。
+                        pass
+                    elif str(_bs.reason).startswith("source_preflight_not_video"):
                         # 条目级缺陷：退避这一集，源不动（第 N 次连败才升级，见 gha_state）
                         GS.record_preflight_failure(
                             _bs.label, ep_cool_key(item, _season, ep) or _bs.key, _bs.reason)
@@ -3357,8 +3420,13 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                         GS.record_source_failure(_bs.label, _bs.reason)
                 except Exception:                          # noqa: BLE001
                     pass
-                print("fill: 源 %s 不是视频，换下一个候选（E132c）" % _bs.label,
-                      file=sys.stderr, flush=True)
+                if _oversize:
+                    print("fill: %s 实测 %.2fGB > 本轮上限 %.2fGB，换下一个候选（M80）"
+                          % (_bs.label[:40], _bs.actual_gb, _bs.cap_gb),
+                          file=sys.stderr, flush=True)
+                else:
+                    print("fill: 源 %s 不是视频，换下一个候选（E132c）" % _bs.label,
+                          file=sys.stderr, flush=True)
                 _nxt = None
                 for _x in _cands_left:
                     _t2, _c2 = None, None
@@ -3483,7 +3551,8 @@ def try_upgrade(item, available_labels, leased, min_bytes, max_bytes, run_id,
         if why2:
             return None
     job = make_job(lane, item, item["season"], item["ep"], target, c, key,
-                   store_ch, store_channels, slot, run_id, upgrade=True)
+                   store_ch, store_channels, slot, run_id, upgrade=True,
+                   cap_bytes=max_bytes)
     if pre_dup:
         job["pre_dup"] = True
     return job
@@ -3692,7 +3761,7 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
         _tries,
         lambda t: make_job(lane, item2, t["season"], t["ep"], t["target"],
                            t["candidate"], t["key"], store_ch, store_channels,
-                           slot, run_id))
+                           slot, run_id, cap_bytes=max_bytes))
     return job, ""
 
 
@@ -4534,6 +4603,17 @@ def main():
                     skip_reasons[why] = skip_reasons.get(why, 0) + 1
                     print("new: %s %s" % (item.get("series", "")[:30], why),
                           file=sys.stderr)
+        except TooBig as e:
+            # M80：实测超上限不是源坏，也不是这一集坏 —— 只换号/等余量。
+            # 不调 record_source_failure（会冻好源）、不调 record_preflight_failure
+            # （会冻这一集 1~30 天）。skip_charge 保持 False：预检请求确实花掉了。
+            skip_reasons["oversize_after_probe"] = \
+                skip_reasons.get("oversize_after_probe", 0) + 1
+            print("oversize after probe %s: %s S%02dE%02d（%.2fGB > %.2fGB）"
+                  % (e.label[:60], item.get("series", "")[:24],
+                     int(item.get("season") or 0), int(item.get("ep") or 0),
+                     e.actual_gb, e.cap_gb), file=sys.stderr, flush=True)
+            continue
         except BadSource as e:
             print("source preflight rejected %s: %s" % (
                 e.label[:80], e.reason), file=sys.stderr)
@@ -4654,6 +4734,9 @@ def main():
             skip_reasons["claim_taken"] = skip_reasons.get("claim_taken", 0) + 1
             attempts += 1
             continue
+        # M80：把本轮生效的单集上限落进 claim。下次不必再靠车道日志反推
+        # 「1.20GB 上限为什么会建出 5.78GB 的单」——claim 上就写着 cap_gb。
+        job.setdefault("cap_gb", round(float(a.max_size_gb), 3))
         write_claim(a.lane, job)
         mode = "洗版" if job.get("upgrade") else ("补缺" if a.lane == "fill" else "新增")
         broadcast("三线领取[%s/%s]：%s S%02dE%02d，画质=%s，源=%s，频道=%s，会话=%s；"
