@@ -2026,12 +2026,14 @@ def main():
         limit_mbps = 0
 
     # E397：判定口径 = 本机出口（budget_gate），台账只做展示。
+    # 2026-12-12：预算快照必须另用变量 —— 旧代码 `g = Q.gate_snapshot()`
+    # 把源 Guard 覆盖成 dict，后面 pull/resolve 重试和收尾 g.summary() 全都会炸。
     left = Q.left_gb()
-    g = Q.gate_snapshot()
+    gate = Q.gate_snapshot()
     need = size / 1e9
-    if g is not None:
+    if gate is not None:
         print("\n== 预算（本机出口）==\n  今日 %.1f/%.0f GB  本月 %.1f/%.0f GB  剩 %.1f GB  本次需要 %.2f GB"
-              % (g["used_today_gb"], g["daily_gb"], g["used_month_gb"], g["safety_gb"], left, need))
+              % (gate["used_today_gb"], gate["daily_gb"], gate["used_month_gb"], gate["safety_gb"], left, need))
     else:
         print("\n== 预算（台账兜底）==\n  剩 %.1f GB  本次需要 %.2f GB" % (left, need))
     if size <= 0:

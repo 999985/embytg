@@ -234,7 +234,9 @@ def check_pending(apply=False, quiet=True):
     if not d:
         return 0, 0
     fixed = bad = 0
-    for rel in list(d):
+    # 一次最多复核 PENDING_MAX 条：tgpipe 每批都会调它，不能让 Emby 慢查询拖住入库。
+    cap = int(os.environ.get("DEFAULT_CARD_MAX", "20") or 20)
+    for rel in list(d)[:cap]:
         ok, why = resolve(rel, apply=apply)
         if ok:
             drop_pending(rel)
@@ -258,25 +260,32 @@ def check_pending(apply=False, quiet=True):
 
 
 # ---------------- 全库体检 ----------------
-def scan_pairs(root=MNT):
+def scan_pairs(db=None):
+    """全库 coexist 对：**走台账索引**，不 os.walk FUSE（20 万集时 walk 会分钟级）。
+
+    台账 `resource_state` 一行一个 rel；带 COEX 标记的那份就是「并存的新/旧版」。
+    同目录、同 SxxExx 的其它行即为对照（不需要 stat 文件系统）。
+    """
+    import sqlite3
     import invariant_audit as IA
-    out = []
-    for lib in ("TV", "Movies"):
-        base = os.path.join(root, lib)
-        for dp, _dn, fn in os.walk(base):
-            vids = [f for f in fn if f.lower().endswith(VIDEO_EXT)]
-            if len(vids) < 2:
-                continue
-            groups = {}
-            for f in vids:
-                m = EP_RE.search(f)
-                k = (m.group(1).zfill(2), m.group(2).zfill(4)) if m else ("M", "")
-                groups.setdefault(k, []).append(f)
-            for _k, fs in groups.items():
-                marked = [f for f in fs if IA._stem(f).endswith(IA.COEX_SUFFIXES)]
-                if len(marked) != 1 or len(fs) < 2:
-                    continue
-                out.append(os.path.relpath(os.path.join(dp, marked[0]), root))
+    db = db or os.path.join(HERE, "tg.db")
+    con = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=20)
+    try:
+        rows = [r[0] for r in con.execute("select rel from resource_state where rel is not null")]
+    finally:
+        con.close()
+    by_group, out = {}, []
+    for rel in rows:
+        name = rel.rsplit("/", 1)[-1]
+        m = EP_RE.search(name)
+        k = (rel.rsplit("/", 1)[0], (m.group(1).zfill(2), m.group(2).zfill(4)) if m else ("M", name))
+        by_group.setdefault(k, []).append(rel)
+    for _k, rels in by_group.items():
+        if len(rels) < 2:
+            continue
+        marked = [r for r in rels if IA._stem(r).endswith(IA.COEX_SUFFIXES)]
+        if len(marked) == 1:
+            out.append(marked[0])
     return sorted(out)
 
 
