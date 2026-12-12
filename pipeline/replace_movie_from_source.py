@@ -813,6 +813,28 @@ def _finish_coexist(a, path, got, t0):
             except OSError as e:
                 print("  侧车复制失败 %s：%s" % (suf, str(e)[:60]), flush=True)
 
+    # ⓪ 折叠键（2026-12-12 B1 第六问，隔离实例 5 组实测）：Emby 首次扫描时
+    #    `DateCreated` 取文件 mtime，同 PUK 组里**最早**那条做卡片且它是 `Type=Default`。
+    #    HQ 是后落地的，mtime 天然比旧片新 → 折叠后客户端默认播的还是旧低画质。
+    #    在**送扫之前**把新片 mtime 回拨到旧片之前，让 HQ 从出生起就是 Default。
+    #    只改一个文件的 mtime，字节零改动；`COEXIST_MTIME_BACKOFF_S=0` 可关。
+    _bk = int(os.environ.get("COEXIST_MTIME_BACKOFF_S", "3600") or 0)
+    if _bk > 0:
+        _p_old, _p_new = os.path.join(MNT, rel_old), os.path.join(MNT, rel_new)
+        try:
+            _t_old = os.stat(_p_old).st_mtime
+            _t_new = os.stat(_p_new).st_mtime
+            _tgt = _t_old - _bk
+            if _t_new > _tgt:
+                os.utime(_p_new, (_tgt, _tgt))
+                _chk = os.stat(_p_new).st_mtime
+                print("  折叠键：新片 mtime %.0f → %.0f（旧片 %.0f，回拨 %ds，回读 %s）"
+                      % (_t_new, _tgt, _t_old, _bk,
+                         "OK" if abs(_chk - _tgt) < 2 else "未生效 %.0f" % _chk), flush=True)
+        except OSError as e:
+            print("  ! mtime 回拨失败（继续送扫，Default 可能仍是旧片）：%s"
+                  % str(e)[:80], flush=True)
+
     # ③ 只刷这一条叶子（禁止整季/整剧刷新：MISTAKES E-系列，Series 级 Refresh 会造重复条目）
     sc = ES.scan_paths([os.path.join(MNT, rel_new)])
     print("  送扫：%s" % {k: v for k, v in (sc or {}).items()
