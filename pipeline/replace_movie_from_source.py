@@ -842,6 +842,24 @@ def _rs_quality(rel, db=None):
     return (QG.mbps(size, dur) if dur else 0.0), QG.tier(w, h)
 
 
+def _rs_dur(rel, db=None):
+    """台账里这个 rel 的时长（秒）；没有行/未探测返回 0。只读、零请求。"""
+    try:
+        c = sqlite3.connect(db or TGDB, timeout=10)
+    except sqlite3.Error:
+        return 0.0
+    try:
+        row = c.execute("select dur_sec from resource_state where rel=?", (rel,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    finally:
+        c.close()
+    try:
+        return float((row or [0])[0] or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def already_coexist(folder, old_name, new_name, db=None):
     """同集 HQ 版已经在库里且达标 → 返回一句说明；否则 None。
 
@@ -1272,6 +1290,38 @@ def swap_gate(mbps_old, mbps_hq, tier, ratio=None):
     return ok, why, need
 
 
+# 同剪辑闸（E541，2026-12-12 20:xx）：码率倍数不能代替「同一版内容」。
+# 实测 swap_gate 对剑来 5 组 `-HQ` 放行 4 组，可它们比旧侧长 357–499s（另一版剪辑），
+# 一旦换字节，用户默认播的就换了内容。745 批量从源站拿的候选也会带同样问题，
+# 所以「时长一致」必须独立成闸：max(120s, 5%)；任一侧不可知 → 不放行。
+SWAP_DUR_TOL_S = float(os.environ.get("SWAP_DUR_TOL_S", "120"))
+SWAP_DUR_TOL_RATIO = float(os.environ.get("SWAP_DUR_TOL_RATIO", "0.05"))
+
+
+def swap_dur_gate(dur_old, dur_new, tol_s=None, tol_ratio=None):
+    """同剪辑准入：两份时长差必须落在「片头/前情/片尾差异」量级内。返回 (ok, why, tol)。纯函数。
+
+    实测口径（2026-12-12）：已换字节的 3 对差 72–138s（44–52 分钟集，片头/片尾差异）；
+    剑来 5 组 `-HQ` 差 357–499s（25 分钟左右集，+24%~33%）是另一版剪辑 ——
+    后者换过去就是「卡片时长/内容变了」，属数据错乱，不能拿码率涨了当理由。
+    """
+    try:
+        a, b = float(dur_old or 0), float(dur_new or 0)
+    except (TypeError, ValueError):
+        return False, "时长不可读（%s / %s）" % (dur_old, dur_new), 0.0
+    if a <= 0 or b <= 0:
+        return False, "时长不可知（旧 %.0fs / 新 %.0fs）" % (a, b), 0.0
+    tol = max(float(SWAP_DUR_TOL_S if tol_s is None else tol_s),
+              a * float(SWAP_DUR_TOL_RATIO if tol_ratio is None else tol_ratio))
+    d = abs(b - a)
+    ok = d <= tol
+    why = ("时长 %.1fmin vs %.1fmin（差 %.0fs ≤ 容差 %.0fs）" % (a / 60, b / 60, d, tol)
+           if ok else
+           "不同剪辑：时长 %.1fmin vs %.1fmin（差 %.0fs > 容差 %.0fs）"
+           % (a / 60, b / 60, d, tol))
+    return ok, why, tol
+
+
 def _swap_state_path(rel):
     import hashlib
     h = hashlib.sha1(rel.encode("utf-8")).hexdigest()[:12]
@@ -1280,7 +1330,7 @@ def _swap_state_path(rel):
 
 def _swap_snapshot(old, hq, low):
     st = {"ts": int(time.time()), "old": old, "hq": hq, "low": low,
-          "sizes": {}, "emby": {}}
+          "sizes": {}, "emby": {}, "durs": {"old": _rs_dur(old), "hq": _rs_dur(hq)}}
     for k, r in (("old", old), ("hq", hq)):
         try:
             st["sizes"][k] = os.path.getsize(os.path.join(MNT, r))
@@ -1500,6 +1550,11 @@ def swap_run(rel, dry=False):
     print("  准入：%s → %s" % (why, "放行" if ok else "拒绝"), flush=True)
     if not ok:
         return 3
+    # E541：码率过了还得是同一剪辑；否则默认卡内容变了（时长/剧情与用户看到的不符）。
+    dok, dwhy, _dtol = swap_dur_gate(_rs_dur(old), _rs_dur(hq))
+    print("  同剪辑：%s → %s" % (dwhy, "放行" if dok else "拒绝"), flush=True)
+    if not dok:
+        return 13
     sa, sb = os.path.getsize(pa), os.path.getsize(pb_)
     if dry:
         print("  [dry] 将 rename A→LOW / B→A（%.2f GB / %.2f GB）" % (sa / 1e9, sb / 1e9),
@@ -1761,6 +1816,18 @@ def main():
     if dur / 60 < a.min_minutes:
         print("  新文件更短 —— 不换")
         return 7
+    # E541：同剪辑闸只对并存/换字节车道（电影换片走 _finish_staged，不受影响）。
+    # 放在**上传之前**：5GB 的另一版剪辑传上去才发现默认卡内容变了，代价是白占一条 lane。
+    if a.coexist:
+        dok, dwhy, _dtol = swap_dur_gate(_rs_dur(a.rel), dur)
+        print("  同剪辑：%s → %s" % (dwhy, "放行" if dok else "拒绝"), flush=True)
+        if not dok:
+            print("  ⛔ 不换（下载件与库内不是同一剪辑），删除临时副本")
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+            return 14
 
     class _A:
         pass

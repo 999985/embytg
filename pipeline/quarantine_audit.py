@@ -61,20 +61,51 @@ def _rel_of(d):
     return ""
 
 
-def check_claim(d, db=DB, mnt=MNT):
-    """返回 (ok, reasons)。reasons 列出所有不满足的判据（空 = 全过）。"""
-    bad = []
+def _sibling_rels(d, mnt):
+    """同季目录里同 SxxExx 的其它画质文件。
+
+    claim 记的是「要 2160p 那条」，实际落地可能是 720p/1080p（源站画质不符、改名后落库）。
+    集号相同就是同一集 —— 不能因为画质后缀不同就判「文件不在挂载上」（2026-12-12 实测：
+    EXO E8 claim 要 2160p，结果 720p 落地并在 Emby，四项判据全被误判为不满足 → 6h 后 P1）。
+    """
     rel = _rel_of(d)
-    if not rel:
-        return False, ["claim 无 target_rel（无法证明落点）"]
+    se, ep = d.get("season"), d.get("ep")
+    if not rel or se is None or ep is None:
+        return []
+    folder = os.path.join(mnt, os.path.dirname(rel))
+    if not os.path.isdir(folder):
+        return []
+    want = (int(se), int(ep))
+    out = []
+    for fn in sorted(os.listdir(folder)):
+        if not fn.lower().endswith(VIDEO_EXT):
+            continue
+        m = re.search(r"S(\d{1,2})E(\d{1,4})(?!\d)", fn, re.I)
+        if m and (int(m.group(1)), int(m.group(2))) == want:
+            out.append(os.path.dirname(rel).rstrip("/") + "/" + fn)
+    return out
+
+
+def _key_prefix(key):
+    """state_key 的 key 末尾带画质（...|(1, 8)|2160p），同集换画质只差这一段。"""
+    k = (key or "").strip()
+    i = k.rfind("|")
+    return k[:i + 1] if i > 0 else k
+
+
+def _check_rel(rel, key, db=DB, mnt=MNT):
+    """单条 rel 的四项判据。返回 bad 列表（空 = 全过）。"""
+    bad = []
     p = os.path.join(mnt, rel)
     if not os.path.exists(p):
         bad.append("文件不在挂载上")
-    key = (d.get("key") or "").strip()
     try:
         con = sqlite3.connect(db, timeout=20)
         try:
-            sk = con.execute("select val from state_key where k=?", (key,)).fetchone() if key else None
+            kp = _key_prefix(key)
+            # 范围查询而不是 LIKE 'prefix%'（AGENTS §0.3：20 万行库里 LIKE 会慢 300 倍）
+            sk = (con.execute("select val from state_key where k>=? and k<? order by k limit 1",
+                              (kp, kp + "\uffff")).fetchone() if kp else None)
             rs = con.execute("select landed_at, emby_item from resource_state where rel=?",
                              (rel,)).fetchone()
         finally:
@@ -111,7 +142,35 @@ def check_claim(d, db=DB, mnt=MNT):
             _t = ""
         if not _t:
             bad.append("NFO 无标题")
-    return (not bad), bad
+    return bad
+
+
+def check_claim(d, db=DB, mnt=MNT):
+    """返回 (ok, reasons, note)。
+
+    先按 claim 的 target_rel 验四项；不齐时退到「同集其它画质」再验一次。
+    退化命中 → ok=True，note 说明落在哪个画质（画质升级留给 upgrade 轮转，不是数据缺口）。
+    """
+    rel = _rel_of(d)
+    if not rel:
+        return False, ["claim 无 target_rel（无法证明落点）"], ""
+    key = (d.get("key") or "").strip()
+    bad = _check_rel(rel, key, db=db, mnt=mnt)
+    if not bad:
+        return True, [], ""
+    sibling_bad = None
+    for alt in _sibling_rels(d, mnt):
+        if alt == rel:
+            continue
+        b2 = _check_rel(alt, key, db=db, mnt=mnt)
+        if not b2:
+            q = os.path.basename(alt).rsplit(" - ", 1)[-1].rsplit(".", 1)[0]
+            return True, [], "同集落在 %s（claim 要 %s），数据面完好" % (
+                q, os.path.basename(rel).rsplit(" - ", 1)[-1].rsplit(".", 1)[0])
+        sibling_bad = b2 if sibling_bad is None else min(sibling_bad, b2, key=len)
+    if sibling_bad and len(sibling_bad) < len(bad):
+        bad = sibling_bad
+    return False, bad, ""
 
 
 def _load_state():
@@ -150,12 +209,13 @@ def audit(apply=False, quar=QUAR, resolved=RESOLVED, db=DB, mnt=MNT, state_path=
         except Exception:                                   # noqa: BLE001
             continue
         out["checked"] += 1
-        ok, bad = check_claim(d, db=db, mnt=mnt)
+        ok, bad, note = check_claim(d, db=db, mnt=mnt)
         rid = d.get("run_id") or os.path.basename(f)[:-5]
         tag = "%-42s %s" % (rid, (d.get("series") or "")[:16])
         if ok:
             out["resolved"].append(rid)
-            print("  ✓ %s 数据面完好（文件/台账/Emby/NFO 四项齐）→ resolved" % tag)
+            print("  ✓ %s 数据面完好（文件/台账/Emby/NFO 四项齐）→ resolved%s"
+                  % (tag, ("；" + note) if note else ""))
             if apply:
                 try:
                     os.replace(f, os.path.join(resolved, os.path.basename(f)))
