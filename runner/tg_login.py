@@ -1,29 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""tg_login.py —— 非交互式 TG 登录（两段式）+ 直接装进指定 slot。
+"""tg_login.py v2 —— 一条流程覆盖所有登录分支（含 2FA），分支先测再用。
 
-为什么重写（2026-12-11，用户要求「添加一个 tg 号，按之前流程，优化之前流程」）
-------------------------------------------------------------------------------
-旧版是纯 `input()` 交互脚本：只能在终端里人肉敲手机号和验证码，且固定写到
-`/tmp/tg_session_new.txt`，装进 runner 全靠手工 sed。实际用起来三个问题：
+为什么重写（2026-12-12 用户：「登录流程不能写好吗？每次都临时写脚本还经常出错」）
+--------------------------------------------------------------------------------
+v1 是照着「没有两步验证」写的，之后在线上增量打补丁，结果：
+  · 遇到 2FA 直接放弃；
+  · 扫码路径把 SessionPasswordNeeded 当普通异常吞掉，永远卡在重画二维码；
+  · 补了密码分支却被「过期」分支抢先匹配，把对的验证码报成「已过期」。
+三个 bug 是同一个病：**分支顺序靠线上试，没有测试**。
 
-  1. agent / cron 里跑不了（没有 TTY，input() 直接 EOF）；
-  2. 验证码是一次性等待 —— 人一离开就得从头再来，还会撞 TG 频率限制；
-  3. 写完不登记、不校验，「装进去了」和「能用」之间没有证据。
+v2 把「判断」和「IO」拆开：所有分支由 `classify()` 这个纯函数决定，
+单测直接喂异常名就能覆盖，不用真连 Telegram。
 
-新版拆成两段，任何一段都能由不同的人/进程在任意时间完成：
+分支表（classify 的输入 → 动作）
+    验证码错（PhoneCodeInvalid）        → bad_code      不重发（重发会作废用户手上的码）
+    验证码过期（PhoneCodeExpired…）     → need_resend   仅在允许重发时
+    要两步密码（SessionPasswordNeeded） → use_password  有密码→当场用；无→needs_2fa
+    频率限制（FloodWait…）              → flood         报剩余秒数
+    其它                                → unknown       原样报异常名
 
-    --send            发验证码，把 phone_code_hash 存进该 slot 私有的 pending 文件
-    --code N          提交验证码，拿到 session（成功写 .session.pending）
-    --install         把 session 写成该 slot 的 TG_SESSION_STRING_N（原子替换）
-    --check           读回并 GetMe + 一次真实上传探测，证明这个号真能用
+用法（全部非交互，适合 agent/cron）：
+    --send    --phone +8613...            发码，半成品 session 落盘（0600）
+    --code N  [--password-file F]         提码；要 2FA 就自动用文件里的密码
+    --install                             写入该槽 TG_SESSION_STRING_N（原子、0600）
+    --check                                GetMe + 真实上传探测
+    --status                              只报这台机器各槽的登录就绪情况
 
-安全约定：
-  · session 只落文件/写进 env，**永不打到 stdout**；
-  · pending 与 env 都是 0600；
-  · `--install` 拒绝覆盖已有非空 session（除非 --force），避免把好号顶掉；
-  · session 必须在**它将要运行的那台机器**上生成 —— 跨机复制 = 双 IP = 封号
-    （E452 已经吃过一次这个亏）。
+安全：session / 验证码 / 密码 都不出现在 stdout、argv（密码走文件）、日志。
 """
 from __future__ import annotations
 
@@ -37,7 +41,44 @@ import time
 
 ENV_DEFAULT = "/opt/embytg-runner/runner.env"
 
+# ---------------------------------------------------------------- 纯判断（可测）
+BAD_CODE = ("PhoneCodeInvalid", "PhoneCodeEmpty", "PhoneCodeHashEmpty",
+            "PhoneCodeHashInvalid")
+EXPIRED = ("PhoneCodeExpired", "CodeExpired")
+NEED_PW = ("SessionPasswordNeeded",)
+FLOOD = ("FloodWait", "Flood")
 
+
+def classify(exc_name: str, have_password: bool) -> str:
+    """异常名 → 动作。**顺序有意义**：先认错码，再认过期，再认 2FA。
+
+    v1 的 bug 就是把 EXPIRED 判断放在 NEED_PW 前面，于是
+    SessionPasswordNeededError 被当成「验证码过期」。
+    """
+    n = exc_name or ""
+    if any(k in n for k in BAD_CODE):
+        return "bad_code"
+    if any(k in n for k in NEED_PW):
+        return "use_password" if have_password else "needs_2fa"
+    if any(k in n for k in EXPIRED):
+        return "need_resend"
+    if any(k in n for k in FLOOD):
+        return "flood"
+    return "unknown"
+
+
+def describe(action: str) -> str:
+    return {
+        "bad_code": "验证码不对（不要重发：重发会作废用户手上那条）",
+        "need_resend": "验证码已过期，需要重新发码",
+        "use_password": "验证码已通过，Telegram 要求两步密码",
+        "needs_2fa": "该号开了两步验证，但没有提供密码",
+        "flood": "被 Telegram 限流",
+        "unknown": "未识别的失败",
+    }.get(action, action)
+
+
+# ---------------------------------------------------------------- 路径
 def load_env(path):
     d = {}
     for line in open(path, encoding="utf-8"):
@@ -48,23 +89,31 @@ def load_env(path):
     return d
 
 
-def slot_of(path):
-    d = load_env(path)
-    m = re.search(r"(\d+)", d.get("RUNNER_SLOT") or "")
+def slot_of(env):
+    m = re.search(r"(\d+)", str(env.get("RUNNER_SLOT") or ""))
     return m.group(1) if m else ""
 
 
+def session_key(env):
+    """槽号有的 env 用后缀（TG_SESSION_STRING_7）；控制面 slot1 用裸键（TG_SESSION_STRING）。"""
+    slot = slot_of(env)
+    return "TG_SESSION_STRING_%s" % slot if slot else "TG_SESSION_STRING"
+
+
+def _dir(env_path):
+    return os.path.dirname(os.path.abspath(env_path))
+
+
 def pending_path(env_path):
-    return os.path.join(os.path.dirname(os.path.abspath(env_path)), ".login_pending.json")
+    return os.path.join(_dir(env_path), ".login_pending.json")
 
 
 def half_path(env_path):
-    """发起验证码时的半成品 session（同一把 auth key，第二段必须复用）。"""
-    return os.path.join(os.path.dirname(os.path.abspath(env_path)), ".pending_session")
+    return os.path.join(_dir(env_path), ".pending_session")
 
 
 def session_path(env_path):
-    return os.path.join(os.path.dirname(os.path.abspath(env_path)), ".session.pending")
+    return os.path.join(_dir(env_path), ".session.pending")
 
 
 def _write_private(path, text):
@@ -84,34 +133,42 @@ def _read_private(path):
         return ""
 
 
-async def do_send(env, phone):
+def _read_password(path):
+    return _read_private(path) if path else ""
+
+
+# ---------------------------------------------------------------- 动作
+async def do_send(env, phone, allow_resend=True):
     from telethon import TelegramClient
     from telethon.sessions import StringSession
-
-    # 2026-12-11 根因：验证码绑定在「发起请求的那把 auth key」上。
-    # 旧的两段式每次新建 StringSession → 第二段换了一把 key → TG 一律
-    # 回 PHONE_CODE_EXPIRED（哪怕只隔 48 秒）。所以这里必须把半成品
-    # session 落盘，--code 复用同一把，登录才成立。
-    client = TelegramClient(StringSession(), int(env["TG_API_ID"]), env["TG_API_HASH"])
-    await client.connect()
+    cli = TelegramClient(StringSession(), int(env["TG_API_ID"]), env["TG_API_HASH"])
+    await cli.connect()
     try:
-        sent = await client.send_code_request(phone)
-        _write_private(half_path(env["_path"]), client.session.save())
+        try:
+            sent = await cli.send_code_request(phone)
+        except Exception as e:                                 # noqa: BLE001
+            act = classify(type(e).__name__, False)
+            print("✘ 发码失败：%s（%s）" % (type(e).__name__, describe(act)))
+            if act == "flood":
+                print("  剩余 %s 秒" % getattr(e, "seconds", "?"))
+            return 2
+        # 关键：把**发起请求的这把 auth key** 存下来，--code 必须复用同一把，
+        # 否则 Telegram 一律回 PHONE_CODE_EXPIRED（v1 的六个失败全是这个）。
+        _write_private(half_path(env["_path"]), cli.session.save())
         _write_private(pending_path(env["_path"]),
                        json.dumps({"phone": phone,
                                    "phone_code_hash": sent.phone_code_hash,
                                    "type": type(sent.type).__name__,
                                    "ts": int(time.time())}, ensure_ascii=False))
-        print("✔ 验证码已发出：phone=%s type=%s at %s"
+        print("✔ 验证码已发出：%s type=%s at %s"
               % (phone, type(sent.type).__name__, time.strftime("%H:%M:%S")))
-        print("  ⚠ 每次补发都会让上一条码作废 —— 请只认**最新一条**。")
-        print("  收到码后：tg_login.py --env %s --code <验证码> --install" % env["_path"])
+        print("  下一步：--code <验证码> [--password-file <0600 文件>] --install")
         return 0
     finally:
-        await client.disconnect()
+        await cli.disconnect()
 
 
-async def do_code(env, code):
+async def do_code(env, code, password_file="", allow_resend=False):
     from telethon import TelegramClient
     from telethon.sessions import StringSession
 
@@ -121,60 +178,61 @@ async def do_code(env, code):
     except Exception:                                          # noqa: BLE001
         pass
     phone, h = st.get("phone"), st.get("phone_code_hash")
-    if not (phone and h):
-        print("✘ 没有 pending 记录：先在同一台机器、同一个 --env 上跑 --send")
+    half = _read_private(half_path(env["_path"]))
+    if not (phone and h and half):
+        print("✘ 没有可用的半成品 session：先在同一台机器、同一个 --env 上跑 --send")
         return 2
 
-    half = _read_private(half_path(env["_path"]))
-    if not half:
-        print("✘ 没有半成品 session（--send 那一步没留下钥匙）：重新 --send 一次")
-        return 2
-    client = TelegramClient(StringSession(half), int(env["TG_API_ID"]), env["TG_API_HASH"])
-    await client.connect()
+    pw = _read_password(password_file)
+    cli = TelegramClient(StringSession(half), int(env["TG_API_ID"]), env["TG_API_HASH"])
+    await cli.connect()
     try:
         try:
-            await client.sign_in(phone=phone, code=code, phone_code_hash=h)
+            await cli.sign_in(phone=phone, code=code, phone_code_hash=h)
         except Exception as e:                                 # noqa: BLE001
-            name = type(e).__name__
-            if "SessionPasswordNeeded" in name:
-                print("✘ 该号开了两步验证：本流程按「无 2FA」设计，需人工处理")
-                return 3
-            # 2026-12-11 实测：人隔几分钟再给码就会过期（PhoneCodeExpiredError），
-            # 旧流程到这里就死。现在自动补发一次，让用户只重新看一次码即可。
-            if os.environ.get("TG_LOGIN_NO_RESEND") == "1":
-                print("！验证码已过期（%s）。当前设置了 TG_LOGIN_NO_RESEND=1，"
-                      "**不补发**，避免把用户手上那条新码又作废。" % name)
-                print("  需要新码请显式跑 --send。")
-                return 5
-            if "PhoneCodeExpired" in name or "CodeExpired" in name:
+            act = classify(type(e).__name__, bool(pw))
+            if act == "use_password":
                 try:
-                    sent = await client.send_code_request(phone)
+                    await cli.sign_in(password=pw)
+                    print("✔ 两步密码通过")
+                except Exception as e2:                        # noqa: BLE001
+                    a2 = classify(type(e2).__name__, bool(pw))
+                    print("✘ 2FA 未通过：%s（%s）" % (type(e2).__name__, describe(a2)))
+                    if a2 == "flood":
+                        print("  剩余 %s 秒" % getattr(e2, "seconds", "?"))
+                    return 3
+            elif act == "need_resend" and allow_resend:
+                try:
+                    sent = await cli.send_code_request(phone)
+                    _write_private(half_path(env["_path"]), cli.session.save())
                     _write_private(pending_path(env["_path"]),
                                    json.dumps({"phone": phone,
                                                "phone_code_hash": sent.phone_code_hash,
                                                "type": type(sent.type).__name__,
                                                "ts": int(time.time())}, ensure_ascii=False))
-                    print("！验证码已过期（%s），已自动补发新码：type=%s"
-                          % (name, type(sent.type).__name__))
-                    print("  重新给一次新码即可，其余不用动。")
+                    print("！验证码过期，已重发（%s）—— 请只认最新一条"
+                          % type(sent.type).__name__)
                     return 5
-                except Exception as e2:                        # noqa: BLE001
-                    n2 = type(e2).__name__
-                    if "FloodWait" in n2:
-                        print("！补发被限流：请等 %s 秒后再试" % getattr(e2, "seconds", "?"))
-                    else:
-                        print("！补发失败：%s: %s" % (n2, str(e2)[:100]))
+                except Exception as e3:                        # noqa: BLE001
+                    print("✘ 重发失败：%s" % type(e3).__name__)
                     return 6
-            print("✘ 验证码失败：%s: %s" % (name, str(e)[:120]))
+            else:
+                print("✘ 登录失败：%s（%s）" % (type(e).__name__, describe(act)))
+                if act == "flood":
+                    print("  剩余 %s 秒" % getattr(e, "seconds", "?"))
+                return 4
+
+        if not await cli.is_user_authorized():
+            print("✘ 走完了流程但仍未授权（多半是 2FA 未完成）")
             return 4
-        me = await client.get_me()
-        sess = client.session.save()
+        me = await cli.get_me()
+        sess = cli.session.save()
         _write_private(session_path(env["_path"]), sess)
-        print("✔ 登录成功：%s (@%s) id=%s" % (me.first_name or "", me.username or "-", me.id))
-        print("  session 已写 %s（600，%d 字符）" % (session_path(env["_path"]), len(sess)))
+        print("✔ 登录成功：%s (@%s) id=%s，session %d 字符"
+              % (me.first_name or "", me.username or "-", me.id, len(sess)))
         return 0
     finally:
-        await client.disconnect()
+        await cli.disconnect()
 
 
 def do_install(env_path, force=False):
@@ -182,15 +240,11 @@ def do_install(env_path, force=False):
     if not sess:
         print("✘ 没有待安装 session（先完成 --send / --code）")
         return 2
-    slot = slot_of(env_path)
-    if not slot:
-        print("✘ 这个 env 里没有 RUNNER_SLOT，拒绝装（不知道装到哪一槽）")
-        return 2
-    key = "TG_SESSION_STRING_%s" % slot
+    env = load_env(env_path)
+    key = session_key(env)          # 没 RUNNER_SLOT 时落裸键（控制面 slot1 的形态）
     text = open(env_path, encoding="utf-8").read()
-    cur = load_env(env_path).get(key, "")
-    if cur and not force:
-        print("✘ %s 已有非空值（%d 字符），拒绝覆盖。确认要换再 --force" % (key, len(cur)))
+    if env.get(key) and not force:
+        print("✘ %s 已有非空值，拒绝覆盖（要换号请 --force）" % key)
         return 3
     if re.search(r"^%s=.*$" % re.escape(key), text, re.M):
         new = re.sub(r"^%s=.*$" % re.escape(key), "%s=%s" % (key, sess), text,
@@ -203,43 +257,56 @@ def do_install(env_path, force=False):
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(new)
     os.chmod(tmp, 0o600)
-    os.replace(tmp, env_path)                  # 原子替换，绝不原地 truncate
-    print("✔ 已写入 %s → %s（%d 字符，env 仍 600）"
-          % (os.path.basename(env_path), key, len(sess)))
-    print("  下一步：重启该槽 runner 让它生效 → tg_login.py --env %s --check" % env_path)
+    os.replace(tmp, env_path)
+    print("✔ 已写入 %s → %s（%d 字符）" % (os.path.basename(env_path), key, len(sess)))
     return 0
 
 
 async def do_check(env_path):
     from telethon import TelegramClient
     from telethon.sessions import StringSession
-
     env = load_env(env_path)
-    slot = slot_of(env_path)
-    key = "TG_SESSION_STRING_%s" % slot
+    key = session_key(env)
     sess = env.get(key, "")
     if not sess:
-        print("✘ %s 是空的" % key)
+        print("✘ %s 为空" % key)
         return 2
-    client = TelegramClient(StringSession(sess), int(env["TG_API_ID"]), env["TG_API_HASH"])
-    await client.connect()
+    cli = TelegramClient(StringSession(sess), int(env["TG_API_ID"]), env["TG_API_HASH"])
+    await cli.connect()
     try:
-        if not await client.is_user_authorized():
-            print("✘ session 存在但未授权（可能已失效/被顶）")
+        if not await cli.is_user_authorized():
+            print("✘ session 存在但未授权（失效或被顶）")
             return 3
-        me = await client.get_me()
-        print("✔ 授权正常：%s (@%s) id=%s" % (me.first_name or "", me.username or "-", me.id))
+        me = await cli.get_me()
+        print("✔ 授权正常：%s (@%s) id=%s"
+              % (me.first_name or "", me.username or "-", me.id))
         try:
-            msg = await client.send_file("me", b"\x00", file_name="embytg_probe.bin",
-                                         caption="embytg login probe")
-            await msg.delete()
-            print("✔ 上传探测通过（1 字节发到收藏夹并删除）")
+            m = await cli.send_file("me", b"\x00", file_name="embytg_probe.bin",
+                                    caption="embytg login probe")
+            await m.delete()
+            print("✔ 上传探测通过")
         except Exception as e:                                 # noqa: BLE001
-            print("⚠ 上传探测失败：%s: %s" % (type(e).__name__, str(e)[:100]))
+            print("⚠ 上传探测失败：%s: %s" % (type(e).__name__, str(e)[:90]))
             return 4
         return 0
     finally:
-        await client.disconnect()
+        await cli.disconnect()
+
+
+def do_status(env_path):
+    env = load_env(env_path)
+    slot = slot_of(env)
+    key = session_key(env)
+    sess = env.get(key, "")
+    print("env=%s slot=%s key=%s" % (env_path, slot or "裸键", key))
+    print("  %s : %s" % (key, "已配置 %d 字符" % len(sess) if sess else "空"))
+    for name, p in (("半成品 session", half_path(env_path)),
+                    ("待安装 session", session_path(env_path)),
+                    ("发码记录", pending_path(env_path))):
+        if os.path.exists(p):
+            print("  %-14s %s（%.0f 分钟前）"
+                  % (name, p, (time.time() - os.path.getmtime(p)) / 60.0))
+    return 0
 
 
 def main():
@@ -248,11 +315,17 @@ def main():
     ap.add_argument("--phone")
     ap.add_argument("--send", action="store_true")
     ap.add_argument("--code")
+    ap.add_argument("--password-file", default="")
     ap.add_argument("--install", action="store_true")
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--status", action="store_true")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--allow-resend", action="store_true",
+                    help="验证码过期时自动重发（默认关：重发会作废用户手上的码）")
     a = ap.parse_args()
 
+    if a.status:
+        return do_status(a.env)
     if not os.path.exists(a.env):
         print("✘ env 不存在：%s" % a.env)
         return 2
@@ -264,13 +337,14 @@ def main():
             return 2
 
     if a.send:
-        phone = a.phone or ""
+        phone = (a.phone or "").strip()
         if not phone.startswith("+"):
-            print("✘ 手机号要带国家号，例如 +573008317800")
+            print("✘ 手机号要带国家码：+8613...")
             return 2
         return asyncio.run(do_send(env, phone))
     if a.code:
-        return asyncio.run(do_code(env, a.code.strip()))
+        return asyncio.run(do_code(env, a.code.strip(), a.password_file,
+                                   a.allow_resend))
     if a.install:
         return do_install(a.env, a.force)
     if a.check:

@@ -72,6 +72,9 @@ async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--env", default="/opt/embytg-runner/runner.env")
     ap.add_argument("--wait", type=int, default=600)
+    ap.add_argument("--password-file", default="",
+                    help="2FA 密码文件（0600）。扫码后若 Telegram 要密码，从这里读，"
+                         "绝不走命令行参数/日志。用后由调用方删除。")
     a = ap.parse_args()
 
     from telethon import TelegramClient
@@ -90,6 +93,13 @@ async def main():
             try:
                 await qr.wait(timeout=20)
                 break                                  # 已确认
+            except SessionPasswordNeededError:
+                # 2026-12-12 实测：**扫码确认那一下就会抛这个**，
+                # 不是「等不到」也不是「刷新失败」。必须在这里 break，
+                # 让后面的 sign_in(password=...) 完成 —— 直接当异常吞掉
+                # 就会一直重画二维码，用户扫多少次都没用。
+                log("扫码已确认，Telegram 要求 2FA 密码 → 转密码分支")
+                break
             except Exception as e:                     # noqa: BLE001
                 # 2026-12-11：只捕 asyncio.TimeoutError 时，实际抛的是
                 # TimeoutError（内建）→ 循环静默卡死、令牌一直不换，等于发一张
@@ -107,10 +117,18 @@ async def main():
             return 7
 
         if not await client.is_user_authorized():
+            # 2026-12-12：实测该号扫完码直接被要 2FA（SessionPasswordNeeded）。
+            # 密码从 0600 文件读，不进 argv、不进日志。
+            pw = ""
+            if a.password_file:
+                try:
+                    pw = open(a.password_file, encoding="utf-8").read().strip()
+                except Exception as e:                         # noqa: BLE001
+                    log("读密码文件失败：%s" % str(e)[:60])
             try:
-                await client.sign_in(password=None)
+                await client.sign_in(password=pw or None)
             except SessionPasswordNeededError:
-                log("该号需要两步密码（2FA），扫码流程到此为止，需人工")
+                log("该号需要两步密码（2FA），但没有可用密码 → 需人工提供")
                 return 3
 
         me = await client.get_me()
