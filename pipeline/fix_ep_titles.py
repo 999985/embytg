@@ -87,6 +87,12 @@ def rewrite_nfo(video_path, title):
         return False, "NFO 解析失败: %s" % str(e)[:40]
     root = tree.getroot()
     node = root.find("title")
+    cur = (node.text or "").strip() if node is not None else ""
+    # 2026-12-12：幂等。TMDB 本来就把某些集命名成剧名（剑来 / 民王 / 百年孤独 S02E08），
+    # 这类条目会被 bad_episodes() 反复选中，之前每轮都重写+重刷一遍（实测连跑 3 轮
+    # 每轮都报「改写 51 条」）。目标值已经是现值就直接跳过，不再制造假的改动量。
+    if cur == title:
+        return None, "已是目标值"
     if node is None:
         node = ET.SubElement(root, "title")
     node.text = title
@@ -107,7 +113,7 @@ def main():
         eps = eps[:a.limit]
     print("# 显示名 = 剧名 的集：%d 条%s" % (len(eps), "（dry）" if dry else ""), flush=True)
 
-    done = skipped = 0
+    done = skipped = noop = 0
     todo_refresh = []
     for it in eps:
         p = it.get("Path") or ""
@@ -126,6 +132,9 @@ def main():
                     (it.get("SeriesName") or "")[:14], season, ep, title, src))
             continue
         ok, info = rewrite_nfo(host_path(p), title)
+        if ok is None:                     # 已是目标值：不是坏数据，也不需要再刷 Emby
+            noop += 1
+            continue
         if not ok:
             skipped += 1
             print("  ! %s：%s" % (p[-50:], info))
@@ -135,7 +144,7 @@ def main():
         if done <= 12 or src == "tmdb":
             print("  %s S%02dE%03d → %s [%s]" % ((it.get("SeriesName") or "")[:14], season, ep, title, src))
 
-    print("# 改写 %d 条，跳过 %d 条" % (done, skipped), flush=True)
+    print("# 改写 %d 条，跳过 %d 条，已是目标值 %d 条" % (done, skipped, noop), flush=True)
 
     if not dry and todo_refresh:
         okn = 0
