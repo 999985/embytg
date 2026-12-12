@@ -109,6 +109,7 @@
     "src_guard.py",
     "src_token_refresh.py",
     "stall_watch.py",
+    "swap_batch.py",
     "tdprobe.py",
     "tg_common.py",
     "timer_audit.py",

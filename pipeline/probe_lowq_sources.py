@@ -277,6 +277,35 @@ INV_TTL_DAYS = float(os.environ.get("LOWQ_PROBE_TTL_DAYS") or 7)
 REJECT_VERDICTS = ("no_candidate", "downgrade_only", "below_floor", "not_better")
 
 
+def _stats_of(rec):
+    """从探测记录的 errs 里取 stats（resolve_candidates 填的源侧计数）。"""
+    for tag, payload in rec.get("errs") or []:
+        if tag == "stats":
+            try:
+                return json.loads(payload) or {}
+            except (TypeError, ValueError):
+                return {}
+    return {}
+
+
+def inventory_verdict(rec, j):
+    """库存表用的判定：把「一个源都没答」与「源答了没有」分开。
+
+    2026-12-12 实测（同一集连跑两次）：玫瑰丛生 S01E15 第一次 5 个源被问、
+    拿到 lite 14.93Mbps；第二次 src_guard 节流只剩 2 个可用源、且两个都
+    `catalog_skip` → stats `listed=0` —— 旧代码照样写 `no_candidate`，
+    等于把「没问」记成「没有」，7 天 TTL 内 --plan 会把有药的集当死胡同跳过。
+    判据：`no_candidate` 只有在**至少一个源真的列过集**（listed>0）时才算数；
+    listed=0 一律 `unverified`（下次重探）。
+    """
+    v, best, up, rej, any_ = summarise(j.get("mbps") or 0, j.get("tier") or "",
+                                       rec.get("cands") or [])
+    st = _stats_of(rec)
+    if v == "no_candidate" and st and int(st.get("listed") or 0) <= 0:
+        v = "unverified"
+    return v, best, up, rej, any_
+
+
 def inv_path():
     return os.environ.get("LOWQ_PROBE_INV") or INV_DEFAULT
 
@@ -531,10 +560,15 @@ def main():
             # 于是「存量假 4K 到底有没有药」这个问题**从来没被这个工具回答过**。
             _src = (c.get("label") or getattr(c.get("st"), "label", "")
                     or c.get("source") or "")
-            item = {"source": _src, "label": q.get("label"),
+            # 2026-12-12：批量车道要 `--src-id`，而候选里从来没有 id —— 库存里「有药」
+            # 也施工不了（swap_batch 因此只能现场重探）。把源站 item id 一起记下来。
+            _eid = str((c.get("episode") or {}).get("Id") or c.get("id") or "")
+            item = {"source": _src, "label": q.get("label"), "id": _eid,
                     "w": q.get("width"), "h": q.get("height"),
                     "size_gb": round(int(c["size"]) / 1e9, 2),
-                    "dur_s": round(float((c.get("episode") or {}).get("duration") or 0), 1),
+                    # 源站列集常不带时长（lite 只给 bitrate）→ 退到 quality.runtime
+                    "dur_s": round(float((c.get("episode") or {}).get("duration")
+                                         or q.get("runtime") or 0), 1),
                     "mbps": round(m, 2), "ratio": round(ratio, 2),
                     "vcodec": (c.get("episode") or {}).get("vcodec") or ""}
             rec["cands"].append(item)
@@ -552,7 +586,12 @@ def main():
         print("  判据: %s  cur_tier=%s  n_cands=%d  n_upgrade=%d%s"
               % (_v, j.get("tier") or "?", len(rec["cands"]), _up,
                  ("  拒绝=" + json.dumps(_rej, ensure_ascii=False)) if _rej else ""))
-        rec["verdict"] = _v
+        # 库存判定与上面这行可能不同（listed=0 = 这轮没问成）。必须打出来，
+        # 否则「这轮没问成」在控制台看起来和「源侧真没有」一模一样（观测不到）。
+        _inv_v = inventory_verdict(rec, j)[0]
+        if _inv_v != _v:
+            print("  库存判定: %s（%s）" % (_inv_v, "listed=0：这轮没问成，不算死胡同"))
+        rec["verdict"] = _inv_v
         rec["n_upgrade"] = _up
         rec["reject"] = _rej
         out.append(rec)
@@ -586,9 +625,8 @@ def main():
                 continue
             # E496：库存表的 medicine 必须是「真升级」，不是「有候选」。
             # 旧口径 bool(best) + 按码率挑 best 会把 1080p 当 2160p 的药（见 judge）。
-            _v, best, _up, _rej, _any = summarise(j.get("mbps") or 0,
-                                                  j.get("tier") or "",
-                                                  rec.get("cands") or [])
+            # 判据走 inventory_verdict：一个源都没答的运行不许写成死胡同。
+            _v, best, _up, _rej, _any = inventory_verdict(rec, j)
             inv[rel] = {"ts": _now, "cur_mbps": j.get("mbps"),
                         "cur_src": "stored" if j.get("mbps") else "none",
                         "cur_tier": j.get("tier") or "",
@@ -603,7 +641,9 @@ def main():
                         "cur_unverified": not bool(j.get("mbps")),
                         # verdict 直接当死胡同名单的依据：no_candidate / downgrade_only /
                         # below_floor / not_better 都不该再被逐日重探（7 天 TTL 到期再看）。
-                        "verdict": _v}
+                        "verdict": _v,
+                        # 观测到的源侧证据：listed=0 = 这轮没问成，不是「没有」
+                        "no_answer": _v == "unverified" and not (rec.get("cands") or [])}
         tmp = INV + ".tmp"
         json.dump(inv, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=0)
         os.replace(tmp, INV)
