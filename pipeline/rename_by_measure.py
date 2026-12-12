@@ -46,6 +46,10 @@ def tier(w, h):
         return "2160p"
     if h >= 1400 or w >= 2400:
         return "1440p"
+    # E535：5:4 / 4:3 低行数不算 1080p（与 gha_finish.quality_from_dims 同一把尺子）。
+    # 1280x1024 曾判 1080p → 名 1080p 实 720p 的片子永远进不了 candidates()。
+    if 1000 <= h < 1050 and w < 1700:
+        return "720p"
     if h >= 1000 or w >= 1800:
         return "1080p"
     if h >= 700 or w >= 1200:

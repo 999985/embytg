@@ -199,7 +199,12 @@ def rank(rows, season, ep, max_gb=12.0, min_seeds=1, titles=(), years=None):
             why["做种不足"] += 1
             continue
         out.append(dict(r, single=bool(single), res=_res(r["name"])))
-    out.sort(key=lambda r: (r["single"], 1 if r["free"] else 0, r["res"], r["seeds"], -r["gb"]),
+    # 2026-12-12 用户口径：「PT 也记得用起来，最好双倍上传、免费下载」。
+    # 但画质政策优先于促销：原来 `free` 排在 `res` 前面，一个免费 720p 会压过
+    # 付费 2160p，等于用画质换配额——而账号分享率 36.9（上传 100GB/下载 2.7GB），
+    # 根本不需要为配额牺牲画质。次序改为 单集 > 画质 > 促销分 > 做种 > 体积小。
+    out.sort(key=lambda r: (r["single"], r["res"], r.get("promo_rank", 0),
+                            r["seeds"], -r["gb"]),
              reverse=True)
     return out, why
 

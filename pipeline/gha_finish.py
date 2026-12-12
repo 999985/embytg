@@ -17,6 +17,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -61,6 +62,14 @@ def quality_from_dims(width, height):
         return "2160p"
     if height >= 1400 or width >= 2400:
         return "1440p"
+    # 2026-12-12（E535）：5:4 / 4:3 低行数不算 1080p。
+    # 1280x1024（最短边 1024、长边 1280）被 `height>=1000` 判成 1080p，于是
+    # 「名 1080p 实 720p」在改名前后的两把尺子上都判 名==实，relabel 永远不出计划
+    # （格林童话剧场 S01E11 / 罗小黑战记 S01E01 实测 1280x1024）。
+    # 判据与 A1 错标同一条：最短边 <1050 且 长边 <1700 → 720p。
+    # 1918x1036（裁切母版，长边≥1700）与 1440x1080（最短边≥1050）不受影响。
+    if 1000 <= height < 1050 and width < 1700:
+        return "720p"
     if height >= 1000 or width >= 1800:
         return "1080p"
     if height >= 700 or width >= 1200:
@@ -490,6 +499,9 @@ def episode_rank(episode):
             return 4
         if height >= 1400 or width >= 2400:
             return 3
+        # E535：与 quality_from_dims 同一条 5:4 低行数档（1280x1024 → 720p 档）
+        if 1000 <= height < 1050 and width < 1700:
+            return 1
         if height >= 1000 or width >= 1800:
             return 2
         if height >= 700 or width >= 1200:
@@ -512,7 +524,12 @@ def align_claim_with_manifest(job, manifest, claim_path):
         raise RuntimeError("manifest 缺少真实分辨率（runner 未执行 ffprobe）")
     actual = quality_from_dims(width, height)
     declared = str(manifest.get("quality") or "").lower()
-    if declared != actual:
+    # 2026-12-12（E535）：实测档更低时**不整条拒收** —— 字节是好的，错的只是名字。
+    # 在登记之前按实测档改名（此刻 teldrive 还没有这条行，零 404），入口就挡住了
+    # 「名 1080p 实 720p / 名 2160p 实 1080p」进库（格林童话 S01E11 是漏网实例）。
+    # 洗版/并存条目的名字来自台账既有行（同路径换字节判据靠它），仍按原样拒收。
+    _relabel = declared != actual
+    if _relabel and (job.get("upgrade") or job.get("old_rel")):
         raise RuntimeError("清单画质与实测不符：%s != %s (%dx%d)" % (
             declared or "-", actual, width, height))
     name = str(manifest.get("name") or "")
@@ -554,6 +571,20 @@ def align_claim_with_manifest(job, manifest, claim_path):
         manifest["folders"], manifest["target_rel"] = folders, target_rel
         if claim_path:
             save_claim(claim_path, job)
+    if _relabel:
+        label = "SD" if actual == "sd" else actual
+        new_name = re.sub(r"-\s*(2160p|1080p|720p|SD)(?=\.)", "- %s" % label, name, count=1)
+        if new_name == name:
+            raise RuntimeError("清单画质与实测不符，且文件名里没有画质段可改：%s != %s"
+                               % (declared or "-", actual))
+        name = new_name
+        target_rel = folders + "/" + name
+        key = A.state_key_for(job["tmdb"], job["season"], job["ep"], name)
+        manifest.update({"name": name, "target_rel": target_rel,
+                         "key": key, "quality": actual})
+        print("  ~ 按实测改档 %s → %s（%dx%d）：%s"
+              % (declared or "-", actual, width, height, name),
+              file=sys.stderr, flush=True)
     prefix = "TV/%s/%s/Season %02d/" % (
         job["lib"], job["dir"], int(job["season"]))
     if not target_rel.startswith(prefix):

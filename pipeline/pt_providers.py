@@ -128,9 +128,21 @@ class Cspt(Site):
                      if re.search(r'class="[^"]*\b%s\b' % re.escape(k), block)]
             mc = re.search(r"\?cat=(\d+)", block)
             me = re.search(r"(S\d{1,2}(?:E\d{1,4})?|第\s*\d{1,3}\s*集)", name, re.I)
+            # 2026-12-12 用户口径：「PT 也记得用起来，最好双倍上传、免费下载」。
+            # 促销分档：2x免费(不吃下载还有双倍上传) > 免费 > 2x > 50%/30% > 无。
+            # 注意分数**不压在分辨率之上**（画质政策优先），只在同分辨率里做次序，
+            # 见 pt_match.rank 的排序键。
+            _pr = 0
+            if "2x免费" in promo:
+                _pr = 3
+            elif "免费" in promo:
+                _pr = 2
+            elif "2x" in promo or "2x50%" in promo:
+                _pr = 1
             out.append({"id": tid, "name": name, "gb": round(size, 2),
                         "seeds": seeds, "leech": leech, "snatches": snaps,
                         "promo": promo, "free": ("免费" in promo or "2x免费" in promo),
+                        "promo_rank": _pr,
                         "added": added, "cn": small[:120],
                         "cat": mc.group(1) if mc else "",
                         "ep": me.group(1).upper().replace(" ", "") if me else "",

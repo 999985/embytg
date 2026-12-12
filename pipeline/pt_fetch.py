@@ -125,6 +125,13 @@ def pick(rows, want_ep="", max_gb=12.0, min_seeds=2, acct=None):
         if r["seeds"] < min_seeds:
             why.append("%s: 做种 %d < %d" % (r["id"], r["seeds"], min_seeds))
             continue
+        # 2026-12-12 实测 bug：请求 E169 挑中了 E184。
+        # 原逻辑只在排序后检查**第一名**的集号，不符就整体返回 None，
+        # 从不去看第二名；而 --ep-no 又没传成 want_ep，等于完全没过滤。
+        # 改成入池前就按集号过滤，集号不符的候选直接不参与排序。
+        if want_ep and r.get("ep") and want_ep.upper() not in r["ep"].upper():
+            why.append("%s: 集号 %s ≠ %s" % (r["id"], r["ep"], want_ep))
+            continue
         cand.append(r)
     if not cand:
         return None, "全部被闸门拦下（%s）" % "；".join(why[:4])
@@ -274,7 +281,12 @@ def main():
             return 1
     else:
         rows = [r for r in PS.search(a.title) if r["name"]]
-    best, why = pick(rows, a.ep, a.max_gb, a.min_seeds, acct) if not a.id else (rows[0], "")
+    # `--ep-no` 必须变成 want_ep 参与比较：原来只认 `--ep`（字符串），
+    # 传 --ep-no 时 want_ep 为空 = 完全不过滤集号（实测请求 E169 挑中 E184）。
+    _want = (a.ep or "").strip()
+    if not _want and a.ep_no:
+        _want = "E%02d" % a.ep_no
+    best, why = pick(rows, _want, a.max_gb, a.min_seeds, acct) if not a.id else (rows[0], "")
     if not best:
         print(json.dumps({"ok": False, "why": why, "candidates": len(rows)},
                          ensure_ascii=False) if a.json else "✘ %s（候选 %d）" % (why, len(rows)))
