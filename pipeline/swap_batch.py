@@ -145,7 +145,12 @@ def best_with_id(rec, rel, dead=None):
     cands = [c for c in (rec.get("cands") or []) if c.get("id")]
     if not cands:
         return None, "候选无 id（探针未记录 src_id）"
-    cands.sort(key=lambda c: -(c.get("mbps") or 0))
+    # E544：探针带回来的可下载性三态。已实测取不到字节的排到最后（并在下面跳过），
+    # 已实测活的优先 —— 省掉一次「40–66s 失败下载 + 180s 重试」才发现坏链。
+    # None（没问成：无 token/429/5xx）保持原顺序，不当成坏。
+    cands.sort(key=lambda c: (2 if c.get("alive") is False else
+                              (0 if c.get("alive") is True else 1),
+                              -(c.get("mbps") or 0)))
     dead = dead or {}
     live = [c for c in cands if _cand_key(c) not in dead]
     if not live:
@@ -154,6 +159,9 @@ def best_with_id(rec, rel, dead=None):
     why = "无候选过闸"
     dur_old = _dur_of(ep_rel)
     for c in cands:
+        if c.get("alive") is False:
+            why = "候选直链实测取不到字节（%s）" % (c.get("alive_why") or "dead")
+            continue
         # 档位不许降（同配準则：2160p 的卡片不能换成 1080p 的字节）。尺子用
         # invariant_audit 的 tier_of/RANK（A1/A2 同一把），不另写一份。
         _w, _h = c.get("w") or 0, c.get("h") or 0

@@ -108,6 +108,12 @@ _cache = {}
 _CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            ".tmdb_season_cache.json")
 _CACHE_TTL = 12 * 3600
+# 2026-12-12（巡检根因）：**占位标题不许享受 12h 长缓存。**
+# TMDB 的新集标题常在「剧已入库扫描」之后才补上（实测 云初令 S01E10/E11：
+# 扫描时 TMDB 回「第 10 集」，3 小时后已有真名，但磁盘缓存 12h 未过期 →
+# nfo_episodes_tmdb 一直读占位、post_ingest 恒 FAIL、Emby 永远显示「第 N 集」）。
+# 含占位标题的季缓存按短 TTL 失效，让新标题下一轮就能补进来。
+_CACHE_TTL_PLACEHOLDER = int(os.environ.get("EMBYTG_TMDB_PH_TTL", "1800"))
 _disk_cache = None
 
 
@@ -132,6 +138,12 @@ def _dc_get(key):
         if time.time() - float(rec.get("ts") or 0) > _CACHE_TTL:
             return None
         v = rec.get("v") or None
+        # 含占位标题的季缓存按短 TTL 失效（见 _CACHE_TTL_PLACEHOLDER 注释）
+        if isinstance(v, dict) and any(
+                isinstance(x, dict) and _is_placeholder(x.get("t"))
+                for x in v.values()):
+            if time.time() - float(rec.get("ts") or 0) > _CACHE_TTL_PLACEHOLDER:
+                return None
         # 2026-11-15（E120）：**JSON 的键只能是字符串，读回来必须转回 int。**
         #
         # 上了磁盘缓存之后，`tmdb_season()` 第一次（未命中）返回 {1: ..., 2: ...}，

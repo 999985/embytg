@@ -26,6 +26,7 @@ import gha_state as GS          # noqa: E402
 import source_pull as SP        # noqa: E402
 import src_guard as SG          # noqa: E402
 import quality_gate as QG       # noqa: E402
+import stream_alive as SA       # noqa: E402  E544：候选可下载性（Range 0-1023）
 
 LOW = os.path.join(HERE, ".lowq_library.json")
 SE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,4})")
@@ -268,13 +269,73 @@ def summarise(cur_mbps, cur_tier, cands):
     return v, best, up, rej, best_any
 
 
+# ── E544（2026-12-12 22:xx 指挥官）：medicine 只是元数据事实 ──────────────
+# E541/E542 真跑 4 个样本，3 个死在源侧（lite 老 id 直链 rc=22、分段 0.0%）。
+# 探针现在给**升级候选**补一次廉价可下载性（首段 Range 0-1023 → 200/206），
+# 只问最可能被施工的那几个（码率降序、第一个活的就停）：
+#   · 全死 → verdict=dead_links（1 天后再探，不进 7 天死胡同名单）；
+#   · 没问成（no_token/401/429/5xx）→ 保持原判，**不**记死链（M57 同型）。
+ALIVE_ENABLED = os.environ.get("LOWQ_ALIVE", "1") != "0"
+ALIVE_MAX = int(os.environ.get("LOWQ_ALIVE_MAX") or 3)
+ALIVE_TIMEOUT = float(os.environ.get("LOWQ_ALIVE_TIMEOUT") or 30)
+_ALIVE_SPENT = [0]      # 本进程已发的可下载性请求数（[次数, 已打印到额提示]"
+
+
+def annotate_alive(rec, cur_mbps, cur_tier, cap=0, probe_fn=None):
+    """给「过 judge 且带 id」的候选打 alive 三态；≤cap 个请求/集，第一个活的就停。
+
+    只探升级候选：非升级的候选施工侧本来也不会选；没有 id 的探不了（返回 None 语义
+    由调用方按「未验」处理，不写 dead_links）。
+    """
+    cands = rec.get("cands") or []
+    ups = [c for c in cands if c.get("id") and judge(cur_mbps, cur_tier, c)[0]]
+    ups.sort(key=lambda c: -(c.get("mbps") or 0))
+    cap = int(cap or ALIVE_MAX)
+    probed = 0
+    rec["n_upg"] = len(ups)
+    if not ALIVE_ENABLED:
+        rec["alive_probed"], rec["n_alive"] = 0, 0
+        return 0, 0
+    # 全轮请求预算：一个进程可能探很多集（--top N），不能每集都 3 个直链请求。
+    # 到额就退回「按元数据下结论」，不写死链（观测不到 ≠ 坏了）。
+    left = int(os.environ.get("LOWQ_ALIVE_RUN_MAX") or 30) - _ALIVE_SPENT[0]
+    if left <= 0:
+        rec["alive_probed"], rec["n_alive"] = 0, 0
+        if not _ALIVE_SPENT[1:]:
+            _ALIVE_SPENT.append(1)
+            print("  可下载性: 本轮到额（LOWQ_ALIVE_RUN_MAX）→ 后续只按元数据判，不记死链")
+        return 0, 0
+    if cap <= 0:
+        cap = left
+    cap = min(cap, left)
+    for c in ups[:cap]:
+        r = (probe_fn or SA.probe)(c.get("source"), c.get("id"), timeout=ALIVE_TIMEOUT)
+        c["alive"] = r.get("ok")
+        c["alive_status"] = r.get("status")
+        c["alive_why"] = r.get("why") or ""
+        probed += 1
+        if r.get("ok") is True:
+            break                      # 施工也是拿最高码率的活件：够了
+    _ALIVE_SPENT[0] += probed
+    rec["alive_probed"] = probed
+    rec["n_alive"] = sum(1 for c in ups if c.get("alive") is True)
+    # 升级候选总数：只有「全部探过且全死」才算 dead_links —— cap 截断时剩下的
+    # 还是未知，不能写成死胡同（否则第一次探 3 个就替整集下了结论）。
+    rec["n_upg"] = len(ups)
+    return probed, rec["n_alive"]
+
+
 INV_DEFAULT = "/opt/embytg/pipeline/state/fake4k_probe.json"
 # E496 DoD③：库存是「源侧事实」的缓存，不是永久真理 —— 7 天后必须重探。
 # 没有这条 TTL，745 集的批量会把一轮探测结果当成永久结论：源站后来补了真 4K
 # 也永远看不见；反过来，每晚重探同一批死胡同又白烧源站请求（电影侧
 # lowq_reject 已经踩过这个坑，口径一致：7 天）。
 INV_TTL_DAYS = float(os.environ.get("LOWQ_PROBE_TTL_DAYS") or 7)
-REJECT_VERDICTS = ("no_candidate", "downgrade_only", "below_floor", "not_better")
+# dead_links 是**直链健康度**，不是元数据事实：24h 后重探（源站修好了要能看见），
+# 不与 7 天的元数据 TTL 共用（E544）。
+DL_TTL_DAYS = float(os.environ.get("LOWQ_DL_TTL_DAYS") or 1)
+REJECT_VERDICTS = ("no_candidate", "downgrade_only", "below_floor", "not_better",
+                   "dead_links")
 
 
 def _stats_of(rec):
@@ -303,6 +364,20 @@ def inventory_verdict(rec, j):
     st = _stats_of(rec)
     if v == "no_candidate" and st and int(st.get("listed") or 0) <= 0:
         v = "unverified"
+    # E544：元数据有药 ≠ 直链能取到字节。alive_probed>0 才用实测覆盖结论：
+    # 全死 → dead_links（1 天后重探）；有活的 → best 指向**活的**最高码率件。
+    _probed = int(rec.get("alive_probed") or 0)
+    if _probed > 0:
+        alive = [c for c in (rec.get("cands") or []) if c.get("alive") is True]
+        dead = [c for c in (rec.get("cands") or []) if c.get("alive") is False]
+        if alive:
+            best = max(alive, key=lambda c: c.get("mbps") or 0)
+        elif v == "medicine" and dead and len(dead) == _probed \
+                and _probed >= int(rec.get("n_upg") or _probed):
+            # 全部升级候选都探过、全都取不到字节 → 才是死链（1 天后重探）。
+            # 有未知（no_token/429/5xx）或 cap 截断 → 保持 medicine，让批量去试。
+            v = "dead_links"
+            best = None
     return v, best, up, rej, any_
 
 
@@ -331,9 +406,12 @@ def inv_due(rel, inv, now=None, ttl_days=None):
     if not isinstance(v, dict):
         return True, "missing"
     ts = float(v.get("ts") or 0)
+    vd = v.get("verdict") or ("medicine" if v.get("medicine") else "unknown")
+    # dead_links 只说明直链此刻坏了：按 1 天 TTL 重探，不跟着元数据的 7 天走。
+    if vd == "dead_links":
+        ttl = min(ttl, float(DL_TTL_DAYS) * 86400.0)
     if ts <= 0 or now - ts >= ttl:
         return True, "stale"
-    vd = v.get("verdict") or ("medicine" if v.get("medicine") else "unknown")
     return False, "fresh:%s" % vd
 
 
@@ -432,8 +510,9 @@ def main():
         else:
             print("库存 %d 条 / TTL %.0f 天 / .lowq_library %d 条"
                   % (known, a.ttl_days or INV_TTL_DAYS, len(low)))
-            print("候选 medicine(档已验) %d / 死胡同 %d / 不可信 %d / 该重探 %d"
-                  % (len(L["candidates"]), len(L["deadends"]),
+            _dl = sum(1 for r in L["deadends"] if ((inv.get(r) or {}).get("verdict") == "dead_links"))
+            print("候选 medicine(档已验) %d / 死胡同 %d（其中直链全死 %d）/ 不可信 %d / 该重探 %d"
+                  % (len(L["candidates"]), len(L["deadends"]), _dl,
                      len(L["unverified"]), len(L["due"])))
             for tag, key in (("候选", "candidates"), ("死胡同", "deadends")):
                 for rel in L[key][:10]:
@@ -580,6 +659,12 @@ def main():
         if not rows:
             # 空结果不是异常：它就是「没有药」这个结论本身，必须让人一眼看到。
             print("  无候选：可用源都没有这一集的版本")
+        # E544：先给升级候选补可下载性（≤3 个请求/集，第一个活的就停），
+        # 再判「有药/没药」——「元数据有」和「现在下得动」是两件事。
+        _ap, _alive = annotate_alive(rec, j.get("mbps") or 0, j.get("tier") or "")
+        if _ap:
+            print("  可下载性: 探 %d 个候选 → 活 %d 个%s"
+                  % (_ap, _alive, "" if _alive else "（全死 → 记 24h 死链，1 天后重探）"))
         # E496：把「有药/没药」当场判出来，别让人从码率表里自己猜档位。
         _v, _best, _up, _rej, _any = summarise(j.get("mbps") or 0,
                                                j.get("tier") or "", rec["cands"])
@@ -627,6 +712,14 @@ def main():
             # 旧口径 bool(best) + 按码率挑 best 会把 1080p 当 2160p 的药（见 judge）。
             # 判据走 inventory_verdict：一个源都没答的运行不许写成死胡同。
             _v, best, _up, _rej, _any = inventory_verdict(rec, j)
+            # E544：旧的 dead_links / dead_why 必须保留 —— 这一行每次重探都会整体重写，
+            # 不继承就等于把 swap_batch 记下的死链记忆清空（同一条会一直被撞）。
+            _prev = inv.get(rel)
+            _old = _prev if isinstance(_prev, dict) else {}
+            _dead = dict(_old.get("dead_links") or {})
+            for c in rec.get("cands") or []:
+                if c.get("alive") is False and c.get("id"):
+                    _dead["%s|%s" % (c.get("source"), c.get("id"))] = _now
             inv[rel] = {"ts": _now, "cur_mbps": j.get("mbps"),
                         "cur_src": "stored" if j.get("mbps") else "none",
                         "cur_tier": j.get("tier") or "",
@@ -642,6 +735,13 @@ def main():
                         # verdict 直接当死胡同名单的依据：no_candidate / downgrade_only /
                         # below_floor / not_better 都不该再被逐日重探（7 天 TTL 到期再看）。
                         "verdict": _v,
+                        # E544：可下载性实测（三态；None=没问成，不记死链）
+                        "alive_probed": int(rec.get("alive_probed") or 0),
+                        "n_alive": int(rec.get("n_alive") or 0),
+                        "n_upg": int(rec.get("n_upg") or 0),
+                        "best_alive": best if (rec.get("alive_probed") or 0) else None,
+                        "dead_links": _dead,
+                        "dead_why": _old.get("dead_why") or "",
                         # 观测到的源侧证据：listed=0 = 这轮没问成，不是「没有」
                         "no_answer": _v == "unverified" and not (rec.get("cands") or [])}
         tmp = INV + ".tmp"
