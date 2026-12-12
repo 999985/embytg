@@ -56,7 +56,14 @@ def _wheel_from_env():
     return ("new",) * a + ("fill",) * b + ("upgrade",) * c
 
 
-TARGET_WHEEL = _wheel_from_env() or (("new",) * 10 + ("fill",) * 8 + ("upgrade",) * 2)
+# 口径（2026-12-13 用户原话「fill和upgrade还有new的政策很重要，要确保不浪费流量、
+# 不漏集、画质要高」+「fill>upgrade>new，追新优先」）：
+#   new 0% / fill 60% / upgrade 40%。
+# new 车道已关闭（NEW_LANE_ON=0），轮盘里不再给它格子；份额给 fill（追更+补集）
+# 和 upgrade（画质升级，存量 1000+ 集待换）。顺序上 fill 永远排第一（run_one.sh），
+# 这里只决定「谁是主力」。
+# 可用 EMBYTG_LANE_WHEEL="0,12,8" 覆盖（new,fill,upgrade）。
+TARGET_WHEEL = _wheel_from_env() or (("fill",) * 12 + ("upgrade",) * 8)
 
 PIPELINE = os.getenv("EMBYTG_PIPELINE", "/opt/embytg/pipeline")
 QUEUE_FILE = {
