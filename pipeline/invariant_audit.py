@@ -300,37 +300,124 @@ def tier_of(w, h):
     return "SD"
 
 
+A8_ALIVE = []   # 本轮被 read_verify 证明「真读过」的 A8 候选，不计入脏数据（留痕用）
+
+
+def _a8_split_verified(rows, verify):
+    """A8 候选按「有没有真读通过」分两堆（E551）。
+
+    2026-12-13 03:2x 实例：`航海王 S01E209 - 2160p.mkv` 50 片、消息号跨度 5642，
+    A8 按「跨度 >5000」判脏、报 P1；但 read_verify 有 ok_at（02:28 实读通过），
+    顺序抽读 0/200/800/1500MB 四个位置全部返回数据（慢，但字节在）。
+    跨度大不等于复用旧分片 —— 同一个频道并发上传时，一个文件的分片消息号本来
+    就会被别人的包插空，跨度是并发度的函数，不是死字节的证据。
+
+    判据换成**硬证据**：read_verify 证明该文件在「最后一条分片登记之后」被完整
+    读过（ok_at >= last_part 且 ok_at > fail_at），就不是脏数据。
+    证明不了的一律照旧报（宁可报红，不许漏绿）。
+    """
+    bad, notes = set(), []
+    for r in rows:
+        ok_at, fail_at = verify.get(r["rel"], (0, 0))
+        if ok_at and ok_at >= (r["last_part"] or 0) and ok_at >= fail_at:
+            notes.append("      ✓ %s  %s（read_verify ok %s ≥ 末片登记 %s，跨度 %s）"
+                         % ("%s" % r["why"], r["name"][-60:],
+                            datetime.datetime.fromtimestamp(ok_at).strftime("%m-%d %H:%M"),
+                            datetime.datetime.fromtimestamp(r["last_part"]).strftime("%m-%d %H:%M")
+                            if r["last_part"] else "无",
+                            r["sp"]))
+            continue
+        bad.add(r["name"])
+    return bad, notes
+
+
+def _read_verify_index(rels):
+    """{rel: (ok_at, fail_at)}，只取这次要判的那几条（不做全表扫）。"""
+    out = {}
+    rels = [r for r in rels if r]
+    if not rels:
+        return out
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+        cur = con.execute("select path, ok_at, fail_at from read_verify")
+        want = set(rels)
+        for path, ok_at, fail_at in cur:
+            if path in want:
+                out[path] = (int(ok_at or 0), int(fail_at or 0))
+        con.close()
+    except Exception as e:                                     # noqa: BLE001
+        print("  (A8 读 read_verify 失败，按未验证处理: %s)" % str(e)[:60])
+    return out
+
+
 def parts_anomalies():
     """A23：`file_parts` 里「同频道消息号跨度异常」或「part_no 重复」的文件。
 
     2026-12-09 实测：manifest 续传会复用早已被删的分片（`pc_upload.py` 命中
     total_size+chunk 相同就直接 `mani=old`），旧消息号写回去 → 读该文件恒超时。
-    签名很硬：同一文件同一频道内 message_id 跨度 >5000（全库正常值 p100 只有 2827），
-    或同一个 (file_id, part_no) 出现多行。
-    跨频道比是假象（消息号按频道各自编号），所以必须先按 (file_id, channel_id) 分组。
+    签名：同一文件同一频道内 message_id 跨度 >5000，或同一个 (file_id, part_no)
+    出现多行。跨频道比是假象（消息号按频道各自编号），所以先按 (file_id,
+    channel_id) 分组。
+
+    E551（2026-12-13）：跨度只是**可疑**，不是定罪。同频道并发上传会把别人的
+    消息号插进本文件的分片序列（实测 50 片跨 5642），跨度随并发度涨，与字节
+    死活无关。所以候选还要过一道 read_verify：最后一条分片登记之后真读通过
+    的，说明字节在，直接放行（日志留一行 ✓），只有「证明不了」的才计入 A8。
     """
     sql = """
-with s as (
+with recursive s as (
   select file_id, channel_id, max(message_id)-min(message_id) as sp
   from file_parts group by file_id, channel_id
 ), d as (
   select file_id from file_parts group by file_id, part_no having count(*)>1
+), cand as (
+  select f.id, f.name, s.sp::bigint as sp, 'span'::text as why
+    from s join files f on f.id = s.file_id
+   where s.sp > 5000 and f.status = 'active'
+  union
+  select f.id, f.name, 0::bigint, 'dup'::text
+    from d join files f on f.id = d.file_id
+   where f.status = 'active'
+), t as (
+  select file_id, extract(epoch from max(created_at))::bigint as last_part
+  from file_parts group by file_id
+), walk(id, path, parent_id) as (
+  select c.id, c.name, f0.parent_id from cand c join files f0 on f0.id = c.id
+  union all
+  select w.id, p.name || '/' || w.path, p.parent_id
+    from walk w join files p on p.id = w.parent_id
 )
-select f.name from s join files f on f.id=s.file_id
- where s.sp > 5000 and f.status='active'
-union
-select f.name from d join files f on f.id=d.file_id where f.status='active'
+select distinct c.id::text, c.name, c.sp, c.why, w.path, coalesce(t.last_part, 0)
+  from cand c
+  join walk w on w.id = c.id and w.parent_id is null
+  join t on t.file_id = c.id
 """
     try:
         p = subprocess.run(
             ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
-             "-d", "teldrive", "-At", "-f", "-"],
+             "-d", "teldrive", "-At", "-F", "\x1f", "-f", "-"],
             input=sql, capture_output=True, text=True, timeout=180)
         if p.returncode != 0:
             return set(), "psql rc=%s" % p.returncode
-        return set(x.strip() for x in p.stdout.splitlines() if x.strip()), ""
+        # E551：psql 语法错时 rc 仍是 0、stdout 为空 —— 旧写法会把「没查成」
+        # 当成「没有」。stderr 里有 ERROR 一律按没查成处理。
+        if "ERROR" in (p.stderr or ""):
+            return set(), "psql: %s" % p.stderr.strip().splitlines()[0][:70]
     except Exception as e:                                   # noqa: BLE001
         return set(), str(e)[:80]
+    rows = []
+    for line in p.stdout.splitlines():
+        f = line.split("\x1f")
+        if len(f) != 6:
+            continue
+        try:
+            rows.append({"id": f[0], "name": f[1], "sp": int(f[2] or 0), "why": f[3],
+                         "rel": f[4], "last_part": int(f[5] or 0)})
+        except ValueError:
+            continue
+    bad, notes = _a8_split_verified(rows, _read_verify_index([r["rel"] for r in rows]))
+    A8_ALIVE.extend(notes)
+    return bad, ""
 
 
 PROBE_GRACE = 7200          # 落地 2 小时内没探到宽高属正常（探针是异步的）
@@ -528,6 +615,7 @@ def main():
     ap.add_argument("--no-write", action="store_true")
     a = ap.parse_args()
 
+    del A8_ALIVE[:]
     bad, landed = collect()
     anom, aerr = parts_anomalies()
     if anom:
@@ -573,6 +661,9 @@ def main():
             out.append("  (告警发送失败: %s)" % str(e)[:80])
     else:
         out.append("  没有新增违例（存量在按计划清理）")
+    if A8_ALIVE:
+        out.append("  A8 跨度/重号可疑但 read_verify 已实证可读（不计脏数据）: %d 条" % len(A8_ALIVE))
+        out.extend(A8_ALIVE[:5])
     if aerr:
         out.append("  ⚠ A8_parts_span 没查成（%s）—— 不是「没有」，是没查" % aerr)
     if a9err:
