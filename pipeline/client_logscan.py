@@ -66,10 +66,18 @@ SIGS = (
     ("UPLOAD_FAILED", re.compile(r"UPLOAD_FAILED")),
     ("ZERO_PROGRESS", re.compile(r"ZERO_PROGRESS")),
     ("FloodWait", re.compile(r"FloodWait|FLOOD_WAIT")),
-    # 429 必须是独立的 HTTP 状态码，不能是 id/时间戳/hex 的一段：
-    # 2026-12-12 误报证据 —— `DONE 41c-a883-429edc6418a7`、`slot3-new-429a99`
-    # 都命中过，1 条成功 DONE 被算成 P1「429×1」。所以左右都不许挨着字母/数字/连字符。
-    ("429", re.compile(r"(?<![\w-])429(?![\w-])")),
+    # E506（2026-12-12）：429 必须带 HTTP 语义，不能是「裸数字碰巧出现」。
+    # 上一轮已修掉 id 里的 429（`DONE 41c-a883-429edc6418a7`），但同一个
+    # 「左右不挨字母数字」的写法还有第二个假阳性来源，实测全量客户端日志
+    # 8 次裸 429 命中里有 5 次是这种：
+    #   `RUN_SUMMARY ... secs=429 mbps=3.91 result=ok` —— 一单跑满 429 秒、
+    #   上传成功，被算成「429×1 → P1」，半夜把人的手机叫醒。
+    # 429 是 HTTP 状态码：只有带 http/status/code/返回 上下文，或紧跟
+    # Too Many / 限流 时才是一条错误；遥测字段（secs=/bytes=/attempts=）
+    # 的数字永远不算。
+    ("429", re.compile(r"(?:HTTP|status|code|返回|响应)[\s:=]*429(?![\w-])"
+                       r"|(?<![\w-])429\s*(?:Too Many|Too many|TooMany|限流|rate.?limit)",
+                       re.I)),
     ("send 失败", re.compile(r"send\s*失败")),
     ("read timeout", re.compile(r"read\s*timeout|ReadTimeout|读超时", re.I)),
 )

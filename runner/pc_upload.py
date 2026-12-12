@@ -546,7 +546,13 @@ def _api_creds():
     api_hash = (os.getenv("TG_API_HASH", "") or "").strip()
     if api_id and api_hash:
         return api_id, api_hash
-    for p in (os.path.join(HERE, "runner.env"), "/opt/embytg-runner/runner.env"):
+    # 候选路径：脚本同目录 → 车道声明的 ENV（run_one.sh 里 set -a; . $ENV）
+    # → 控制面农场目录。节点上 lane 的 API 凭据只在自己的 runner.env 里，
+    # 不该为了「验活」把它抄到别处。
+    for p in (os.path.join(HERE, "runner.env"), os.environ.get("ENV", ""),
+              "/opt/embytg-runner/runner.env"):
+        if not p:
+            continue
         try:
             if not os.path.exists(p):
                 continue
@@ -611,7 +617,16 @@ def verify_resume_parts_live(parts, target_channel, sessions, api_id, api_hash,
     if not api_id or not api_hash:
         rep["reason"] = "no_api_creds"
         return static_keep, static_drop
-    mids = sorted({int(p["message_id"]) for p in static_keep.values()})
+    # E519：**按频道分组验活**。生产清单经常跨三个存储频道（4413117262 /
+    # 4302394874 / 4399400532，轮转上传），message_id 只在**本频道**内唯一。
+    # 旧代码把所有 id 一股脑拿到 target_channel 里 GetMessages：①别的频道的分片
+    # 全部返回 None → 好分片被判死 → 无谓重传整集；②同一个 id 在两个频道里
+    # 一死一活时会被合并成一个集合，判不准。这里只按「(频道, 本频道 id 列表)」
+    # 逐个查，判据仍然交给 classify_resume_parts（按频道分组算跨度）。
+    groups = {}
+    for no, p in static_keep.items():
+        ch = int(p.get("channel_id") or target_channel or 0)
+        groups.setdefault(ch, []).append(int(p["message_id"]))
     errs = []          # 必须在 try 之外：telethon 导入失败也要能说出原因
     try:
         from telethon import TelegramClient
@@ -627,9 +642,12 @@ def verify_resume_parts_live(parts, target_channel, sessions, api_id, api_hash,
                     if not await c.is_user_authorized():
                         errs.append("unauthorized")
                         continue
-                    found = await c.get_messages(_tg_peer(target_channel), ids=mids)
-                    live = {m.id for m in found if m is not None and not getattr(m, "deleted", False)}
-                    return live
+                    out = {}
+                    for ch, ids in groups.items():
+                        found = await c.get_messages(_tg_peer(ch), ids=sorted(set(ids)))
+                        out[ch] = {m.id for m in found
+                                   if m is not None and not getattr(m, "deleted", False)}
+                    return out
                 except Exception as e:                       # noqa: BLE001
                     errs.append("%s:%s" % (type(e).__name__, str(e)[:60]))
                     continue
@@ -641,17 +659,24 @@ def verify_resume_parts_live(parts, target_channel, sessions, api_id, api_hash,
                             pass
             return None
         import asyncio
-        live = asyncio.run(_probe())
+        live_by_ch = asyncio.run(_probe())
     except Exception as e:                                   # noqa: BLE001
-        live = None
+        live_by_ch = None
         errs.append("%s:%s" % (type(e).__name__, str(e)[:60]))
-    if live is None:
+    if live_by_ch is None:
         # 验活不可用 → 保守：保留静态判据结果，不大面积删片；
         # 但必须把「没验成」说出来（E519），否则下游把静态放行当成验过。
         rep["reason"] = ("probe_failed(%d):%s" % (len(errs), "|".join(errs[:2]))
                          if errs else "probe_failed")
         return static_keep, static_drop
-    return classify_resume_parts(static_keep, target_channel, live, span_limit)
+    keep, drop = {}, dict(static_drop)
+    for ch, ids in groups.items():
+        sub = {no: static_keep[no] for no, p in static_keep.items()
+               if int(p.get("channel_id") or target_channel or 0) == ch}
+        k, d = classify_resume_parts(sub, ch, live_by_ch.get(ch, set()), span_limit)
+        keep.update(k)
+        drop.update(d)
+    return keep, drop
 
 
 def _sess_sig(s):
