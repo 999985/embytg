@@ -609,6 +609,9 @@ def _finish_staged(a, path, got, t0):
 
 
 COEX_SUFFIX = " HQ"
+# 「并存已成立」的码率判据，与 C6/`invariant_audit._deliberate_same_tier_coexist`、
+# probe_lowq_sources.RATIO 同一个数（三处必须一致，改一处就要改三处）。
+COEX_RATIO = 1.3
 
 
 def _coexist_gate(a):
@@ -676,6 +679,50 @@ def _ep_key(name):
     """文件名里的 SxxExx（判「真的是同一集」用，防把文件塞进错集）。"""
     m = re.search(r"[Ss](\d{1,2})[Ee](\d{1,4})", name)
     return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _rs_quality(rel, db=None):
+    """台账里这个 rel 的 (mbps, tier)；没有行返回 (0, "")。只读、零请求。"""
+    import quality_gate as QG
+    try:
+        c = sqlite3.connect(db or TGDB, timeout=10)
+    except sqlite3.Error:
+        return 0.0, ""
+    try:
+        row = c.execute("select size,dur_sec,width,height from resource_state "
+                        "where rel=?", (rel,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    finally:
+        c.close()
+    if not row:
+        return 0.0, ""
+    size, dur, w, h = int(row[0] or 0), float(row[1] or 0), int(row[2] or 0), int(row[3] or 0)
+    return (QG.mbps(size, dur) if dur else 0.0), QG.tier(w, h)
+
+
+def already_coexist(folder, old_name, new_name, db=None):
+    """同集 HQ 版已经在库里且达标 → 返回一句说明；否则 None。
+
+    2026-12-12（B1 小批）：`--coexist` 之前只有「新名已存在就 SystemExit」这道闸，
+    位置在**下载与上传之后** —— 同一集被再次挑中时会白下 4GB、白占号，
+    而且 745 集小批要跨多轮跑，这是必然复发的返工。
+    判据与 C6/`_deliberate_same_tier_coexist` 同口径：HQ 码率 ≥ 该档兜底线且
+    ≥ 旧片 ×COEX_RATIO，才算「并存已成立」。
+    """
+    import quality_gate as QG
+    f = folder.rstrip("/")
+    mbps_new, tier = _rs_quality(f + "/" + new_name, db)
+    if mbps_new <= 0:
+        return None
+    mbps_old, _t = _rs_quality(f + "/" + old_name, db)
+    floor = float(QG.STOCK_MIN_MBPS.get(tier) or 0.8)
+    need = max(floor, mbps_old * COEX_RATIO)
+    if mbps_new >= need and mbps_new > mbps_old:
+        return ("已是并存状态：%s %.2f Mbps ≥ max(兜底线 %.1f, 旧片 %.2f×%.1f) —— "
+                "零下载、零上传、旧片未动"
+                % (new_name, mbps_new, floor, mbps_old, COEX_RATIO))
+    return None
 
 
 def _range_206(rel, timeout=60):
@@ -993,6 +1040,15 @@ def main():
     os.makedirs(WORK, exist_ok=True)
     dst = os.path.join(WORK, name)
 
+    # 并存已成立就别返工（2026-12-12）：同一集被下一轮再次挑中时，
+    # 旧闸「新名已存在」在下载/上传之后才响，白下 4GB、白占号。
+    if a.coexist:
+        _why = already_coexist(a.rel.rsplit("/", 1)[0], name,
+                               a.dst_name or coexist_name(name))
+        if _why:
+            print("  %s" % _why, flush=True)
+            if not a.dry:
+                return 0
     reuse = bool(a.reuse_local and os.path.exists(dst))
     if reuse:
         print("  复用本地已下载副本：%s（%.2f GB）" % (dst, os.path.getsize(dst) / 1e9))

@@ -61,6 +61,12 @@ RETRY_CAP = max(RETRY_BASE, int(os.getenv("TG_DOWNLOAD_RETRY_CAP", "90")))
 RETRY_429_SEC = max(0, int(os.getenv("TG_DOWNLOAD_429_WAIT_SEC", "120")))
 RETRY_429_CAP = max(RETRY_429_SEC, int(os.getenv("TG_DOWNLOAD_429_WAIT_CAP", "600")))
 
+# E521（2026-12-12）：源站对「整档 GET / 开区间 Range」直接 413。实测 ct.cdn.bgp.yt：
+#   无 Range → 413；`bytes=0-536870911`(末字节 512MB) → 413；`bytes=0-268435455` → 206。
+# 413 的含义是「这一次请求的写法被拒」，不是源坏、不是链接失效（同一 URL 小窗就是 206），
+# 所以不许重试整档、更不许把整集判死，必须降级成有界分段拉。
+SOURCE_RANGE_MIB = max(8, int(os.getenv("TG_SOURCE_RANGE_MIB", "128")))
+
 
 class SourceHTTPError(RuntimeError):
     """源站返回非 200/206（含 429 限流）。
@@ -578,7 +584,7 @@ def write_seed(job, target, total, chunk, parts):
     return path, merged
 
 
-def download_full(job, target, expect):
+def download_full(job, target, expect, allow_range_fallback=True):
     range_meta_path = target + ".range.json"
     if os.path.exists(range_meta_path):
         try:
@@ -620,6 +626,22 @@ def download_full(job, target, expect):
                 _ra = float((r.headers.get("Retry-After") or "").strip() or 0)
             except ValueError:
                 _ra = 0.0
+            # E521：413 是「请求体太大」不是源故障 —— 同一 URL 换成有界 Range 就 206。
+            # 整档/开区间被拒时直接降级到已验证的分段拉取，不再重试整档、不再判死这一集。
+            if r.status_code == 413 and allow_range_fallback and int(expect or 0) > 0:
+                r.close()
+                if have:
+                    print("  断点 %d 字节的续传 Range 也被 413，改走分段拉取（这部分重下）"
+                          % have, flush=True)
+                for _p in (part, meta_path):
+                    try:
+                        os.remove(_p)
+                    except OSError:
+                        pass
+                print("  源站 413（%s 拒绝整档 GET）→ 分段拉取 %dMiB/段" % (
+                    job.get("source_label") or "source", SOURCE_RANGE_MIB), flush=True)
+                return download_missing_ranges(
+                    job, target, int(expect), SOURCE_RANGE_MIB * 1024 * 1024, {})
             raise SourceHTTPError(r.status_code, _ra)
         if have and r.status_code == 200:
             have = 0
@@ -773,7 +795,8 @@ def download_missing_ranges(job, target, total, chunk, existing):
                     os.remove(target)
                 except OSError:
                     pass
-                return download_full(job, target, total)
+                return download_full(job, target, total,
+                                    allow_range_fallback=False)
             if r.status_code != 206:
                 r.close()
                 try:
