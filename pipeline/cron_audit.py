@@ -112,6 +112,8 @@ def main():
     print("口径：空转率=(门控跳过+静默)/总轮次；「动手」= 输出既非静默也非 no_change")
     print("注：no_agent 脚本任务的正文在 header 的 --- 之后（不是 ## Response），已按真实内容计动手；"
           "它们只看「有没有干活」，不参与空转考核")
+    print("注：带 monitor_script 的门控任务，跳过=门控判「无变化」不叫醒模型（不花 token）；"
+          "只考核真被叫醒的轮次，行尾标 [gate]")
     rows = []
     minute_count = Counter()
     for j in jobs:
@@ -128,6 +130,7 @@ def main():
             "acted": acted, "idle_rate": rate, "last_action": last,
             "monitor": bool(j.get("monitor_script") or j.get("monitor_url")),
             "no_agent": bool(j.get("no_agent")),
+            "gated": bool(j.get("monitor_script")),
         })
         if j.get("enabled") and sched:
             minute_count[schedule_minute(sched)] += 1
@@ -139,8 +142,8 @@ def main():
         print("%-26s %-14s %5d %5d %5d %5d %5.0f%% %s%s"
               % (r["name"], r["sched"][:14], r["total"], r["skipped"], r["silent"],
                  r["acted"], r["idle_rate"],
-                 "" if r["enabled"] else "停用 ",
-                 r["status"] or "-"))
+                 "停用 " if not r["enabled"] else "",
+                 (r["status"] or "-") + (" [gate]" if r["gated"] else "")))
 
     print("\n--- 优先处理候选 ---")
     flags = 0
@@ -154,6 +157,17 @@ def main():
         # 它们几乎不花模型钱，拿空转率去考核它们就是罚对了人 ——
         # 与「假 FAIL 比没检查更坏」同一个错误。只考核 LLM 型任务。
         if r["no_agent"]:
+            continue
+        if r["gated"]:
+            # 门控任务：monitor.py 比对输出未变就抑制 agent，跳过不烧模型。
+            # 拿「门控跳过」算空转率等于罚对了人（与 no_agent 同一个错误）——
+            # 只考核真被叫醒的轮次。
+            woke = r["total"] - r["skipped"]
+            woke_rate = (r["silent"] / woke * 100.0) if woke else 0.0
+            if woke >= 8 and woke_rate >= 95 and r["acted"] == 0:
+                print("  ⚠ %s 门控叫醒 %d 轮、一次没动手（醒后静默 %.0f%%）—— 查门控判据是否过宽"
+                      % (r["name"], woke, woke_rate))
+                flags += 1
             continue
         if r["total"] >= 8 and r["idle_rate"] >= 95 and r["acted"] == 0:
             print("  ⚠ %s 跑了 %d 轮、一次没动手（空转 %.0f%%）—— 该加门控或降频"

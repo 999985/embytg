@@ -52,6 +52,7 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LEDGER = os.environ.get("UPLOAD_HEALTH_LEDGER") or os.path.join(HERE, "logs", "upload_health.jsonl")
@@ -387,6 +388,50 @@ def gate(slot=0, now=None):
         return info
     info = _with_lock(_decide)
     return bool(info.get("allow")), info
+
+
+def _err_code(err):
+    """失败原因只取结构化前缀（ETA_TOO_SLOW / STALL_NO_PART / ZERO_PROGRESS …）。
+
+    台账里的 err 是「CODE 说明文字」，说明文字里带剩余字节/速率等噪声，
+    按整串计数会把同一类失败拆成几十个桶（复盘官按 code 判断「哪类失败最多」）。
+    """
+    s = str(err or "").strip()
+    if not s:
+        return "no_err"
+    return s.split()[0][:32]
+
+
+def stats(now=None, window_sec=86400, path=None):
+    """窗口内的成败计数 / 失败率 / 失败原因 —— 给 retro_report 的「失败率」用。
+
+    为什么放在生产者里（2026-12-13 E550）：复盘报告的失败率一直读
+    pertitle_migrate.log，而那条链路 2026-12-09 就收尾了，窗口内 0 条 →
+    报 0.0%（假绿）。台账的唯一真源在这里，计数口径必须与 gate/trip 同源，
+    否则「失败率」会变成第二套实现。
+    """
+    now = _now(now)
+    recs = _read_records(path=path, cutoff=now - window_sec)
+    ok = fail = 0
+    reasons = Counter()
+    lanes = {}
+    for r in recs:
+        lane = str(r.get("lane") or "?")
+        d = lanes.setdefault(lane, {"ok": 0, "fail": 0})
+        if r.get("result") == "ok":
+            ok += 1
+            d["ok"] += 1
+        else:
+            fail += 1
+            d["fail"] += 1
+            reasons[_err_code(r.get("err"))] += 1
+    n = ok + fail
+    return {"attempts": n, "ok": ok, "fail": fail,
+            # 零分母报 None：0/0 = 0.0% 会被读成「没有失败」
+            "fail_rate": (round(100.0 * fail / n, 1) if n else None),
+            "top_reasons": reasons.most_common(5),
+            "by_lane": lanes,
+            "window_h": round(window_sec / 3600.0, 1)}
 
 
 def outage(now=None, window_sec=3 * 3600):

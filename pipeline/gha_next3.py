@@ -3062,6 +3062,11 @@ def make_job(lane, item, season, ep, target, candidate, key, store_ch, store_cha
         "job_id": "%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), os.urandom(3).hex()),
         "run_id": run_id,
         "lane": lane,
+        # 2026-12-13 用户口径「升级画质是多版本同存」：upgrade 车道必须告诉收尾
+        # 「旧片会留着」，否则 verify_upgrade_emby 仍按「old 必须消失」判，
+        # 销等 300s 必失败（实测 长生契 S01E05 00:39 stage=failed）。
+        "coexist": bool(str(lane).startswith("upgrade")
+                        and os.environ.get("UPGRADE_COEXIST", "1") == "1"),
         "queue_lane": ("upgrade" if lane == "upgrade2" else
                        ("new" if lane in ("new2", "new3", "new4", "new5") else lane)),
         "series": item["series"],

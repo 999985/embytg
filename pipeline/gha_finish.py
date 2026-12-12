@@ -86,6 +86,99 @@ def quality_from_dims(width, height):
     return "sd"
 
 
+# ── 落地终检的地板线（B3）──────────────────────────────────────────────────
+# 2026-12-13：终检一直只判**档位**（new <1080p / fill <720p / upgrade 未提升），
+# 从来不判码率 —— 于是「标 2160p、实测 1.47Mbps」的假 4K 能整条进库（近 7 日实测
+# 5 条：温暖的弦 E01 1.50 / 猪猪侠 E01 1.95 / 鹊刀门 E03 1.96 / 毛雪汪 E01 1.82 /
+# E02 1.47）。判据不新写：档位用 quality_gate.qual_from_dims（实测唯一真源），
+# 地板线用 quality_gate.judge(line="stock")（2160p<2.0 一票否决 + 1080p<0.8 /
+# 720p<0.4），与 A2/洗版口径同一把尺子。
+# 默认 **shadow**：只记账、不改放行。跑满 1 天后按账决定是否 block
+# （B3 的既定顺序：先 shadow 记账，再硬拦）。
+FLOOR_ENDCHECK_LOG = os.environ.get("EMBYTG_FLOOR_ENDCHECK_LOG") or os.path.join(
+    HERE, "logs", "quality_floor_endcheck.jsonl")
+# upgrade 车道会调 verify_actual_emby 两次（改名前后各一次），同一次落地只记一行。
+_FLOOR_SEEN = {}
+
+
+def floor_endcheck_verdict(size_bytes, runtime_ticks, width, height):
+    """纯函数：这份落地字节过不过地板线。零 IO，可供回归直接调。
+
+    返回 dict(tier, mbps, below_floor, reason)。测不出来（缺 size/时长）时
+    below_floor=False、reason=not_measurable —— 不知道不判死（M57：未验 ≠ 死）。
+    """
+    import quality_gate as QG
+    size, ticks = int(size_bytes or 0), int(runtime_ticks or 0)
+    w, h = int(width or 0), int(height or 0)
+    if size <= 0 or ticks <= 0 or w <= 0 or h <= 0:
+        return {"tier": QG.qual_from_dims(w, h) if (w and h) else "unknown",
+                "mbps": None, "below_floor": False, "reason": "not_measurable"}
+    tier = QG.qual_from_dims(w, h)
+    sec = ticks / 1e7
+    mbps = size * 8.0 / sec / 1e6
+    v = QG.judge(w, h, mbps, line="stock")   # ok=True 即「低于地板、该洗」
+    below = bool(v["ok"]) or v.get("reason") == "fake_4k"
+    return {"tier": v["tier"], "mbps": round(mbps, 2),
+            "below_floor": below, "reason": v["reason"] or "floor_ok"}
+
+
+def floor_endcheck(job, episode, width, height):
+    """落地终检记账（shadow 默认；QG_FLOOR_ENDCHECK=block 才拒收）。
+
+    记账本身失败绝不阻断落地（这是观测面，不是判据面）；只有 block 模式的
+    确定性拒绝才抛 QualityReject。
+    """
+    mode = (os.environ.get("QG_FLOOR_ENDCHECK") or "shadow").strip().lower()
+    if mode in ("off", "0", "no"):
+        return None
+    try:
+        _v = next((s for s in (episode.get("MediaStreams") or [])
+                   if (s.get("Type") or "").lower() == "video"), {})
+        # 调用方没给像素时退回视频流实测值（Emby 的 Width/Height 只在流上）
+        w = int(width or _v.get("Width") or 0)
+        h = int(height or _v.get("Height") or 0)
+        rec = floor_endcheck_verdict(episode.get("Size"),
+                                     episode.get("RunTimeTicks"), w, h)
+        rec.update({
+            "ts": int(time.time()), "mode": mode,
+            "run_id": job.get("run_id"), "lane": job.get("lane"),
+            "worker": job.get("worker"),
+            "series": job.get("series"), "season": job.get("season"),
+            "ep": job.get("ep"), "quality": job.get("quality"),
+            "tier_qg": rec.get("tier"), "tier_label": quality_from_dims(w, h),
+            "w": w, "h": h,
+            "size": int(episode.get("Size") or 0),
+            "dur_s": round(int(episode.get("RunTimeTicks") or 0) / 1e7, 1),
+            "video_bitrate": int(_v.get("Bitrate") or 0),
+            "rel": job.get("target_rel") or job.get("rel"),
+        })
+        _k = (rec.get("run_id"), rec.get("rel"), rec.get("size"))
+        _now = time.time()
+        _dup = _k[0] and _now - _FLOOR_SEEN.get(_k, 0) < 300
+        _FLOOR_SEEN[_k] = _now
+        if not _dup:
+            try:
+                os.makedirs(os.path.dirname(FLOOR_ENDCHECK_LOG), exist_ok=True)
+                with open(FLOOR_ENDCHECK_LOG, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            except OSError:
+                pass
+        # block = 整条地板线；block_fake4k = 只拦红线（2160p<2.0 一票否决），
+        # 1080p<0.8 / 720p<0.4 仍只记账（fill 的「只有这一版」要不要留空另议）。
+        _hard = rec["below_floor"] and (
+            mode == "block" or (mode == "block_fake4k" and rec["reason"] == "fake_4k"))
+        if _hard:
+            raise QualityReject("落地终检低于地板线：%s %sx%s %.2fMbps（%s）" % (
+                rec.get("tier_qg"), rec["w"], rec["h"],
+                rec["mbps"] or 0, rec.get("reason")))
+        return rec
+    except QualityReject:
+        raise
+    except Exception:                                          # noqa: BLE001
+        # 观测面不许反向伤到落地：记不出来就算了，绝不让收尾失败。
+        return None
+
+
 @contextlib.contextmanager
 def finish_lock(wait_sec=1800):
     fd = os.open(FINISH_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
@@ -312,6 +405,7 @@ def write_journal(job, stage, extra=None):
         "old_quality": job.get("old_quality"),
         "new_quality": job.get("quality"),
         "pre_dup": bool(job.get("pre_dup")),
+        "coexist": bool(job.get("coexist")),   # 并存模式：旧片保留，收尾判据不要求 old 消失
         "stage": stage,
     }
     data.update(extra or {})
@@ -525,7 +619,8 @@ def emby_episode_paths(job):
     q = urllib.parse.urlencode({
         "ParentId": sid, "Recursive": "true", "IncludeItemTypes": "Episode",
         "Limit": "10000",
-        "Fields": "Path,ParentIndexNumber,IndexNumber,MediaStreams,Size",
+        # B3（2026-12-13）：RunTimeTicks 是落地终检算实测码率的分母，缺了它终检只能看档位。
+        "Fields": "Path,ParentIndexNumber,IndexNumber,MediaStreams,Size,RunTimeTicks",
     })
     eps = (P.emby("/Items?" + q) or {}).get("Items", [])
     out = []
@@ -724,6 +819,7 @@ def verify_actual_emby(job, width, height, timeout=180, allow_missing=False):
             got_h = int(video.get("Height") or 0)
             last = "%sx%s" % (got_w, got_h)
             if got_w == int(width) and got_h == int(height):
+                floor_endcheck(job, episode, got_w, got_h)   # B3：shadow 记账，不拦
                 return episode
         if not refreshed and time.time() > deadline - max(30, timeout - 30):
             refresh_episode(job)
@@ -792,7 +888,10 @@ def verify_upgrade_emby(job, timeout=300):
     # 2026-12-11（B1）：`coexist` = 「低画质不删、高画质并存」车道。此时旧文件按设计
     # 还在盘上、也还在 Emby（同 PUK 的第 2 个 MediaSource），判据从「只剩新文件」
     # 改成「新文件在 + 画质达标」；非 coexist（默认洗版）判据一位不动。
-    coexist = bool(job.get("coexist"))
+    # 2026-12-13：以**开关**为准而不仅看 claim 字段。claim 是在开单时生成的，
+    # 政策切换那一刻还在飞的单没有 coexist 字段（实测 长生契/熔城 都卡在这），
+    # 而它们落地的行为已经是并存 → 判据必须跟开关走，否则那一批必然假失败。
+    coexist = bool(job.get("coexist")) or _coexist()
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:

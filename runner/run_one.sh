@@ -732,7 +732,11 @@ if [ "$MODE" = "auto" ]; then
   # `verify_upgrade_emby()` 要求 `len(matching)==1 且 old 消失`，而本项目按
   # 「多版本共存、不删旧文件」执行，新旧两个文件同时在 Emby 里就是 2 条，永远不可能收敛。
   # 等收尾判据支持多版本（或多版本命名被 Emby 合并成单条）后再打开。
-  for _L in new fill; do
+  # 2026-12-13 用户口径「fill>upgrade>new，追新优先」：
+  # auto 模式的兜底顺序改成 fill → upgrade → new。
+  # upgrade 原被排除是因为 verify_upgrade_emby 要求「旧文件消失」，与多版本同存冲突；
+  # gha_next3 现在会给 upgrade claim 打 coexist=true，收尾判据已支持并存，可以放进来。
+  for _L in fill upgrade new; do
     case " $LANES_ORDER " in *" $_L "*) ;; *) LANES_ORDER="$LANES_ORDER $_L" ;; esac
   done
 else
@@ -748,7 +752,9 @@ else
   # fill），但**独占性**没有理由 —— claim 是全局加锁的，多条 lane 抢同一队列
   # 不会重复领片（同一 state_key 只能被一个 claim 拿走）。
   LANES_ORDER="$MODE"
-  for L in upgrade new fill; do
+  # 2026-12-13 用户口径：「fill>upgrade>new，追新优先」。
+  # 追更/补集在 fill 车道，所以它必须排第一；升级次之；new 已关闭（NEW_LANE_ON=0）。
+  for L in fill upgrade new; do
     [ "$L" = "$MODE" ] && continue
     LANES_ORDER="$LANES_ORDER $L"
   done

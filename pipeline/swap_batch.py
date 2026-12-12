@@ -323,21 +323,51 @@ def mark_dead(rel, cand, why):
         log("  死链记忆写不出：%s" % e)
 
 
+def _local_copy_ok(rel, cand):
+    """本地已下载副本能不能复用？只认「体积与源侧自报 size 相差 ≤2%」。
+
+    半个文件绝不复用：截断的 mp4 表头仍写着全长，ffprobe 时长闸判不出来，
+    上传出去就是一个「能装能播但少几集分钟」的坏档。
+    """
+    want = int((cand or {}).get("size") or 0)
+    if want <= 0:
+        return False
+    try:
+        import replace_movie_from_source as R
+        dst = os.path.join(R.WORK, rel.rsplit("/", 1)[-1])
+        return os.path.exists(dst) and os.path.getsize(dst) >= want * 0.98
+    except (OSError, AttributeError):
+        return False
+
+
 def run_episode(rel, cand, jobs=4, timeout=7200, attempts=2):
     """调唯一施工出口：coexist + 同路径换字节。返回 (rc, tail)。
 
     源侧失败要重试一次（实测 E541 20:5x：lite 首试 429、重试命中窗口 14MB/s 成功）。
     只重试**下载类**（rc=5/124）；门禁类（2/3/11/13）重试没有意义，立刻返回。
+
+    E548：本机两个号常年被产线上传占着，出口默认 REPLACE_SLOT_WAIT_S=0 → 下载完
+    7.56GB 才在取号处 SystemExit(1)，字节白下。这里替它排队（默认 1800s），
+    并在残留体积对得上时 --reuse-local，重跑不再白下。
     """
     cmd = [sys.executable, REPLACE, "--src", cand["source"], "--src-id", str(cand["id"]),
            "--rel", rel, "--coexist", "--swap-path", "--jobs", str(jobs)]
+    if _local_copy_ok(rel, cand):
+        cmd.append("--reuse-local")
+        log("  本地已下载副本体积对得上 → 复用，不重下")
+    env = os.environ.copy()
+    env.setdefault("REPLACE_SLOT_WAIT_S", str(int(os.environ.get("SWAP_SLOT_WAIT_S", "1800") or 0)))
     rc, tail = None, ""
     for i in range(max(1, attempts)):
         t0 = time.time()
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
             rc = r.returncode
             tail = "\n".join([l for l in (r.stdout or "").splitlines() if l.strip()][-4:])
+            if rc != 0:
+                err = [l for l in (r.stderr or "").splitlines() if l.strip()][-1:]
+                if err:
+                    tail = (tail + "\n" + err[0]) if tail else err[0]
         except subprocess.TimeoutExpired:
             rc, tail = 124, "timeout"
         log("  施工 attempt %d rc=%d 用时 %.0fs" % (i + 1, rc, time.time() - t0))

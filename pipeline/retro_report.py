@@ -5,7 +5,8 @@
 
   1  吞吐趋势       resource_state.landed_at 的落地集数（集/分、集/日）——**不是**迁移进度
   2  单部成本       迁移日志里每条 OK 自报的 elapsed= 中位数（没有才回落到相邻行时间差）
-  3  失败率         迁移日志 OK / FAIL 比，以及最近 20 条失败原因归类
+  3  失败率         现网上传台账 upload_health.jsonl 的 OK/FAIL 比与失败原因；
+                   零样本报 None（迁移日志的失败率只作历史对照，不作现状）
   4  契约健康       contract_history.jsonl 里 C1 相等的比例
   5  告警密度       alerts.jsonl 最近 24 小时按 kind 计数
   6  回归情况       最近 3 次提交里有没有 fix/revert 字样（修得越多说明问题越多）
@@ -126,11 +127,23 @@ _ELAPSED_RE = re.compile(r"\belapsed=([0-9.]+)s")
 # 不再把历史中位当现状。全量数字保留在 all_* 里做对照，只作参考不作目标。
 MIGRATE_WINDOW_H = float(os.environ.get("RETRO_MIGRATE_WINDOW_H", "24"))
 
+# 2026-12-13（E550，复盘官）：**失败率换真源**。`fail_rate` 一直从
+# pertitle_migrate.log 算，而那条链路 2026-12-09 22:19 就收尾了 —— 窗口内
+# 0 条，`_stat_block` 的 `fail / max(ok+fail, 1)` 把它算成 **0.0%**，正好压在
+# 改进顺序第①项「失败率 → 0.05%」上：一个永远达标的假绿（SELF_IMPROVE §1
+# 第 3 问「哪里在骗我」里最贵的一种）。
+# 现网真正的失败面是 upload_health.jsonl（每单一条 ok/fail，带 rc 与结构化
+# err），台账唯一真源是 upload_health.py —— 这里只读它，不另算一套。
+INGEST_WINDOW_H = float(os.environ.get("RETRO_INGEST_WINDOW_H", "24"))
+
 
 def _stat_block(cost, ok, fail, reasons, fail_elapsed, elapsed_only=None):
+    n = ok + fail
     return {
-        "ok": ok, "fail": fail,
-        "fail_rate": round(100.0 * fail / max(ok + fail, 1), 1),
+        "ok": ok, "fail": fail, "attempts": n,
+        # 零分母必须报 None：0/0 报成 0.0% 是「乐观方向的假 PASS」，
+        # 读者会以为「没有失败」，其实是「没有样本」。
+        "fail_rate": (round(100.0 * fail / n, 1) if n else None),
         "median_sec": round(statistics.median(cost), 1) if cost else None,
         "mean_sec": round(statistics.mean(cost), 1) if cost else None,
         "p90_sec": round(sorted(cost)[min(len(cost) - 1, int(0.9 * len(cost)))], 1) if cost else None,
@@ -336,6 +349,30 @@ def alert_density():
             "by_kind": Counter(_alert_kind(r) for r in recent).most_common(5)}
 
 
+def ingest_health(window_h=None):
+    """现网上传失败率 —— 只读 upload_health.py 的台账（唯一真源）。
+
+    2026-12-13 实测（本轮根因）：报告头部的「失败率」来自 pertitle_migrate.log，
+    而那条链路 12-09 就收尾了 → 窗口内 0 条 → 打印 **0.0%**。同一时刻现网
+    24h 真实是 upload_health.jsonl 里 477 次上传、8 次失败（1.7%，全是
+    ETA_TOO_SLOW / STALL_NO_PART / ZERO_PROGRESS 的慢号类）。
+    失败率是改进顺序第①项，读错源等于「永远达标」。
+    """
+    win = INGEST_WINDOW_H if window_h is None else float(window_h)
+    try:
+        import upload_health as U
+    except Exception as e:                                     # noqa: BLE001
+        return {"source": None, "window_h": win, "error": str(e)[:200]}
+    try:
+        st = U.stats(window_sec=int(win * 3600))
+    except Exception as e:                                     # noqa: BLE001
+        return {"source": getattr(U, "LEDGER", None), "window_h": win,
+                "error": str(e)[:200]}
+    st["source"] = getattr(U, "LEDGER", None)
+    st["window_h"] = win
+    return st
+
+
 def git_churn(n=15):
     try:
         out = subprocess.run(["git", "-C", "/opt/embytg", "log", "--oneline", "-%d" % n],
@@ -352,12 +389,13 @@ def main():
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
     data = {"ts": time.time(), "throughput": throughput(), "migrate": migrate_stats(),
-            "contract": contract_health(), "alerts": alert_density(), "git": git_churn()}
+            "ingest": ingest_health(), "contract": contract_health(),
+            "alerts": alert_density(), "git": git_churn()}
     if a.json:
         print(json.dumps(data, ensure_ascii=False))
         return 0
-    tp, mg, ct, al, gt = (data["throughput"], data["migrate"], data["contract"],
-                          data["alerts"], data["git"])
+    tp, mg, ig, ct, al, gt = (data["throughput"], data["migrate"], data["ingest"],
+                              data["contract"], data["alerts"], data["git"])
     print("=== 自我改进数据面 ===")
     if tp:
         if tp.get("source") == "resource_state.landed_at":
@@ -374,9 +412,10 @@ def main():
                   % (mg.get("window_h", 0), mg.get("batch_last"),
                      mg.get("all_cost_n") or 0, mg.get("all_median_sec")))
         else:
-            print("  迁移      窗口 %gh 内 OK %d / FAIL %d（失败率 %.1f%%），单部中位 %s 秒"
+            _fr = ("%.1f%%" % mg["fail_rate"]) if mg.get("fail_rate") is not None else "无样本"
+            print("  迁移      窗口 %gh 内 OK %d / FAIL %d（失败率 %s），单部中位 %s 秒"
                   "（均值 %s / p90 %s，n=%d，来源 %s%s）"
-                  % (mg.get("window_h", 0), mg["ok"], mg["fail"], mg["fail_rate"],
+                  % (mg.get("window_h", 0), mg["ok"], mg["fail"], _fr,
                      mg["median_sec"], mg["mean_sec"], mg["p90_sec"], mg["cost_n"],
                      mg["cost_src"],
                      "，累计 %.2f 小时" % mg["total_h"] if mg.get("total_h") else ""))
@@ -386,6 +425,18 @@ def main():
             print("  单部成本  窗口内没有可用的成本样本（无数据 ≠ 0 秒）")
         if mg["top_reasons"]:
             print("  失败原因  " + "; ".join("%s×%d" % (k[:28], v) for k, v in mg["top_reasons"]))
+    if ig:
+        if ig.get("error"):
+            print("  失败率    读不到上传台账（%s）：%s"
+                  % (ig.get("source") or "-", ig["error"]))
+        elif ig.get("attempts"):
+            _rs = " ".join("%s×%d" % (k[:24], v) for k, v in ig.get("top_reasons") or [])
+            print("  失败率    入库上传 %d 次：OK %d / FAIL %d = %.1f%%（窗口 %gh%s）"
+                  "  来源 upload_health.jsonl"
+                  % (ig["attempts"], ig["ok"], ig["fail"], ig["fail_rate"],
+                     ig.get("window_h", 0), "；" + _rs if _rs else ""))
+        else:
+            print("  失败率    窗口 %gh 内没有上传样本（无数据 ≠ 0%%）" % ig.get("window_h", 0))
     if ct:
         detail = ""
         if ct.get("lag") is not None:
