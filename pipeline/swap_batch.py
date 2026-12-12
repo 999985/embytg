@@ -128,7 +128,7 @@ def probe(rel, cur_mbps=0.0, timeout=1500):
     return rec
 
 
-def best_with_id(rec, rel):
+def best_with_id(rec, rel, dead=None):
     """从探针结果里挑「有 id 且过闸」的最佳候选（没有 id 的候选施工不了，跳过）。
 
     闸门用 `replace_movie_from_source` 的纯函数（swap_gate / swap_dur_gate），
@@ -140,13 +140,30 @@ def best_with_id(rec, rel):
     tier = job.get("tier") or "2160p"
     ep_rel = job.get("rel") or rel
     import replace_movie_from_source as R          # 纯闸门函数：同一把尺（M68）
+    if not (rec.get("cands") or []):
+        return None, "0 候选（这轮没问成或源侧没有）"
     cands = [c for c in (rec.get("cands") or []) if c.get("id")]
     if not cands:
-        return None, "无 id（探针未记录 src_id）"
+        return None, "候选无 id（探针未记录 src_id）"
     cands.sort(key=lambda c: -(c.get("mbps") or 0))
+    dead = dead or {}
+    live = [c for c in cands if _cand_key(c) not in dead]
+    if not live:
+        return None, "候选全是死链记忆（%d 个，%dh 内不再撞）" % (len(cands), DEAD_TTL_S // 3600)
+    cands = live
     why = "无候选过闸"
     dur_old = _dur_of(ep_rel)
     for c in cands:
+        # 档位不许降（同配準则：2160p 的卡片不能换成 1080p 的字节）。尺子用
+        # invariant_audit 的 tier_of/RANK（A1/A2 同一把），不另写一份。
+        _w, _h = c.get("w") or 0, c.get("h") or 0
+        if not (_w and _h):                       # 档位未知不许换（红线：宁可不换）
+            why = "档位未知（候选无宽高）"
+            continue
+        _t = IA.tier_of(_w, _h)
+        if IA.RANK.get(_t, 0) < IA.RANK.get(tier, 0):
+            why = "档位降级（候选 %s < 现值 %s）" % (_t, tier)
+            continue
         ok, w, _need = R.swap_gate(cur, c.get("mbps") or 0, tier)
         if not ok:
             why = w
@@ -189,19 +206,77 @@ def _dur_of(rel):
         return 0.0
 
 
-def run_episode(rel, cand, jobs=4, timeout=7200):
-    """调唯一施工出口：coexist + 同路径换字节。返回 (rc, tail)。"""
+RETRY_RCS = (5, 124)            # 5=下载失败（源侧 429/直链拒） 124=超时
+RETRY_S = float(os.environ.get("SWAP_BATCH_RETRY_S") or 180)
+# 死链记忆：同一 (源, id) 下不动的直链，24h 内不再让批量去撞（lowq_reject 的 dead_links=1 天同口径）。
+INV = os.environ.get("LOWQ_PROBE_INV") or os.path.join(HERE, "state", "fake4k_probe.json")
+DEAD_TTL_S = float(os.environ.get("SWAP_DEAD_TTL_H") or 24) * 3600.0
+
+
+def _cand_key(c):
+    return "%s|%s" % (c.get("source"), c.get("id"))
+
+
+def dead_map(rel):
+    """库存里这一集的死链记忆 → {("源|id"): ts}（过期的不算）。"""
+    try:
+        with open(INV, encoding="utf-8") as f:
+            entry = (json.load(f) or {}).get(rel) or {}
+    except (OSError, ValueError):
+        return {}
+    now, out = time.time(), {}
+    for k, ts in (entry.get("dead_links") or {}).items():
+        if now - float(ts or 0) < DEAD_TTL_S:
+            out[k] = ts
+    return out
+
+
+def mark_dead(rel, cand, why):
+    """施工失败（源侧）→ 记进库存，24h 内不再选同一个 (源, id)。"""
+    try:
+        with open(INV, encoding="utf-8") as f:
+            inv = json.load(f) or {}
+    except (OSError, ValueError):
+        inv = {}
+    entry = inv.get(rel)
+    if not isinstance(entry, dict):
+        return
+    entry.setdefault("dead_links", {})[_cand_key(cand)] = int(time.time())
+    entry["dead_why"] = str(why)[:120]
+    tmp = INV + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(inv, f, ensure_ascii=False, indent=0)
+        os.replace(tmp, INV)
+        log("  死链记忆已记：%s（%s，%d 小时内不再选）"
+            % (_cand_key(cand), str(why)[:40], DEAD_TTL_S // 3600))
+    except OSError as e:
+        log("  死链记忆写不出：%s" % e)
+
+
+def run_episode(rel, cand, jobs=4, timeout=7200, attempts=2):
+    """调唯一施工出口：coexist + 同路径换字节。返回 (rc, tail)。
+
+    源侧失败要重试一次（实测 E541 20:5x：lite 首试 429、重试命中窗口 14MB/s 成功）。
+    只重试**下载类**（rc=5/124）；门禁类（2/3/11/13）重试没有意义，立刻返回。
+    """
     cmd = [sys.executable, REPLACE, "--src", cand["source"], "--src-id", str(cand["id"]),
            "--rel", rel, "--coexist", "--swap-path", "--jobs", str(jobs)]
-    t0 = time.time()
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        tail = "\n".join([l for l in (r.stdout or "").splitlines() if l.strip()][-4:])
-        log("  施工 rc=%d 用时 %.0fs" % (r.returncode, time.time() - t0))
-        return r.returncode, tail
-    except subprocess.TimeoutExpired:
-        log("  施工超时 %.0fs" % (time.time() - t0))
-        return 124, "timeout"
+    rc, tail = None, ""
+    for i in range(max(1, attempts)):
+        t0 = time.time()
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            rc = r.returncode
+            tail = "\n".join([l for l in (r.stdout or "").splitlines() if l.strip()][-4:])
+        except subprocess.TimeoutExpired:
+            rc, tail = 124, "timeout"
+        log("  施工 attempt %d rc=%d 用时 %.0fs" % (i + 1, rc, time.time() - t0))
+        if rc not in RETRY_RCS or i + 1 >= max(1, attempts):
+            return rc, tail
+        log("    rc=%d 属源侧/超时 → %.0fs 后重试一次" % (rc, RETRY_S))
+        time.sleep(RETRY_S)
+    return rc, tail
 
 
 def dedupe_deletable(stdout):
@@ -283,7 +358,13 @@ def main():
             else:
                 log("  探源 %.1fs verdict=%s n_cands=%d"
                     % (rec.get("_secs") or 0, rec.get("verdict"), len(rec.get("cands") or [])))
-                cand, why = best_with_id(rec, rel)
+                if rec.get("verdict") != "medicine":
+                    # 探针自己的判据（tier/地板/1.3×）没过就是没药，别下载试错。
+                    log("  无药（探针判据=%s）→ 跳过，不改任何东西" % rec.get("verdict"))
+                    results.append({"rel": rel, "rc": "no_medicine",
+                                    "why": "verdict=%s" % rec.get("verdict")})
+                    continue
+                cand, why = best_with_id(rec, rel, dead_map(rel))
                 if not cand:
                     log("  无药（%s）→ 跳过，不改任何东西" % why)
                     results.append({"rel": rel, "rc": "no_medicine", "why": why})
@@ -296,6 +377,8 @@ def main():
                                     "id": cand.get("id"), "mbps": cand.get("mbps")})
                     continue
                 rc, tail = run_episode(rel, cand, jobs=a.jobs)
+                if rc in RETRY_RCS:                      # 源侧失败：记死链，下一轮不再撞它
+                    mark_dead(rel, cand, tail.splitlines()[-1] if tail else "rc=%s" % rc)
                 results.append({"rel": rel, "rc": rc, "src": cand.get("source"),
                                 "id": cand.get("id"), "tail": tail})
                 if rc != 0:

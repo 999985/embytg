@@ -168,6 +168,7 @@
     "dedup_sidecars.py",
     "dedupe_episodes.py",
     "dedupe_movies.py",
+    "default_card.py",
     "detect_merged.py",
     "disk_watch.sh",
     "drop_old.py",

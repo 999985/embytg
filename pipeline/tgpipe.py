@@ -310,6 +310,15 @@ def emby_media_updated(paths):
             print(f"  ! 写 notify_pending 失败: {e}", file=sys.stderr, flush=True)
     print(f"# 增量通知 Emby: {ok}/{len(paths)} 路径"
           + (f"（失败 {len(fail)} 已落 {NOTIFY_LOG}）" if fail else ""), flush=True)
+    # 送扫之后再问 Emby 一次「用户点开播的是哪一份」——回拨没成功的、和历史上
+    # 形状可疑的，都在这里销账或告警（不再靠 mtime 猜默认卡）。失败不影响入库。
+    try:
+        import default_card as _DC
+        _fx, _bad = _DC.check_pending(apply=True)
+        if _fx or _bad:
+            print("# 默认卡复核：销账 %d / 仍不对 %d" % (_fx, _bad), flush=True)
+    except Exception as _e:                                  # noqa: BLE001
+        print("  ! 默认卡复核跳过：%s" % str(_e)[:80], file=sys.stderr, flush=True)
 
 
 def http_json(url, bearer=None, timeout=25):
@@ -1788,33 +1797,23 @@ async def apply(items, state, dry=False, c=None, dst=None):
                 it["_landed"] = [f"/mnt/embytg/Movies/{lib}/{folder}/{nm}" for nm in sent_names]
             else:
                 it["_landed"] = [f"/mnt/embytg/TV/{lib}/{folder}/Season {it['season']:02d}/{fname}"]
-            # 多版本要「新的成为 Default」：Emby 的 DateCreated 取文件 mtime，
-            # 同 PUK 组里**最早**那条做卡片且 Type=Default（隔离实例实测）。新片天然更晚，
-            # 不回拨的话折叠后客户端默认播的还是旧低画质。只改 mtime，字节零改动。
-            # 旧片一个都不删 —— 用户口径「低画质不删，好画质并存入库」。
+            # 多版本「新的做默认卡」：回拨 mtime（兼容旧 Emby 的老口径）+ **批次末断言**。
+            # 2026-12-12 21:3x 实测本机 Emby 4.10.2：11/11 组 coexist 对的
+            # PlaybackInfo Type=Default 都是 HQ，HQ 的 mtime 比旧片晚 2h~3 天 ——
+            # 说明这条回拨不是必需的；旧实现却为此阻塞 12s（6×2s 等 FUSE），
+            # 等不到还打「Default 可能仍是旧片」的假警报（19:20 三批 ENOENT 事后复查默认卡全是 HQ）。
+            # 现在：回拨最多等 3s，失败只登记 pending；emby_media_updated 之后用
+            # default_card 直接问 Emby 要证据，是 HQ 就销账，不是才 refresh/告警。
             if it.get("upgrade"):
-                _bk = int(os.environ.get("COEXIST_MTIME_BACKOFF_S", "3600") or 0)
-                try:
-                    _p = _host_media_path(it["_landed"][0])
-                    # 刚 register 完 VFS 还没刷出新文件（实测 ENOENT），等一下再动手，
-                    # 否则回拨必然失败 → 折叠后默认播的还是旧片。
-                    for _w in range(6):
-                        if os.path.exists(_p):
-                            break
-                        time.sleep(2)
-                    _d, _bn = os.path.dirname(_p), os.path.basename(_p)
-                    _ep = ("E%02d" % it["episode"]) if it.get("kind") != "movie" else ""
-                    _sib = [os.stat(os.path.join(_d, x)).st_mtime for x in os.listdir(_d)
-                            if x != _bn and x.lower().endswith((".mp4", ".mkv", ".m4v"))
-                            and (_ep in x if _ep else True)]
-                    if _sib and _bk > 0:
-                        _tgt = min(_sib) - _bk
-                        os.utime(_p, (_tgt, _tgt))
-                        print("  多版本：新片 mtime 回拨到 %d（旧片最早 %d，回拨 %ds）"
-                              % (_tgt, min(_sib), _bk), flush=True)
-                except OSError as e:
-                    print("  ! 回拨 mtime 失败（Default 可能仍是旧片）：%s" % str(e)[:70],
-                          file=sys.stderr)
+                import default_card as DC
+                _p = _host_media_path(it["_landed"][0])
+                _ok, _note = DC.apply_backoff(_p, it.get("episode"))
+                _rel = it["_landed"][0].replace("/mnt/embytg/", "", 1)
+                if _ok:
+                    print("  多版本：%s" % _note, flush=True)
+                else:
+                    DC.add_pending(_rel, _note)
+                    print("  多版本：%s，已登记默认卡复核（批次末问 Emby）" % _note, flush=True)
             # 2026-11-14（E084）：转存必须**同步写 NFO**，否则 Emby 拿文件名当分集标题。
             # 实测：转存的《百年孤独 S02E01》在客户端显示「百年孤独 S02E01 - 2160p」，
             # 而下载上传那条路显示真实分集名。原因是 tgpipe 全程不生成 NFO，
