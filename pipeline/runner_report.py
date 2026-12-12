@@ -612,6 +612,39 @@ def real_landing_rows(rows):
     return out, rr
 
 
+def robust_rate_per_h(base_ts, now=None, hours=21.0, cap_per_h=None):
+    """24h 均速的**稳健口径**：按整小时分桶取中位数，再用预算可支撑速率封顶。
+
+    为什么不能用算术均值（2026-12-13 E553 实测）：12-12 14:00 这一小时有 **841 集**
+    的批量重登记（53 部剧 × ~50 集，scraped_at 只比 landed_at 晚 8s，A24 口径
+    认它们是「新件」）。于是「过去 24h 均值」被抬到 **65.9 集/h = 1581 集/日**，
+    而当天真实小时产能是 10–25 集/h（中位 ~19）。拿 66 当基线 → 04:30 判
+    「产能塌陷：近 3h 38 条，仅 19%」，让 daily_ops 红着、让人去修一个不存在的
+    故障。同族 M75/M76：读数没错，尺子选错（均值对单点爆炸没有免疫力）。
+
+    判据：
+      ① 每个整小时都算一个样本（没落盘的小时是真 0，不许只在「有落盘的小时」上取中位）；
+      ② 取中位数而不是均值 —— 一个小时刷 841 条不该定义「可持续产能」；
+      ③ 上限 = 预算能养得起的速率（max_3h_eps/3）：24h 均值再高，也不代表物理上可持续。
+    """
+    now = time.time() if now is None else float(now)
+    end_h = int((now - NO_FINISH_HOURS * 3600) // 3600)      # 基线窗口的右端（整点）
+    n_h = max(1, int(round(hours)))
+    buckets = {}
+    for t in base_ts or ():
+        h = int(t // 3600)
+        if end_h - n_h < h <= end_h:
+            buckets[h] = buckets.get(h, 0) + 1
+    counts = [buckets.get(h, 0) for h in range(end_h - n_h + 1, end_h + 1)]
+    counts.sort()
+    mid = len(counts) // 2
+    med = counts[mid] if len(counts) % 2 else 0.5 * (counts[mid - 1] + counts[mid])
+    rate = float(med)
+    if cap_per_h is not None and cap_per_h > 0:
+        rate = min(rate, float(cap_per_h))
+    return round(rate, 2)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
@@ -670,11 +703,20 @@ def main():
     rep["last_finish"] = (datetime.datetime.fromtimestamp(_rate_src[-1]).strftime("%F %T") if _rate_src else None)
 
     # 1.1) 产能趋势：近 3h 完成数 vs 过去 24h（剔除近 3h）每小时均值
+    # 2026-12-13（E553）：基线从「算术均值」改成「整点分桶中位数 + 预算封顶」。
+    # 12-12 14:00 那一小时有 841 集批量重登记，把 24h 均值抬到 65.9 集/h
+    # （=1581 集/日，物理上不可能），于是每天 04:3x 都判「产能塌陷 19%」。
+    # 均值对单点爆炸没有免疫力；中位数 + 物理上限才是「可持续产能」的尺子。
     now = time.time()
     base = [t for t in _rate_src if 3 * 3600 <= now - t < 24 * 3600]
-    rep["rate_24h_per_h"] = round(len(base) / 21.0, 2)
-    rep["rate_3h_per_h"] = round(rep["done_3h"] / float(NO_FINISH_HOURS), 2)
     _bb = byte_budget()
+    _cap_h = None
+    if isinstance(_bb, dict) and _bb.get("max_3h_eps"):
+        _cap_h = float(_bb["max_3h_eps"]) / float(NO_FINISH_HOURS)
+    rep["rate_24h_mean_per_h"] = round(len(base) / 21.0, 2)
+    rep["rate_24h_per_h"] = robust_rate_per_h(base, now=now, hours=21.0, cap_per_h=_cap_h)
+    rep["rate_24h_cap_per_h"] = round(_cap_h, 2) if _cap_h else None
+    rep["rate_3h_per_h"] = round(rep["done_3h"] / float(NO_FINISH_HOURS), 2)
     rep["byte_budget"] = _bb
     rep["gate_blocked_3h"] = gate_blocked_window()
     _supply = source_supply(rep["rate_24h_per_h"])
@@ -870,8 +912,12 @@ def main():
                             time.strftime("%H:%M", time.localtime(_uho["last_ts"])),
                             ",".join(_uho.get("lanes") or []) or "-", rep["last_finish"]))
         else:
-            problems.append("产能塌陷：近 %d h %d 条，过去 24h 均值 %.1f 条/h（仅 %.0f%%）"
+            problems.append("产能塌陷：近 %d h %d 条，24h 中位 %.1f 条/h（算术均值 %.1f，%s）"
+                            "（仅 %.0f%%）"
                             % (NO_FINISH_HOURS, rep["done_3h"], rep["rate_24h_per_h"],
+                               rep.get("rate_24h_mean_per_h") or 0.0,
+                               ("预算上限 %.1f 条/h" % rep["rate_24h_cap_per_h"])
+                               if rep.get("rate_24h_cap_per_h") else "均值含批量重登记",
                                100.0 * rep["done_3h"] / max(1e-9, rep["rate_24h_per_h"] * NO_FINISH_HOURS)))
     # 判据改成「近 3h 的 duplicate」，并同时参考完成数。
     # 全天累计会把修复前的历史一直带进来（今日一度 1107 条，修好后仍是 1107），

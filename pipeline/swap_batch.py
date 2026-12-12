@@ -367,6 +367,31 @@ def _local_copy_ok(rel, cand):
         return False
 
 
+def _dump_child_log(rel, attempt, rc, secs, stdout, stderr):
+    """把施工子进程的**全部输出**落盘。
+
+    2026-12-13 04:37 实测：pc_upload 的 600s 僵死原因（4 个 worker 各读到 12MB 后
+    停在 epoll，9 分钟 0 区段）在 `tail` 里一个字都没留下 —— 只保了最后 4 行 stdout
+    + 1 行 stderr，无法判断是 FloodWait、账号并发还是 MTProto 层问题。
+    细节决定下一轮是「换号」「换并发」还是「换源」，所以整段落盘，结果 JSON 仍只带 tail。
+    """
+    name = re.sub(r"[^\w.\-]+", "_", rel.rsplit("/", 1)[-1])[:80]
+    path = os.path.join(HERE, "logs", "swap_child_%s.log" % name)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n===== %s attempt=%d rc=%s secs=%.0f =====\n"
+                    % (time.strftime("%Y-%m-%d %H:%M:%S"), attempt, rc, secs))
+            if stdout:
+                f.write(stdout if stdout.endswith("\n") else stdout + "\n")
+            if stderr:
+                f.write("----- stderr -----\n")
+                f.write(stderr if stderr.endswith("\n") else stderr + "\n")
+        return path
+    except OSError:
+        return ""
+
+
 def run_episode(rel, cand, jobs=4, timeout=7200, attempts=2):
     """调唯一施工出口：coexist + 同路径换字节。返回 (rc, tail)。
 
@@ -389,6 +414,7 @@ def run_episode(rel, cand, jobs=4, timeout=7200, attempts=2):
     while True:
         src_try += 1
         t0 = time.time()
+        r = None
         try:
             run_cmd = _detached(cmd, "-%d" % src_try)
             r = subprocess.run(run_cmd, capture_output=True, text=True, timeout=timeout, env=env)
@@ -400,7 +426,12 @@ def run_episode(rel, cand, jobs=4, timeout=7200, attempts=2):
                     tail = (tail + "\n" + err[0]) if tail else err[0]
         except subprocess.TimeoutExpired:
             rc, tail = 124, "timeout"
-        log("  施工 attempt %d rc=%d 用时 %.0fs" % (src_try, rc, time.time() - t0))
+        _el = time.time() - t0
+        _clog = _dump_child_log(rel, src_try, rc, _el,
+                                (r.stdout if r is not None else "") or "",
+                                (r.stderr if r is not None else "") or "")
+        log("  施工 attempt %d rc=%d 用时 %.0fs%s"
+            % (src_try, rc, _el, ("（全量输出 %s）" % os.path.basename(_clog)) if _clog else ""))
         if rc == SLOT_BUSY_RC and slot_try < SLOT_RETRIES:
             # 取号没抢到 ≠ 源坏了（E549）：字节可能已在本地（--reuse-local 时零下载），
             # 换个号重跑只是重新排队，代价是等待。不计入源侧尝试次数。

@@ -303,8 +303,17 @@ def main():
             out = sh("%s '%s'" % (n["ssh"], cmd), 20)
         else:
             lane_dir = "%s-%d" % (n["runner_root"], lanes[0]) if lanes else n["runner_root"]
-            out = sh("%s 'pgrep -c -f start_lane.sh | sed \"s/^/start_lane procs=/\"; "
-                     "tail -1 %s/logs/runner.log 2>/dev/null | cut -c1-110'"
+            # 2026-12-13（E552）：远程节点的 runner.log 时间戳是**节点本地时区**。
+            # node2-qwen 的容器是 UTC，本机是 CST(+8)：同一行 `2026-12-12 20:28:04`
+            # 在本机读起来像「8 小时前」，实际只差几秒 —— 本轮据此差点判出
+            # 「node2 日志 8 小时不写」，一查 fd/inode/`date` 才发现是纯时区错觉。
+            # 判据改正：末尾那行只作人读上下文，另给两个**无时区歧义**的量 ——
+            # 节点时区标签 + 日志新鲜度（秒，节点自己算，跨机时钟无关）。
+            out = sh("%s 'printf \"[TZ=%%s] \" \"$(date +%%Z)\"; "
+                     "pgrep -c -f start_lane.sh | sed \"s/^/start_lane procs=/\"; "
+                     "f=%s/logs/runner.log; "
+                     "echo \"log_age=$(( $(date +%%s) - $(stat -c %%Y \"$f\" 2>/dev/null || date +%%s) ))s\"; "
+                     "tail -1 \"$f\" 2>/dev/null | cut -c1-110'"
                      % (n["ssh"], lane_dir), 20)
         if out:
             print("  [%s] %s" % (n["name"], out.replace("\n", "\n  ")))

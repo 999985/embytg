@@ -387,13 +387,19 @@ def main():
             ("→ %.2fMbps %s" % (good[0]["mbps"], good[0]["source"])) if good else ""))
     bad = {k: v for k, v in health.items() if v["fail"]}
     if bad:
-        print("  ⚠ 以下源本次不可用（它们里面的更好拷贝看不到）：")
+        print("  ⚠ 本次探测未问成的源（它们里面的更好拷贝这次没看到；不代表源不可用）：")
         for k, v in sorted(bad.items(), key=lambda x: -x[1]["fail"]):
             print("    %-26s 失败 %d 次  %s" % (k, v["fail"], v["err"]))
     try:
         os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
-        json.dump({"generated_at": int(time.time()), "health": health},
-                  open(os.path.join(HERE, "logs", "source_health.json"), "w", encoding="utf-8"),
+        # E550：这份文件是「某一次探测的副产品」，不是源可用性快照。
+        # 旧文件名 source_health.json 曾让读者把「这次没问成」当成「源挂了」（lite 被误降权）。
+        # 源健康请读 logs/source_requests.log 的 label×status 分布。旧文件保留作审计、不再写。
+        json.dump({"generated_at": int(time.time()),
+                   "note": "本次探测没问成的源，不代表源不可用；源健康看 logs/source_requests.log",
+                   "health": health},
+                  open(os.path.join(HERE, "logs", "source_probe_status.json"), "w",
+                       encoding="utf-8"),
                   ensure_ascii=False, indent=1)
     except Exception:                                    # noqa: BLE001
         pass
