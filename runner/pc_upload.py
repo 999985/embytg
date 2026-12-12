@@ -533,18 +533,86 @@ def classify_resume_parts(parts, target_channel, live_ids=None,
     return keep, drop
 
 
+def _api_creds():
+    """取 TG API 凭据：进程环境优先，缺失才补同机 runner.env 里的同名字段。
+
+    E519（E517 的根因之一）：`replace_movie_from_source` 起 pc_upload 时
+    环境里不一定带 TG_API_ID/HASH（换片链自己 load_env 的口径与上传口不同），
+    于是 `verify_resume_parts_live` 静默降级成纯静态判据 —— 12-11 的 21 个
+    死消息（跨度只有 95，静态判据放行）全被当「可续传」，登记出打不开的条目。
+    凭据只有一份真源（同机 runner.env，与 tg_common.load_env 同源），只补缺、不覆盖。
+    """
+    api_id = int(os.getenv("TG_API_ID", "0") or 0)
+    api_hash = (os.getenv("TG_API_HASH", "") or "").strip()
+    if api_id and api_hash:
+        return api_id, api_hash
+    for p in (os.path.join(HERE, "runner.env"), "/opt/embytg-runner/runner.env"):
+        try:
+            if not os.path.exists(p):
+                continue
+            with open(p, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k == "TG_API_ID" and not api_id and v.isdigit():
+                        api_id = int(v)
+                    elif k == "TG_API_HASH" and not api_hash:
+                        api_hash = v
+        except OSError:
+            continue
+        if api_id and api_hash:
+            break
+    return api_id, api_hash
+
+
+def _tg_peer(channel_id):
+    """清单/库里的 channel_id 是裸 id（4413117262），TG 侧必须 -100<裸id>。
+
+    E519 生产实测（12-12 09:4x）：直接把裸 id 交给 `get_messages()`，telethon 当成
+    `PeerUser(user_id=4413117262)` 解析，抛 `ValueError: Could not find the input
+    entity` —— 12 个真分片一个都没验成，又被静默降级成静态判据。也就是说
+    E517 里「21 个死消息全放行」不是凭据缺失那么简单：**这条连网验活从来没成功过**。
+    频道 id 的裸/带前缀两种写法都认（与 check_parts_alive.peer_of 同一口径）。
+    """
+    try:
+        n = abs(int(channel_id))
+    except (TypeError, ValueError):
+        return channel_id
+    if n >= 10 ** 12:
+        n -= 10 ** 12
+    return -(10 ** 12 + n)
+
+
 def verify_resume_parts_live(parts, target_channel, sessions, api_id, api_hash,
-                             proxy=None, span_limit=None):
+                             proxy=None, span_limit=None, report=None):
     """连网验活版：用任一可用 session 对分片 GetMessages，丢掉读到空的。
 
     返回 (keep, drop_reason)。连网失败（无 session / 全部异常）时降级为
     纯静态判据，绝不因为验活本身不可用就把好分片全删。
+
+    E519：**降级必须留痕**。旧实现在 `not sessions` / 全异常时静默返回静态结果，
+    调用方无从区分「验过了全都活着」与「根本没验」——E517 就是死消息被当活分片
+    登记出打不开的条目，日志里一行都看不出来。现在把原因写进 `report["reason"]`，
+    调用方据此打印并写进清单（`resume_unverified`），运维与后续审计都看得见。
     """
+    rep = report if isinstance(report, dict) else {}
     static_keep, static_drop = classify_resume_parts(
         parts, target_channel, None, span_limit)
-    if not static_keep or not sessions:
+    if not static_keep:
+        rep["reason"] = "static_empty"
+        return static_keep, static_drop
+    if not sessions:
+        rep["reason"] = "no_sessions"
+        return static_keep, static_drop
+    if not api_id or not api_hash:
+        rep["reason"] = "no_api_creds"
         return static_keep, static_drop
     mids = sorted({int(p["message_id"]) for p in static_keep.values()})
+    errs = []          # 必须在 try 之外：telethon 导入失败也要能说出原因
     try:
         from telethon import TelegramClient
         from telethon.sessions import StringSession
@@ -557,11 +625,13 @@ def verify_resume_parts_live(parts, target_channel, sessions, api_id, api_hash,
                                        proxy=proxy)
                     await c.connect()
                     if not await c.is_user_authorized():
+                        errs.append("unauthorized")
                         continue
-                    found = await c.get_messages(int(target_channel), ids=mids)
+                    found = await c.get_messages(_tg_peer(target_channel), ids=mids)
                     live = {m.id for m in found if m is not None and not getattr(m, "deleted", False)}
                     return live
-                except Exception:
+                except Exception as e:                       # noqa: BLE001
+                    errs.append("%s:%s" % (type(e).__name__, str(e)[:60]))
                     continue
                 finally:
                     if c is not None:
@@ -572,10 +642,14 @@ def verify_resume_parts_live(parts, target_channel, sessions, api_id, api_hash,
             return None
         import asyncio
         live = asyncio.run(_probe())
-    except Exception:
+    except Exception as e:                                   # noqa: BLE001
         live = None
+        errs.append("%s:%s" % (type(e).__name__, str(e)[:60]))
     if live is None:
-        # 验活不可用 → 保守：保留静态判据结果，不大面积删片。
+        # 验活不可用 → 保守：保留静态判据结果，不大面积删片；
+        # 但必须把「没验成」说出来（E519），否则下游把静态放行当成验过。
+        rep["reason"] = ("probe_failed(%d):%s" % (len(errs), "|".join(errs[:2]))
+                         if errs else "probe_failed")
         return static_keep, static_drop
     return classify_resume_parts(static_keep, target_channel, live, span_limit)
 
@@ -1528,16 +1602,24 @@ def main():
     # 死消息被写回 → Range 读超时 → 成品读不出。这里对每个缓存分片做静态判据
     # (跨频道/跨度异常) + 连网 GetMessages 验活，作废的重传。
     if parts:
-        _api_id = int(os.getenv("TG_API_ID", "0") or 0)
-        _api_hash = os.getenv("TG_API_HASH", "").strip()
+        _api_id, _api_hash = _api_creds()
         _proxy = None
         try:
             _proxy = _proxy_for_probe()
         except Exception:
             pass
         _alive_sessions = list(active_sessions) if active_sessions else list(SESSIONS)
+        _rep = {}
         keep_parts, drop_parts = verify_resume_parts_live(
-            parts, store_ch, _alive_sessions, _api_id, _api_hash, _proxy)
+            parts, store_ch, _alive_sessions, _api_id, _api_hash, _proxy,
+            report=_rep)
+        if _rep.get("reason"):
+            # E519：降级不再静默。只过静态判据 ≠ 分片活着（E517：21 个死消息
+            # 跨度 95 全放行）。留一行日志 + 清单标记，后续审计能看到这批没验过。
+            print("  A24 续传分片未证活（%s）：%d 个沿用静态判据，字节在不在未知"
+                  % (_rep["reason"], len(keep_parts)), flush=True)
+            mani["resume_unverified"] = str(_rep["reason"])[:200]
+            save()
         if drop_parts:
             print("  A23 续传验活：作废 %d 个失效分片（%s）→ 重传"
                   % (len(drop_parts),

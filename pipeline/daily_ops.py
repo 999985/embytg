@@ -1252,7 +1252,7 @@ select count(*) from tree
     # sh() 抛 TimeoutExpired 被吞成 rc=1 且无 "Ran/OK" 行 → 只报「无输出」，
     # 看起来像测试崩了，实际是体检自己超时（真红了反而看不见）。按 SCALING 原则改成
     # 环境变量可覆盖，并把超时原因写进明细。
-    _test_timeout = int(os.environ.get("EMBYTG_TEST_TIMEOUT", "600"))
+    _test_timeout = int(os.environ.get("EMBYTG_TEST_TIMEOUT", "900"))
     # 2026-12-11（本巡检，实测）：4.70 报过 3 个 ERROR 全是**假红** —— 另一个 agent 当时
     # 正在改 runner_parity/watch_lanes 并提交，套件读到的源码/行为是半截状态；
     # 同一份套件单独跑、连跑 5 次全绿。套件断言的是「生产代码此刻长什么样」（读源码文本、

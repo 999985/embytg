@@ -288,6 +288,40 @@ class BadSource(RuntimeError):
 # 同源条目 continue 跳过，别的源照常跑；下一轮（约 2 分钟后）它自动回到候选。
 PREFLIGHT_RUN_SKIP = int(os.environ.get("EMBYTG_PREFLIGHT_RUN_SKIP") or 2)
 
+# 2026-12-12（E519）：**「这个源给出不是视频」不等于「这一集收不到」。**
+# 实测：今天两班 163 条 `new: source preflight rejected`（lite 89 / goemby 10 /
+# cf.sfcj.org 10 / ct.cdn 8 / 39.96 8 / aaa 7 / ibukifuko 4），而 `try_new` 拿到
+# BadSource 后**直接把整条 item 放弃**（fill 车道早在 E132c 就改成换下一个候选，
+# new 一直没跟上）。同一次 `resolve_series_all` 已经拿到 8 个源的集列表，
+# 同一集在别的源上就在手里，却因为排在第一的源给了一个坏响应而白丢；
+# 调用方还会顺手给这一集记一次长退避（第 3 次起 1 天）—— 841 条
+# `source_preflight_not_video` 里有 458 条只失败过 1 次，就是这么来的。
+# 修法：按 `valid_candidates` 已经算好的顺序，依次换下一个源的同一集；
+# 只有**全部候选都失败**才把 BadSource 抛给调用方（那时才是「这集真没有」）。
+# 上限用环境变量可覆盖：多试一个源的代价是一次预检（≤6s），
+# 收益是一整集（3-5GB 下载 + 源配额下一轮再烧一次）。
+NEW_PREFLIGHT_ALTS = int(os.environ.get("EMBYTG_NEW_PREFLIGHT_ALTS") or 2)
+
+
+def make_job_first_ok(tries, make):
+    """依次尝试多个候选，返回第一个 make() 成功的结果。
+
+    前 N-1 次 BadSource 只打一行日志（源/候选、第几次），**最后一次**原样抛出，
+    让调用方按「条目级缺陷」计费（E519）。`tries` 为空时直接抛 BadSource，
+    调用方会走与原来相同的失败路径，不会静默返回 None。
+    """
+    last = None
+    for i, t in enumerate(tries):
+        try:
+            return make(t)
+        except BadSource as bs:
+            last = bs
+            if i + 1 >= len(tries):
+                raise
+            print("new: %s 不是视频，换下一个候选（E519 %d/%d）"
+                  % (bs.label[:60], i + 2, len(tries)), file=sys.stderr, flush=True)
+    raise last or BadSource("", "source_preflight_no_alternates")
+
 
 def _note_preflight_run_skip(label, reason, escalated, counter, skip_labels,
                              allowed, limit=None):
@@ -2762,8 +2796,11 @@ def pick_new_episode(item, sources, min_bytes, max_bytes):
                 duplicate_log(item2, ep, key, target, why, season=season)
             continue
         item2 = {**item2, "season": season}
+        # E519：把同一个 (season, ep) 在**其它源**上的候选按已排好的顺序带出去，
+        # 由 try_new 在预检失败时依次换源（见 NEW_PREFLIGHT_ALTS 注释）。
         return item2, {"target": target, "candidate": c,
-                       "season": season, "ep": ep, "key": key}, ""
+                       "season": season, "ep": ep, "key": key,
+                       "alts": good[1:1 + max(0, NEW_PREFLIGHT_ALTS)]}, ""
     # 2026-12-10：剩下的缺口全是「已否决 / 源站只有低于存量线」的集
     # （_bad_quality 全部来自 veto 命中；_below_stock 是低于兜底线被拒收）
     # → 与「源站只有低画质」同义，落 quality_floor 24h 冷却。
@@ -3582,9 +3619,28 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
                 _h = 6.0
             mark_new_done(item["video_id"], days=_h / 24.0, reason="no_year")
         return None, why
-    job = make_job(lane, item2, chosen["season"], chosen["ep"], chosen["target"],
-                   chosen["candidate"], chosen["key"], store_ch, store_channels,
-                   slot, run_id)
+    # E519：同一个 (season, ep) 的首选源给出「不是视频」时，换 `alts` 里的下一个源，
+    # 而不是把整条 item 放弃（fill 车道 E132c 早就是这个语义）。只有全试完才抛给
+    # 调用方计费 —— 那时"这一集在所有候选上都拿不到"才是真的条目级缺陷。
+    _tries = [chosen]
+    for _alt in (chosen.get("alts") or []):
+        _q = ((_alt.get("quality") or {}).get("label") or "")
+        if not _q:
+            continue
+        _tgt = target_with_quality(item2["lib"], item2["dir"], item2["series"],
+                                   chosen["season"], chosen["ep"], _q,
+                                   ext_of(_alt["episode"]))
+        _k, _w = check_existing(item2, chosen["season"], chosen["ep"], _tgt, _q)
+        if _w:
+            # 这个画质的路径已经在库里 → 换源拿到也是 duplicate，不试
+            continue
+        _tries.append({"target": _tgt, "candidate": _alt,
+                       "season": chosen["season"], "ep": chosen["ep"], "key": _k})
+    job = make_job_first_ok(
+        _tries,
+        lambda t: make_job(lane, item2, t["season"], t["ep"], t["target"],
+                           t["candidate"], t["key"], store_ch, store_channels,
+                           slot, run_id))
     return job, ""
 
 
