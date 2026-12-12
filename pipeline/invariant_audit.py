@@ -207,6 +207,50 @@ def classify_identity_group(paths):
 VIDEO_EXT = (".mp4", ".mkv", ".ts", ".mov", ".m4v")
 
 
+def a2_archived_low(keys):
+    """A2 假 4K 的豁免集：换字节车道留下的**降级副本**不是假 4K。
+
+    E537（2026-12-12 18:1x）：同路径换字节（B1 第六问）的形状是「HQ 字节写回
+    原文件名、旧低画质改名带 COEX_LOW_SUFFIXES」。原文件名必须不动（Emby 卡片
+    认 Path），于是这份降级副本永远停在 2160p 档、码率 <2.0 —— A2 会把车道
+    **每一次施工**都记成一条新「假 4K」：745 集批量做完就凭空多 745 条存量，
+    存量口径（752）和「新增 0」这条日检判据一起失真，而且这些副本永远「修不好」
+    （它们本来就该低码率留着，用户红线：低画质不删）。
+
+    豁免必须两条同时成立（缺一条照旧计）：
+      ① 文件名以 COEX_LOW_SUFFIXES（` 低码` / ` 旧`）结尾 —— 只有换字节车道会起这种名；
+      ② 同身份键分组被判 `version` —— 另一份是合法的高码率主版本（≥1.3×）。
+    单独存在的「 低码」文件（没有主版本、或码率差不够）**照旧算假 4K**，一个都不放。
+
+    `keys` = {身份键: [(rel, w, h, size, dur), …]}（collect() 里那份）。
+    """
+    out = set()
+    for paths in keys.values():
+        if len(paths) < 2 or classify_identity_group(paths) != "version":
+            continue
+        for p in paths:
+            stem = _stem(p[0])
+            if not stem.endswith(COEX_LOW_SUFFIXES):
+                continue
+            # ③ 必须有一个**同档、未带降级标记、码率 ≥1.3×** 的主版本。
+            #    只靠「名字带标记」就豁免，等于给脏名字开了后门：一份孤立的
+            #    ` 低码` / 跨档兄弟 / 码率没差的「副本」照旧算假 4K。
+            t_low = tier_of(int(p[1] or 0), int(p[2] or 0))
+            m_low = _line_mbps(p[3], p[4]) if len(p) >= 5 else 0.0
+            if m_low <= 0:
+                continue
+            for q in paths:
+                if q is p or _stem(q[0]).endswith(COEX_LOW_SUFFIXES):
+                    continue
+                if tier_of(int(q[1] or 0), int(q[2] or 0)) != t_low:
+                    continue
+                m_hi = _line_mbps(q[3], q[4]) if len(q) >= 5 else 0.0
+                if m_hi >= m_low * COEX_MIN_RATIO:
+                    out.add(p[0])
+                    break
+    return out
+
+
 def dup_groups(rows, recent_rel=()):
     """把台账行按身份键分组并判定重复 —— C6 与 A7 的唯一实现。
 
@@ -370,6 +414,14 @@ def collect():
     # 其余（同 Path 重复 / 跨目录同集 / 同档两份）仍算重复键。
     bad.setdefault("A7_dup_key", set()).update(
         a7_dup_rels(keys, pending_unprobed))
+    # E537：换字节车道留下的降级副本（` 低码`/` 旧`）不是假 4K —— 豁免集按
+    # 「名字带降级标记 + 同身份组合法多版本」两条算，见 a2_archived_low()。
+    # bad 里存的是 norm_key(rel)，所以这里同样归一后再减。
+    _a2_exempt = {norm_key(r) for r in a2_archived_low(keys)}
+    if _a2_exempt and "A2_fake4k" in bad:
+        # 保留 key（哪怕清空）：main 只遍历 bad 的 key，pop 掉会让这批「已修」
+        # 在报告里彻底消失（现有/新增/已修三列都不出现 = 观测不到）。
+        bad["A2_fake4k"] = bad["A2_fake4k"] - _a2_exempt
 
     return bad, landed_of
 

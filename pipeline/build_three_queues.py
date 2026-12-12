@@ -48,6 +48,18 @@ def write_json(path, obj):
     os.replace(tmp, path)
 
 
+def _ep_rank(ep):
+    """同一集多份文件时「哪份算当前版本」：画质档优先，其次实测码率。
+
+    E537：台账里同身份多 rel（并存 ` HQ` / 换字节的降级副本 ` 低码` / 洗版 `-HQ`）
+    的先后由 SQL 返回顺序决定，不排序就会让低码副本冒充当前版本。
+    """
+    dur = float(ep.get("dur") or 0)
+    size = float(ep.get("size") or 0)
+    mbps = size * 8 / 1e6 / dur if dur and size else 0.0
+    return (int(ep.get("rank") or 0), mbps)
+
+
 def quality_of(width, height, rel):
     w, h = int(width or 0), int(height or 0)
     if h > w:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
@@ -121,11 +133,21 @@ def load_upgrade(limit):
             "dir": r["title"], "series": (r["title"] or "").split(" (")[0],
             "eps": {},
         })
-        s["eps"][(season, ep)] = {
+        _prev = s["eps"].get((season, ep))
+        _cand = {
             "quality": q, "rank": rank, "rel": r["rel"],
             "size": int(r["size"] or 0),
             "dur": float(r["dur"] or 0),
         }
+        # E537（2026-12-12 18:1x）：同一集现在可能有**多份文件**（并存 ` HQ` /
+        # 换字节的降级副本 ` 低码` / 洗版 `-HQ`）。旧写法是 dict 直接赋值 =
+        # 「台账查询顺序谁最后谁赢」，实测 `… S01E15 - 2160p 低码.mp4`（0.91Mbps）
+        # 就把 3.42Mbps 的主版本挤掉 —— 队列于是把一个**已经换好字节**的集
+        # 又排进 upgrade（白烧 ≈50 分钟产能 / 集），`current_rel` 还指错文件。
+        # 判据：画质档优先，其次码率（与 episode_rank / C6 的口径一致）。
+        if _prev is not None and _ep_rank(_prev) >= _ep_rank(_cand):
+            continue
+        s["eps"][(season, ep)] = _cand
     # 2026-11-19：低码率集（标着 2160p 但实测只有 1-2 Mbps）原来永远进不了 upgrade
     # 队列 —— 判据只看 rank>=4 就跳过。这里把它们注入，标记 reason=low_bitrate。
     # 默认关闭（UPGRADE_LOWQ=1 开启），因为下游还要配合「同画质更高码率」替换逻辑。

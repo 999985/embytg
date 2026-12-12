@@ -40,6 +40,7 @@ import glob
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -50,6 +51,9 @@ MNT = os.path.join(ROOT, "mnt/embytg")
 CACHE = "/var/lib/docker/volumes/embytg_embydata/_data/mediainfo/cache"
 EMBY_LOG = "/var/lib/docker/volumes/embytg_embydata/_data/logs/embyserver.txt"
 STATE = "/opt/embytg/pipeline/.prewarm_state.json"
+DB = os.path.join(ROOT, "pipeline/tg.db")
+# 全量扫描兜底间隔：台账之外落盘的文件（手工拖入/秒转未登记/换字节）最迟这么久被发现。
+FULL_EVERY = int(os.environ.get("PREWARM_FULL_EVERY", "21600"))
 REAL = "/bin/ffprobe.real"
 
 # 与 Emby MediaProbeManager 逐字一致（key 才能命中，prewarm_ffprobe.sh 已实证）
@@ -112,7 +116,135 @@ def cache_key(container_path, size):
     return hashlib.sha256(("%s|%s|%s" % (container_path, size, argv)).encode()).hexdigest()
 
 
-def cold_files(limit):
+def load_state():
+    try:
+        return json.load(open(STATE, encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_state(patch):
+    st = load_state()
+    st.update(patch)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE)
+    return st
+
+
+def cache_json_count():
+    try:
+        return sum(1 for e in os.scandir(CACHE) if e.name.endswith(".json"))
+    except OSError:
+        return -1
+
+
+def ledger_sig():
+    """台账水位：条数 + 最新 landed_at + landed_at 缺失数。任何新落地都会推高其中一个。
+
+    读不到库返回 None（判据随之退回全量扫描，不许把「观测不到」当「没变化」）。
+    """
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=10)
+        try:
+            n, wm, null = con.execute(
+                "select count(*), coalesce(max(landed_at),0), "
+                "coalesce(sum(case when landed_at is null or landed_at=0 then 1 else 0 end),0) "
+                "from resource_state").fetchone()
+        finally:
+            con.close()
+        return {"n": int(n or 0), "wm": int(wm or 0), "null": int(null or 0)}
+    except Exception:
+        return None
+
+
+def scan_plan(state, sig, cache_json, now, full_every=None):
+    """决定这一轮怎么走：("skip", wm) / ("incr", wm) / ("full", wm)。
+
+    跳过与增量的前提都是上一轮「全暖」（all_warm）。冷文件只有两个来源：
+      ① 新视频落地 → 台账条数 / max(landed_at) 水位上升（增量就能覆盖，O(新片)）；
+      ② 缓存条目被清 → cache/*.json 个数减少（只能全量重扫才知道哪些变冷了）。
+    所以：两者都没变 = skip；只有水位上升 = incr（只查新片，不 walk 全库）；
+    缓存变少 / 台账读不到 / 有 landed_at 缺失的脏行 / 兜底到期 / 时钟倒流 = full。
+    全量兜底覆盖台账之外落盘的文件（手工拖入、秒转未登记、换字节）。
+    """
+    full_every = FULL_EVERY if full_every is None else full_every
+    s = (state or {}).get("scan") or {}
+    if not s.get("all_warm") or sig is None:
+        return "full", 0
+    wm0 = int(s.get("led_wm") or 0)
+    if cache_json < 0 or cache_json < int(s.get("cache_json") or 0):
+        return "full", wm0
+    age = now - float(s.get("full_at") or 0)
+    if age < 0 or age >= full_every:
+        return "full", wm0
+    grew = sig["n"] > int(s.get("led_n") or 0) or sig["wm"] > wm0
+    dirty = sig.get("null", 0) != int(s.get("led_null") or 0)
+    if not grew and not dirty:
+        return "skip", wm0
+    # landed_at 缺失的行无法用水位枚举 → 只能全量
+    if dirty or sig["wm"] <= wm0:
+        return "full", wm0
+    return "incr", wm0
+
+
+def ledger_new(since_wm, limit=500):
+    """台账里 landed_at > since_wm 的新落地：[(rel, size, landed_at)] 按时间升序。"""
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=10)
+    try:
+        return con.execute(
+            "select rel, size, coalesce(landed_at,0) from resource_state "
+            "where coalesce(landed_at,0) > ? order by landed_at asc limit ?",
+            (int(since_wm), int(limit))).fetchall()
+    finally:
+        con.close()
+
+
+def ledger_cold(since_wm, limit, stats=None, now=None):
+    """增量找冷文件：只查上一轮之后落地的那些集，返回 (files, new_wm)。
+
+    不 walk 全库是本改动的全部意义（27k 文件 / 9k 目录 → 通常 3 个新片）。
+    还刷不出挂载点的年轻行（FUSE dir-cache 滞后）留给下一轮；超过 2h 仍找不到
+    的行按「已不在了」跳过并把水位推过去，否则一行脏台账会把增量车道永久卡住。
+    """
+    now = time.time() if now is None else now
+    try:
+        warm = {n[:-5] for n in os.listdir(CACHE) if n.endswith(".json")}
+    except OSError:
+        warm = None
+    if stats is not None:
+        stats.setdefault("incr_rows", 0)
+    out, new_wm = [], int(since_wm)
+    for rel, size, la in ledger_new(since_wm, max(limit * 40, 400)):
+        if stats is not None:
+            stats["incr_rows"] += 1
+        host = os.path.join(MNT, rel.replace("/", os.sep))
+        if not os.path.isfile(host):
+            if la and la < now - 7200:      # 台账有、盘上没有：别让它卡住水位
+                new_wm = max(new_wm, int(la))
+                continue
+            break                           # 还刷不出来的年轻行：停在这里，下一轮再看
+        # 以盘上实测 size 为准（台账 size 是上传时的值，换字节/重封装后会对不上 key）
+        try:
+            sz = os.stat(host).st_size
+        except OSError:
+            sz = int(size) if size else 0
+        if not sz:
+            break
+        key = cache_key("/mnt/embytg/" + rel, sz)
+        hit = (key in warm) if warm is not None else \
+            os.path.isfile(os.path.join(CACHE, key + ".json"))
+        new_wm = max(new_wm, int(la or 0))
+        if hit:
+            continue
+        out.append((host, "/mnt/embytg/" + rel))
+        if len(out) >= limit:
+            break
+    return out, new_wm
+
+
+def cold_files(limit, stats=None):
     skips = set()
     if os.path.isfile(STATE):
         try:
@@ -120,10 +252,21 @@ def cold_files(limit):
         except Exception:
             pass
     out = []
+    if stats is not None:
+        stats.update({"dirs": 0, "videos": 0, "warm": 0})
+    # 缓存键一次性读成集合：原来每个视频一次 isfile()（27k 次 stat），现在 38k 个目录项读一遍。
+    try:
+        warm = {n[:-5] for n in os.listdir(CACHE) if n.endswith(".json")}
+    except OSError:
+        warm = None
     for dirpath, _dirs, files in os.walk(MNT):
+        if stats is not None:
+            stats["dirs"] += 1
         for fn in files:
             if not fn.lower().endswith(VIDEO_EXT):
                 continue
+            if stats is not None:
+                stats["videos"] += 1
             host = os.path.join(dirpath, fn)
             rel = os.path.relpath(host, MNT)
             cpath = "/mnt/embytg/" + rel.replace(os.sep, "/")
@@ -132,7 +275,11 @@ def cold_files(limit):
             except OSError:
                 continue
             key = cache_key(cpath, size)
-            if os.path.isfile(os.path.join(CACHE, key + ".json")):
+            hit = (key in warm) if warm is not None else \
+                os.path.isfile(os.path.join(CACHE, key + ".json"))
+            if hit:
+                if stats is not None:
+                    stats["warm"] += 1
                 continue
             if rel in skips:
                 continue
@@ -162,6 +309,7 @@ def main():
     ap.add_argument("--max", type=int, default=40)
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--timeout", type=int, default=45)
+    ap.add_argument("--full", action="store_true", help="忽略回暖结论，强制全量扫描")
     a = ap.parse_args()
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -187,13 +335,53 @@ def main():
         return
     log("G1/G2 PASS: scan=%s busy=%d" % (st, busy))
 
-    files = cold_files(a.max)      # G3
-    if not files:
-        log("G3: 无冷文件，全部已缓存。无需预热。")
-        return
-    log("G3 PASS: 冷文件 %d 条（本轮上限 %d）；G4 并发=%d；G5 单文件超时=%ds"
-        % (len(files), a.max, a.concurrency, a.timeout))
+    state = load_state()
+    cj = cache_json_count()
+    sig = ledger_sig()
+    prev = (state.get("scan") or {})
+    plan, wm0 = ("full", 0) if (a.full or a.scan) else \
+        scan_plan(state, sig, cj, time.time())
 
+    stats = {}
+    _t0 = time.time()
+    if plan == "skip":
+        log("G3 SKIP: 台账 %d 条/水位 %d 与缓存 %d 均未变，无新增冷文件，不 walk 全库"
+            % (sig["n"], sig["wm"], cj))
+        return
+    if plan == "incr":
+        files, new_wm = ledger_cold(wm0, a.max, stats)
+        _walk_s = time.time() - _t0
+        if not files:
+            save_state({"scan": {"all_warm": True,
+                                 "full_at": prev.get("full_at") or time.time(),
+                                 "cache_json": cj,
+                                 "led_n": sig["n"], "led_wm": new_wm,
+                                 "led_null": sig.get("null", 0),
+                                 "dirs": prev.get("dirs"), "videos": prev.get("videos"),
+                                 "incr_runs": int(prev.get("incr_runs") or 0) + 1},
+                        "last_incr_run": time.strftime("%F %T")})
+            log("G3 INCR: 新增落地 %d 行全部已缓存（水位 %d→%d，%.1fs），无需预热"
+                % (stats.get("incr_rows", 0), wm0, new_wm, _walk_s))
+            return
+        log("G3 INCR: 新增落地里冷文件 %d 条（本轮上限 %d，%.1fs）；G4 并发=%d；G5 超时=%ds"
+            % (len(files), a.max, _walk_s, a.concurrency, a.timeout))
+        _incr_wm = new_wm
+    else:
+        files = cold_files(a.max, stats)   # G3 全量
+        _walk_s = time.time() - _t0
+        _incr_wm = (sig or {}).get("wm")
+        if not files:
+            save_state({"scan": {"all_warm": True, "full_at": time.time(),
+                                 "cache_json": cj,
+                                 "led_n": (sig or {}).get("n"), "led_wm": (sig or {}).get("wm"),
+                                 "led_null": (sig or {}).get("null"),
+                                 "dirs": stats.get("dirs"), "videos": stats.get("videos")},
+                        "last_full_run": time.strftime("%F %T")})
+            log("G3: 无冷文件，全部已缓存（%s 目录 / %s 文件，全量 %.1fs）。无需预热。"
+                % (stats.get("dirs"), stats.get("videos"), _walk_s))
+            return
+        log("G3 PASS: 冷文件 %d 条（本轮上限 %d，全量 %s 目录 %.1fs）；G4 并发=%d；G5 单文件超时=%ds"
+            % (len(files), a.max, stats.get("dirs"), _walk_s, a.concurrency, a.timeout))
     before = len(glob.glob(os.path.join(CACHE, "*.json")))
     ok = timeout_list = 0
     with ThreadPoolExecutor(max_workers=a.concurrency) as ex:
@@ -211,13 +399,10 @@ def main():
     after = len(glob.glob(os.path.join(CACHE, "*.json")))
 
     # G5：超时/失败的文件记入 skip，避免反复卡（本机实测存在 D 状态卡死文件）
-    state = {"skip": [], "last_run": time.strftime("%F %T"), "ok": ok,
-             "timeout": timeout_list, "cache_before": before, "cache_after": after}
-    if os.path.isfile(STATE):
-        try:
-            state["skip"] = json.load(open(STATE, encoding="utf-8")).get("skip", [])
-        except Exception:
-            pass
+    state = {"last_run": time.strftime("%F %T"), "ok": ok,
+             "timeout": timeout_list, "cache_before": before, "cache_after": after,
+             "scan": {"all_warm": False, "led_wm": _incr_wm,
+                      "cache_json": cache_json_count()}, "skip": load_state().get("skip", [])}
     for h, cp in files:
         rel = os.path.relpath(h, MNT)
         if not os.path.isfile(os.path.join(CACHE, cache_key(cp, os.stat(h).st_size) + ".json")):

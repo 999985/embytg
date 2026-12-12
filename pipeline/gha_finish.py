@@ -34,6 +34,15 @@ import post_ingest as P         # noqa: E402
 
 FINISH_LOCK = os.path.join(HERE, ".gha_finish.lock")
 JOURNAL_DIR = os.path.join(HERE, ".gha_upgrade_journal")
+# 2026-12-12（E538）：确定性画质拒绝的结构化账本。原来拒绝只写一行 agent_log，
+# 而 agent_log 根本没有 reject 子命令（rc=2 被 `except: pass` 吞掉）→ 画质官查
+# 「QualityRejected 记录」永远是 0 条，把「观测不到」当成「没发生过」（M57）。
+# 允许用 EMBYTG_REJECT_LOG 覆盖，测试用临时文件，不污染生产账。
+REJECT_LOG = os.environ.get("EMBYTG_REJECT_LOG") or os.path.join(
+    HERE, "logs", "quality_reject.jsonl")
+# 记录器自身的失败账（同上，测试可用 EMBYTG_AGENTLOG_ERR 指到临时文件）。
+AGENT_LOG_ERR = os.environ.get("EMBYTG_AGENTLOG_ERR") or os.path.join(
+    HERE, "logs", "agent_log_errors.log")
 # 2026-11-15（E131）：老身份名 Codex-Korea-Ingest 是韩国节点时代的遗留，
 # 它让协作日志看起来「一直有个 Codex 在干活」，实际是这三条脚本的机械写入。
 # 用户已确认现在只有 hermes-ops 在维护，改成中性名以免误导排查。
@@ -109,13 +118,30 @@ def save_claim(path, job):
     GS.save_claim(path, job)
 
 
-def log_agent(cmd, msg):
+def _log_failure(what, err):
+    """协作日志/账本写不进去时的兜底：宁可多一行错误，也不许静默。
+
+    2026-12-12（E538）：`log_agent("reject", ...)` 用了 agent_log 不存在的子命令，
+    subprocess rc=2 被 `except: pass` 吞掉，确定性画质拒绝因此在所有日志里 0 条。
+    凡「记录器自己坏了」都必须留下第二处痕迹，否则巡检永远看不见。
+    """
     try:
-        subprocess.run([sys.executable, os.path.join(HERE, "agent_log.py"), cmd,
-                        "--name", AGENT, "--task", "上片收尾",
-                        "--result", msg], capture_output=True, text=True, timeout=30)
+        with open(AGENT_LOG_ERR, "a", encoding="utf-8") as fh:
+            fh.write("%s\t%s\t%s\n" % (time.strftime("%F %T"), what, str(err)[:300]))
     except Exception:                                      # noqa: BLE001
         pass
+
+
+def log_agent(cmd, msg):
+    try:
+        p = subprocess.run([sys.executable, os.path.join(HERE, "agent_log.py"), cmd,
+                            "--name", AGENT, "--task", "上片收尾",
+                            "--result", msg], capture_output=True, text=True, timeout=30)
+        if p.returncode != 0:
+            _log_failure("agent_log cmd=%s" % cmd,
+                         "rc=%d %s" % (p.returncode, (p.stderr or "").strip()[:200]))
+    except Exception as e:                                 # noqa: BLE001
+        _log_failure("agent_log cmd=%s" % cmd, e)
 
 
 def run(cmd, data=None, timeout=1800):
@@ -862,7 +888,18 @@ def reject_quality(job, err, claim_path=None):
             save_claim(claim_path, d)
         except Exception:                                # noqa: BLE001
             pass
-    log_agent("reject", "画质门槛拒绝（确定性，不重试）：%s；rel=%s；%s" % (msg, rel, note))
+    try:
+        with open(REJECT_LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "ts": int(time.time()), "event": "quality_reject",
+                "reason": msg, "rel": rel, "drop": note,
+                "lane": job.get("lane"), "key": job.get("key"),
+                "tmdb": job.get("tmdb"), "season": job.get("season"),
+                "ep": job.get("ep"), "where": job.get("where"),
+            }, ensure_ascii=False) + "\n")
+    except Exception as e:                                 # noqa: BLE001
+        _log_failure("reject_ledger", e)
+    log_agent("abort", "画质门槛拒绝（确定性，不重试）：%s；rel=%s；%s" % (msg, rel, note))
     print(json.dumps({"ok": False, "permanent": True, "reject": msg,
                       "rel": rel, "drop": note}, ensure_ascii=False))
     return 43
