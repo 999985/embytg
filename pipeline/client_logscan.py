@@ -66,7 +66,7 @@ SIGS = (
     ("UPLOAD_FAILED", re.compile(r"UPLOAD_FAILED")),
     ("ZERO_PROGRESS", re.compile(r"ZERO_PROGRESS")),
     ("FloodWait", re.compile(r"FloodWait|FLOOD_WAIT")),
-    # E506（2026-12-12）：429 必须带 HTTP 语义，不能是「裸数字碰巧出现」。
+    # E523（2026-12-12）：429 必须带 HTTP 语义，不能是「裸数字碰巧出现」。
     # 上一轮已修掉 id 里的 429（`DONE 41c-a883-429edc6418a7`），但同一个
     # 「左右不挨字母数字」的写法还有第二个假阳性来源，实测全量客户端日志
     # 8 次裸 429 命中里有 5 次是这种：
