@@ -7,6 +7,7 @@ download.  It fixes the main scaling problem of the old TODB-only queue:
 candidates are selected from titles that a source actually exposes.
 """
 import argparse
+import datetime
 import json
 import os
 import re
@@ -509,6 +510,27 @@ def load_cap_dead_sources(now=None):
 
 
 def build(limit=2000, apply=False):
+    # 2026-12-12 用户政策：「不再新增，库内问题优先（升级画质、补集），并追新；
+    # 库内解决再解决新增；以后新增按剧新增而不是一集。」
+    #
+    # 停的是「发现新片子」，不是追更：已知剧集的新集由 fill 车道继续补。
+    # 这里把 new 队列**写成空**（而不是留着旧的一大坨）：留旧数据等于没停——
+    # runner 每轮都会从队列头部领活，文件还在就照跑。
+    if os.environ.get("NEW_LANE_ON", "1") == "0":
+        result = {
+            "generated_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "source": DB, "lane": "new", "items": [],
+            "note": "政策关闭（2026-12-12）：不再新增，库内升级/补集优先；"
+                    "NEW_LANE_ON=1 可恢复。恢复后须按剧整季入队，不是一集一条。",
+        }
+        if apply:
+            tmp = OUT + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(result, fh, ensure_ascii=False, indent=1)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, OUT)
+        print(json.dumps(result, ensure_ascii=False, indent=1))
+        return result
     existing_tmdb, existing_titles = existing_library()
     guard = SG.Guard(verbose=False)
     candidates = {}

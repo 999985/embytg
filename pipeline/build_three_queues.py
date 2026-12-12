@@ -358,11 +358,13 @@ def main():
         # 临时恢复洗版：UPGRADE_LANE=1。
         if os.environ.get("UPGRADE_LANE", "0") == "1":
             upgrade = load_upgrade(a.upgrade_limit)
+            _note = "开启（2026-12-12 政策）：库内优先——升级画质先于新增；旧低画质不删，新版 -HQ 并存"
         else:
             upgrade = []
+            _note = ("政策关闭（2026-12-09）：入库一次到位，不做后期洗版；"
+                     "UPGRADE_LANE=1 可恢复")
         write_json(OUT_UPGRADE, {**meta, "lane": "upgrade", "items": upgrade,
-                                 "note": "政策关闭（2026-12-09）：入库一次到位，不做后期洗版；"
-                                         "UPGRADE_LANE=1 可临时恢复"})
+                                 "note": _note})
         result["upgrade"] = len(upgrade)
         result["upgrade_path"] = OUT_UPGRADE
     print(json.dumps(result, ensure_ascii=False))
