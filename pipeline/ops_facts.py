@@ -178,6 +178,26 @@ def main():
     except Exception as e:                                     # noqa: BLE001
         print("  没有结果文件或解析失败: %s" % str(e)[:60])
 
+    # 2026-12-12（E534）：**同 tmdb 只许一个库目录**的巡检判据。
+    # 入口已在 gha_finish/tgpipe 挡住（lib_policy），这里给「已经分裂了几组」一个
+    # 30 分钟可见的数（原来只有 daily_ops 5.99 一天一次），避免再靠事后全库找人捞。
+    sec("库目录唯一（同 tmdb 一个 lib）")
+    try:
+        import sqlite3
+        con = sqlite3.connect("file:%s?mode=ro" % os.path.join(PIPE, "tg.db"),
+                              uri=True, timeout=10)
+        try:
+            split = con.execute(
+                "select tmdb, count(distinct lib) from resource_state "
+                "where kind='episode' and tmdb is not null and lib is not null "
+                "group by tmdb having count(distinct lib) > 1").fetchall()
+        finally:
+            con.close()
+        print("  同 tmdb 多 lib: %d 组%s → lib_policy 入口已挡，存量分裂走 merge_dup_series"
+              % (len(split), ("：" + ",".join(str(t[0]) for t in split[:5])) if split else ""))
+    except Exception as e:                                     # noqa: BLE001
+        print("  查不出来: %s" % str(e)[:60])
+
     sec("今日落盘（.landings，只含 gha_finish 的落盘）")
     lp = os.path.join(PIPE, ".landings", "%s.jsonl" % TODAY)
     if os.path.exists(lp):

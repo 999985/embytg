@@ -49,6 +49,25 @@ def _probe():
     return sh("%s %s/probe_chain.py" % (sys.executable, HERE), 420)
 
 
+def _escalated_ids():
+    """还没解决、要每轮重试的项（alert_drain --open）。
+
+    E532（2026-12-12 15:0x）：**升级态对巡检是隐形的。** snapshot() 原来只读
+    `--list`（未处置），而 `--mark <id> escalated` 之后那条告警就搬进了另一个桶：
+    巡检每轮都打印「待处置告警 0 条」，一条 escalated P1 在库里躺了整整一天，
+    只有外部 monitor 的 `esc=1@1d` 看得见。有活却报没事 —— 正是本脚本要拦的那种。
+    """
+    out, ids = _drain("--open"), []
+    for ln in out.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("未解决"):
+            continue
+        tok = ln.split()[0]
+        if tok and all(c in "0123456789abcdef" for c in tok) and len(tok) >= 8:
+            ids.append(tok)
+    return ids
+
+
 def snapshot():
     pend = []
     raw = _drain("--list", "--json", "--limit", "50")
@@ -66,6 +85,7 @@ def snapshot():
         pass
     return {"ts": time.time(), "at": time.strftime("%F %T"),
             "pending": pend, "findings": findings,
+            "escalated": _escalated_ids(),
             "head": head, "handled_total": done}
 
 
@@ -136,8 +156,12 @@ def cmd_start():
                 pass
             print("！上一轮未 verify 且无任何动作（%.0f 分钟），已投 P1 patrol_unverified" % age_min)
     _save(st)
-    print("巡检开始：待处置告警 %d 条 / 探测异常 %d 项 / HEAD %s"
-          % (len(st["pending"]), len(st["findings"]), st["head"]))
+    print("巡检开始：待处置告警 %d 条 / 升级待重试 %d 条 / 探测异常 %d 项 / HEAD %s"
+          % (len(st["pending"]), len(st.get("escalated") or []),
+             len(st["findings"]), st["head"]))
+    # E532：升级态要出现在开轮现场里，否则「0 条待办」是假象（见 _escalated_ids）。
+    for i in (st.get("escalated") or []):
+        print("  ! escalated 待重试：%s（每轮都要重试或说明卡点）" % i)
     for f in st["findings"]:
         print("  " + f)
     return 0
@@ -163,6 +187,21 @@ def cmd_verify():
     print("巡检校验：开始时有活=%s（告警 %d / 探测 %d）；本轮新增处置 %d、提交 %d；现存 %d"
           % (had_work, len(before.get("pending") or []), len(before.get("findings") or []),
              new_marks, new_commits, still))
+
+    # E532：escalated 跨轮不动 → 每天提醒一次（P2 自身 24h 去重），不进 patrol_idle
+    # 判据 —— 卡在人手上的项每轮都判空转只会变成噪音。
+    esc_still = [i for i in (after.get("escalated") or [])
+                 if i in (before.get("escalated") or [])]
+    if esc_still:
+        print("  ! 仍有 %d 条 escalated 跨轮未解决：%s" % (len(esc_still), ", ".join(esc_still)))
+        try:
+            import alert
+            alert.alert("P2", "patrol_escalated_awaiting",
+                        "有 %d 条告警处于 escalated 状态跨轮未解决（%s）。"
+                        "每轮都要重试一次；确实只能人做的，写清卡点。"
+                        % (len(esc_still), ", ".join(esc_still)))
+        except Exception as e:                                 # noqa: BLE001
+            print("  （提醒失败：%s）" % str(e)[:80])
 
     if had_work and new_marks == 0 and new_commits == 0:
         # 有活却什么都没动 —— 这就是用户说的「醒了也不干活」

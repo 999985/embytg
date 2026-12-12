@@ -109,6 +109,13 @@ def identity_key(rel, kind, tmdb):
 
 
 COEX_SUFFIX = " HQ"          # 并存车道自己起的版本后缀（replace_movie_from_source.coexist_name）
+# E531（2026-12-12 15:4x）：**同档并存有两个生产者，两种拼写。**
+#   ① replace_movie_from_source.coexist_name → `… 2160p HQ.mp4`（空格）
+#   ② tgpipe 洗版落地（tgpipe.py:1670）      → `… 2160p-HQ.mp4`（连字符）
+# 判据只认 ① 时，② 做的每一集都被 A7/C6 判成「真重复」—— 实测 12-12 14:56 一批
+# 诛仙 S01E11 / 剑来 S01E19 就是这形状（同档、码率 1.33×/1.56×，完全合法），
+# A7 报 18 条新增。判据必须两种都认，否则洗版越勤、告警越红。
+COEX_SUFFIXES = (COEX_SUFFIX, "-HQ")
 # 同路径换字节车道的**降级侧**标记（B1 第六问，2026-12-12）：HQ 字节写回原文件名，
 # 旧低画质那份改名带标记。原文件名不能动（Emby 卡片认 Path），所以高码率那份
 # 拿不到 ` HQ` 后缀 —— 判据必须能对称地认出「降级侧被显式标记」这一形状，
@@ -147,7 +154,7 @@ def _deliberate_same_tier_coexist(paths):
     if len(paths) != 2:
         return False
     stems = [_stem(p[0]) for p in paths]
-    hq = [i for i, s in enumerate(stems) if s.endswith(COEX_SUFFIX)]
+    hq = [i for i, s in enumerate(stems) if s.endswith(COEX_SUFFIXES)]
     low = [i for i, s in enumerate(stems) if s.endswith(COEX_LOW_SUFFIXES)]
     if len(hq) == 1 and not low:
         hi, lo = hq[0], 1 - hq[0]
@@ -159,7 +166,18 @@ def _deliberate_same_tier_coexist(paths):
     mo = _line_mbps(paths[lo][3], paths[lo][4]) if len(paths[lo]) >= 5 else 0.0
     if mh <= 0 or mo <= 0:
         return False
-    return mh >= mo * COEX_MIN_RATIO
+    if mh >= mo * COEX_MIN_RATIO:
+        return True
+    # E534（2026-12-12 16:0x）：**不同剪辑的同一集，码率会被时长稀释。**
+    # 实测 剑来 S01E09/15/17/19 的四组 -HQ：HQ 侧比旧侧长 360–500s（多片头/前情/预告），
+    # 于是 mh/mo = 1.00–1.29（全在门槛下方），可总字节比是 1.33–1.69 —— 是本平台的
+    # 洗版件（名字就是 tgpipe 自己写的 `-HQ`），不是重复下载。
+    # 判据改成「码率显著更高」**或**「体积显著更大」：真重复下载两项都≈1.00，
+    # 它过不了这一条；而「更长 + 体积大 30% 以上」在语义上就是另一版剪辑，按
+    # 用户口径应当并存（低画质不删、高画质同存），不该每做一集就报一次重复。
+    sh = float(paths[hi][3] or 0)
+    so = float(paths[lo][3] or 0)
+    return sh > 0 and so > 0 and sh >= so * COEX_MIN_RATIO
 
 
 def classify_identity_group(paths):

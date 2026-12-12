@@ -525,6 +525,35 @@ def align_claim_with_manifest(job, manifest, claim_path):
         raise RuntimeError("manifest.name 与 target_rel 不一致")
     if os.path.dirname(target_rel).replace("\\", "/") != folders:
         raise RuntimeError("manifest.folders 与 target_rel 不一致")
+    # 2026-12-12（E534）：**同 tmdb 只许一个库目录（入口挡住）。**
+    # 队列条目里的 lib 来自「这一条新片的元数据 / 来源站的库分层」，和该剧在本库里
+    # 的历史位置无关 —— 吞噬星空 S01E248、逆天邪神 S01E56 就是这么落到 TV/国产剧/，
+    # 让同一部剧长出第二棵树（只能靠 merge_dup_series 事后追）。这里在登记**之前**
+    # 按台账反查该 tmdb 的唯一库，不一致就整条改道（只改路径文本，不动字节）。
+    # 已有两个以上库 = 存量已分裂 → 拒收，绝不造第三棵。
+    # 洗版/并存（upgrade）条目的路径来自台账既有行，old_rel 与 target_rel 必须同段；
+    # 这里不参与改道，否则会拆散「同路径换字节 / coexist」的判据。
+    _may_reroute = not (job.get("upgrade") or job.get("old_rel"))
+    try:
+        import lib_policy as LP
+        _st, _f2, _r2, _note = (_may_reroute and LP.resolve_tv_path(
+            folders, target_rel, job.get("tmdb"),
+            lib=job.get("lib"), folder=job.get("dir"))) or ("same", folders, target_rel, "")
+    except LP.LibConflict as exc:
+        raise RuntimeError("lib_conflict 拒收：%s" % exc)
+    if _st == "reroute":
+        print("  ~ lib 改道 %s/%s → %s（%s）" % (
+            job.get("lib"), job.get("dir"), _f2.split("/")[1], _note),
+            file=sys.stderr, flush=True)
+        job["lib_reroute"] = {"status": _st, "note": _note,
+                              "from": [job.get("lib"), job.get("dir")],
+                              "to": [_f2.split("/")[1], _f2.split("/")[2]]}
+        job["lib"], job["dir"] = _f2.split("/")[1], _f2.split("/")[2]
+        folders, target_rel = _f2, _r2
+        job["folders"], job["target_rel"] = folders, target_rel
+        manifest["folders"], manifest["target_rel"] = folders, target_rel
+        if claim_path:
+            save_claim(claim_path, job)
     prefix = "TV/%s/%s/Season %02d/" % (
         job["lib"], job["dir"], int(job["season"]))
     if not target_rel.startswith(prefix):

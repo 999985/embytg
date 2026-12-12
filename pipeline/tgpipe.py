@@ -1670,6 +1670,25 @@ async def apply(items, state, dry=False, c=None, dst=None):
                 fname = _stem + "-HQ" + _ext
             parts = it.get("parts") or [it["msg"]]
             lib = it.get("lib") or ("其他片" if it["kind"] == "movie" else "国产剧")
+            # 2026-12-12（E534）：同 tmdb 只许一个库目录。频道秒转这条路的 lib 也来自
+            # 这一条新片的元数据（来源站分层/TODB 缺 genre），会把已在 国漫 的剧落到
+            # 国产剧、长出第二棵树。登记前按台账反查唯一库，不一致就改道；
+            # 已有两库 → 本集拒收（it["err"] 留痕），绝不再造第三棵。
+            if it["kind"] == "tv" and it.get("mid") and not it.get("upgrade"):
+                import lib_policy as LP
+                try:
+                    _st, _lib2, _dir2, _note = LP.resolve(
+                        it.get("mid"), lib, folder)
+                except LP.LibConflict as _exc:
+                    it["err"] = "lib_conflict %s" % str(_exc)[:90]
+                    print(f'  ! lib_conflict 跳过 {it.get("title")} m{it.get("msg")}：'
+                          f'{_exc}', file=sys.stderr, flush=True)
+                    continue
+                if _lib2 != lib or _dir2 != folder:
+                    print(f'  ~ lib 改道 {lib}/{folder} → {_lib2}/{_dir2}（{_note}）',
+                          flush=True)
+                    lib, folder = _lib2, _dir2
+                    it["lib"], it["_dir_reroute"] = _lib2, _dir2
         except Exception as e:
             it["err"] = "脏条目: %s" % str(e)[:80]
             print(f'  ! 跳过脏条目 {it.get("ch")}/m{it.get("msg")}: {e}', file=sys.stderr, flush=True)
