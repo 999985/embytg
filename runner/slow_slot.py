@@ -21,6 +21,13 @@ cap_gb = 实测MB/s × 预算(6000s) × 余量(0.8) / 1000
     > PROBE_SEC 时，放一次 `go 0.25`（最小可干量）去拿新样本
   · 其余 → go <cap_gb>，调用方把它当 --max-size-gb 传下去
 
+「实测MB/s」取哪个数（E374 → E500 → E554）
+---------------------------------------
+  · 最后一轮**报告是失败** → 只认这次失败自己的实测（last_mbps），它是硬上限，
+    不许被更早的成功整集平均/EWMA 抬回去（E554，见 main() 里的现场）；
+  · 最后一轮是成功 → 整集平均（job_mbps，6h 内）优先于最后一段（E500）；
+  · 样本超过 STALE_SEC(3h) → 按 last_mbps 重测一次，不许放开成「无上限」。
+
 E383（2026-12-06 18:20）：**删掉 floor/GOOD 让路，给真传不完的号留重测入口。**
 现场：aws slot3 池表 mbps=0.16、last=0.072（新鲜）→ cap=0.34GB（在 0.25 最小
 可干量之上，预算内真的传得完），却因为「0.07 < floor 0.08 且其它最好 1.89MB/s」
@@ -150,11 +157,19 @@ def main():
     sample_age = None          # 真实吞吐样本年龄（重测闸门用）
     stale = float(os.environ.get("SLOW_SLOT_STALE_SEC", str(3 * 3600)))
     stale_hit = False
+    last_was_fail = False      # E554：最后一轮报告是失败 → 失败实测就是硬上限
     try:
         _d = json.load(open(TP.POOL, encoding="utf-8"))
         _e = ((_d.get("nodes") or {}).get(str(slot)) or {})
         _upd = float(_e.get("updated") or 0)
         _sts = float(_e.get("sample_ts") or 0)
+        # E554（2026-12-13 04:2x–04:5x，slot5 26 分钟 3 连败 / 白下 9.4GB / 0 产出）：
+        # 「最后一轮报告是失败吗」必须能被判出来。tg_pool.report() 成功时把
+        # fails/cooldown 清零，失败时 fails+1；失败多到进冷却后 fails 归零但
+        # cooldown_until 在未来 —— 两个信号合起来覆盖全部失败态，且不需要新字段。
+        _fails = float(_e.get("fails") or 0)
+        _cool = float(_e.get("cooldown_until") or 0)
+        last_was_fail = (_fails > 0) or (_cool > time.time())
         # E500（2026-12-11）：整集平均吞吐作为**速率证据**，优先于最后一段。
         # 现场：slot2 用 4549s 传完 278MB（整集 0.061MB/s，预算内），最后一段
         # 只有 0.042 → cap 0.19GB < 0.25 → 判 skip，之后每 180s 醒一次不领活，
@@ -195,7 +210,18 @@ def main():
         _fresh_sec = float(os.environ.get("SLOW_SLOT_JOB_EVIDENCE_SEC", str(6 * 3600)))
     except (TypeError, ValueError):
         _fresh_sec = 6 * 3600.0
-    if _job > 0 and _jts > 0 and (time.time() - _jts) <= _fresh_sec:
+    if last_was_fail and 0 < last:
+        # E554：**最后一轮失败，失败实测就是硬上限。**
+        # 现场（12-12 20:28–20:54 UTC slot5）：账号一小时前还有 5–6MB/s，TG 限速
+        # 掉到 0.13；04:28 的 STALL 报回 last_mbps=0.13，但池表 EWMA 只到 0.25
+        # （ALPHA=0.3 稀释），而「最近整集平均 0.25」又是更早成功那单的，优先级
+        # 高于最后一段 → 下一轮仍判 1.20GB，0.13MB/s 跑 10 分钟必撞 ETA 闸门；
+        # 26 分钟 3 连败、白下 9.4GB、0 产出。代价不对称（估高=整集下载+P1，
+        # 估低=只领小片），所以失败后的下一轮只认这次失败自己的实测。
+        # 成功一次后 fails 归零，E500 的「整集平均」口径立刻恢复。
+        _evid = last
+        _evid_src = "最后一轮失败实测"
+    elif _job > 0 and _jts > 0 and (time.time() - _jts) <= _fresh_sec:
         _evid = _job
         _evid_src = "最近整集平均（%.1fh 前）" % ((time.time() - _jts) / 3600.0)
     if not stale_hit and 0 < _evid < me:
