@@ -67,6 +67,76 @@ def emby_episodes():
     return json.loads(urllib.request.urlopen(req, timeout=60).read().decode()).get("TotalRecordCount")
 
 
+# ── Emby 条目数 vs 台账 key 数：两种量纲，差值不能一律叫「同 Path 重复」 ──────
+# 2026-12-12 18:5x（E539）实测：日报写「Emby 比台账多 13 条（同 Path 重复条目，
+# E125 口径，不计入故障）」，而 clean_dup_items.py dry-run 是 **0 组**；13 条全部
+# 是今天落地的合法多版本（`-HQ` / ` 低码` 与旧片同 key 不同 rel：剑来 5、诛仙 2…）。
+# 根因是量纲：Emby 的 Episode 计数**逐文件**，而 reconcile.ledger_tgdb() **按身份键
+# 去重** —— 合法多版本天然让差值为正。旧备注把这段差值固定归因为「同 Path 重复」，
+# 等于给真正的重复条目发了一张永久免罪符（E107 数集/数剧、E523 secs=429 同族）。
+SURPLUS_GRACE = 2          # 与旧口径一致：±2 条属落地/扫描在途，不判
+
+
+def count_version_extra(rels, key_of):
+    """台账 rel 列表里「同一身份键多份 rel」的额外份数（纯函数，便于单测）。"""
+    seen = {}
+    for rel in rels:
+        k = key_of(rel)
+        if k:
+            seen[k] = seen.get(k, 0) + 1
+    return sum(n - 1 for n in seen.values() if n > 1)
+
+
+def _ledger_version_extra():
+    """合法多版本的额外份数：同 key 不同 rel（`-HQ`/` 低码` 与旧片并存）。
+
+    读 tg.db 只读连接（O(行数)，27k 行实测 <0.1s）；失败返回 None，由
+    surplus_verdict 降级成「需要人工核对」而不是瞎猜。
+    """
+    try:
+        import reconcile as _RC
+        con = sqlite3.connect("file:%s?mode=ro" % _RC.TGDB, uri=True, timeout=30)
+        try:
+            rows = [r[0] for r in con.execute(
+                "select rel from resource_state where rel is not null")]
+        finally:
+            con.close()
+        return count_version_extra(rows, _RC.key_of)
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def surplus_verdict(surplus, versions):
+    """把「Emby 条目数 − 台账 key 数」拆成成因，返回 (level, text)。
+
+    level ∈ {"problem", "note", None}：
+      problem —— 差值无法用合法多版本解释（疑似同 Path 重复 / 幽灵条目）
+      note    —— 差值全部/几乎全部是合法多版本，或宽限内
+      None    —— 差值在 ±SURPLUS_GRACE 内，什么都不用说
+
+    判据顺序固定：先扣合法多版本，再看剩余 —— 不能先假定「Emby 多出来的都是重复」，
+    也不能反过来把真重复当多版本放过。
+    """
+    if surplus is None or surplus <= SURPLUS_GRACE:
+        return None, ""
+    if versions is None:
+        return "note", ("Emby 比台账多 %d 条，台账多版本计数不可读；"
+                        "先跑 clean_dup_items.py（dry-run）核对" % surplus)
+    unexplained = surplus - versions
+    if unexplained > SURPLUS_GRACE:
+        return "problem", ("Emby 比台账多 %d 条：合法多版本 %d 条，仍有 %d 条解释不了"
+                           "（疑似同 Path 重复/幽灵条目）；先跑 clean_dup_items.py（dry-run）"
+                           "与 reconcile.py --json 的 dup_path" %
+                           (surplus, versions, unexplained))
+    if unexplained < 0:
+        # 多版本还没被 Emby 扫到：差值小于多版本数，属在途，不是故障。
+        return "note", ("Emby 比台账多 %d 条 = 合法多版本 %d 条中已进 Emby 的 %d 条，"
+                        "其余 %d 条尚未扫描（在途）" %
+                        (surplus, versions, surplus, -unexplained))
+    return "note", ("Emby 比台账多 %d 条 = 合法多版本 %d 条（同 key 不同 rel：-HQ/低码 并存），"
+                    "其余 %d 条在宽限内（不算故障）" % (surplus, versions, unexplained))
+
+
 def load(p, default):
     try:
         return json.load(open(os.path.join(HERE, p), encoding="utf-8"))
@@ -726,6 +796,13 @@ def main():
     rep["emby_episodes"] = ep
     rep["ledger_keys"] = ledger_n
     rep["emby_surplus"] = (ep - ledger_n) if ledger_n else None
+    # E539：差值拆成「合法多版本」与「解释不了」两段。台账按 key 去重、Emby 逐文件
+    # 计数，`-HQ`/` 低码` 并存天然贡献 +1；只有扣掉它仍有剩余才是真异常。
+    rep["emby_versions"] = _ledger_version_extra()
+    rep["emby_unexplained"] = (
+        (rep["emby_surplus"] - rep["emby_versions"])
+        if (rep["emby_surplus"] is not None and rep["emby_versions"] is not None)
+        else None)
     rep["emby_delta"] = (ep - prev[1]) if prev and prev[1] else None
     hist[today.isoformat()] = {"episodes": ep, "ledger": ledger_n, "ts": rep["ts"]}
     json.dump(hist, open(HIST, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
@@ -844,13 +921,25 @@ def main():
         if led_drop > 0:
             problems.append("台账减少 %d 条（真实删除，查 drop_old / td_sweep 记录）" % led_drop)
         elif surplus is not None and abs(surplus) <= 2:
-            notes.append("Emby 集数 −%d 已收敛到台账（%d=%d，同 Path 重复条目清理，非丢失）"
-                         % (drop, ep, rep["ledger_keys"]))
+            _v = rep.get("emby_versions") or 0
+            if _v:
+                # E539：台账里有多版本（同 key 多 rel）时，Emby 条目数本就应比 key 数多，
+                # 「对齐」可能是版本条目消失，不能默认是同 Path 重复被清掉。
+                notes.append("Emby 集数 −%d 后与台账 key 数对齐（%d≈%d；台账多版本额外 %d 条）"
+                             "—— Emby 逐文件计数，若多版本条目随之消失需核对，"
+                             "不能默认是同 Path 重复清理" % (drop, ep, rep["ledger_keys"], _v))
+            else:
+                notes.append("Emby 集数 −%d 已收敛到台账（%d=%d，同 Path 重复条目清理，非丢失）"
+                             % (drop, ep, rep["ledger_keys"]))
         else:
             problems.append("Emby 集数下降 %d（Emby 与台账差 %s）" % (drop, surplus))
     elif _surplus is not None and _surplus > 2:
-        notes.append("Emby 比台账多 %d 条（同 Path 重复条目，E125 口径，不计入故障）"
-                     % _surplus)
+        # E539：先扣合法多版本，再判剩余 —— 不能把差值一律写成「同 Path 重复」。
+        _lvl, _txt = surplus_verdict(_surplus, rep.get("emby_versions"))
+        if _lvl == "problem":
+            problems.append(_txt)
+        elif _lvl:
+            notes.append(_txt)
     rep["verdict"] = "PASS" if not problems else ("FAIL" if rep["done_3h"] == 0 else "WARN")
     rep["problems"] = problems
     rep["notes"] = notes

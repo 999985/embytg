@@ -30,10 +30,12 @@
    ≥1.6s 元数据间隔、单会话 ≤12 次和连续失败熔断。
 """
 import argparse
+import difflib
 import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import time
 import urllib.parse
@@ -1213,6 +1215,96 @@ def title_variants(series):
     return out[:5]
 
 
+# 2026-12-12（用户口径「画质能选就选最好的，多版本可以共存」）：
+# 同一个 IndexNumber 在源站可能有多条记录。emo 实测 198 组全是同集号不同标题
+# （错号），bangumi 109 组是同标题多版本、其中 35 组第一条 720p、后面有 1080p。
+# 旧逻辑 `e = hit[0]` 既会漏掉后面的高画质，也可能把错号集当成正片。
+_TGDB_PATH = (os.environ.get("EMBYTG_TGDB")
+              or os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg.db"))
+_CANON_TITLE_CACHE = {}
+_CANON_CON = None
+
+
+def _canonical_ep_title(tmdb, season, ep):
+    """catalog_ep 里的 TMDB 规范集标题；查不到返回空串（调用方回退第一条）。"""
+    try:
+        tmdb, season, ep = int(tmdb or 0), int(season), int(ep)
+    except Exception:                                      # noqa: BLE001
+        return ""
+    if tmdb <= 0:
+        return ""
+    key = (tmdb, season, ep)
+    if key in _CANON_TITLE_CACHE:
+        return _CANON_TITLE_CACHE[key]
+    global _CANON_CON
+    title = ""
+    try:
+        if _CANON_CON is None:
+            _CANON_CON = sqlite3.connect(
+                "file:%s?mode=ro" % _TGDB_PATH, uri=True, timeout=5)
+        row = _CANON_CON.execute(
+            "select name from catalog_ep where tmdb_id=? and season=? and ep=? limit 1",
+            key).fetchone()
+        if row and row[0]:
+            title = str(row[0])
+    except Exception:                                      # noqa: BLE001
+        title = ""
+    _CANON_TITLE_CACHE[key] = title
+    return title
+
+
+def _title_key(text):
+    return re.sub(r"[…、；;]+", "", _norm_title(text))
+
+
+def _title_sim(a, b):
+    a, b = _title_key(a), _title_key(b)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    if a in b or b in a:
+        return 0.95
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _best_episode_version(hit, tmdb=0, season=0, ep=0, label=""):
+    """同集号多条：先按标题锁定正确那一集，再在同标题里选最高画质。
+
+    标题以 catalog_ep 的 TMDB 规范标题为准；查不到时以第一条标题为参照。
+    标题全部对不上时保留第一条（通常是正片），绝不拿错号集充高画质。
+    设 EMBYTG_RESOLVE_BEST=0 可回退旧行为（hit[0]）。
+    """
+    if not hit:
+        return None
+    if len(hit) <= 1 or os.environ.get("EMBYTG_RESOLVE_BEST", "1") == "0":
+        return hit[0]
+    canon = _canonical_ep_title(tmdb, season, ep)
+    ref = canon or str(hit[0].get("Name") or "")
+    if not ref:
+        return hit[0]
+    scored = []
+    for e in hit:
+        q = quality_of(e)
+        scored.append((_title_sim(ref, e.get("Name") or ""),
+                       int(q.get("rank") or 0), int(q.get("bitrate") or 0),
+                       int(q.get("size") or 0), q.get("label") or "?",
+                       int(q.get("size") or 0), e))
+    matched = [x for x in scored if x[0] >= 0.6]
+    if not matched:
+        return hit[0]
+    best = max(matched, key=lambda x: (x[1], x[2], x[3]))
+    chosen = best[6]
+    if chosen is not hit[0]:
+        try:
+            print("  ↻ %-20s S%dE%d 同集号 %d 条 -> %s %sMB" % (
+                label, int(season), int(ep), len(hit), best[4],
+                int(best[5] / 1e6)), file=sys.stderr)
+        except Exception:                                  # noqa: BLE001
+            pass
+    return chosen
+
+
 def _l2_conn():
     import sqlite3
     c = sqlite3.connect(_SEARCH_DB, timeout=8)
@@ -1462,7 +1554,7 @@ def resolve_all(g, series, season, ep, host_pref=None, tmdb=0, year=0):
         hit = [x for x in eps if x.get("IndexNumber") == ep]
         if not hit:
             continue
-        e = hit[0]
+        e = _best_episode_version(hit, tmdb, season, ep, label=st.label)
         ms = (e.get("MediaSources") or [{}])[0]
         size = ms.get("Size") or 0
         print("  ✓ %-24s 命中 E%d  %s  %s" % (st.label, ep, human(size), e.get("Name")))
@@ -1527,7 +1619,7 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
         if not hit:
             _empty += 1
             continue
-        e = hit[0]
+        e = _best_episode_version(hit, tmdb, season, ep, label=st.label)
         quality = quality_of(e)
         # 2026-11-15（E132b）：**size=0 的候选既不能用、也不该占源名额。**
         # 实测 ibukifuko.tech / xqd 的 Episodes 不带 MediaSources（返回空数组），
@@ -1791,7 +1883,7 @@ def resolve(g, series, season, ep, host_pref=None, exclude=None, notes=None,
             if notes is not None:
                 notes.append((st.label, "ep_missing"))
             continue
-        e = hit[0]
+        e = _best_episode_version(hit, tmdb, season, ep, label=st.label)
         ms = (e.get("MediaSources") or [{}])[0]
         size = ms.get("Size") or 0
         print("  ✓ %-24s 命中 E%d  %s  %s" % (st.label, ep, human(size), e.get("Name")))

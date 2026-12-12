@@ -1064,10 +1064,24 @@ def _gen_episode_nfo(it, nfo_path):
         except Exception:                                  # noqa: BLE001
             pass
     # TMDB 占位名不要（「第 N 集」「Episode N」）
-    if title and re.fullmatch(r"(第\s*\d+\s*集|Episode\s*\d+|短片\s*\d+)", title.strip()):
+    _ph = bool(title and re.fullmatch(r"(第\s*\d+\s*集|Episode\s*\d+|短片\s*\d+)", title.strip()))
+    if _ph:
         title = ""
     if not title:
-        title = it.get("title") or ""
+        # 2026-12-12 用户反馈「章节是不是现在都不解析呀」：
+        # 遮天 E189 的 NFO 里 <title> 写成了剧名「遮天」，整个剧的分集全叫一个名字。
+        # 根因是这里 fallback 到 it["title"]（=剧名），而 TMDB 对未补全的集只回
+        # 「第 189 集」这种占位名，被上面那行判成空 → 落到剧名兜底。
+        # 兜底顺序改成：TMDB 占位名（可读、能区分集） > 剧名 + 集号 > 剧名。
+        # 剧名单独做标题是最坏的一种：客户端整季显示同一行字，看着像「章节没了」。
+        _epno = it.get("episode")
+        _base = it.get("title") or ""
+        if _ph and it.get("episode") is not None:
+            title = "第 %s 集" % int(it["episode"])
+        elif _epno is not None and _base:
+            title = "%s 第 %s 集" % (_base, int(_epno))
+        else:
+            title = _base
     lines = ['<?xml version="1.0" encoding="utf-8" standalone="yes"?>', "<episodedetails>"]
     lines.append("  <title>%s</title>" % _sx.escape(str(title or "")))
     if it.get("season") is not None:

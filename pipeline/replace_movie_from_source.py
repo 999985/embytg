@@ -1174,6 +1174,15 @@ def _pb_size(st, item_id):
 SWAP_STATE_DIR = os.path.join(HERE, "state", "swap")
 SWAP_LOW_SUFFIX = os.environ.get("COEX_SWAP_LOW_SUFFIX", " 低码")
 SWAP_LOW_MARKS = (" 低码", " 旧")
+# HQ 侧的两种合法拼写：本车道的 ` HQ`（空格）与 tgpipe 洗版落地的 `-HQ`（连字符）。
+# 判据侧同一语义在 invariant_audit.COEX_SUFFIXES —— 这里直接取用，避免两个生产者
+# 各写一份（M68 的教训），漂移由 test_e528 的「判据≡生产者」断言钉住。
+def _hq_marks():
+    import invariant_audit as IA
+    return tuple(IA.COEX_SUFFIXES)
+
+
+SWAP_HQ_MARKS = _hq_marks()
 
 
 def swap_pair(rel):
@@ -1184,11 +1193,62 @@ def swap_pair(rel):
         if stem.endswith(m):
             stem = stem[:-len(m)]
             break
-    if stem.endswith(" HQ"):
-        stem = stem[:-3]
+    for m in sorted(set(SWAP_HQ_MARKS) | set(_hq_marks()), key=len, reverse=True):
+        if stem.endswith(m):
+            stem = stem[:-len(m)]
+            break
     return (folder + "/" + stem + ext,
             folder + "/" + stem + " HQ" + ext,
             folder + "/" + stem + SWAP_LOW_SUFFIX + ext)
+
+
+VIDEO_EXT_SWAP = (".mp4", ".mkv", ".ts", ".mov", ".m4v")
+
+
+def swap_resolve(rel, mnt=None):
+    """把「同集的一对」解析成 (A, HQ, LOW)，磁盘优先。
+
+    E540（2026-12-12 19:xx）：tgpipe 洗版件是 `-HQ` 且**常不带集标题**
+    （`剑来 S01E09 - 2160p-HQ.mp4` 对 `剑来 S01E09 - 一身拳意 - 2160p.mp4`），
+    只按 stem 拼名字会误判「缺文件」。所以：stem 同名可用就用；否则在同一目录按
+    SxxExx 找**唯一**的一份未标记兄弟，扩展名必须相同（换名不改容器格式）。
+    解析不出唯一一对就原样返回 swap_pair 的结果，由 swap_run 的「缺文件」闸挡住。
+    """
+    mnt = mnt or MNT
+    a, h, low = swap_pair(rel)
+    pa, ph = os.path.join(mnt, a), os.path.join(mnt, h)
+    if os.path.exists(pa) and os.path.exists(ph):
+        return a, h, low
+    folder = os.path.dirname(rel)
+    key = _ep_key(os.path.basename(rel))
+    if not key:
+        return a, h, low
+    try:
+        names = os.listdir(os.path.join(mnt, folder))
+    except OSError:
+        return a, h, low
+    ext = os.path.splitext(a)[1].lower()
+    cand = []
+    for n in names:
+        st, ex = os.path.splitext(n)
+        if ex.lower() != ext or _ep_key(n) != key:
+            continue
+        if st.endswith(SWAP_LOW_MARKS):
+            continue
+        cand.append(n)
+    hq_names = [n for n in cand if os.path.splitext(n)[0].endswith(tuple(SWAP_HQ_MARKS))]
+    plain = [n for n in cand if n not in hq_names]
+    if len(hq_names) != 1:
+        return a, h, low
+    hq = folder + "/" + hq_names[0]
+    if os.path.exists(pa):
+        a2 = a
+    elif len(plain) == 1:
+        a2 = folder + "/" + plain[0]
+    else:
+        return a, h, low
+    stem = os.path.splitext(a2)[0]
+    return a2, hq, stem + SWAP_LOW_SUFFIX + os.path.splitext(a2)[1]
 
 
 def swap_gate(mbps_old, mbps_hq, tier, ratio=None):
@@ -1354,10 +1414,61 @@ def _swap_verify(old, low, want_size, need):
     return ok
 
 
+def _swap_assert_version(old, low, size_old=None, tag="换字节后"):
+    """换字节后的硬验收：C6/dedupe 必须把这对判成「合法多版本」。
+
+    00:4x 的事故形状（ADVANCE「并存活不过 1 小时」）：一集刚并存完，30 分钟后
+    `dedupe_episodes` 把旧片当重复删掉。判据（E513/E529/E531/E534）已经认
+    ` 低码` 标记，但**施工后没有任何地方当场断言这件事** —— 判据今天对，明天有人
+    改判据就又静默回归，而用户看到的只是「又变回低画质」。所以这里直接调 C6 的
+    同一函数（不写第二份判据），并顺带查台账：
+      · 两行都在 resource_state；` 低码` 行的 size 必须等于换名前 A 的字节数；
+      · 宽高都探到（宽高为 0 时判据按「档位不可知」判 dup，换完也保不住）；
+      · `classify_identity_group` == "version"。
+    """
+    import invariant_audit as IA
+    con = sqlite3.connect(TGDB, timeout=10)
+    try:
+        rows = {r: con.execute("select width,height,size,dur_sec from resource_state "
+                               "where rel=?", (r,)).fetchone() for r in (old, low)}
+    finally:
+        con.close()
+    ok = True
+    for r, row in rows.items():
+        if not row:
+            print("  ! %s断言：台账缺行 %s" % (tag, r.rsplit("/", 1)[-1][-40:]), flush=True)
+            ok = False
+    if not ok:
+        return False
+    if size_old and int(rows[low][2] or 0) != int(size_old):
+        print("  ! %s断言：降级副本行 size=%s != 换名前 %s"
+              % (tag, rows[low][2], size_old), flush=True)
+        ok = False
+    paths = [(r,) + tuple(rows[r]) for r in (old, low)]
+    verdict = IA.classify_identity_group(paths)
+    print("  %s判据：%s（C6/dedupe 同函数；%.2f vs %.2f Mbps）"
+          % (tag, verdict, IA._line_mbps(rows[old][2], rows[old][3]),
+             IA._line_mbps(rows[low][2], rows[low][3])), flush=True)
+    return ok and verdict == "version"
+
+
+def _swap_load_state(rel):
+    """按 rel 取快照（用户给 A / HQ / LOW 任一个都能命中）。"""
+    for cand in (rel, swap_pair(rel)[0], swap_pair(rel)[1]):
+        p = _swap_state_path(cand)
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    return json.load(f), p
+            except Exception:                                   # noqa: BLE001
+                continue
+    return None, None
+
+
 def swap_run(rel, dry=False):
     """对已并存的一对做同路径换字节；幂等（已换过就只验收）。"""
     import quality_gate as QG                                     # noqa: F401
-    old, hq, low = swap_pair(rel)
+    old, hq, low = swap_resolve(rel)
     pa, pb_, pl = (os.path.join(MNT, r) for r in (old, hq, low))
     folder = os.path.dirname(old)
     print("  swap：\n    A(旧)=%s\n    B(HQ)=%s\n    LOW  =%s"
@@ -1370,6 +1481,7 @@ def swap_run(rel, dry=False):
         need, _b, _t = coexist_need_mbps(old, low)
         _swap_clean_ghost(hq)
         ok = _swap_verify(old, low, os.path.getsize(pa), need)
+        ok = _swap_assert_version(old, low, os.path.getsize(pl)) and ok
         return 0 if ok else 10
     if not (os.path.exists(pa) and os.path.exists(pb_)):
         print("  ⛔ 缺文件：A=%s B=%s（不换）" % (os.path.exists(pa), os.path.exists(pb_)),
@@ -1406,6 +1518,9 @@ def swap_run(rel, dry=False):
     if led != sb:
         print("  ! 台账 size=%s != HQ %d（重建未跟上，见 %s）" % (led, sb, sp), flush=True)
         ok2 = False
+    # 施工后当场断言「C6/dedupe 认这对是合法多版本」：不能等 30 分钟后 dedupe
+    # 把旧片收走才发现（00:4x 事故）。_ 断言失败同样按 VERDICT FAIL 处理。
+    ok2 = _swap_assert_version(old, low, sa) and ok2
     if ok2:
         print("== swap 完成（旧低画质改名 `%s`，仍在库内）：%s =="
               % (SWAP_LOW_SUFFIX.strip(), old.rsplit("/", 1)[-1]), flush=True)
@@ -1415,7 +1530,15 @@ def swap_run(rel, dry=False):
 
 
 def swap_rollback(rel, dry=False):
-    old, hq, low = swap_pair(rel)
+    old, hq, low = swap_resolve(rel)
+    # 快照里存的是**施工时真实用过的**三个名字：HQ 侧常与 A 不同名
+    # （`剑来 S01E09 - 2160p-HQ.mp4` 对 `… - 一身拳意 - 2160p.mp4`），
+    # 只按 stem 重推会把 HQ 还原成不存在的名字。
+    st, _sp = _swap_load_state(rel)
+    if st:
+        old = st.get("old") or old
+        hq = st.get("hq") or hq
+        low = st.get("low") or low
     pa, pb_, pl = (os.path.join(MNT, r) for r in (old, hq, low))
     if not (os.path.exists(pa) and os.path.exists(pl)) or os.path.exists(pb_):
         print("  不在换字节状态（A=%s LOW=%s B=%s），不动作"
@@ -1437,6 +1560,7 @@ def swap_rollback(rel, dry=False):
     print("  renames 已反向", flush=True)
     _swap_scan(os.path.dirname(old), old, hq)
     _rescan_ledger()
+    _swap_assert_version(old, hq, tag="回滚后")   # 回滚后也得是合法多版本，不是 dup
     print("  rollback done：用户可见 %s" % [(i.get("Id"), i.get("Path", "").rsplit("/", 1)[-1])
                                           for i in (lambda: _emby_user_items(old))()],
           flush=True)
