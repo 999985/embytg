@@ -798,7 +798,8 @@ def verify_actual_emby(job, width, height, timeout=180, allow_missing=False):
             got_h = int(video.get("Height") or 0)
             last = "%sx%s" % (got_w, got_h)
             if got_w == int(width) and got_h == int(height):
-                floor_endcheck(job, episode, got_w, got_h)   # B3：shadow 记账，不拦
+                # E559：按 QG_FLOOR_ENDCHECK 策略记账/拦截（默认 shadow；2026-12-13 起车道 env 置 block_fake4k）
+                floor_endcheck(job, episode, got_w, got_h)
                 return episode
         if not refreshed and time.time() > deadline - max(30, timeout - 30):
             refresh_episode(job)
@@ -949,15 +950,25 @@ def _ledger_has(rel):
 def reject_droppable(job, has_ledger):
     """被画质门槛拒掉的这份上传件，能不能直接删。
 
-    洗版（upgrade）一律不删：新字节要落在旧片的路径上，target_rel 可能正是
+    洗版（upgrade）默认不删：新字节要落在旧片的路径上，target_rel 可能正是
     旧片自己的名字，删了等于把库里唯一的版本删掉。台账已有行也不删（那是
     已登记的东西）。其余（新增/补缺、没登记）删掉才真释放配额 —— 留着就是
     teldrive 里的孤儿，会把 C1 的 teldrive / 台账差值越撑越大。
+
+    2026-12-13（E559）：洗版要分两种，判据是**路径**而不是 `upgrade` 这个标签：
+      · 换字节（target_rel == old_rel）：那份就是库里唯一的版本，绝不删；
+      · 另存新名（coexist，target_rel != old_rel）：它是一份**没登记的新副本**，
+        拒掉就该删 —— 不删会留下「teldrive 有、台账无」的孤儿（C1 n_only_td +1），
+        而旧片一个字节都没动，删它零风险。
     """
-    if not str((job or {}).get("target_rel") or ""):
+    tgt = str((job or {}).get("target_rel") or "")
+    if not tgt:
         return False
     if job.get("upgrade"):
-        return False
+        old = str(job.get("old_rel") or "")
+        if not old or os.path.normpath(tgt) == os.path.normpath(old):
+            return False
+        return not has_ledger
     return not has_ledger
 
 

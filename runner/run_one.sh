@@ -50,6 +50,12 @@ set -a
 . "$ENV"
 set +a
 
+# 2026-12-13（E559）：落地终检策略（QG_FLOOR_ENDCHECK）随 lane 走。
+# gha_finish 在**控制面**执行（ssh_o），外部节点的 runner.env 不会自动传过去；
+# 不显式带上的话，node2 的落地永远按代码默认（shadow）—— 同一个策略两台机器两种行为。
+# 取值 off|shadow|block|block_fake4k；空 = 不覆盖（默认 shadow）。
+QF_ENV="QG_FLOOR_ENDCHECK='${QG_FLOOR_ENDCHECK:-}'"
+
 # 2026-12-10（E465）：runner.env 里残留的 RUNNER_SLOT 会覆盖上面算好的槽号。
 # node2 的 -3/-4/-5 三份 runner.env 都写着 RUNNER_SLOT=4，于是 slot3/slot5 的
 # pc_upload 全部拿 `--session-slot 4`：
@@ -675,7 +681,7 @@ if [ "$SLOT" = "1" ]; then
     FINISH_RC=0
     for attempt in 1 2; do
       printf '\n=== resume finish attempt %s ===\n' "$attempt" >>"$BASE/work/$CLAIM_RUN/resume.log"
-      ssh_o "cd /opt/embytg/pipeline && timeout 3600 python3 gha_finish.py --run-id '$CLAIM_RUN' --manifest '$MANIFEST'" >>"$BASE/work/$CLAIM_RUN/resume.log" 2>&1
+      ssh_o "cd /opt/embytg/pipeline && $QF_ENV timeout 3600 python3 gha_finish.py --run-id '$CLAIM_RUN' --manifest '$MANIFEST'" >>"$BASE/work/$CLAIM_RUN/resume.log" 2>&1
       FINISH_RC=$?
       if [ "$FINISH_RC" -eq 0 ]; then
         FINISH_OK=1
@@ -1382,7 +1388,7 @@ FINISH_OK=0
 FINISH_RC=0
 for attempt in 1 2; do
   printf '\n=== finish attempt %s ===\n' "$attempt" >>"$WORK/finish.log"
-  ssh_o "cd /opt/embytg/pipeline && timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest /opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >>"$WORK/finish.log" 2>&1
+  ssh_o "cd /opt/embytg/pipeline && $QF_ENV timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest /opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >>"$WORK/finish.log" 2>&1
   FINISH_RC=$?
   if [ "$FINISH_RC" -eq 0 ]; then
     FINISH_OK=1
