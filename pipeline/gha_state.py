@@ -612,8 +612,35 @@ def claim_path_for(lane, job):
     return os.path.join(CLAIM_DIR, "%s.%s.json" % (lane, rid))
 
 
+def ep_rel_prefix(lib, dirname, season):
+    """剧集在库里的相对目录前缀（含末尾斜杠）—— **判据只此一份**。
+
+    2026-12-14（E598）：`make_keep_job()` 手拼 `lib/dir/Season NN/`，漏了库根
+    `TV/`；而 `gha_finish` 的守卫按 `TV/<lib>/<dir>/Season NN/` 判「目标有没有
+    越过已领取剧集目录」→ 代传单每次收尾都抛
+    `manifest 目标越过已领取剧集目录` → 上传成功也不登记 → 3 分钟后重领重传。
+    一个路径约定写在两个地方，就是两次实现；这里收成唯一函数，两侧都调它。
+    """
+    return "TV/%s/%s/Season %02d/" % (lib, dirname, int(season))
+
+
 def write_claim(lane, job):
+    """落一条 claim（**唯一入口**，任何 lane/job 形状都必须过这里）。
+
+    2026-12-14（E598）：`make_keep_job()` 造的 `_keep` 代传单没带 `status`/`ts`，
+    于是写出来的 claim 对 `find_claim()` 不可见（它只认 status=running/failed），
+    `gha_finish.load_claim()` 直接 `找不到可恢复 claim` → 收尾 rc=2 →
+    run_one 归还槽位 → 同一集 3 分钟后又从 `_keep` 被领出来 → 死循环。
+    现场：slot2 05:37–06:18 连领 7 次「假面骑士麦斯 S01E10」（879B claim，27 键无
+    status/ts），4 领 0 成 → P1 claim_no_done。
+
+    根因不是某一个 job 造得不对，而是**这条入口不保证 claim 的可恢复性**。
+    在这里补默认值：任何将来的 job 形状漏了 status/ts 也仍然是可恢复的 claim。
+    只补缺省，不覆盖已有值（finish 显式写 failed/done 时 setdefault 不生效）。
+    """
     os.makedirs(CLAIM_DIR, mode=0o700, exist_ok=True)
+    job.setdefault("status", "running")
+    job.setdefault("ts", int(time.time()))
     _write_json_atomic(claim_path_for(lane, job), job)
 
 

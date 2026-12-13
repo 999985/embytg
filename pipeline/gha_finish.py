@@ -711,8 +711,7 @@ def align_claim_with_manifest(job, manifest, claim_path):
         print("  ~ 按实测改档 %s → %s（%dx%d）：%s"
               % (declared or "-", actual, width, height, name),
               file=sys.stderr, flush=True)
-    prefix = "TV/%s/%s/Season %02d/" % (
-        job["lib"], job["dir"], int(job["season"]))
+    prefix = GS.ep_rel_prefix(job["lib"], job["dir"], int(job["season"]))
     if not target_rel.startswith(prefix):
         raise RuntimeError("manifest 目标越过已领取剧集目录：%s" % target_rel)
     want_key = A.state_key_for(job["tmdb"], job["season"], job["ep"], name)

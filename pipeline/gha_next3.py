@@ -3410,8 +3410,10 @@ def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
     # 目录**必须用队列项里已有的那个**（形如「希尔达 (2018) {tmdb=82456}」）。
     # 自己拼会漏掉年份 → 传完变成一个新的剧目录，库里多出一部假剧。
     dirname = item.get("dir") or "%s {tmdb=%s}" % (item["series"], item["tmdb"])
-    season_dir = "Season %02d" % int(season) if int(season) > 0 else "Specials"
-    rel = "%s/%s/%s/%s" % (lib, dirname, season_dir, fname)
+    # 2026-12-14（E598）：库根 `TV/` 必须由**唯一判据**给出 —— 与 gha_finish 的
+    # 「越过已领取剧集目录」守卫同源（`GS.ep_rel_prefix`）。手拼过一次就漏过 TV/，
+    # 结果是每次收尾都判越界、字节传了 7 遍没一集登记。
+    rel = GS.ep_rel_prefix(lib, dirname, season) + fname
     path = os.path.join(root, rel.replace("/", os.sep))
     try:
         size = os.path.getsize(os.path.join(_keep_dir(), fname))
@@ -3433,6 +3435,12 @@ def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
         "source_label": "local_keep", "source_ua": "", "source_url": "",
         "source_headers": {}, "tg_session_slot": slot,
         "cap_gb": round(int(size) / 1e9, 2), "from_keep": True,
+        # 2026-12-14（E598）：claim 必须自带 status/ts —— gha_finish.find_claim 只认
+        # status=="running"，缺字段 → 收尾永远「找不到可恢复 claim」→ 这一集不记 done
+        # → 每 5 分钟重领重传同一个 1.38GB（实测 8 次 11.09GB）。
+        # 主修在 gha_state.write_claim 的 setdefault（唯一入口兜底）；这里显式声明，
+        # 让 claim 文件自身可读，不依赖下游补字段。
+        "status": "running", "ts": int(time.time()),
     }
 
 def keep_allowed(slot):

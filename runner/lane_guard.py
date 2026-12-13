@@ -77,6 +77,14 @@ def ctrl_leases():
         return None
 
 
+def _slot_of_key(key):
+    """从租约主键里取槽位号：slot:N 或 slot:N:<owner> 都返回 N。"""
+    p = str(key or "").split(":")
+    if len(p) > 1 and p[0] == "slot" and p[1].isdigit():
+        return int(p[1])
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--slot", type=int, required=True)
@@ -121,7 +129,7 @@ def main():
         mine = (own == "localhost" or own.startswith("pc_upload-")
                 or own.startswith("drop-old") or (me and me in own))
         if own and not mine:
-            if key == "slot:%d" % a.slot:
+            if _slot_of_key(key) == a.slot:
                 conflicts.append(("slot 租约被别的主机持有", key, own))
             elif key == "acct:%s" % myfp:
                 conflicts.append(("同一凭据的租约被别的主机持有", key, own))

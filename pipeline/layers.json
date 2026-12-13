@@ -319,6 +319,7 @@
   "runner_parity.py",
   "scan_watch.py",
   "sched_status.py",
+  "screen_upgrade_queue.py",
   "seed_fill_from_gap.py",
   "series_yearfix.py",
   "session_guard.py",
