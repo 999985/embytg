@@ -4793,6 +4793,12 @@ def main():
             break
         if attempts >= a.max_attempts:
             break
+        # 2026-12-13：**慢号的空转成本要压掉。** 实测 slot2 的 SLOW_SLOT_CAP 只有
+        # 0.29GB（该号实测 0.25MB/s），fill 队列里几乎没有 ≤0.29GB 的集，于是它
+        # 每轮把 120 次尝试全部扫完仍 no_job，5 分钟一轮地转（日志 11:45/11:50/11:51/11:55）。
+        # 上限 0.6GB 以下时 20 次尝试足够判定「这段没有它能领的」，别再烧 100 次源查询。
+        if attempts >= 20 and max_bytes and max_bytes <= 600_000_000:
+            break
         # 2026-11-14（E088）：预算/租约类跳过不消耗尝试次数。
         # 原来 `attempts += 1` 打在 try_* 之前，实测一轮 10 次机会里 9 次被
         # hint_fetch_failed / hint_source_busy 吃掉（6h 内 81 条），

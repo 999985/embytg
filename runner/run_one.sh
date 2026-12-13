@@ -797,6 +797,19 @@ BUDGET_WAIT=600
 SIZE_ARG=""
 if [ "${TG_SLOW_SLOT_GATE:-1}" != "0" ]; then
   SLOW_VERDICT="$("$VENV" "$BASE/slow_slot.py" "$SLOT" 2>>"$BASE/logs/slow_slot.err" | head -1)"
+  # 2026-12-13 用户口径：「不要摘掉，并且给他并发数就行，他慢就给他慢慢传就行」。
+  # SLOW_SLOT_FORCE_GO="2,5" 里的槽位：**不让路、不缩体积上限**，按车道默认上限领，
+  # 只是传得慢（预算同步放宽，见下面 EMBYTG_LANE_UPLOAD_BUDGET_SEC）。
+  # 并发不是越多越快 —— pc_upload.jobs_for_rate 的现场 A/B（同号同文件）：
+  # 1 并发 0.663MB/s，2 并发 0.202，4/8 并发约 0.19。限速号按**连接**分额度，
+  # 多开只是把额度切碎。所以「给并发」落成「给活 + 放宽预算」，不动段并发。
+  case ",${SLOW_SLOT_FORCE_GO:-}," in
+    *",$SLOT,"*)
+      SLOW_VERDICT="go"
+      export EMBYTG_LANE_UPLOAD_BUDGET_SEC="${TG_SLOW_FORCE_BUDGET_SEC:-21600}"
+      log "SLOW_SLOT_FORCE_GO slot=$SLOT 按车道默认上限领（预算 ${EMBYTG_LANE_UPLOAD_BUDGET_SEC}s，慢慢传）"
+      ;;
+  esac
   case "$SLOW_VERDICT" in
     skip|skip\ *)
       # 2026-12-12（E510）：**skip 的等待时间由判据自己给。**
