@@ -109,6 +109,19 @@ ub_cli() {
         "cd \"$PIPELINE_DIR\" && $SYSPY upload_health.py$q"
 }
 
+# 2026-12-13（E586）：**按槽钉车道，不写死**。runner.env 里加一行
+# `LANE_PIN_<槽号>=<lane>` 只改那一条 lane 的默认车道；没有该键时逐字节沿用 LANE。
+# 为什么需要：node2 的 slot3/4/5 共享同一份 runner.env（改 LANE 会三条一起变），
+# 而「给 upgrade 一条真实份额」只该动一条。槽号由启动器给（RUNNER_SLOT），
+# env 独占/共享都成立；加槽只需加一行，不改代码。非法值 → 忽略并留一行 stderr（不许 rc=2 风暴）。
+_LANE_PIN_VAR="LANE_PIN_$SLOT"
+_LANE_PIN_VAL="${!_LANE_PIN_VAR:-}"
+if [ -n "$_LANE_PIN_VAL" ]; then
+    case "$_LANE_PIN_VAL" in
+        auto|new|new2|new3|new4|new5|fill|upgrade|upgrade2) RUNNER_LANE="$_LANE_PIN_VAL"; SYSTEM_LANE="$_LANE_PIN_VAL" ;;
+        *) echo "bad $_LANE_PIN_VAR=$_LANE_PIN_VAL（忽略，沿用 LANE=${LANE:-auto}）" >&2 ;;
+    esac
+fi
 MODE="${SYSTEM_LANE:-${LANE:-auto}}"
 # 2026-11-15（E105）：默认交给池子决定，不再写死 3。
 # gha_next3 会用 min(传入值, 可用账号槽位数) 作为真正的并发上限 ——

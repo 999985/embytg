@@ -778,7 +778,8 @@ def verify(series_list, sample=10, strict_emby=False, only_file=None):
                         except Exception:              # noqa: BLE001
                             _src_lacks = False
                     if not _src_lacks:
-                        bad["placeholder"].append(f)
+                        # 存完整路径：repair_placeholders() 要按它定位剧目录去补刮
+                        bad["placeholder"].append(os.path.join(dp, f))
                     else:
                         print("      ⚠ placeholder(来源无此集标题，不算失败): %s" % f)
                 mm = SE.search(f)
@@ -791,7 +792,7 @@ def verify(series_list, sample=10, strict_emby=False, only_file=None):
                         bad["emby_missing"].append(f)
                     elif title and ep.get("Name") != title:
                         bad["name_mismatch"].append(
-                            "%s: emby=%r nfo=%r" % (f[:26], ep.get("Name"), title))
+                            "%s | emby=%r nfo=%r" % (target_path, ep.get("Name"), title))
                 elif mm and not sid:
                     bad["emby_missing"].append(f)
                 elif mm and sid:
@@ -807,7 +808,7 @@ def verify(series_list, sample=10, strict_emby=False, only_file=None):
                     if cur_name is None:
                         bad["emby_missing"].append(f)
                     elif title and cur_name != title:
-                        bad["name_mismatch"].append("%s: emby=%r nfo=%r" % (f[:26], cur_name, title))
+                        bad["name_mismatch"].append("%s | emby=%r nfo=%r" % (target_path, cur_name, title))
     return checked, bad
 
 
@@ -947,6 +948,76 @@ def fix_nfo_se_tags(series_list):
                 except OSError:
                     pass
     return fixed
+
+
+def repair_placeholders(bad, limit=5):
+    """占位标题 + 数据源已有真名 = **我们漏刮**，不是上游缺数据（E085 口径）。
+
+    2026-12-13：以前只有全量收尾（gha_finish → post_ingest 不带 --verify-only）会跑
+    `nfo_episodes_tmdb`，两小时巡检的 `--verify-only` 碰上就只报 FAIL。实测
+    「古乐风华录」S01E28/E29 当日集在入库时 TMDB 还没给中文名（tgpipe 只能写「第 28 集」），
+    当晚真名才上线（「大婚！央央得熠拿到大结果！」），巡检一直红，直到有人手工补。
+    用户口径是「先处置再报告」，所以巡检也处置：按剧补 NFO（真名优先）→ 推 Emby Name
+    → 复验这批文件；修好就从 bad 里摘掉，修不动才 FAIL 并把原因打出来。
+
+    规模：只在抽样里出现占位时才跑，单轮最多 limit 部剧（env POST_INGEST_PH_FIX_MAX）。
+    """
+    items = list(bad.get("placeholder") or [])
+    if not items:
+        return [], []
+    groups = {}
+    blocked = []
+    for f in items:
+        rel = os.path.relpath(f, MNT).split(os.sep) if f.startswith(MNT) else []
+        if len(rel) >= 2:
+            groups.setdefault((rel[0], rel[1]), []).append(f)
+        else:
+            blocked.append("无法定位剧目录：%s" % str(f)[-60:])
+    done = []
+    for (lib, sdir), files in list(groups.items())[:max(1, limit)]:
+        m = re.search(r"\{tmdb=(\d+)\}", sdir)
+        if not m:
+            blocked.append("%s 无 tmdb 锚点，无法补刮" % sdir[:40])
+            continue
+        tid = m.group(1)
+        try:
+            r1 = subprocess.run(
+                [sys.executable, os.path.join(HERE, "nfo_episodes_tmdb.py"),
+                 "--apply", "--series", tid, "--workers", "4"],
+                capture_output=True, text=True, timeout=600)
+        except Exception as e:                                 # noqa: BLE001
+            blocked.append("%s 补 NFO 异常：%s" % (sdir[:36], str(e)[:80]))
+            continue
+        try:
+            r2 = subprocess.run(
+                [sys.executable, os.path.join(HERE, "nfo_name_to_emby.py"),
+                 "--apply", "--lib", lib, "--workers", "4",
+                 "--series-dir", os.path.join(MNT, lib, sdir)],
+                capture_output=True, text=True, timeout=900)
+        except Exception as e:                                 # noqa: BLE001
+            blocked.append("%s 推 Emby Name 异常：%s" % (sdir[:36], str(e)[:80]))
+            continue
+        still = []
+        for f in files:
+            nfo = os.path.splitext(f)[0] + ".nfo"
+            try:
+                t = nfo_std.title_of(read_text(nfo))
+            except Exception:                                  # noqa: BLE001
+                t = ""
+            if not t or PLACEHOLDER.match(t):
+                still.append(f)
+        if still:
+            blocked.append("%s 补完仍占位 %d/%d 条（tmdb rc=%d / name rc=%d）"
+                           % (sdir[:36], len(still), len(files),
+                              r1.returncode, r2.returncode))
+        else:
+            for f in files:
+                bad["placeholder"].remove(f)
+            done.append((lib, sdir, len(files)))
+    left = list(groups.keys())[max(1, limit):]
+    if left:
+        blocked.append("本轮上限 %d 部，余 %d 部留到下轮" % (max(1, limit), len(left)))
+    return done, blocked
 
 
 def main():
@@ -1109,6 +1180,32 @@ def main():
                 lib, r.returncode, (out.splitlines() or [""])[-1][:90]))
 
     checked, bad = verify(series, a.sample, a.strict_emby, a.verify_file)
+    # 先处置再报告：占位且数据源已有真名 → 巡检也补（见 repair_placeholders 注释）
+    try:
+        _ph_max = int(os.environ.get("POST_INGEST_PH_FIX_MAX") or 5)
+    except Exception:                                          # noqa: BLE001
+        _ph_max = 5
+    _ph_done, _ph_blocked = repair_placeholders(bad, _ph_max)
+    if _ph_done:
+        print("  ① 处置：占位自愈 %d 部 → %s"
+              % (len(_ph_done), "; ".join("%s/%s %d条" % (l, s[:30], n)
+                                          for l, s, n in _ph_done)[:180]))
+        # 抽样时判定发生在补刮之前（NFO/Name 都还是旧的），必须重新验收这几部剧，
+        # 否则「占位已修好」却仍带着旧的 name_mismatch 判 FAIL（2026-12-13 实测）。
+        _re = [(l, s) for l, s, _n in _ph_done]
+        for l, s in _re:
+            pre = os.path.join(MNT, l, s) + os.sep
+            for k in bad:
+                bad[k] = [x for x in bad[k] if not str(x).startswith(pre)]
+        try:
+            _c2, _b2 = verify(_re, max(40, a.sample), a.strict_emby, a.verify_file)
+            checked += _c2
+            for k in bad:
+                bad[k].extend(_b2.get(k) or [])
+        except Exception as _e:                                # noqa: BLE001
+            print("      ⚠ 占位修补后复验失败：%s" % str(_e)[:100])
+    for _b in _ph_blocked:
+        print("      ⚠ 占位未修：%s" % _b[:120])
     n_file = sum(len(bad[k]) for k in ("no_nfo", "placeholder", "name_mismatch", "nfo_io"))
     n_emby = len(bad["emby_missing"]) if a.strict_emby else 0
     print("  ④ 验收：抽样 %d 集 → 无NFO %d / 占位 %d / 读回失败 %d / Emby缺 %d / Name不符 %d%s"

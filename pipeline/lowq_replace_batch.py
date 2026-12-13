@@ -210,6 +210,20 @@ def _stream_probe(base, tok, vid, label):
     url = "%s/Videos/%s/stream?Static=true&api_key=%s" % (base, vid, tok)
     cmd = ["curl", "-sSL", "-o", "/dev/null", "-w", "%{http_code} %{size_download}",
            "-r", "0-2048", "--max-time", "40"]
+    # 2026-12-13（E-hq）：**必须带 UA**。302 落点是 `media.emby.pro`（Cloudflare 背后的
+    # 静态回源），它对 `curl/*` 和空 UA 一律返回 **403 + 10 字节**，对 Emby/Hills UA
+    # 返回 206 + 真数据（实测同一 URL：UA=Hills 206/2049B，UA=curl 403/10B）。
+    # 不带 UA 时每一部换成真 4K 的片都被判「候选全部拉不动」，8 部低于兜底线的电影
+    # 全进死胡同，整条换片车道每晚 0 成功——是判据错，不是源死。
+    # UA 复用 movie_source_probe.UA（与 src_login / replace_movie_from_source 同一条）。
+    try:
+        import movie_source_probe as _P
+        _ua = _P.UA
+    except Exception:                                          # noqa: BLE001
+        # 兜底也必须是**非 curl** 的 UA：CDN 只认客户端 UA，空 UA 等于 403。
+        _ua = "Hills Windows/1.5.1 (windows; 19041.vb_release.191206-1406)"
+    if _ua:
+        cmd += ["-A", _ua]
     try:
         import movie_source_probe as P
         proxy = P._proxy_for(label)

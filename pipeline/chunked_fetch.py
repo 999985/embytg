@@ -20,6 +20,27 @@ import sys
 import time
 
 
+_DEFAULT_UA = "Hills Windows/1.5.1 (windows; 19041.vb_release.191206-1406)"
+
+
+def _ua():
+    """分段下载也必须带客户端 UA（2026-12-13 实测）。
+
+    源站的 `Videos/<id>/stream` 常 302 到 `media.emby.pro`（Cloudflare 静态回源），
+    那里 **UA=curl/* 或空 → 403**（`-f` 于是 rc=22），**UA=客户端 → 206 + 真数据**。
+    换片主下载已经带 `-A SRC_UA`，但 413 回落这条（本模块）没带 ——
+    落点上必然 403，等于「回落一次、白跑一次」。UA 与 src_login /
+    replace_movie_from_source 同一口径，`CHUNKED_UA` 可覆盖。
+    """
+    if os.environ.get("CHUNKED_UA"):
+        return os.environ["CHUNKED_UA"]
+    try:
+        import movie_source_probe as _P
+        return _P.UA or _DEFAULT_UA
+    except Exception:                                          # noqa: BLE001
+        return _DEFAULT_UA
+
+
 def fetch(url, out, size, chunk=64 * 1024 * 1024, retries=4):
     done = os.path.getsize(out) if os.path.exists(out) else 0
     if done > size:
@@ -33,7 +54,7 @@ def fetch(url, out, size, chunk=64 * 1024 * 1024, retries=4):
             ok = False
             for k in range(retries):
                 r = subprocess.run(
-                    ["curl", "-sfL", "-m", "600",
+                    ["curl", "-sfL", "-m", "600", "-A", _ua(),
                      "-r", "%d-%d" % (done, end), url],
                     capture_output=True)
                 body = r.stdout or b""
