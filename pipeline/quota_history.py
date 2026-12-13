@@ -43,23 +43,11 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+from src_guard import is_dead_connect      # noqa: E402  唯一口径在审计写入方
+
 REQ_LOG = os.path.join(HERE, "logs", "source_requests.log")
 TGDB = os.path.join(HERE, "tg.db")
 HIST = os.path.join(HERE, "logs", "quota_history.jsonl")
-
-
-def is_dead_connect(rec):
-    """这条审计行有没有真的碰到源站？
-
-    判据只用两个既存字段：`status == 0`（没有 HTTP 应答）且 `dur_ms == 0`
-    （异常在 socket 建连前/建连瞬间抛出，实测是 DNS 无记录、连接被拒、
-    被本地代理直接断）。这种情况源站一次请求都没收到，不能计入
-    请求总额、也不能算进「源可用率」的分母 —— 否则会得出「yuntv 一天
-    被请求 106 次、可用率 0%」这种把本地故障记在源站头上的结论。
-    """
-    if "status" not in rec or "dur_ms" not in rec:
-        return False            # 字段缺失的老行按"真请求"处理，宁可多算也别悄悄漏计
-    return int(rec.get("status") or 0) == 0 and int(rec.get("dur_ms") or 0) == 0
 
 
 def count_requests(day):
@@ -71,7 +59,7 @@ def count_requests(day):
     于是 self_audit 的「搜索 vs 列集」占比少算 19%，改进清单连续几天把
     「列集贵」误判成「搜索贵」。判据错在分类，不是阈值。
 
-    2026-12-13（E556）：**本地连不上的行不是「请求」**。审计里 `status=0 且 dur_ms=0`
+    2026-12-13（E558）：**本地连不上的行不是「请求」**。审计里 `status=0 且 dur_ms=0`
     的行是「异常在建立连接前就抛了」（DNS 无记录 / 连接被拒 / 未发出），源站根本没收到
     这一次；把它算进 total 会同时污染两个数：`per_ep`（核心效率指标）被抬高，
     self_audit 的「源可用率」被拉低（实测 yuntv 24h 106 行里 99 行是这种，
@@ -177,7 +165,7 @@ def queue_state():
 def build(day):
     req = count_requests(day)
     ep = count_episodes(day)
-    tot = sum(v for k, v in req.items() if k != "dead")   # E556：死连接不算请求
+    tot = sum(v for k, v in req.items() if k != "dead")   # E558：死连接不算请求
     # 今天还没过完 → 标 partial。**不能拿半天的 per_ep 和整天的比**，
     # 这是本轮差点得出的错误结论（今天 30.92 vs 昨天 8.05，其实只差在没跑完）。
     partial = (day == datetime.date.today().strftime("%Y-%m-%d"))

@@ -51,6 +51,24 @@ if not os.path.exists(SOURCES):
 LOG = os.path.join(HERE, "logs", "source_requests.log")
 
 
+# 2026-12-13（E558）：什么算"源站真的收到过这次请求"。
+# 判据只有一条：有没有 HTTP 应答（status=0 就是没有），且失败得快不快
+# （dur_ms 小于阈值 = 异常发生在建连层：DNS 无记录 / 连接被拒 / 本地代理直接断）。
+# 实测 yuntv 的 `/System/Info/Public` 全是 dur_ms 0~1 的连接被拒；真超时是 25s，
+# 两者差三个数量级，所以用 ms 级阈值就能干净分开（env 可覆盖）。
+# 消费方：quota_history.count_requests（不算进请求数/per_ep）、
+#         self_audit.source_health（不算进可用率分母）。
+DEAD_CONNECT_MS = int(os.getenv("EMBYTG_DEAD_CONNECT_MS") or 50)
+
+
+def is_dead_connect(rec):
+    """这条审计行有没有真的碰到源站？没有 → 只记 dead，不算请求。"""
+    if "status" not in rec or "dur_ms" not in rec:
+        return False        # 字段缺失的老行按"真请求"处理，宁可多算也别悄悄漏计
+    return (int(rec.get("status") or 0) == 0
+            and int(rec.get("dur_ms") or 0) <= DEAD_CONNECT_MS)
+
+
 def _proc_name():
     """审计里记的"谁发的"：进程可执行名（不是整条命令行，避免把 token 写进日志）。"""
     try:
@@ -1084,7 +1102,7 @@ class Guard:
                          time.strftime("%H:%M:%S", time.localtime(cu))))
 
     def _audit(self, st, path, status, dur):
-        # 2026-12-13（E556）：加 `proc`（发起进程的可执行名）。审计里出现
+        # 2026-12-13（E558）：加 `proc`（发起进程的可执行名）。审计里出现
         # 「某个固定路径每 14 分钟一条 status=0」时，以前只能靠猜是哪个定时任务
         # （yuntv 的 `/System/Info/Public` 就是这样耗掉 20 分钟人工排查）。
         # 写完这一列，grep 一条 log 就能直接点名调用方。

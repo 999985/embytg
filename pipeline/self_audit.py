@@ -122,10 +122,13 @@ def review(days=7):
     return 0
 
 
+from src_guard import is_dead_connect as _is_dead_connect   # 唯一口径在审计写入方
+
+
 def source_health(reqs):
     """按源汇总请求/成功率。`dead` = 本地没建连的行（status=0 且 dur_ms=0）。
 
-    2026-12-13（E556）：以前把死连接算进分母，yuntv 24h 106 行里 99 行是
+    2026-12-13（E558）：以前把死连接算进分母，yuntv 24h 106 行里 99 行是
     DNS/连接被拒（源站一次都没收到），却被写成"请求 106 次、可用率 0%"——
     把本地网络故障记在源站头上，进而误导"换源/停源"的决策。现在 n 只数真的
     发出的请求，dead 单列：dead 高且 n 小 = 我们这边连不上，不是源挂了。
@@ -135,8 +138,8 @@ def source_health(reqs):
         h = r.get("label") or r.get("host")
         st = r.get("status") or 0
         dur = r.get("dur_ms") or 0
-        if st == 0 and dur == 0:
-            per_host[h][4] += 1        # dead：本地未建连，只留痕
+        if _is_dead_connect(r):
+            per_host[h][4] += 1        # dead：本地未建连（源站没收到），只留痕
             continue
         per_host[h][0] += 1
         if 200 <= st < 300:
