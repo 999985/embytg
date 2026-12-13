@@ -184,6 +184,12 @@ def main():
             s.get("uploaded") or 0, s.get("downloaded") or 0,
             "∞" if (s.get("ratio") or 0) >= 999 else "%.2f" % (s.get("ratio") or 0),
             "?" if s.get("seeding") is None else s.get("seeding"), s.get("hr")))
+        # 新手等级考核进度（2026-12-13 加）：上传增量目标 18GB（赠送 100GB 不计），
+        # 下载增量目标 98GB，做种 118h，积分 3000。这里只报上传/下载增量，做种/积分看 task.php。
+        up_inc = max(0.0, (s.get("uploaded") or 0) - 100.0)
+        log("  考核增量：上传 %.1f/18GB（%.0f%%） 下载 %.1f/98GB（%.0f%%）" % (
+            up_inc, min(100, up_inc / 18 * 100), s.get("downloaded") or 0,
+            min(100, (s.get("downloaded") or 0) / 98 * 100)))
         for x in alerts:
             log("  ! " + x)
         if not alerts:

@@ -33,8 +33,7 @@
   "status_now.py",
   "teldrive_session_guard.py",
   "verify_improvements.py",
-  "wake_check.py",
-  "quality_watch.py"
+  "wake_check.py"
  ],
  "generated": "2026-12-10",
  "legacy": [
@@ -49,8 +48,7 @@
   "patch_new2_flag.py",
   "patch_new2_shard.py",
   "tgstore.py",
-  "tests/test_fake4k_veto.py",
-  "quality_watch.py"
+  "tests/test_fake4k_veto.py"
  ],
  "prod": [
   "adapt_thresholds.py",
@@ -96,6 +94,7 @@
   "pertitle_parallel.sh",
   "pertitle_resume.py",
   "post_ingest.py",
+  "quality_watch.py",
   "quarantine_audit.py",
   "read_verify.py",
   "reconcile.py",
@@ -120,8 +119,7 @@
   "tunnel_heal.py",
   "type_gate.py",
   "type_gate_cron.sh",
-  "upload_health.py",
-  "quality_watch.py"
+  "upload_health.py"
  ],
  "rule": "prod=systemd/timer/run_one 可达；cron=Hermes cron 点名；tool=有 CLI 入口；legacy=无入口也无人调用",
  "tool": [
@@ -168,6 +166,7 @@
   "container_probe.py",
   "coverage_page.py",
   "coverage_server.py",
+  "cspt_sign.py",
   "daily_brief.py",
   "dead_msg_watch.py",
   "dedup_sidecars.py",
@@ -363,7 +362,6 @@
   "web_deploy.sh",
   "web_lookup.py",
   "webapp.py",
-  "xyy_e56_upgrade.py",
-  "quality_watch.py"
+  "xyy_e56_upgrade.py"
  ]
 }

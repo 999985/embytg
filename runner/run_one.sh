@@ -685,6 +685,19 @@ if [ "$SLOT" = "1" ]; then
       FINISH_RC=$?
       if [ "$FINISH_RC" -eq 0 ]; then
         FINISH_OK=1
+        # 2026-12-13 用户口径：「等 fill 和 upgrade 都完成后就进行 new；每 new 一部
+        # 又重新激活 fill」。
+        # new 的严格优先级本来最低（lane_policy PRIORITY=fill,upgrade,new），
+        # 这里补的是「重新激活」：每新入一部剧，立刻重建 fill 队列，把那部剧的缺口
+        # 交给 fill —— 否则要等下一个 2 小时 tick，期间 fill 看不到新剧的缺口。
+        # 后台跑、失败不影响收尾（重建坏了有队列空写保护兜着）。
+        case "$CLAIM_LANE" in
+          new|new2|new3|new4|new5)
+            ( ssh_o "cd /opt/embytg/pipeline && timeout 600 python3 build_three_queues.py --lane fill" \
+                >/dev/null 2>&1 || true ) &
+            log "REACTIVATE_FILL after $CLAIM_LANE（重建 fill 队列，把新剧缺口交给 fill）"
+            ;;
+        esac
         break
       fi
       # 2026-12-12（E529）：43 = 画质门槛的**确定性**拒绝。字节已经 ffprobe 量过，
@@ -766,13 +779,11 @@ else
   done
 fi
 log "START mode=$MODE candidates=$LANES_ORDER"
-# 2026-11-25（E206）：轮转必须在**选完道就走一格**，不能等收尾。
-# 上传断流闸门一按住（连续零进展），run_one 在持有判断处就 exit 0，
-# 永远走不到下面第 546 行的 advance —— 实测 rotation 卡在 0，
-# 四条 lane 全拿 new 打头，份额化形同虚设。
-if [ "$MODE" = "auto" ]; then
-  policy advance
-fi
+# 2026-12-13：车道顺序由 lane_policy 的**严格优先级**决定（fill→upgrade→new），
+# 份额轮盘与 rotation 已删除；这里不再有「推进轮转」这一步。
+# 2026-12-13：份额轮盘已废止（lane_policy 改成严格优先级 fill→upgrade→new），
+# 没有 rotation 可推进，`policy advance` 不再调用。命令本身保留为空操作，
+# 兼容还在跑旧脚本的节点。
 
 # 2026-11-19（E182）：**上传断流闸门**，必须在领 claim 之前问。
 # 03:42–05:41 那两小时：每条 claim 都先把整集从源站下完（配额硬顶），
@@ -833,6 +844,70 @@ if [ "${TG_SLOW_SLOT_GATE:-1}" != "0" ]; then
       fi
       export EMBYTG_LANE_UPLOAD_BUDGET_SEC="$_want"
       log "SLOW_SLOT_FORCE_GO slot=$SLOT 不让路，按实测吞吐领片（预算 ${EMBYTG_LANE_UPLOAD_BUDGET_SEC}s＝墙钟 ${_wall}s−300s）"
+      ;;
+  esac
+  # ── E565 长单模式（per-slot）：把「6 小时慢慢传」变成物理上可能 ─────────────
+  # 2026-12-13（BACKLOG「慢号长单四闸门同源」落地）。先纠正那条里的两个误判：
+  #   ③ gha_state.SLOT_TTL 3h **不是**闸 —— run_one 取租约用 `--ttl 1800`，且
+  #      lease_renew_loop 每 300s 续一次；活着的 lane 永远不会到期。
+  #   ④ claim_reap.SAFE_AGE_MIN 150min **也不是**闸 —— claim_reap 里 `hb=fresh`
+  #      权限高于年龄（实测代码：hb fresh → should=False）。真正会丢活的是心跳断，
+  #      而心跳与 run_one 同命（flock 判活），进程被杀就自己删文件。
+  # 真正的硬墙是 ⑤ systemd 的 TimeoutStartSec（embytg-runner@*.service = 2h）：
+  #   内层把 TG_UPLOAD_TIMEOUT 调到 6h 也没用，第 120 分钟 systemd 直接 SIGTERM
+  #   → 又一种「内层以为有 6h、外层 2h 杀掉」的白传。
+  # 所以「四闸门」实际是三条 + 一道外部门，必须一次改齐：
+  #   ① TG_UPLOAD_TIMEOUT（E466 早停预算 = 它 − 300）
+  #   ② UPLOAD_OUTER_TIMEOUT（**必须在改完 ① 之后重算**，否则 9000s 的外层先杀掉）
+  #   ⑤ unit 的 TimeoutStartSec ≥ ②（本块**先验⑤**，不够就不放行，退回 E563 夹预算）
+  # 放行时才写 SLOW_LONG_SEC；冷路径（槽不在名单里）一个变量都不碰。
+  SLOW_LONG_SEC=""
+  case ",${SLOW_SLOT_LONG_JOB:-}," in
+    *",$SLOT,"*)
+      case ",${SLOW_SLOT_FORCE_GO:-}," in
+        *",$SLOT,"*)
+          _long="${SLOW_LONG_JOB_WALL_SEC:-21600}"
+          case "$_long" in ''|*[!0-9]*) _long=21600 ;; esac
+          [ "$_long" -lt 7200 ] && _long=7200
+          _unit="embytg-runner.service"
+          [ "$SLOT" != "1" ] && _unit="embytg-runner@${SLOT}.service"
+          _uw="$(systemctl show -p TimeoutStartUSec --value "$_unit" 2>/dev/null || true)"
+          # systemd 的时长是组合式（"2h" / "6h 45min" / "infinity"），逐 token 累加。
+          # 顺序不能换：先 *ms 再 *min 再 *h 再 *s（"100ms" 会被 *s 误判成 100 秒）。
+          # 查不到/看不懂一律留空 = 不放行（"看不见" 不能当成 "无上限"）。
+          _uw_sec=""
+          _uw_unlim=0
+          if [ -n "$_uw" ]; then
+            _uw_sec=0
+            for _tok in $_uw; do
+              case "$_tok" in
+                infinity) _uw_unlim=1; _uw_sec=0; break ;;
+                *ms) _uw_sec=$(( _uw_sec + ${_tok%ms} / 1000 )) ;;
+                *min) _uw_sec=$(( _uw_sec + ${_tok%min} * 60 )) ;;
+                *h) _uw_sec=$(( _uw_sec + ${_tok%h} * 3600 )) ;;
+                *s) _uw_sec=$(( _uw_sec + ${_tok%s} )) ;;
+                *) _uw_sec=""; break ;;
+              esac
+            done
+          fi
+          case "$_uw_sec" in ''|*[!0-9]*) _uw_sec="" ;; esac
+          _need=$(( _long + 1800 ))
+          if [ -z "$_uw_sec" ] || { [ "$_uw_unlim" != "1" ] && [ "$_uw_sec" -lt "$_need" ]; }; then
+            log "SLOW_SLOT_LONG_REFUSED slot=$SLOT unit=$_unit TimeoutStartSec=${_uw:-未知} < 需要 ${_need}s（$((_long))s 预算+1800s 余量）—— 内层拉长会被 systemd 先杀，退回夹预算模式"
+          else
+            _prev_bud="${EMBYTG_LANE_UPLOAD_BUDGET_SEC:-未设}"
+            export TG_UPLOAD_TIMEOUT="$_long"
+            UPLOAD_OUTER_TIMEOUT=$(( _long + 1800 ))
+            EMBYTG_LANE_UPLOAD_BUDGET_SEC=$(( _long - 300 ))
+            export EMBYTG_LANE_UPLOAD_BUDGET_SEC
+            SLOW_LONG_SEC="$_long"
+            log "SLOW_SLOT_LONG slot=$SLOT 墙钟 ${_long}s（unit TimeoutStartSec=${_uw}）→ 上传预算 $((_long-300))s、外层 ${UPLOAD_OUTER_TIMEOUT}s、领片预算 $((_long-300))s（覆盖 E563 夹值 ${_prev_bud}s）"
+          fi
+          ;;
+        *)
+          log "SLOW_SLOT_LONG_IGNORED slot=$SLOT 在 SLOW_SLOT_LONG_JOB 里但不在 SLOW_SLOT_FORCE_GO 里（会先被 slow_slot 让路）"
+          ;;
+      esac
       ;;
   esac
   case "$SLOW_VERDICT" in

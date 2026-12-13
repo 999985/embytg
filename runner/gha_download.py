@@ -853,7 +853,23 @@ def main():
     payload = json.load(open(a.job, encoding="utf-8"))
     job = payload.get("job") if payload.get("ok") and isinstance(payload.get("job"), dict) else payload
     if not job.get("source_url"):
-        raise SystemExit("没有可下载的 job")
+        # 2026-12-13（E566）：`_keep` 代传 / 预置字节的 job **没有源地址**。
+        # 旧行为直接 SystemExit("没有可下载的 job") → rc=1，run_one 判
+        # source_download_failed、撤 claim、exit 1 —— 本地已经完整的那一集永远传不上去。
+        # 现场 14:09：slot1 领熔城 S01E09（1.70GB）KEEP_HIT 硬链接成功，
+        # 下一行就 DOWNLOAD failed rc=1，白丢一整集（源站字节早已付过账）。
+        # 判据：没有源可下时，**本地完整文件就是结果**；尺寸对得上就 rc=0 交棒上传。
+        _t = os.path.join(a.out_dir, job.get("name") or "")
+        _exp = int(job.get("size") or 0)
+        try:
+            _have = os.path.getsize(_t) if job.get("name") else 0
+        except OSError:
+            _have = 0
+        if _exp and _have == _exp:
+            print("本地已有完整文件，跳过下载：%s（%d 字节）"
+                  % (job.get("name"), _have), flush=True)
+            raise SystemExit(0)
+        raise SystemExit("没有可下载的 job（本地 %d / 期望 %d 字节）" % (_have, _exp))
     os.makedirs(a.out_dir, exist_ok=True)
     _prune_partials()
     target = os.path.join(a.out_dir, job["name"])
