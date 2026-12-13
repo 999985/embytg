@@ -27,7 +27,7 @@ DB = os.path.join(HERE, "tg.db")
 RETITLE = os.path.join(HERE, "retitle_tmdb.py")
 LOG = os.path.join(HERE, "logs", "relabel_quality.log")
 RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "SD": 0}
-NAME_RE = re.compile(r"-\s*(2160p|1080p|720p|SD)(?=[.\s]|$)")
+NAME_RE = re.compile(r"-\s*(2160p|1440p|1080p|720p|SD)(?=[.\s]|$)")
 
 
 def log(msg):

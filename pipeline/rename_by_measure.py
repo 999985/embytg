@@ -35,26 +35,14 @@ CH = 4413117262
 
 
 def tier(w, h):
-    """与收尾链路 gha_finish.quality_from_dims 逐条对齐（含 1440p 档与 sd 小写）。
+    """命名口径唯一真源 = `quality_gate.tier_canon`（E548/E555，2026-12-13）。
 
-    2026-12-01：本地版本漏了 1440p 档 —— 2560×1440 会被判成 1080p，
-    改名的方向就错了（真 1440p 被降级标成 1080p）。parity 测试现在守着这条。
+    以前这里手抄了一份 1440p 阈值（`h>=1400 or w>=2400`），比闸门松 ——
+    2580x1080 被算成 1440p，candidates() 认为「名==实」，66 条高报永远不出计划。
+    现在只做委托，parity 由回归逐点断言。
     """
-    if h > w:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
-        w, h = h, w
-    if h >= 1800 or w >= 3000:
-        return "2160p"
-    if h >= 1400 or w >= 2400:
-        return "1440p"
-    # E535：5:4 / 4:3 低行数不算 1080p（与 gha_finish.quality_from_dims 同一把尺子）。
-    # 1280x1024 曾判 1080p → 名 1080p 实 720p 的片子永远进不了 candidates()。
-    if 1000 <= h < 1050 and w < 1700:
-        return "720p"
-    if h >= 1000 or w >= 1800:
-        return "1080p"
-    if h >= 700 or w >= 1200:
-        return "720p"
-    return "sd"
+    import quality_gate as QG
+    return QG.tier_canon(w, h)
 
 
 def rank(q):

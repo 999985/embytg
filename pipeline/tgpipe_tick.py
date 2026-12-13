@@ -19,7 +19,7 @@ PY = sys.executable
 
 MIN_PENDING = int(os.environ.get("TGPIPE_MIN_PENDING", "30"))
 BATCH = int(os.environ.get("TGPIPE_BATCH", "20"))
-CHANNELS = os.environ.get("TGPIPE_CHANNELS", "luolimeimei,yingshi9999")
+CHANNELS = os.environ.get("TGPIPE_CHANNELS", "yingshi9999")
 SCAN_LIMIT = os.environ.get("TGPIPE_SCAN_LIMIT", "200")
 
 

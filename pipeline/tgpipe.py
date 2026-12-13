@@ -181,7 +181,10 @@ CHANNELS = [
     ("yingji", 2, "movie_douban"),    # 1080 电影，豆瓣信息块
     ("DYPD_3", 3, "movie_angle"),     # 1080 电影，老片库
     ("tengxun4k", 4, "tv_hash"),      # 剧集，同集 4K + 1080
-    ("luolimeimei", 5, "tv_book"),    # 剧集，单集带剧名
+    # ("luolimeimei", 5, "tv_book"),   # 2026-12-13 删除：4K 实测 1.0-1.3Mbps（假 4K）
+    #   原先只在 systemd 的 TGPIPE_CHANNELS 里排除，代码 CHANNELS 仍留着它 ——
+    #   任何走 CHANNELS 的新路径都会又撞上（channel_fill 12-13 就白扫一遍 +
+    #   往队列塞了假 4K）. 频道只挑“能出好片”的，不能靠调用方各自记得排除。
     ("yingshi9999", 7, "tv_album"),   # 剧集，相册 + 独立标题
     # 2026-12-12 用户新增三个转存源（他一直在转存这几个频道的片）：
     # 先按实测的发帖格式选解析器，并由 scan --why 逐条验证，不凭猜。
@@ -434,18 +437,22 @@ def looks_ad(cap, dur, size):
 
 
 def parse_quality(w, h, cap):
-    """按真实分辨率判画质，**宽度优先**。
+    """按真实分辨率判画质。**两个维度都知道时只认唯一口径**（quality_gate.tier_canon）。
 
-    2026-11-18：原来高度优先（`h>=1000 → 1080p`），于是 1920x800 这种
-    2.40:1 的宽银幕 1080p 片被标成 720p（实测 @yingshi9999 有 7 条）。
-    分档按宽度更稳：3840→2160p、1920→1080p、1280→720p，宽度缺失才用高度。
+    2026-11-18：原来纯高度优先（`h>=1000 → 1080p`），于是 1920x800 这种 2.40:1
+    的宽银幕 1080p 片被标成 720p（实测 @yingshi9999 有 7 条）—— 所以改成 OR 判档。
 
-    ⚠️ 已知缺陷（E548，2026-12-13 画质官，见 BACKLOG）：「宽高都有」时纯宽度
-    分支会把 1440x1080（4:3）判 720p、2880x2160 判 1080p，与命名口径
-    （gha_finish.quality_from_dims / rename_by_measure.tier）不一致。
-    改它必须连同四把尺子一起统一（tier_of 还缺 1440p 档），单改这里会让
-    同一部片在不同车道写出不同档位——所以本轮不动，只登记。
+    2026-12-13（E548/E555）：再往前一步 —— 以前这里是**纯宽度优先**，与收尾/改名
+    的另一把尺子不一致：1440x1080（4:3）判 720p、2880x2160（4:3 真 4K）判 1080p、
+    1080x1920（竖屏 1080p）判 2160p。同一份片在 tgpipe 与 gha 车道会写出不同档位
+    （M57：两把尺子）。现在两维齐全就委托 `quality_gate.tier_canon`；只有缺维度
+    （扫描时消息没带 video 属性）才退回信源标签兜底。
     """
+    w, h = int(w or 0), int(h or 0)
+    if w and h:
+        import quality_gate as QG                       # 无循环依赖（quality_gate 只 import stdlib）
+        t = QG.tier_canon(w, h)
+        return "SD" if t == "sd" else t
     txt = (cap or "").lower()
     if w:
         if w >= 3000:

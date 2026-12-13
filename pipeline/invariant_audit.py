@@ -37,7 +37,7 @@ MNT = "/opt/embytg/mnt/embytg"
 BASE = os.path.join(HERE, "logs", "invariant_baseline.json")
 LOG_REL = "logs/invariant_audit.log"
 LOG = os.path.join(HERE, LOG_REL)
-RANK = {"2160p": 4, "1080p": 3, "720p": 2, "SD": 1}
+RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "SD": 0}
 FLOOR4K = 2.0
 
 
@@ -285,19 +285,15 @@ def dup_groups(rows, recent_rel=()):
 
 
 def tier_of(w, h):
-    if h > w:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
-        w, h = h, w
-    if w >= 3000 or h >= 1800:
-        return "2160p"
-    # E535：5:4 / 4:3 低行数不算 1080p（1280x1024 → 720p）。
-    # A1 错标判据靠这条尺子：不改它，A1 就永远看不见这类高报。
-    if 1000 <= h < 1050 and w < 1700:
-        return "720p"
-    if w >= 1700 or h >= 1000:
-        return "1080p"
-    if w >= 1200 or h >= 700:
-        return "720p"
-    return "SD"
+    """命名/检测唯一口径 = `quality_gate.tier_canon`（E548/E555，2026-12-13）。
+
+    以前这里是第三份手抄表（缺 1440p 档）：2560x1440 被判成 1080p → A7 把
+    「真 1440p + 1080p」的合法多版本判成重复；A1 也看不见「名 1440p 实 1080 行」。
+    返回值沿用本模块惯例：sd 写作 "SD"。
+    """
+    import quality_gate as QG
+    t = QG.tier_canon(w, h)
+    return "SD" if t == "sd" else t
 
 
 A8_ALIVE = []   # 本轮被 read_verify 证明「真读过」的 A8 候选，不计入脏数据（留痕用）
@@ -459,7 +455,7 @@ def collect():
     for rel, w, h, size, dur, landed, kind, note, tmdb in rows:
         k = norm_key(rel)
         landed_of[k] = landed
-        m = re.search(r"-\s*(2160p|1080p|720p|SD)(?=[.\s]|$)", rel)
+        m = re.search(r"-\s*(2160p|1440p|1080p|720p|SD)(?=[.\s]|$)", rel)
         if size == 0:
             bad.setdefault("A4_zero_size", set()).add(k)
         # A3：只报「落地够久还是 0」的。刚落地的文件本来就没探过——

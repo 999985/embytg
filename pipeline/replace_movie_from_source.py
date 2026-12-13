@@ -133,28 +133,41 @@ def _disk_ok(need_gb, path="/opt"):
 
 
 def _run_download(cmd, dst, cap_bytes, min_free_gb=DISK_MIN_FREE_GB, poll_sec=2.0):
-    """跑 curl 并在下载过程中盯体积与磁盘余量。
+    """跑 curl 并在下载过程中盯体积、磁盘余量、**是否还在动**。
 
-    两个必须在下行中拦、不能等下载完再核的东西：
+    三件必须在下行中拦、不能等下载完再核的东西：
       ① 体积：源谎报体积时（台账 2GB、实际推 22GB），curl `--max-filesize`
          只在响应带 Content-Length 时生效，流式源能一路写到盘满；
-      ② 余量：与 lane 并发时 free 掉到 6GB 以下必须立刻停，宁可这一条失败。
+      ② 余量：与 lane 并发时 free 掉到 6GB 以下必须立刻停，宁可这一条失败；
+      ③ 卡死：2026-12-13 实测「守护者们 S01E30」下载 7.5GB 后进程睡 80 分钟、
+         /proc/<pid>/io 零变化，白占 slot1 的账号租约整整一小时。curl 对
+         「连上了但不再给数据」默认不设防 —— 这里按体积停滞做兜底，
+         另外命令行侧加了 --speed-limit/--speed-time 让 curl 自己先退。
 
     返回 (CompletedProcess, 中止原因 or None)。
     """
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     limit = int(cap_bytes * 1.2) if cap_bytes and cap_bytes > 0 else 0
+    try:
+        _stall_sec = float(os.environ.get("EMBYTG_REPLACE_STALL_SEC", "900"))
+    except (TypeError, ValueError):
+        _stall_sec = 900.0
     reason = None
+    last_size, last_grow = -1, time.time()
     while p.poll() is None:
         time.sleep(poll_sec)
         try:
             size = os.path.getsize(dst)
         except OSError:
             size = 0
+        if size > last_size:
+            last_size, last_grow = size, time.time()
         if limit and size > limit:
             reason = "下载体积 %d > 台账×1.2（%d）" % (size, limit)
         elif shutil.disk_usage("/opt").free / 1e9 < min_free_gb:
             reason = "磁盘余量 < %.0fGB" % min_free_gb
+        elif time.time() - last_grow > _stall_sec:
+            reason = "体积 %.2fGB 后 %ds 无增长（卡死）" % (size / 1e9, int(_stall_sec))
         if reason:
             p.kill()
             break
@@ -529,6 +542,67 @@ def _finish_staged(a, path, got, t0):
         raise SystemExit("暂存文件读不回来（旧片未动）")
 
     # ② 换名：旧 → .dup，暂存 → 正式名（只换行，不动字节）
+    #
+    # 2026-12-13 用户口径：「不是换片，是多版本共存」。
+    # 这条链路原来是**改旧片名字 + 最后 drop_old 删旧**，本质还是删旧换新。
+    # 现在默认走并存：旧片一个字节都不动，新片用 「-HQ」 后缀落库，
+    # mtime 回拨到旧片之前让折叠后默认播新高画质（Emby 4.10 同 PUK 组取最早）。
+    # 要回到老的「换片」行为：REPLACE_COEXIST=0。
+    if os.environ.get("REPLACE_COEXIST", "1") == "1":
+        keep_name = stem + "-HQ" + ext
+        keep_rel = folder + "/" + keep_name
+        if _parts_of(keep_name)[0]:
+            _drop_rows(tmp_name)
+            raise SystemExit("并存名已存在（上次残留）：%s" % keep_name)
+        _drop_rows(tmp_name)
+        rk = _register(folder, keep_name, tparts, mime)
+        if rk.returncode not in (0, 3):
+            _register(folder, tmp_name, tparts, mime)
+            raise SystemExit("并存登记失败，新片回到暂存名（旧片未动）")
+        _vfs(folder)
+        if not _wait_mount(keep_rel, got):
+            raise SystemExit("并存文件挂载不可见（旧片未动）：%s" % keep_name)
+        # mtime 回拨：折叠后 Default 取同组最早的 DateCreated（=文件 mtime）
+        try:
+            _bk = int(os.environ.get("COEXIST_MTIME_BACKOFF_S", "3600") or 0)
+            _p_old, _p_new = os.path.join(MNT, rel), os.path.join(MNT, keep_rel)
+            for _ in range(8):
+                if os.path.exists(_p_new):
+                    break
+                time.sleep(2)
+            if _bk > 0 and os.path.exists(_p_old) and os.path.exists(_p_new):
+                _tgt = os.stat(_p_old).st_mtime - _bk
+                if os.stat(_p_new).st_mtime > _tgt:
+                    os.utime(_p_new, (_tgt, _tgt))
+                    print("  并存：新片 mtime 回拨到 %d（旧片 %d）"
+                          % (_tgt, os.stat(_p_old).st_mtime), flush=True)
+        except OSError as e:
+            print("  ! 并存 mtime 回拨失败（Default 可能仍是旧片）：%s"
+                  % str(e)[:60], flush=True)
+        # 侧车 + 读回 + 送扫（对**新**路径做，旧片不动）
+        try:
+            import nfo_gen as NG
+            mm = re.search(r"\{tmdb=(\d+)\}", keep_name)
+            tid = int(mm.group(1)) if mm else 0
+            NG.fetch_movie({"id": tid, "media": os.path.join(MNT, keep_rel)})
+        except Exception as e:                                  # noqa: BLE001
+            print("  侧车跳过：%s" % str(e)[:50], flush=True)
+        ok2, err2, ms2 = RV.verify(keep_rel)
+        print("  并存文件读回：%s %s（%d ms）" % ("OK" if ok2 else "FAIL", err2, ms2), flush=True)
+        if not ok2:
+            raise SystemExit("并存文件读不回来（旧片未动）：%s" % keep_name)
+        sc2 = ES.scan_paths([os.path.join(MNT, keep_rel)])
+        print("  送扫：%s" % {k: v for k, v in (sc2 or {}).items()
+                              if k in ("Created", "Refreshed", "PathNotFound")}, flush=True)
+        _rescan_ledger()
+        try:
+            os.remove(path)
+            print("  本地副本已清理（省 %.2f GB）" % (got / 1e9), flush=True)
+        except Exception as e:                                  # noqa: BLE001
+            print("  本地副本清理跳过：%s" % str(e)[:40], flush=True)
+        print("== 多版本并存完成：%s（旧片保留）==" % keep_name, flush=True)
+        return 0
+
     oparts, ofid = _parts_of(name)
     os.makedirs(BACKUP, exist_ok=True)
     bk = os.path.join(BACKUP, time.strftime("%Y%m%d-%H%M%S") + "-" + name[-40:] + ".json")
@@ -1776,8 +1850,18 @@ def main():
             _cap = int((d or {}).get("size") or 0)
         except Exception:
             _cap = 0
-        cmd = ["curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "5", "-A", SRC_UA] + src_hdr + _proxy_args(a.src) + [
+        cmd = ["curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "5", "-A", SRC_UA] + src_hdr + _proxy_args(a.src) + [url,
                "-o", dst]
+        # 2026-12-13：换片下载卡死 80 分钟、7.5GB 白下（守护者们 S01E30），
+        # 还占着 slot1 的账号租约 → 整条 lane 一小时零产出。
+        # curl 对「连上了但不再给数据」默认不设防，加原生低速退出：
+        # 低于 100KB/s 持续 300s 就自己退（rc=28），比外层轮询更早生效。
+        try:
+            _sl = int(os.environ.get("EMBYTG_REPLACE_SPEED_LIMIT_B", "102400"))
+            _stt = int(os.environ.get("EMBYTG_REPLACE_SPEED_TIME_S", "300"))
+            cmd += ["--speed-limit", str(_sl), "--speed-time", str(_stt)]
+        except (TypeError, ValueError):
+            pass
         if _cap > 0:
             cmd += ["--max-filesize", str(int(_cap * 1.2))]
         if a.limit_rate:

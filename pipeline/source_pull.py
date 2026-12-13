@@ -1140,7 +1140,37 @@ def best_ms(episode):
         ticks = int(ms.get("RunTimeTicks") or 0)
         return int(sz * 8 / (ticks / 1e7)) if (sz and ticks) else 0
 
-    return max(mss, key=_rate)
+    def _tier_ok(ms):
+        """这个版本的**档位**是否达到该档地板（2160p≥3.0 / 1080p≥1.5 / 720p≥0.6）。
+
+        2026-12-13 用户口径：「每个源可能存在多版本，记得考虑」+「画质要高」。
+        纯按码率挑会把 2160p 丢掉（源里常有 2160p 6Mbps + 1080p 8Mbps 并存的集，
+        按码率会选 1080p，等于白不要 4K 版）；纯按档位挑又会把
+        「标 2160p 实际 1.5Mbps 的假 4K」当最优，被质量闸一票否决后整集没候选。
+        所以判定顺序是：**先看档位是否达标 → 再看档位高低 → 最后看码率**。
+        假 4K 档位不达标，自然让位给达标的 1080p。
+        """
+        try:
+            v = next((s for s in (ms.get("MediaStreams") or [])
+                      if s.get("Type") == "Video"), {})
+            h = int(v.get("Height") or 0)
+            w = int(v.get("Width") or 0)
+            mb = _rate(ms) / 1e6 if ms.get("Bitrate") else (
+                (int(ms.get("Size") or 0) * 8 / (int(ms.get("RunTimeTicks") or 1) / 1e7) / 1e6)
+                if ms.get("Size") and ms.get("RunTimeTicks") else 0.0)
+            if h >= 1800 or w >= 3000:
+                floor, rank = 3.0, 4
+            elif h >= 1000 or w >= 1800:
+                floor, rank = 1.5, 3
+            elif h >= 700:
+                floor, rank = 0.6, 2
+            else:
+                floor, rank = 0.15, 1
+            return (1 if mb >= floor else 0), rank
+        except Exception:                                      # noqa: BLE001
+            return 0, 0
+
+    return max(mss, key=lambda ms: _tier_ok(ms) + (_rate(ms),))
 
 
 def quality_of(episode):
@@ -1292,7 +1322,13 @@ def _best_episode_version(hit, tmdb=0, season=0, ep=0, label=""):
                        int(q.get("size") or 0), e))
     matched = [x for x in scored if x[0] >= 0.6]
     if not matched:
-        return hit[0]
+        # 2026-12-13 用户口径：「每个源可能存在多版本，记得考虑」。
+        # 原来这里直接 `return hit[0]` —— 标题全对不上就取**列表第一条**，
+        # 而源站的顺序跟画质无关（常见 1080p 排在 2160p 前面），
+        # 等于白扔同源里更好的那份。改成：先取「相似度最高」的那一档
+        # （仍不许拿低相似的杂项顶正片），再在档内按 档位→码率→体积 取最优。
+        _top = max(x[0] for x in scored)
+        matched = [x for x in scored if x[0] == _top]
     best = max(matched, key=lambda x: (x[1], x[2], x[3]))
     chosen = best[6]
     if chosen is not hit[0]:

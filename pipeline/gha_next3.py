@@ -1517,10 +1517,52 @@ def _stock_ok(c, item=None):
         return True
 
 
+def _size_cap_bytes():
+    """选片的体积软上限（默认 30GB）。
+
+    2026-12-13 用户口径：「虽然选最好的，是 30GB 以内最好的；如果只有超过 30GB
+    的版本，选最低的」。所以体积不是硬拒绝条件，而是**分层偏好**：
+      ① 30GB 以内有候选 → 只在其中挑最好（超大的那份哪怕画质更好也不要）
+      ② 全都超过 30GB   → 取**最小**的那份，别把这一集留成空
+    这样既不被一部 60GB 的片挤爆盘/额度，也不会因为“太大”而永远缺集。
+    """
+    try:
+        return float(os.environ.get("EMBYTG_PICK_SIZE_CAP_GB", "30")) * 1e9
+    except (TypeError, ValueError):
+        return 30e9
+
+
+def apply_size_pref(cands):
+    """按体积软上限做分层：返回 (候选列表, 模式)。"""
+    cap = _size_cap_bytes()
+    within, over = [], []
+    for c in cands or []:
+        try:
+            sz = int(c.get("size") or 0)
+        except (TypeError, ValueError):
+            sz = 0
+        (within if 0 < sz <= cap else over).append(c)
+    if within:
+        return within, "within_cap"
+    if over:
+        return [min(over, key=lambda c: int(c.get("size") or 0))], "only_oversize"
+    return cands or [], ""
+
+
 def fill_target(item, ep, cands, min_bytes, max_bytes):
     if not target_existing(item, ep):
         return None, "no_target"
-    good, reasons = valid_candidates(cands, min_bytes, max_bytes, item=item,
+    cands, _szmode = apply_size_pref(cands)
+    _maxb = max_bytes
+    if _szmode == "only_oversize" and cands:
+        # 只有超大版本时，体积硬闸不能把唯一候选也毙掉 —— 但**不做第二个例外**：
+        # 其它所有闸（画质地板/假 4K/做种）照旧。
+        _maxb = max(int(_maxb or 0), int(cands[0].get("size") or 0))
+        print("  ⚠ %s S%sE%s 只有超过 %.0fGB 的版本，取最小的 %.2fGB"
+              % (item.get("series"), item.get("season"), ep,
+                 _size_cap_bytes() / 1e9, int(cands[0].get("size") or 0) / 1e9),
+              file=sys.stderr, flush=True)
+    good, reasons = valid_candidates(cands, min_bytes, _maxb, item=item,
                                      ctx="%s (tmdb=%s) S%sE%s" % (
                                          item.get("series"), item.get("tmdb"),
                                          item.get("season"), ep))
@@ -1724,6 +1766,13 @@ def _cand_mbps(c):
 
 
 def upgrade_target(item, cands, min_bytes, max_bytes):
+    # 2026-12-13：体积软上限同样适用于升级（30GB 以内挑最好；只有超大的取最小）。
+    cands, _szmode = apply_size_pref(cands)
+    if _szmode == "only_oversize" and cands:
+        max_bytes = max(int(max_bytes or 0), int(cands[0].get("size") or 0))
+        print("  ⚠ 升级 %s 只有超过 %.0fGB 的版本，取最小的 %.2fGB"
+              % (item.get("series"), _size_cap_bytes() / 1e9,
+                 int(cands[0].get("size") or 0) / 1e9), file=sys.stderr, flush=True)
     current_rank = rank_of(item.get("current_quality"))
     good = [c for c in cands if rank_of(c["quality"]["label"]) > current_rank]
     # 注意：同画质替换的目标文件名与现有文件**完全相同**（都是 `S01E01 - 1080p.mkv`），

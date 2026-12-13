@@ -64,26 +64,14 @@ class QualityReject(RuntimeError):
 
 
 def quality_from_dims(width, height):
-    width, height = int(width or 0), int(height or 0)
-    if height > width:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
-        width, height = height, width
-    if height >= 1800 or width >= 3000:
-        return "2160p"
-    if height >= 1400 or width >= 2400:
-        return "1440p"
-    # 2026-12-12（E535）：5:4 / 4:3 低行数不算 1080p。
-    # 1280x1024（最短边 1024、长边 1280）被 `height>=1000` 判成 1080p，于是
-    # 「名 1080p 实 720p」在改名前后的两把尺子上都判 名==实，relabel 永远不出计划
-    # （格林童话剧场 S01E11 / 罗小黑战记 S01E01 实测 1280x1024）。
-    # 判据与 A1 错标同一条：最短边 <1050 且 长边 <1700 → 720p。
-    # 1918x1036（裁切母版，长边≥1700）与 1440x1080（最短边≥1050）不受影响。
-    if 1000 <= height < 1050 and width < 1700:
-        return "720p"
-    if height >= 1000 or width >= 1800:
-        return "1080p"
-    if height >= 700 or width >= 1200:
-        return "720p"
-    return "sd"
+    """命名口径唯一真源 = `quality_gate.tier_canon`（E548/E555，2026-12-13）。
+
+    这里不再维护第二份阈值表：同一对分辨率在收尾、改名、审计、秒转四条链路上
+    必须判出同一档，否则「名==实」会在两条链上各自成立而片子一直是错的
+    （M57 / M67 的同一形状）。保留函数名是因为调用点太多。
+    """
+    import quality_gate as QG
+    return QG.tier_canon(width, height)
 
 
 # ── 落地终检的地板线（B3）──────────────────────────────────────────────────

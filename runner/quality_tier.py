@@ -23,14 +23,26 @@ RANK = {t: i for i, t in enumerate(TIERS)}
 
 
 def quality_from_dims(width, height):
-    """宽高 → 画质档（宽优先）。宽高任一缺失按 0 处理。"""
+    """宽高 → 画质档。**与 pipeline/quality_gate.tier_canon 逐条一致**（E555）。
+
+    这份是 runner 侧（gha_upload/pc_upload 改名前）的副本，不能 import 控制面代码，
+    所以必须与 tier_canon 同值。任何一处漂移都会让 manifest.name 与 target_rel
+    判不一致（E219/E444 的形状），回归 `test_e555_1440p_boundary` 逐点断言。
+
+    2026-12-13：1440p 只看行数（旧 `height>=1400 or width>=2400` 把 2580x1080
+    宽银幕 1080p 写成 1440p）；1080p 宽度线 1800→1700（与收尾/审计/秒转同一口径）；
+    补 E535 的 5:4/4:3 低行数带（1280x1024 → 720p）。
+    """
     width, height = int(width or 0), int(height or 0)
     if height > width:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
         width, height = height, width
-    if height >= 1800 or width >= 3000:
+    if width >= 3000 or height >= 1800:
         return "2160p"
-    if height >= 1400 or width >= 2400:
+    if height >= 1440:
         return "1440p"
+    if 1000 <= height < 1050 and width < 1700:
+        return "720p"
+    # 1080p 宽度线 1800（1728x720 停 720p、1916x798 算 1080p，见 E219/E444）。
     if height >= 1000 or width >= 1800:
         return "1080p"
     if height >= 700 or width >= 1200:
