@@ -683,7 +683,11 @@ def pool_cooling(path=None, now=None):
         if not isinstance(e, dict):
             continue
         try:
-            left = float(e.get("cooldown_until") or 0) - t
+            # E588（2026-12-14）：运营停泊 `park_until` 与自动冷却分开存，但**都要挡派活**。
+            # 21:30 给 slot2 设的 6h 停泊被 23:27 一单在飞作业的收尾成功擦掉（那单 21:10 就在飞），
+            # 23:30 它又领了一单 2.3h/520MB。停泊只能被时间或人解除。
+            left = max(float(e.get("cooldown_until") or 0),
+                       float(e.get("park_until") or 0)) - t
             slot = int(k)
         except (TypeError, ValueError):
             continue
@@ -1608,6 +1612,30 @@ def fill_target(item, ep, cands, min_bytes, max_bytes):
                                      ctx="%s (tmdb=%s) S%sE%s" % (
                                          item.get("series"), item.get("tmdb"),
                                          item.get("season"), ep))
+
+    # 2026-12-14（E587，质量官）：**假 4K 的持久拒绝要在排序之前摘。**
+    # 事故：下面 2026-12-08 的 `if c.get("qg_fake4k")` 判的是 `good[0]`，
+    # 但 2026-11-30 引入的 rank 重建（`good = [good[i] for i in _idx]`）会先用
+    # `best_pick.admit()` 把「2160p 但 <FLOOR 3.0」的候选丢掉 —— 假 4K 必然 <2.0，
+    # 于是 `good` 变空、函数在 `if not good: return no_valid_source` 就返回，
+    # 那句 `_VETO.mark` 成了死代码。后果：只有假 4K 的集一次否决都不记，
+    # 每轮重搜（12-13 实测 36 个键 96 条 reject，veto 表 where=fill 只 1 条）。
+    # 与 upgrade_target 同一做法：先把 fake 摘出来，摘完为空才算「整集只有假 4K」。
+    # 只要还有非假候选（哪怕被尺寸闸/地板拒），就不 mark —— 否决必须由证据给。
+    _fake = [c for c in good if c.get("qg_fake4k")]
+    if _fake:
+        good = [c for c in good if not c.get("qg_fake4k")]
+        if not good:
+            for _f in _fake:
+                _VETO.mark(item.get("tmdb"), item.get("season"), ep,
+                           {"where": "fill",
+                            "label": ((_f.get("quality") or {}).get("label")),
+                            "mbps": (_f.get("qg") or {}).get("mbps")})
+                QG.log_reject("fill_veto",
+                              "%s S%sE%s" % (item.get("series"), item.get("season"), ep),
+                              _f.get("size"), 0, (_f.get("quality") or {}).get("label"),
+                              (_f.get("qg") or {}).get("mbps"), "fake_4k_veto")
+            return None, "fake_4k_veto"
 
     # 2026-11-30：fill 采用 best_pick 的标准档排序与兜底下限（与 upgrade 口径一致）。
     # 低于 FLOOR（2160p 3.0 / 1080p 1.5 / 720p 0.6）的候选被丢弃；

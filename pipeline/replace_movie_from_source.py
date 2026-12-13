@@ -24,6 +24,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 HERE = "/opt/embytg/pipeline"
@@ -146,13 +147,45 @@ def _run_download(cmd, dst, cap_bytes, min_free_gb=DISK_MIN_FREE_GB, poll_sec=2.
 
     返回 (CompletedProcess, 中止原因 or None)。
     """
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    # errors="replace"：curl 的进度/报错是按 4KB 块吐的，块边界会劈开多字节字符；
+    # 2026-12-14 00:33 实测 communicate() 就是在这里抛 UnicodeDecodeError（0xe7 断在块首），
+    # 把一次「下载其实已完成」的施工变成 rc=1。
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, errors="replace")
+    # E587（2026-12-14 00:18 实测）：**先起抽干线程，再进轮询**。
+    # curl 的进度条写 stdout/stderr，1.66GB 一趟就有 >64KB（该次实测 wchar 超出片体 356,877B）；
+    # 没人读 → 写满管道后 curl 阻塞在 write 里，于是
+    #   ① p.poll() 永不返回：已经下完（文件 == 源 content-length 1656861386）的整片
+    #      被外层判「900s 无增长（卡死）」并**删掉**（同形的「守护者们 S01E30 7.5GB 睡 80 分钟」
+    #      也是这个形状，不是源站不给数据）；
+    #   ② curl 自己的 --speed-limit/--speed-time 时钟也停摆——主循环卡在 write，定时器根本没机会跑。
+    # 所以「让 curl 自己先退」不能替代抽干管道，两件事必须都有。
+    _buf = {"out": [], "err": []}
+
+    def _pump(stream, key):
+        # 按块读（不用 readline）：curl 的进度只用 \r 不换行，readline 会一直攒着一整行
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                _buf[key].append(chunk)
+                if len(_buf[key]) > 64:         # 只留尾部 ~4MB：进度条不许把内存吃满
+                    del _buf[key][:32]
+        except Exception:                       # noqa: BLE001
+            pass
+
+    _pumps = [threading.Thread(target=_pump, args=(p.stdout, "out"), daemon=True),
+              threading.Thread(target=_pump, args=(p.stderr, "err"), daemon=True)]
+    for _t in _pumps:
+        _t.start()
     limit = int(cap_bytes * 1.2) if cap_bytes and cap_bytes > 0 else 0
     try:
         _stall_sec = float(os.environ.get("EMBYTG_REPLACE_STALL_SEC", "900"))
     except (TypeError, ValueError):
         _stall_sec = 900.0
     reason = None
+    complete = False
     last_size, last_grow = -1, time.time()
     while p.poll() is None:
         time.sleep(poll_sec)
@@ -167,11 +200,30 @@ def _run_download(cmd, dst, cap_bytes, min_free_gb=DISK_MIN_FREE_GB, poll_sec=2.
         elif shutil.disk_usage("/opt").free / 1e9 < min_free_gb:
             reason = "磁盘余量 < %.0fGB" % min_free_gb
         elif time.time() - last_grow > _stall_sec:
+            # 字节已经到台账大小 → 是 curl 没收尾，不是源站没给够：不许把整片删掉
+            if cap_bytes and size >= int(cap_bytes * 0.98):
+                complete = True
+                p.kill()
+                break
             reason = "体积 %.2fGB 后 %ds 无增长（卡死）" % (size / 1e9, int(_stall_sec))
         if reason:
             p.kill()
             break
-    out, err = p.communicate()
+    for _t in _pumps:
+        _t.join(timeout=5)
+    for _s in (p.stdout, p.stderr):
+        try:
+            _s.close()
+        except Exception:                       # noqa: BLE001
+            pass
+    out = "".join(_buf["out"])
+    err = "".join(_buf["err"])
+    try:
+        p.wait(timeout=10)
+    except Exception:                           # noqa: BLE001
+        pass
+    if complete and reason is None:
+        return subprocess.CompletedProcess(cmd, 0, out, err), None
     return subprocess.CompletedProcess(cmd, p.returncode, out, err), reason
 
 def _wait_mount(rel, size, timeout=180):
@@ -1850,8 +1902,9 @@ def main():
             _cap = int((d or {}).get("size") or 0)
         except Exception:
             _cap = 0
-        cmd = ["curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "5", "-A", SRC_UA] + src_hdr + _proxy_args(a.src) + [url,
-               "-o", dst]
+        # E587：进度条一律不打（写满管道会阻塞 curl，见 _run_download）；错误信息仍走 stderr
+        cmd = ["curl", "-fL", "-C", "-", "--no-progress-meter", "--retry", "5", "--retry-delay", "5",
+               "-A", SRC_UA] + src_hdr + _proxy_args(a.src) + [url, "-o", dst]
         # 2026-12-13：换片下载卡死 80 分钟、7.5GB 白下（守护者们 S01E30），
         # 还占着 slot1 的账号租约 → 整条 lane 一小时零产出。
         # curl 对「连上了但不再给数据」默认不设防，加原生低速退出：

@@ -137,6 +137,11 @@ def _entry(d, slot):
     e.setdefault("fails", 0)           # 连续失败
     e.setdefault("ok", 0)              # 累计成功区段
     e.setdefault("cooldown_until", 0.0)
+    # E588（2026-12-14）：**运营停泊与自动冷却分开存。**
+    # cooldown_until 是「自动判据」的产物（连败/太慢），成功上报可以清它；
+    # park_until 是「人/值守 agent 的决定」，任何 ok=True 都不许动 —— 21:30 给
+    # slot2 设的 6h 停泊就是被 23:27 一单在飞作业的收尾成功擦掉的。
+    e.setdefault("park_until", 0.0)
     e.setdefault("last_mbps", 0.0)
     # E500（2026-12-11）：最近一次**完整成功**上传的整集平均吞吐。
     # last_mbps 是最后一个区段的速率（含 TG 尾部延迟，噪声大）；预算判据问的是
@@ -154,8 +159,9 @@ def weights(now=None):
     out = {}
     for s in ss:
         e = _entry(d, s["slot"])
-        if float(e.get("cooldown_until") or 0) > now:
-            continue                                   # 冷却中，不分活
+        if max(float(e.get("cooldown_until") or 0),
+               float(e.get("park_until") or 0)) > now:
+            continue                                   # 冷却/停泊中，不分活
         mb = float(e.get("mbps") or 0)
         if mb <= 0:
             w = 1.0                                     # 新号给中性权重
@@ -229,6 +235,27 @@ def report_job(slot, nbytes, secs, ts=None):
             return e
 
 
+def park(slot, sec, reason=None):
+    """运营停泊一个槽：到点自动回池，**任何成功上报都不会解除它**（E588）。
+
+    与 cooldown_until 的区别只有一个，但这个区别是根因：
+    冷却的解除判据是「有新证据表明恢复」（吞吐 ≥ SLOW_MBPS），由 report() 负责；
+    停泊是运营决定（应急降载/等限速解除/避让窗口），只能由时间或人解除。
+    """
+    sec = float(sec or 0)
+    if sec <= 0:
+        return False
+    with _get_lock():
+        with _cross_lock():
+            d = _load()
+            e = _entry(d, slot)
+            e["park_until"] = _now() + sec
+            if reason:
+                e["park_reason"] = str(reason)[:200]
+            _save_unlocked(d)
+            return True
+
+
 @contextlib.contextmanager
 def _cross_lock():
     """跨进程互斥；拿不到锁也照常写（宁可偶发丢一格，不可因为锁坏了不上传）。"""
@@ -271,7 +298,17 @@ def _report_locked(slot, ok, mbps=None, err=None, cap=False):
             # E390：真实吞吐样本时刻。slow_slot 的重测闸门只认它（updated
             # 每次失败都刷新，拿 updated 判「样本过期」等于永不过期）。
             e["sample_ts"] = int(now)
-        e["cooldown_until"] = 0.0
+        # E588（2026-12-14 00:3x）：**活跃冷却不许被「慢成功」擦掉。**
+        # 现场（slot2）：21:30 按 0.064MB/s 实测设了 6h 应急停泊；那一单是 21:10
+        # 就在飞的，23:27 rc=0 收尾，每个区段 ok=True 的 report 都把 cooldown_until
+        # 归零 → 23:30 立刻又领了一单，2.3 小时只搬 520MB。慢号把一单传完只证明
+        # 「它还在慢慢搬」，不证明「Telegram 限速已解除」。
+        # 判据：成功的实测吞吐仍低于 SLOW_MBPS 且冷却尚未到期 → 保留冷却；
+        # 真变快（≥SLOW_MBPS 的区段样本）才解除。失败路径（下面 else）不动。
+        _n = float(mbps or 0)
+        _cd = float(e.get("cooldown_until") or 0)
+        if not (_cd > now and 0 < _n < SLOW_MBPS):
+            e["cooldown_until"] = 0.0
     else:
         e["fails"] = int(e.get("fails") or 0) + 1
         e["last_err"] = (err or "")[:120]
@@ -328,7 +365,8 @@ def snapshot():
     for _slot in sorted(slots):
         s = {"slot": _slot}
         e = _entry(d, s["slot"])
-        cd = float(e.get("cooldown_until") or 0)
+        cd = max(float(e.get("cooldown_until") or 0),
+                 float(e.get("park_until") or 0))
         rows.append({
             "slot": s["slot"],
             "mbps": round(float(e.get("mbps") or 0), 2),
@@ -350,6 +388,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--reset", action="store_true", help="清空池的统计")
     ap.add_argument("--set", nargs=2, metavar=("SLOT", "MBPS"), help="手工设某号吞吐")
+    ap.add_argument("--park", nargs=2, metavar=("SLOT", "SEC"), help="运营停泊某槽 N 秒（成功不解除）")
     a = ap.parse_args()
     if a.reset:
         _save({})
@@ -357,6 +396,9 @@ if __name__ == "__main__":
     elif a.set:
         report(int(a.set[0]), True, float(a.set[1]))
         print("已设置 slot%s = %s MB/s" % (a.set[0], a.set[1]))
+    elif a.park:
+        print("停泊 slot%s %ss → %s" % (a.park[0], a.park[1],
+              "OK" if park(int(a.park[0]), float(a.park[1])) else "无效秒数"))
     print("%-6s %-8s %-6s %-6s %-8s %s" % ("slot", "MB/s", "成功", "连败", "状态", "最近错误"))
     for r in snapshot():
         st = "冷却 %.0fmin" % r["cool_left_min"] if r["cooling"] else "可用"
