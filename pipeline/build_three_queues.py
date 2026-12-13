@@ -418,7 +418,8 @@ def _sweep_repair_done(cur_mbps=None, path=None):
             # 宁可不动，不许误标 done。
             tier = ("2160p" if height >= 1800 else "1080p" if height >= 1000
                     else "720p" if height >= 700 else "sd" if height else "")
-        std = {"2160p": 11.6, "1080p": 4.5, "720p": 2.0, "sd": 0.8}.get(tier)
+        import best_pick as bp       # E592：标准档唯一真源（模块内既有写法，见 _std_mbps）
+        std = bp.STD.get(tier)
         if std is None:
             continue
         if mbps >= std:

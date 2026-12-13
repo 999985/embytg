@@ -25,6 +25,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from embytg_conf import cfg                                  # noqa: E402
+import quality_gate as QG                                    # noqa: E402  E592：达标线唯一真源
 
 CACHE = os.path.join(HERE, ".tmdb_season_counts.json")
 
@@ -91,8 +92,11 @@ def main():
         if dur:
             seas[k]["probed"] += 1
             mbps = (sz or 0) * 8 / dur / 1e6
-            floor = 2.0 if (w or 0) >= 3000 or (h or 0) >= 1800 else (
-                0.8 if (w or 0) >= 1700 or (h or 0) >= 1000 else 0.4)
+            # E592：档位走唯一尺子 tier_canon，数字取唯一真源。旧 `w>=1700` 是 E444 废弃的
+            # 线（1728x720 / 1280x1024 被当 1080p → 拿 0.8 地板误报「低画质」）。
+            _ft = QG.tier_canon(w or 0, h or 0)
+            floor = QG.STOCK_MIN_MBPS.get("1080p" if _ft == "1440p" else _ft,
+                                          QG.STOCK_MIN_MBPS["720p"])
             if mbps >= floor:
                 seas[k]["ok"] += 1
 

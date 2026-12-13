@@ -70,6 +70,15 @@ def _env_float(name, default):
 
 
 STOCK_MIN_MBPS = {"2160p": 2.0, "1080p": 0.8, "720p": 0.4}   # 低于此值 = 该洗
+# ↑ **达标线（存量线）的唯一真源**（E592，2026-12-14）。任何「这档够不够」的判断都从这里取，
+#   不许再抄一张表：coverage_page / library_census / lowq_replace_batch / invariant_audit /
+#   webapp / stage_report / gap_report / daily_ops.bitrate_floor 已全部改成引用本表
+#   （此前 10 处手抄：值一样时不痛，改一处就三处静默漂移 —— E248 抬 2.0→3.0 时只能靠人记得）。
+#   已知缺口（本轮量过，**不擅自补键**）：1440p / sd 没有键 → 各消费者各自兜底：
+#     judge(stock) 视为「不在政策内」（ok=False）；too_low 用 STOCK_FLOOR_DEFAULT=0.6；
+#     coverage/lowq/daily_ops 兜 0.4；census 兜 0.0。
+#   真库实测：1440p 12 行 0 条受影响；sd 228 行里 29 行（0.4–0.6Mbps）在 too_low 口径
+#   「该洗」、在其余口径「达标」—— 补键 = 改政策，写在 BACKLOG 待拍板，不在本轮悄悄定。
 STOCK_FLOOR_DEFAULT = 0.6
 # 2026-11-23：2160p 准入线 4.0 → 2.0，与「2160p ≥2.0Mbps 达标」口径一致。
 # 原来新片准入要 4.0，而 upgrade 收 2.0 —— 同一部 3.2Mbps 的 4K：
@@ -103,26 +112,16 @@ def tier(width, height):
     rename_by_measure.tier 的 w>=3000 or h>=1800）对齐：**闸门不许比它自己写的名字更松**。
     竖屏同样换边判档（2160x3840 是 4K，1080x1920 是 1080p），否则竖屏 4K 也绕过底线。
     1440p/1080p/720p 的边界本轮不动（动它会重分类 1000+ 条存量，与红线无关）。
+
+    E592（2026-12-14）：上面那句「本轮不动」被兑现成一次真错 —— 1080p 的宽度线留在 1920
+    （命名/审计已是 1800），于是 1800–1919 宽、1000–1079 行的宽银幕 1080p（真库 132 行 /
+    43 种形状）被闸门判 720p：地板 0.8→0.4，名字照写 1080p（E505 的原话，换了一档）；
+    720p 同理（960x718 / 1080x716 判 sd）。守护它的回归断言方向写反，所以一直绿。
+    本轮把边界收成一份：**tier() 直接委托 tier_canon()**，闸门与名字永远同档。
+    全库回放：需要「闸门更严」的形状 0 行；判决变化 1 行（神圣之路 1918x798/0.79 →
+    needs_upgrade），落地终检账 397 条重放 0 变化。
     """
-    w, h = int(width or 0), int(height or 0)
-    if h > w:                                  # 竖屏按短边判档（与收尾链路一致）
-        w, h = h, w
-    if w >= 3000 or h >= 1800:
-        return "2160p"
-    # 2026-12-13（E555）：**1440p 是「行数档」，不能靠宽度单独晋级。**
-    # 旧判据 `w>=2560 or h>=1440` 把 2530–2582x1080（2.39:1 宽银幕 1080p）判成
-    # 1440p；入库命名（gha_finish.quality_from_dims / rename_by_measure.tier）
-    # 当年用的 `w>=2400` 更松，于是 66 条「名 1440p、实测 1080 行」的高报在
-    # A1 / relabel / daily_ops 三处同时隐形（M57 同型：尺子与判据同错）。
-    # 现在四把尺子统一：1440p 只由归一化后的高度决定（2560x1440 / 1920x1440 /
-    # 2932x1494 仍是 1440p）。
-    if h >= 1440:
-        return "1440p"
-    if w >= 1920 or h >= 1080:
-        return "1080p"
-    if w >= 1280 or h >= 720:
-        return "720p"
-    return "sd"
+    return tier_canon(width, height)
 
 
 def qual_from_dims(w, h):

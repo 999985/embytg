@@ -24,6 +24,11 @@ import threading
 import time
 import urllib.parse
 
+_PIPE = os.path.dirname(os.path.abspath(__file__))
+if _PIPE not in sys.path:
+    sys.path.insert(0, _PIPE)
+import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
+
 PORT = 8899
 ROOT = "/opt/embytg/www"
 PIPE = "/opt/embytg/pipeline"
@@ -325,7 +330,7 @@ def api_coverage(qs):
         for m in d["movies"]:
             if not m["low"]:
                 continue
-            floor = {"2160p": 2.0, "1080p": 0.8, "720p": 0.4}.get(m["tier"], 0.4)
+            floor = QG.STOCK_MIN_MBPS.get(m["tier"], QG.STOCK_MIN_MBPS["720p"])
             rows.append([m["name"], m["tmdb"], m["tier"], "%.2f Mbps" % m["mbps"],
                          "%.1f Mbps" % floor, "%.2f Mbps" % (m["mbps"] - floor)])
         rows.sort(key=lambda r: float(r[5].split()[0]))

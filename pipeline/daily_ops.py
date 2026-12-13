@@ -22,6 +22,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tgpipe as TP                                             # noqa: E402  画质分档唯一真源
+import quality_gate as QG                                       # noqa: E402  E592：达标线唯一真源
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -168,14 +169,11 @@ def bitrate_floor(w, h):
     1080x1920 的 1920 行过去命中 `h>=1800` → 门槛 2.0，把 1.2Mbps 的正常竖屏
     1080p 记成「假 4K 漏网」。归一后 1080x1920 → 0.8，横屏数值一个不变。
     """
-    w, h = (w or 0), (h or 0)
-    if h > w:                      # 竖屏：长边是 h，交换后 w 恒为长边
-        w, h = h, w
-    if w >= 3000 or h >= 1800:
-        return 2.0
-    if w >= 1700 or h >= 1000:
-        return 0.8
-    return 0.4
+    # E592：判档走唯一尺子 tier_canon（旧 `w>=1700` 是 E444 废弃的线：1728x720 / 1280x1024
+    # 被当 1080p → 拿 0.8 地板误报「入库不达标」；真库 11 行受影响、2 行判决翻正）。
+    _ft = QG.tier_canon(w or 0, h or 0)
+    return QG.STOCK_MIN_MBPS.get("1080p" if _ft == "1440p" else _ft,
+                                 QG.STOCK_MIN_MBPS["720p"])
 
 
 def episode_key_of(rel):

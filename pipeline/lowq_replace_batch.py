@@ -34,7 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "tg.db")
 LOG = os.path.join(HERE, "logs", "lowq_replace.log")
 OUT = os.path.join(HERE, "logs", "lowq_replace_result_%s.json" % time.strftime("%Y%m%d_%H%M"))
-FLOOR = {"2160p": 2.0, "1080p": 0.8, "720p": 0.4}
+FLOOR = QG.STOCK_MIN_MBPS   # E592：达标线唯一真源
 
 # 死胡同记忆（2026-12-10 指挥官）：27 部低于兜底线的片里绝大多数是**确定性死胡同**
 # （无更好候选 / 候选全超 12GB / 候选全是死链），而每晚 01:10 仍逐部重探一遍：

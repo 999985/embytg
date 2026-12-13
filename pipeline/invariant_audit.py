@@ -32,13 +32,16 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import quality_gate as QG      # noqa: E402  E592：假 4K 线与达标线同一棵树
 DB = os.path.join(HERE, "tg.db")
 MNT = "/opt/embytg/mnt/embytg"
 BASE = os.path.join(HERE, "logs", "invariant_baseline.json")
 LOG_REL = "logs/invariant_audit.log"
 LOG = os.path.join(HERE, LOG_REL)
 RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "SD": 0}
-FLOOR4K = 2.0
+FLOOR4K = QG.STOCK_MIN_MBPS["2160p"]   # E592
 
 
 def _stdout_is(path):

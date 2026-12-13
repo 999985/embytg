@@ -4357,6 +4357,34 @@ def effective_max_gb(lane, hour=None):
 TG_POOL_JSON = os.getenv("EMBYTG_TG_POOL", "/opt/embytg-runner/config/tg_pool.json")
 
 
+def cap_to_policy(explicit_gb, lane, hour=None):
+    """E591：任何「外部传进来的上限」都只能是上限的上限，不许抬高车道/时段政策。
+
+    run_one.sh 把 slow_slot.py 的 `go <cap_gb>` 原样当 `--max-size-gb` 传进来。
+    旧代码 `_size_explicit=True` 时只该跳过 E174 的二次限流，却把
+    `effective_max_gb()` 也一起跳过了：号越快 cap 越大（2.7MB/s × 6000s × 0.8 ≈ 13GB），
+    白天 4GB / 凌晨 8GB 的政策被整段绕过。
+
+    实测（72h、354 个带 job.json 的 claim）：26 单（7.3%）超政策，152.5GB、
+    14.18/108.3 上传墙钟小时（13.1%）；其中 05:05 的 11.3GB 单在 slot7
+    `STALL_NO_PART`（27 分钟 + 11.3GB 源站下载）。与 E457（磁盘）/E472（出口余量）
+    同族：上限只能是上限的上限。
+
+    契约：显式值 ≤ 政策 → 原样（慢号吞吐 cap 仍生效，且仍跳过 E174 二次限流）；
+          显式值 > 政策 → 压到政策；缺省/非法/≤0 → 政策值。
+    """
+    policy = effective_max_gb(lane, hour)
+    if explicit_gb is None:
+        return policy
+    try:
+        v = float(explicit_gb)
+    except (TypeError, ValueError):
+        return policy
+    if v <= 0:
+        return policy
+    return round(min(v, policy), 3)
+
+
 def lane_rate_mbps(slot, path=None, max_age_sec=3 * 3600, now=None):
     """读账号池里该槽位的实测吞吐（MB/s）。无数据 / 无该槽 / 样本过期 → 0（=未知）。
 
@@ -4534,7 +4562,8 @@ def main():
     ap.add_argument("--lane", choices=LANES, default="fill")
     ap.add_argument("--max-active", type=int, default=2)
     ap.add_argument("--max-size-gb", type=float, default=None,
-                    help="单集体积上限(GB)；不填=按车道与时段自动（见 effective_max_gb）")
+                    help="单集体积上限(GB)；不填=按车道与时段自动（见 effective_max_gb）。"
+                         "显式值只能压小，不能越过政策上限（E591）")
     ap.add_argument("--disk-cap-gb", type=float, default=None,
                     help="本机磁盘可用上限(GB)：只做上限的上限（与吞吐/时段上限取小），"
                          "不改变 --max-size-gb 的「显式指定」语义")
@@ -4875,8 +4904,12 @@ def main():
                   "detail": ",".join(sorted(allow))})
             return 0
     _size_explicit = a.max_size_gb is not None
-    if a.max_size_gb is None:
-        a.max_size_gb = effective_max_gb(a.lane)
+    if _size_explicit and float(a.max_size_gb) > effective_max_gb(a.lane):
+        # E591：显式值（run_one 的 slow_slot 吞吐 cap）只能压小，不能抬高政策。
+        print("  单集上限 %.2fGB → %.2fGB（车道/时段政策：白天 4GB / 凌晨 8GB / upgrade 8GB；"
+              "显式值只能压小）"
+              % (a.max_size_gb, effective_max_gb(a.lane)), file=sys.stderr, flush=True)
+    a.max_size_gb = cap_to_policy(a.max_size_gb, a.lane)
     max_bytes = int(a.max_size_gb * 1e9)
     min_bytes = int(a.min_size_mb * 1024 * 1024)
     store_ch, store_channels = choose_store_channel()

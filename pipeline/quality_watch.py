@@ -26,9 +26,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(HERE, "logs", "quality_floor_endcheck.jsonl")
 CURSOR = os.path.join(HERE, "logs", ".quality_watch_cursor")
 
-# 标准档（与 best_pick.STD 对齐，改那边这里同步）
-STD = {"2160p": 11.6, "1080p": 4.5, "720p": 2.0, "sd": 0.8}
-FLOOR = {"2160p": 3.0, "1080p": 1.5, "720p": 0.6, "sd": 0.15}
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import best_pick as BP          # noqa: E402
+
+# E592：标准档只认 best_pick.STD（原来手抄一份 + 一句「改那边这里同步」= 已知漂移点）。
+STD = BP.STD
+# 旧的 FLOOR（准入线 3.0/1.5/0.6）在本文件里**没有任何读者**：classify() 用的是生产者写进
+# 账里的 below_floor（gha_finish 落地终检的结论）。没人读的常量就是第二把尺子，删掉。
 
 
 def _tier(rec):

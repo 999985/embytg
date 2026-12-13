@@ -26,7 +26,8 @@ import quality_gate as QG
 PIPE = "/opt/embytg/pipeline"
 DB = os.path.join(PIPE, "tg.db")
 OUT = "/opt/embytg/www/coverage.html"
-FLOOR = {"2160p": 2.0, "1080p": 0.8, "720p": 0.4}
+# E592：达标线只认 quality_gate.STOCK_MIN_MBPS（展示口径不许自成一套，M54/M57 同型）。
+FLOOR = QG.STOCK_MIN_MBPS
 
 
 def clean_name(name):

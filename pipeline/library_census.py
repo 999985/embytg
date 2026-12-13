@@ -28,7 +28,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 TGDB = os.path.join(HERE, "tg.db")
 LOWQ = os.path.join(HERE, ".lowq_library.json")
-FLOOR = {"2160p": 2.0, "1080p": 0.8, "720p": 0.4, "SD": 0.0}
+# E592：达标线只认 quality_gate.STOCK_MIN_MBPS；SD 无政策线 → `or 0.0` 保持「不计入达标率」。
 LOWQ_FRESH_H = float(os.environ.get("LOWQ_FRESH_H", "26"))
 LOWQ_MAX_DRIFT = float(os.environ.get("LOWQ_MAX_DRIFT", "0.01"))
 
@@ -74,7 +74,7 @@ def below_floor_items(rows):
         if (kind or "") != "episode":
             continue
         t = tier_of(w, h)
-        floor = FLOOR.get(t, 0.0)
+        floor = QG.STOCK_MIN_MBPS.get(t) or 0.0
         if not dur or not floor:
             continue
         mbps = (size or 0) * 8 / float(dur) / 1e6
@@ -150,7 +150,7 @@ def main():
             nodur += 1
             continue
         mbps = size * 8 / dur / 1e6
-        floor = FLOOR.get(t, 0)
+        floor = QG.STOCK_MIN_MBPS.get(t) or 0
         if mbps < floor:
             item = (rel, t, round(mbps, 2), floor, size / 1e9)
             below.append(item)

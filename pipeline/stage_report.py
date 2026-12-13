@@ -25,6 +25,9 @@ import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import quality_gate as QG      # noqa: E402  E592：达标线唯一真源
 DB = os.path.join(HERE, "tg.db")
 P1_BASELINE = int(os.environ.get("P1_BASELINE", "1467"))
 
@@ -40,7 +43,16 @@ def emby(path, q=None):
 
 
 def floor_of(name):
-    return 2.0 if "2160p" in name else (0.8 if "1080p" in name else 0.4)
+    """按名字里的档位取达标线（数字只认 quality_gate.STOCK_MIN_MBPS；E592）。
+
+    名字里没有档位 → 按最低档（720p）的线；1440p 折叠成 1080p（与其它粗表同向，往低报）。
+    """
+    for t in ("2160p", "1080p", "720p"):
+        if t in name:
+            return QG.STOCK_MIN_MBPS[t]
+    if "1440p" in name:
+        return QG.STOCK_MIN_MBPS["1080p"]
+    return QG.STOCK_MIN_MBPS["720p"]
 
 
 def scan_quality(days=1):
