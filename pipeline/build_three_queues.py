@@ -332,7 +332,15 @@ def load_upgrade(limit):
                 # E591：priority 里**不再**带 (season, ep) —— 那会让「同剧第 4 集以后」
                 # 永远输给固定几集（每轮重建结果相同 = 确定性饿死）。集号只作最后兜底，
                 # 同优先级内按「最差的先洗」+ 每轮轮换种子排。
-                "priority": (0 if _is_lowq else (2 if qmax < 4 else 1), v["rank"]),
+                # E597（2026-12-14）：A2 必须是**独立优先级类**，不能只靠
+                # reason=low_bitrate。旧写法 priority=(0, rank) 把画质档当第二
+                # 关键字 —— 所有 1080p/720p 低码率（rank 2/3）永远排在 A2
+                # （rank 4）前面。生产实测：队列前 245 条 0 条 A2，735 条 A2
+                # 全在 245–1012 的连续块里；A2 是红线，却排在 200+ 条锦上添花
+                # 之后，日成单再多也修不到它（E596「待修集 748 不动」的真因）。
+                # 类序：-1 = A2，0 = 其它 low_bitrate，1/2 = resolution。
+                "priority": (-1 if _fake4k else
+                             (0 if _is_lowq else (2 if qmax < 4 else 1)), v["rank"]),
                 "mbps": round(_mbps, 2),
                 # E593：A2 标记要带到选取阶段 —— 它必须**不受 PER_SERIES 限制**。
                 # 实测：修好判据后队列里 low_bitrate 仍只有 496 条、足迹 30 集只进 3 集，
@@ -356,7 +364,8 @@ def load_upgrade(limit):
     for x in _pinned:
         x["_pinned"] = True
         x["reason"] = "low_bitrate"
-        x["priority"] = (-1,) + tuple(x["priority"][1:])
+        # E597：pin 必须比 A2 还前（类序 -2），否则 -1 的 A2 会插到 pin 前面。
+        x["priority"] = (-2,) + tuple(x["priority"][1:])
     # E591：同优先级内「最差的先洗」（码率低的先），再按每 2 小时轮换的种子打散，
     # 保证同一部剧里第 4 集以后也能轮到（旧写法每轮结果完全一致 → 确定性饿死）。
     _seed = int(time.time() // 7200)
