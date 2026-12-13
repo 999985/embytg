@@ -117,6 +117,16 @@ def throughput(hours=24, now=None, db=None):
 
 _ELAPSED_RE = re.compile(r"\belapsed=([0-9.]+)s")
 
+# 2026-12-14（E604）：fix 占比的判据按**本仓实际用词**来。旧正则
+# `\bfix|revert|回滚|修正` 在中文提交上恒 0：24h 15 条里 12 条是修复
+# （E591/E595/E596/E597/E598/E599/E600…），报告却写「fix/revert 0 条」——
+# 第④信号（fix 占比高 → 找共同根因）永远不响，读起来还正好相反。
+# 这是**代理指标**：只用于趋势，不做门禁；`拆` 会命中「拆解/拆两半」这类
+# 口径修正，也可能命中「拆分」这类重构 —— 统计上可接受，别拿它判对错。
+FIX_LIKE_RE = re.compile(
+    r"\bfix|revert|回滚|修正|修复|修好|补记|补登|收口|拆|饿死|隐形|白占|白烧|"
+    r"白下|误杀|死代码|卡死|不一致|失败|漏|坏|错|止血|只能压小|判死|作废", re.I)
+
 # 2026-12-12（E515，复盘官）：**窗口化**。旧实现把整份日志（含 12-09 一次
 # 收尾批次的 3995 部）当成「今天的单部成本」，报告中位恒为 39.0 秒 ——
 # 而那批迁移 12-09 22:19 就结束了，今天窗口内一条都没有。
@@ -446,6 +456,19 @@ def ingest_health(window_h=None):
     return st
 
 
+def is_fix_like(subject):
+    """这条提交主题是不是「修复类」。**代理指标**，只用于趋势，不做门禁。
+
+    2026-12-14（E604，复盘官）：旧判据 `\\bfix|revert|回滚|修正` 在本仓恒 0 ——
+    24h 的 15 条提交里 12 条是修复（E591/E595/E596/E597/E598/E599/E600…），
+    报告却写 `fix_like=0`，第④信号（fix 占比高 → 找共同根因）**永远不响**，
+    而且读起来正好相反：「0 条 fix = 在加功能，不是在还债」。
+    判据要按本仓实际用词来（修复/补记/补登/收口/拆/饿死/隐形/白占/误杀/判死…）。
+    这是 M43/M75/M35 同族：指标不随数据形状更新，给出一个自信的错数。
+    """
+    return bool(FIX_LIKE_RE.search(str(subject or "")))
+
+
 def git_churn(n=15):
     try:
         out = subprocess.run(["git", "-C", "/opt/embytg", "log", "--oneline", "-%d" % n],
@@ -453,8 +476,10 @@ def git_churn(n=15):
     except Exception:                                          # noqa: BLE001
         return None
     lines = [x for x in out.splitlines() if x.strip()]
-    fixes = sum(1 for x in lines if re.search(r"\bfix|revert|回滚|修正", x, re.I))
-    return {"commits": len(lines), "fix_like": fixes}
+    fixes = sum(1 for x in lines if is_fix_like(x))
+    # 零分母报 None（无数据 ≠ 0%）：同 _stat_block 的规则。
+    return {"commits": len(lines), "fix_like": fixes,
+            "fix_like_ratio": (round(100.0 * fixes / len(lines), 1) if lines else None)}
 
 
 def main():
@@ -534,7 +559,9 @@ def main():
               % (al["last24h"], al.get("sent", al["last24h"]), al.get("deduped", 0),
                  lv, al["by_kind"]))
     if gt:
-        print("  提交      %d 条，其中 fix/revert %d 条（比例高说明问题多）" % (gt["commits"], gt["fix_like"]))
+        _fr = ("%.0f%%" % gt["fix_like_ratio"]) if gt.get("fix_like_ratio") is not None else "无样本"
+        print("  提交      %d 条，其中 fix/revert %d 条（%s；比例高说明在还债，不是在加功能）"
+              % (gt["commits"], gt["fix_like"], _fr))
     return 0
 
 

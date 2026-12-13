@@ -150,6 +150,21 @@ HIST_MIN_N = int(os.getenv("EMBYTG_SRC_HIST_MIN_N", "30"))      # 样本 >= 30 �
 # 成功率只看**最近**这个窗口：10 天的平均值会把「上周还好、这周全挂」的源判成健康。
 # 实测 yuntv 20 天窗口 19.6%（历史上有过好日子）、最近 48h **0/62**。
 HIST_RECENT_H = float(os.getenv("EMBYTG_SRC_HIST_RECENT_H", "48"))
+# 2026-12-14（自省 P2「源响应慢 aaa.yusen6」）：**单次请求超时按源自己的历史定。**
+# 全局 timeout=25s 是给「大剧集列表」留的余量，但一个挂住的连接也照样吃满 25s。
+# 7 天审计（logs/source_requests.log）：
+#   aaa.yusen6 成功请求 p50=442ms / p90=800ms，无应答 236 次 **平均 25.8s**
+#   → 它 93% 的墙钟花在等一个不会来的应答（6098s vs 468s），单这一个源
+#     一周吃掉 101 分钟 lane 时间 = 全部 status=0 等待的 95%。
+# 判据只看「这个源的时间是否被挂起主导」，不按源名写死：
+#   挂起秒数 / (挂起秒数 + 成功秒数) >= HANG_SHARE 且挂起 >= HANG_MIN_N 次
+#   → 超时收紧到 clamp(avg_ms × FACTOR, FLOOR, 默认)
+# 其余源实测不满足（sfcj 11% / mirror 6% / lite 2%）→ 一个字节都不动；
+# 挂起消失后窗口（HIST_RECENT_H）自然滑出，超时自动回到默认。
+SRC_TIMEOUT_HANG_SHARE = float(os.getenv("EMBYTG_SRC_TIMEOUT_HANG_SHARE", "0.4"))
+SRC_TIMEOUT_HANG_MIN_N = int(os.getenv("EMBYTG_SRC_TIMEOUT_HANG_MIN_N", "10"))
+SRC_TIMEOUT_FLOOR = float(os.getenv("EMBYTG_SRC_TIMEOUT_FLOOR", "8"))
+SRC_TIMEOUT_FACTOR = float(os.getenv("EMBYTG_SRC_TIMEOUT_FACTOR", "6"))
 DEAD_SCORE = float(os.getenv("EMBYTG_SRC_DEAD_SCORE", "0.05"))  # <5% 视为死源，排到最后
 # 2026-11-21：熔断状态原先只活在 Guard 实例里。每个 runner 进程都是新 Guard，
 # fails/cool_until 归零 → 「连续 2 次失败熔断」在跨进程场景下**等于不存在**。
@@ -715,6 +730,14 @@ class HostState:
         # 2026-11-23：历史成功率（来自审计日志，跨进程）。样本不足时回落到会话内统计。
         self.hist_n = 0
         self.hist_ok = 0
+        # 2026-12-14：历史「无应答」统计（status=0），用来判断这个源的时间是否
+        # 被挂起主导 —— 见 SRC_TIMEOUT_HANG_SHARE 处的口径。
+        self.hang_n = 0
+        self.hang_ms = 0.0
+        # 2026-12-14：**成功请求**的平均耗时。avg_ms 把 25s 的挂起也算进分母，
+        # 拿它推超时会得到「挂得越狠、超时越宽」的反向结果（实测 aaa avg=7249ms
+        # 全是被挂起拉高的，成功请求 p50 只有 442ms）。
+        self.ok_avg_ms = 0.0
 
     @property
     def usable(self):
@@ -812,7 +835,8 @@ class Guard:
         不 readlines 整个文件 —— 审计日志会一直增长，O(文件大小) 的读法在百万行时
         会拖慢每一次 Guard 初始化；O(窗口) 才与规模无关。
         """
-        agg = defaultdict(lambda: [0, 0, 0.0])      # label -> [n, ok, sum_ms]
+        agg = defaultdict(lambda: [0, 0, 0.0, 0.0])  # label -> [n, ok, sum_ms, sum_ms_ok]
+        hang = defaultdict(lambda: [0, 0.0])        # label -> [n_zero, sum_ms_zero]
         # 时间戳是定宽字符串（%F %T），直接做**字典序**比较即可，不 strptime（20000 行
         # strptime 要 60ms+，而定宽字符串比较是免费的）。只统计最近 HIST_RECENT_H 小时。
         cutoff = time.strftime("%F %T", time.localtime(time.time() - HIST_RECENT_H * 3600))
@@ -850,15 +874,26 @@ class Guard:
                 slot[1] += 1
             try:
                 if r.get("dur_ms"):
-                    slot[2] += float(r["dur_ms"])
+                    _ms = float(r["dur_ms"])
+                    slot[2] += _ms
+                    if 200 <= status < 300:
+                        slot[3] += _ms
+                    elif status <= 0:
+                        hang[label][0] += 1
+                        hang[label][1] += _ms
             except (TypeError, ValueError):
                 pass
-        for label, (n, ok, ms) in agg.items():
+        for label, (n, ok, ms, ok_ms) in agg.items():
             st = self.states[label]
             st.hist_n = int(n)
             st.hist_ok = int(ok)
             if n:
                 st.avg_ms = float(ms) / n
+            st.ok_avg_ms = (float(ok_ms) / ok) if ok else 0.0
+            hz = hang.get(label)
+            if hz:
+                st.hang_n = int(hz[0])
+                st.hang_ms = float(hz[1])
 
     def _seed_health(self):
         """把别的进程记下的「这个源正在熔断」搬进本会话。
@@ -921,6 +956,36 @@ class Guard:
         return alive + dead
 
     # ---------- 请求 ----------
+    def _req_timeout(self, st, default=25.0):
+        """这个源这一次请求该等多久（2026-12-14）。
+
+        只收紧「时间被挂起主导」的源：挂起秒数占（挂起+成功）总秒数 >= 40%
+        且挂起次数 >= 10。其余源原样返回默认值 —— 它们偶尔慢一次是正常的
+        （sfcj p99 9s、mirror p99 16.8s 都是真在干活，砍了就是丢数据）。
+
+        为什么不用 avg_ms：它把挂起也平均进去，aaa 的 avg=7249ms 里 93% 是
+        25.8s 的无应答；用 avg×6 反而会得出 43s（被默认值截断）＝什么都没改。
+        用**成功请求**的均值推：aaa 693ms×6=4.2s → 落到 8s 地板。
+        """
+        try:
+            n = int(getattr(st, "hist_n", 0) or 0)
+            hn = int(getattr(st, "hang_n", 0) or 0)
+            hang_s = float(getattr(st, "hang_ms", 0.0) or 0.0) / 1000.0
+            ok_s = float(getattr(st, "ok_avg_ms", 0.0) or 0.0) * max(
+                int(getattr(st, "hist_ok", 0) or 0), 0) / 1000.0
+        except (TypeError, ValueError):
+            return default
+        if n <= 0 or hn < SRC_TIMEOUT_HANG_MIN_N or hang_s <= 0:
+            return default
+        share = hang_s / (hang_s + ok_s) if (hang_s + ok_s) > 0 else 0.0
+        if share < SRC_TIMEOUT_HANG_SHARE:
+            return default
+        ok_avg = float(getattr(st, "ok_avg_ms", 0.0) or 0.0)
+        if ok_avg <= 0:
+            return default
+        t = ok_avg * SRC_TIMEOUT_FACTOR / 1000.0
+        return max(SRC_TIMEOUT_FLOOR, min(float(default), t))
+
     def get(self, st, path, search=False, timeout=25):
         if any(p in path for p in FORBIDDEN_PATHS):
             raise RuntimeError("规则禁止访问登录端点：%s" % path)
@@ -933,6 +998,8 @@ class Guard:
                                                                time.localtime(st.cool_until))))
         if st.count >= MAX_PER_HOST:
             raise RuntimeError("源 %s 已达单会话上限 %d 次" % (st.label, MAX_PER_HOST))
+        # 2026-12-14：按源自己的历史收紧超时（只对「时间被挂起主导」的源生效）。
+        timeout = self._req_timeout(st, timeout)
         gap = SEARCH_INTERVAL if search else MIN_INTERVAL
         last_error = None
         # 2026-11-14（E073）：走代理时所有镜像共用同一条出口，
@@ -1184,8 +1251,12 @@ def main():
         rows = sorted(g.states.values(), key=lambda s: -s.score)
         for st in rows:
             tag = "死源→排最后" if st.score < DEAD_SCORE else ""
-            print("  %-24s score=%.3f (n=%d) avg=%5.0fms %s"
-                  % (st.label, st.score, st.hist_n, st.avg_ms, tag))
+            _to = g._req_timeout(st, 25)
+            _totag = ("  to=%.0fs(挂起主导)" % _to) if _to < 25 else ""
+            print("  %-24s score=%.3f (n=%d) avg=%5.0fms ok_avg=%5.0fms hang=%d/%s%s"
+                  % (st.label, st.score, st.hist_n, st.avg_ms, st.ok_avg_ms,
+                     st.hang_n, ("%.0fs" % (st.hang_ms / 1000.0)) if st.hang_ms else "-",
+                     _totag + (" " + tag if tag else "")))
         print("\n本轮探测顺序：%s" % " → ".join(s.label for s in g.order()))
         now = time.time()
         cool = {k: v for k, v in _health_load().items()

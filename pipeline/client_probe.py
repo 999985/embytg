@@ -185,7 +185,7 @@ def fail_key(msg):
         m = re.search(r"rc=(-?\d+)", msg)
         rc = m.group(1) if m else "?"
         return None if rc in _DL_QUIET_RC else "DL_RC%s" % rc
-    # 2026-12-14（E599）：收尾失败必须进同一张表。它是**最贵**的失败 —— 字节
+    # 2026-12-14（E601）：收尾失败必须进同一张表。它是**最贵**的失败 —— 字节
     # 已经整集传完（11.09GB 实测），只是没登记，判据却只看见「0 次成功」。
     # 只认终态那一行 `FINISH failed; claim kept...`；`FINISH attempt N failed`
     # 是重试中的中间态，数进去会把一次失败算成三次。
@@ -257,7 +257,7 @@ def summarize(rows, remote=(), order_rows=None):
         elif msg.startswith("EXIT"):
             d["last_exit_ts"] = t
         elif msg.startswith(("UPLOAD_FAILED", "DOWNLOAD", "FINISH")):
-            # E505（下载）/ E599（收尾）：失败分类只有 `fail_key` 一份实现，
+            # E505（下载）/ E601（收尾）：失败分类只有 `fail_key` 一份实现，
             # 三条路径都从这里进 failed{}/failed_since_done，判据才看得见死在哪一阶段。
             k = fail_key(msg)
             if k:

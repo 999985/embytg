@@ -1015,6 +1015,92 @@ def fix_code_fresh(apply, grace_s=900):
     return out
 
 
+# ── 14. `_keep` 里已经入库的副本 → 删掉（字节已在库，纯重复）────────
+KEEP_DIR = os.environ.get("KEEP_DIR") or "/opt/embytg-runner/_keep"
+CLAIM_DIR = os.path.join(HERE, ".gha_claims")
+
+
+def _keep_target_rows(con, name):
+    """按**文件名精确后缀**查台账，不用 LIKE（文件名里有 `_`/`%` 会被当通配符）。"""
+    return con.execute(
+        "select rel, size from resource_state "
+        "where substr(rel, -length(?)) = ?", (name, name)).fetchall()
+
+
+def _keep_inflight(name):
+    """这一份字节是否正被某个活 claim 用着（run_one 会把它硬链接进工作目录）。"""
+    for p in glob.glob(os.path.join(CLAIM_DIR, "*.json")):
+        try:
+            with open(p, encoding="utf-8") as fh:
+                d = json.load(fh)
+        except Exception:                                  # noqa: BLE001
+            continue
+        if d.get("status") == "running" and str(d.get("name") or "") == name:
+            return True
+    return False
+
+
+def fix_keep_gc(apply):
+    """`_keep` 是「下载完但没传上去」的暂存区，成功入库后原文件没人删 → 只涨不落。
+
+    2026-12-14 实测：`_keep` 里 希尔达 S01E06（1.10GB）/ 紧急呼救：孤星 S01E07（1.12GB）
+    两份**早已在库**（台账 landed_at 05:25/05:27、尺寸逐字节相同），却一直占着与工作区
+    同一块磁盘（`/` 只剩 36G，DISK_HEADROOM_GB=15 正卡着 4K 候选）。
+    判据三层，全过才删：①台账里**恰好一行**同名文件；②挂载上真有这份文件且字节数
+    等于 keep 里那份；③没有任何 running claim 正在用它。任一不满足 → blocked 留证据。
+    """
+    out = {"name": "keep_gc", "found": [], "fixed": [], "blocked": []}
+    if not os.path.isdir(KEEP_DIR):
+        return out
+    con = None
+    try:
+        con = sqlite3.connect(DB, timeout=30)
+        for name in sorted(os.listdir(KEEP_DIR)):
+            fp = os.path.join(KEEP_DIR, name)
+            if not os.path.isfile(fp):
+                continue
+            try:
+                ksize = os.path.getsize(fp)
+            except OSError:
+                continue
+            rows = _keep_target_rows(con, name)
+            item = {"name": name, "gb": round(ksize / 1e9, 2), "rows": len(rows)}
+            if len(rows) != 1:
+                out["blocked"].append(dict(item, why="台账同名 %d 行（要恰好 1 行）" % len(rows)))
+                continue
+            rel, lsize = str(rows[0][0]), int(rows[0][1] or 0)
+            item["rel"] = rel
+            if lsize and lsize != ksize:
+                out["blocked"].append(dict(item, why="台账 %d ≠ keep %d 字节" % (lsize, ksize)))
+                continue
+            mnt = os.path.join(MNT_HOST, rel.replace("/", os.sep))
+            try:
+                msize = os.path.getsize(mnt)
+            except OSError:
+                out["blocked"].append(dict(item, why="挂载上没有这份文件（不能只凭台账删）"))
+                continue
+            if msize != ksize:
+                out["blocked"].append(dict(item, why="挂载 %d ≠ keep %d 字节" % (msize, ksize)))
+                continue
+            if _keep_inflight(name):
+                out["blocked"].append(dict(item, why="有 running claim 正在用它"))
+                continue
+            out["found"].append(item)
+            if apply:
+                try:
+                    os.remove(fp)
+                except OSError as e:
+                    out["blocked"].append(dict(item, why="删除失败：%s" % e))
+                    continue
+                out["fixed"].append("删 %s（%.2fGB，库里已有）" % (name, ksize / 1e9))
+    except Exception as e:                                 # noqa: BLE001
+        out["blocked"].append("keep_gc 异常：%s" % str(e)[:160])
+    finally:
+        if con is not None:
+            con.close()
+    return out
+
+
 CHECKS = {
     "stale_lock": fix_stale_lock,
     "code_fresh": fix_code_fresh,
@@ -1029,6 +1115,7 @@ CHECKS = {
     "statekey": fix_statekey,
     "probe_gap": fix_probe_gap,
     "ghost_series": fix_ghost_series,
+    "keep_gc": fix_keep_gc,
 }
 
 

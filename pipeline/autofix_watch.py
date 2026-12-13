@@ -60,6 +60,7 @@ LABEL = {
     "statekey": "state_key 画质档位迁移",
     "probe_gap": "Emby 空壳账清理/重扫",
     "ghost_series": "空壳 Series 容器（剧改名残留）",
+    "keep_gc": "_keep 里已入库副本回收（三层判据同时成立才删）",
     "mount": "挂载野进程/掉线（只走 unit 重启）",
 }
 

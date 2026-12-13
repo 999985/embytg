@@ -261,7 +261,7 @@ def a2_archived_low(keys):
     return out
 
 
-def a2_open_split(rows):
+def a2_open_split(rows, exempt=()):
     """A2 拆两半：**待修集** vs **保留的旧 4K 副本**（E596，2026-12-14）。
 
     为什么要拆：A2 的存量口径是**文件级**（一行一个 rel），而用户红线是「低画质不删、
@@ -278,14 +278,26 @@ def a2_open_split(rows):
     文件级集合 `bad["A2_fake4k"]` **不动**（swap_batch 的候选来自它，红线也要能数
     到文件），这里只是额外给出「还能推进多少」。
 
-    rows = collect() 里那份 9 元组；返回 (open_keys:set, legacy_files:int)。
+    E598（2026-12-14 06:4x，质量官）：**两半必须和 A2 用同一批文件**。
+    ① `exempt` = A2 已按 E537 减掉的降级副本（` 低码`/` 旧`）norm_key 集；
+       它们不是违例，也不该被算进「已修仍留的旧副本」——否则两半之和 ≠ 文件行合计
+       （实测 743 + 9 = 752，而 A2 现有 748，差的就是 4 份豁免副本）。
+    ② 返回第三个数 `open_files`：待修**集**是身份键去重后的集数，待修**文件行**
+       可能更多（同集两份假 4K）。报「待修 X 集」时必须同时给出文件行，才能
+       `open_files + legacy == 文件行合计` 恒成立（同族 M57/M91：读数没错、
+       量的对象不对；单位混用会让下一轮对不上账）。
+
+    rows = collect() 里那份 9 元组；返回 (open_keys:set, legacy_files:int, open_files:int)。
     """
+    exempt = set(exempt or ())
     best4k, fake = {}, []
     for rel, w, h, size, dur, _landed, kind, _note, tmdb in rows:
         if not (w and h and size and dur):
             continue                      # 没量过宽高/时长：归 A3 未探测，不在这里判
         if tier_of(w, h) != "2160p":
             continue
+        if exempt and norm_key(rel) in exempt:
+            continue                      # E537 豁免的降级副本：不是 A2，两边都不算
         mbps = size * 8 / 1e6 / dur
         ik = identity_key(rel, kind or "episode", tmdb)
         if ik is None:                    # 没有 SxxExx 也没有 tmdb：退回文件自己
@@ -294,13 +306,14 @@ def a2_open_split(rows):
             best4k[ik] = mbps
         if mbps < FLOOR4K:
             fake.append(ik)
-    open_keys, legacy = set(), 0
+    open_keys, legacy, open_files = set(), 0, 0
     for ik in fake:
         if best4k.get(ik, 0.0) < FLOOR4K:
             open_keys.add(ik)
+            open_files += 1
         else:
             legacy += 1
-    return open_keys, legacy
+    return open_keys, legacy, open_files
 
 
 def dup_groups(rows, recent_rel=()):
@@ -352,7 +365,7 @@ A8_ALIVE = []   # 本轮被 read_verify 证明「真读过」的 A8 候选，不
 # E596（2026-12-14）：A2 的**集级拆解**。文件级口径（bad["A2_fake4k"]）是红线存量，
 # 但它把「已经修好、只是按用户红线留着旧副本」的集也算在里面 —— 并存修好的集永远
 # 减不掉，BACKLOG 的「A2 七天内下降」这条验收就永远不成立。这里给出可推进的那一半。
-A2_SPLIT = {"open": 0, "legacy": 0, "files": 0}
+A2_SPLIT = {"open": 0, "open_files": 0, "legacy": 0, "files": 0}
 
 
 def _a8_split_verified(rows, verify):
@@ -563,8 +576,9 @@ def collect():
         bad["A2_fake4k"] = bad["A2_fake4k"] - _a2_exempt
     # E596：集级拆解（待修集 / 已修但按红线留着旧副本）—— 文件级集合不变，
     # 只是把「还能推进多少」单独报出来，让 BACKLOG 的验收有可测的数。
-    _open_keys, _legacy = a2_open_split(rows)
-    A2_SPLIT.update({"open": len(_open_keys), "legacy": _legacy,
+    _open_keys, _legacy, _open_files = a2_open_split(rows, _a2_exempt)
+    A2_SPLIT.update({"open": len(_open_keys), "open_files": _open_files,
+                     "legacy": _legacy,
                      "files": len(bad.get("A2_fake4k") or ())})
 
     return bad, landed_of
@@ -705,10 +719,15 @@ def main():
                 detail.append("%s %s" % (k, line.strip()))
 
     if A2_SPLIT:
-        out.append("  A2 拆解：待修集 %d（本集最好的 4K 也不达标）/ 已修仍留旧副本 %d 份"
-                   " / 文件行合计 %d"
-                   % (A2_SPLIT.get("open", 0), A2_SPLIT.get("legacy", 0),
-                      A2_SPLIT.get("files", 0)))
+        _of = A2_SPLIT.get("open_files", A2_SPLIT.get("open", 0))
+        _lf, _tot = A2_SPLIT.get("legacy", 0), A2_SPLIT.get("files", 0)
+        out.append("  A2 拆解：待修 %d 集（%d 文件行，本集最好的 4K 也不达标）"
+                   " + 已修仍留旧副本 %d 份 = %d 文件行（A2 现有 %d）"
+                   % (A2_SPLIT.get("open", 0), _of, _lf, _of + _lf, _tot))
+        if _of + _lf != _tot:
+            # E598：两半与 A2 必须是同一批文件；对不上就是口径又分叉了，必须显式喊。
+            out.append("  ⚠ A2 拆解口径不一致：%d + %d ≠ %d（差 %+d）——"
+                       " 拆解与 A2 用的不是同一批文件" % (_of, _lf, _tot, _tot - _of - _lf))
     if new_total:
         msg = ("脏数据新增 %d 条，明细见 %s（各检查项已列出落地时间）"
                % (new_total, LOG_REL))
