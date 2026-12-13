@@ -50,6 +50,27 @@ if not os.path.exists(SOURCES):
     SOURCES = os.path.join(HERE, "_archive", "sources.json")
 LOG = os.path.join(HERE, "logs", "source_requests.log")
 
+
+def _proc_name():
+    """审计里记的"谁发的"：进程可执行名（不是整条命令行，避免把 token 写进日志）。"""
+    try:
+        try:
+            cmd = open("/proc/self/cmdline", "rb").read().split(b"\x00")[0].decode("utf-8", "replace")
+        except OSError:
+            cmd = sys.argv[0] or ""
+        name = os.path.basename(cmd.strip()) or "?"
+        if name.startswith("python"):
+            # agent 的内联脚本 argv[0] 只是 `-c`/`-m`，点名不到调用方；
+            # 补上父进程名（cron 的 agent worker / bash）才有辨识度。
+            try:
+                ppid = int(open("/proc/self/stat").read().split(") ", 1)[1].split(" ")[1])
+                name = "%s<-%s" % (name, open("/proc/%d/comm" % ppid).read().strip())
+            except Exception:                                # noqa: BLE001
+                pass
+        return name.replace(" ", "_")[:48] or "?"
+    except Exception:                                        # noqa: BLE001
+        return "?"
+
 BLACKLIST = set()          # 2026-11-10 用户已解封茶百道：封号原因是 web 登录被禁，不是频率/UA
 # 2026-11-11 新增：持久隔离表（人工/无人值守判定"配置已死"的源），格式 {label 或 hostname: 理由}
 # 与以下跳过项的区别：BLACKLIST=账号被封；TOKEN_STALE=401 待换 token；SKIP=端点本身 404/不可用
@@ -1063,8 +1084,13 @@ class Guard:
                          time.strftime("%H:%M:%S", time.localtime(cu))))
 
     def _audit(self, st, path, status, dur):
+        # 2026-12-13（E556）：加 `proc`（发起进程的可执行名）。审计里出现
+        # 「某个固定路径每 14 分钟一条 status=0」时，以前只能靠猜是哪个定时任务
+        # （yuntv 的 `/System/Info/Public` 就是这样耗掉 20 分钟人工排查）。
+        # 写完这一列，grep 一条 log 就能直接点名调用方。
         rec = {"ts": time.strftime("%F %T"), "session_ua": self.ua[:24], "host": st.hostname,
-               "label": st.label, "path": path[:120], "status": status, "dur_ms": int(dur * 1000)}
+               "label": st.label, "path": path[:120], "status": status,
+               "dur_ms": int(dur * 1000), "proc": _proc_name()}
         with open(LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 

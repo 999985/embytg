@@ -963,7 +963,11 @@ for L in $LANES_ORDER; do
   [ "$L" = "new3" ] && MAX_ATTEMPTS=30
   [ "$L" = "new4" ] && MAX_ATTEMPTS=30
   [ "$L" = "new5" ] && MAX_ATTEMPTS=30
-  [ "$L" = "fill" ] && MAX_ATTEMPTS=12
+  # 2026-12-13：12 → 120。实测 fill 队列 399 部里大量「确认无源」的死条目，
+  # 12 次尝试在游标附近就被死条目吃光 → 六条 lane 同时 no_job 空转、
+  # 近 30 分钟只出 1 单。配合 gha_next3 的「全集冷却条目直接跳过」
+  # （一次跳掉 76 条），120 次才够走到真正有源的条目（实测 170 次探到一单）。
+  [ "$L" = "fill" ] && MAX_ATTEMPTS=120
   [ "$L" = "upgrade2" ] && MAX_ATTEMPTS=300
   SOURCE_ARG=""
   BUDGET_ARG=""

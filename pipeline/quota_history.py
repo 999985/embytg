@@ -48,6 +48,20 @@ TGDB = os.path.join(HERE, "tg.db")
 HIST = os.path.join(HERE, "logs", "quota_history.jsonl")
 
 
+def is_dead_connect(rec):
+    """这条审计行有没有真的碰到源站？
+
+    判据只用两个既存字段：`status == 0`（没有 HTTP 应答）且 `dur_ms == 0`
+    （异常在 socket 建连前/建连瞬间抛出，实测是 DNS 无记录、连接被拒、
+    被本地代理直接断）。这种情况源站一次请求都没收到，不能计入
+    请求总额、也不能算进「源可用率」的分母 —— 否则会得出「yuntv 一天
+    被请求 106 次、可用率 0%」这种把本地故障记在源站头上的结论。
+    """
+    if "status" not in rec or "dur_ms" not in rec:
+        return False            # 字段缺失的老行按"真请求"处理，宁可多算也别悄悄漏计
+    return int(rec.get("status") or 0) == 0 and int(rec.get("dur_ms") or 0) == 0
+
+
 def count_requests(day):
     """统计某天的请求，按**实际用途**分。口径固定在这里，不再各写一套。
 
@@ -56,6 +70,12 @@ def count_requests(day):
     （lite 的列集备份端点，source_pull._ep_by_parent），**全部落进 other** ——
     于是 self_audit 的「搜索 vs 列集」占比少算 19%，改进清单连续几天把
     「列集贵」误判成「搜索贵」。判据错在分类，不是阈值。
+
+    2026-12-13（E556）：**本地连不上的行不是「请求」**。审计里 `status=0 且 dur_ms=0`
+    的行是「异常在建立连接前就抛了」（DNS 无记录 / 连接被拒 / 未发出），源站根本没收到
+    这一次；把它算进 total 会同时污染两个数：`per_ep`（核心效率指标）被抬高，
+    self_audit 的「源可用率」被拉低（实测 yuntv 24h 106 行里 99 行是这种，
+    rate 由 0/7 变成 0/106）。现在这类行单独计数为 `dead`，不进任何请求总额。
 
     新口径（互斥，和 = 总请求数）：
         search   按剧名搜（SearchTerm）
@@ -74,6 +94,9 @@ def count_requests(day):
         try:
             d = json.loads(line)
         except Exception:                                   # noqa: BLE001
+            continue
+        if is_dead_connect(d):
+            c["dead"] += 1
             continue
         p = d.get("path") or ""
         if "SearchTerm" in p:
@@ -154,7 +177,7 @@ def queue_state():
 def build(day):
     req = count_requests(day)
     ep = count_episodes(day)
-    tot = sum(req.values())
+    tot = sum(v for k, v in req.items() if k != "dead")   # E556：死连接不算请求
     # 今天还没过完 → 标 partial。**不能拿半天的 per_ep 和整天的比**，
     # 这是本轮差点得出的错误结论（今天 30.92 vs 昨天 8.05，其实只差在没跑完）。
     partial = (day == datetime.date.today().strftime("%Y-%m-%d"))
@@ -165,7 +188,9 @@ def build(day):
         "partial": partial,
         # 2 = 2026-12-04 起的分法（search/shows/listing/catalog/media/other）。
         # 旧行没有本字段，其 episodes_req 只含 /Shows，不能与新行横向比列集数。
-        "split_v": 2,
+        # 3 = 2026-12-13 起 `dead`（本地未建连）不再计入 requests；
+        # 跨版本比较 per_ep 时注意 2 与 3 的基数差一行/dead 行。
+        "split_v": 3,
         "requests": tot,
         "search": req.get("search", 0),
         # episodes_req = **所有列集请求**（/Shows 直取 + ParentId/SeriesId 改写）。
@@ -176,6 +201,8 @@ def build(day):
         "catalog": req.get("catalog", 0),
         "media": req.get("media", 0),
         "other": req.get("other", 0),
+        # 本地未建连（status=0 且 dur=0）的行数：只留痕，不进 requests。
+        "dead": req.get("dead", 0),
         "episodes": ep,
         # per_ep 是核心指标：每出一集花几次请求。越小越好。
         "per_ep": round(tot / ep, 2) if ep else None,

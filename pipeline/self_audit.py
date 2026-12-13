@@ -122,6 +122,36 @@ def review(days=7):
     return 0
 
 
+def source_health(reqs):
+    """按源汇总请求/成功率。`dead` = 本地没建连的行（status=0 且 dur_ms=0）。
+
+    2026-12-13（E556）：以前把死连接算进分母，yuntv 24h 106 行里 99 行是
+    DNS/连接被拒（源站一次都没收到），却被写成"请求 106 次、可用率 0%"——
+    把本地网络故障记在源站头上，进而误导"换源/停源"的决策。现在 n 只数真的
+    发出的请求，dead 单列：dead 高且 n 小 = 我们这边连不上，不是源挂了。
+    """
+    per_host = collections.defaultdict(lambda: [0, 0, 0.0, 0, 0])
+    for r in reqs:
+        h = r.get("label") or r.get("host")
+        st = r.get("status") or 0
+        dur = r.get("dur_ms") or 0
+        if st == 0 and dur == 0:
+            per_host[h][4] += 1        # dead：本地未建连，只留痕
+            continue
+        per_host[h][0] += 1
+        if 200 <= st < 300:
+            per_host[h][1] += 1
+        if st == 404:
+            per_host[h][3] += 1        # 缺片：源没这部剧，不是源故障
+        per_host[h][2] += dur / 1000.0
+    # rate = 含 404 的原始成功率；rate_ok = 剔除 404 后的"源可用率"（判故障用）
+    return {h: {"n": v[0], "ok": v[1], "miss": v[3], "dead": v[4],
+                "rate": round(v[1] * 100.0 / v[0], 1) if v[0] else 0,
+                "rate_ok": round(v[1] * 100.0 / max(1, v[0] - v[3]), 1) if v[0] else 0,
+                "avg_ms": round(v[2] * 1000 / v[0]) if v[0] else 0}
+            for h, v in per_host.items()}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--window-days", type=int, default=7)
@@ -185,22 +215,7 @@ def main():
 
     # ---- 2) 源服健康 ----
     reqs = [r for r in tail_jsonl("source_requests.log", 20000) if ts2epoch(r.get("ts", "")) >= cutoff]
-    per_host = collections.defaultdict(lambda: [0, 0, 0.0, 0])
-    for r in reqs:
-        h = r.get("label") or r.get("host")
-        st = r.get("status") or 0
-        per_host[h][0] += 1
-        if 200 <= st < 300:
-            per_host[h][1] += 1
-        if st == 404:
-            per_host[h][3] += 1        # 缺片：源没这部剧，不是源故障
-        per_host[h][2] += (r.get("dur_ms") or 0) / 1000.0
-    # rate   = 含 404 的原始成功率；rate_ok = 剔除 404 后的"源可用率"（判故障用）
-    rep["sources"] = {h: {"n": v[0], "ok": v[1], "miss": v[3],
-                          "rate": round(v[1] * 100.0 / v[0], 1) if v[0] else 0,
-                          "rate_ok": round(v[1] * 100.0 / max(1, v[0] - v[3]), 1) if v[0] else 0,
-                          "avg_ms": round(v[2] * 1000 / v[0]) if v[0] else 0}
-                      for h, v in per_host.items()}
+    rep["sources"] = source_health(reqs)
 
     # ---- 3) 巡检/自愈 ----
     cycles = [r for r in tail_jsonl("autoops_audit.jsonl", 20000)

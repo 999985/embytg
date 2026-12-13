@@ -215,6 +215,22 @@ NEW_DONE_CACHE_TTL = float(os.environ.get("NEW_DONE_CACHE_TTL") or 60)
 # 而重复请求从「每小时几十次」降到「每天 4 次」。
 FILL_NO_SOURCE_COOL_HOURS = float(os.environ.get("FILL_NO_SOURCE_COOL_HOURS") or 6)
 
+# 2026-12-13（自省，E557）：**「源站本轮不可用」要短退避，不是零退避、也不是 6h。**
+# 事故形状（今日 aaa.yusen6.ccwu.cc 实测）：源站间歇性无应答（每镜像 25s 超时）时，
+# 同一路径在 2 分钟内被连撞 5 次（00:02:13 / 02:39 / 03:06 / 03:33 / 04:00，
+# 5+5+8 三轮爆发），46 次 status=0 累计 **1154 秒纯等待**。
+# 根因不是熔断没生效，是这条「非缺片」分支**一条冷却都不落**（见 try_fill 里
+# `_all_err` 分支）——原意是「别把源站故障记成缺片 6h」，结果推到另一极端：
+# 零冷却 = 下一条 lane 立刻重撞，25s×N 白烧。
+# 修法：源站本轮不可用 → 按集记 **分钟级** 冷却（默认 8 分钟，可用
+# FILL_SOFT_FAIL_COOL_MIN 覆盖），既不让它冻半天，也不允许同一集被连撞。
+SOFT_FAIL_COOL_MIN = float(os.environ.get("FILL_SOFT_FAIL_COOL_MIN") or 8)
+
+
+def soft_unavailable(why):
+    """这个 why 表示「源站本轮不可用（超时/坏应答/连不上）」而不是「源说有/没有」。"""
+    return str(why or "").startswith("sources_unavailable")
+
 # 这些 why 意味着「根本没向源站发请求」，不应占用 --max-attempts 名额。
 CHARGE_FREE_WHY = {
     "cooldown", "series_active", "no_missing",           # 本地判据即可跳
@@ -3387,8 +3403,19 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                         >= max(1, int(_st_stats.get("sources") or 0)))
             if (str(why2 or "").startswith("no_valid_source") and _all_err
                     and not _is_policy_skip):
-                print("fill: 全部源本轮失败/坏应答（非缺片），不落集级冷却 %s S%dE%d（%d/%d）"
-                      % (item.get("series"), _season, ep,
+                # 2026-12-13（E557）：原来这里「不落集级冷却」= 零退避，
+                # 于是源站一抖，同一集被下一条 lane 立刻重撞（今日 aaa 25s 超时
+                # 5+5+8 三轮爆发、1154 秒纯等待）。改成分钟级短退避：
+                # 源缓过来最多晚 8 分钟补到，源没缓过来也不会再被连撞。
+                _k3s = ep_cool_key(item, _season, ep)
+                if _k3s:
+                    try:
+                        mark_new_done(_k3s, days=SOFT_FAIL_COOL_MIN / 1440.0,
+                                      reason="fill_soft_fail:%s" % str(why2)[:50])
+                    except Exception:                  # noqa: BLE001
+                        pass
+                print("fill: 全部源本轮失败/坏应答（非缺片），短退避 %.0f 分钟 %s S%dE%d（%d/%d）"
+                      % (SOFT_FAIL_COOL_MIN, item.get("series"), _season, ep,
                          int(_st_stats.get("errors") or 0), int(_st_stats.get("sources") or 0)),
                       file=sys.stderr, flush=True)
                 continue
@@ -3416,13 +3443,22 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
             if why2 and str(why2) != "no_target" and not _is_policy_skip:
                 _k3 = ep_cool_key(item, _season, ep)
                 if _k3:
+                    # 2026-12-13（E557）：`sources_unavailable` = 源站本轮不可用，
+                    # 与 `no_valid_source`（源答了「没有」）不是一回事：前者 8 分钟
+                    # 就够源缓过来，6h 等于把整部剧冻半天。
+                    _soft_un = soft_unavailable(why2)
+                    _days = (SOFT_FAIL_COOL_MIN / 1440.0) if _soft_un \
+                        else (FILL_NO_SOURCE_COOL_HOURS / 24.0)
+                    _why_tag = "fill_soft_fail" if _soft_un else "fill_no_source"
                     try:
                         mark_new_done(
-                            _k3, days=FILL_NO_SOURCE_COOL_HOURS / 24.0,
-                            reason="fill_no_source:%s" % str(why2)[:60])
-                        print("fill: 无源冷却 %s S%dE%d（%s，%.0fh）" % (
-                            item.get("series"), _season, ep,
-                            str(why2)[:40], FILL_NO_SOURCE_COOL_HOURS),
+                            _k3, days=_days,
+                            reason="%s:%s" % (_why_tag, str(why2)[:60]))
+                        print("fill: %s冷却 %s S%dE%d（%s，%s）" % (
+                            "源不可用短" if _soft_un else "无源",
+                            item.get("series"), _season, ep, str(why2)[:40],
+                            ("%.0f 分钟" % SOFT_FAIL_COOL_MIN) if _soft_un
+                            else ("%.0fh" % FILL_NO_SOURCE_COOL_HOURS)),
                             file=sys.stderr, flush=True)
                     except Exception:                  # noqa: BLE001
                         pass
@@ -3692,6 +3728,38 @@ def _apply_series_lock(items):
     except OSError:
         pass
     return items
+
+
+def item_all_eps_cooled(item, hot):
+    """fill 条目：**所有**缺失集都在按集冷却里 → 本轮直接跳过（0 次源查询）。
+
+    2026-12-13 根因（用户：「不能一直空转」）：冷却写的是**按集**键
+    `fill-ep:tmdb:S:E`，而主循环的过滤 `item_parked()` 只看**季级**键
+    `fill:tmdb:S` —— 两者永远匹配不上，于是同一批「确认无源」的死条目
+    每轮都被重新走一遍，`--max-attempts 8/12` 很快被吃光，
+    六条 lane 同时 `no_job`（实测近 30 分钟只出 1 单，而队列里还有 2478 集
+    从未探测过）。
+
+    修法：条目级跳过，条件是「这条的每一集都在冷却」。只要还有一集没探测过
+    就必须照常尝试 —— 这里宁可多问一次，也不能把没试过的集一起跳过。
+    """
+    eps = item.get("missing")
+    if not isinstance(eps, list) or not eps:
+        return False
+    try:
+        tmdb, s = int(item.get("tmdb")), int(item.get("season"))
+    except (TypeError, ValueError):
+        return False
+    if not tmdb:
+        return False
+    for e in eps:
+        try:
+            k = "fill-ep:%d:S%d:E%d" % (tmdb, s, int(e))
+        except (TypeError, ValueError):
+            return False
+        if k not in hot:
+            return False
+    return True
 
 
 def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
@@ -4641,6 +4709,14 @@ def main():
         # 2026-11-15：fill/upgrade 条目没有 video_id，以前这里读 None → 永远不进
         # 冷却过滤 → 陈旧的 fill item 每轮都被重新探测。改走 item_cool_key()。
         items = [x for x in items if not item_parked(x, _hot)]
+        # 2026-12-13：fill 里「每一集都在按集冷却」的死条目直接跳过，
+        # 否则同一批条目每轮重走，attempts 被吃光 → 全 lane 空转。
+        if a.lane == "fill":
+            _before = len(items)
+            items = [x for x in items if not item_all_eps_cooled(x, _hot)]
+            if len(items) < _before:
+                print("fill: 跳过 %d 条全集冷却的条目（剩 %d 条可尝试）"
+                      % (_before - len(items), len(items)), file=sys.stderr, flush=True)
         # 2026-12-13：new 一部剧一部来 —— 只从「正在补的那部剧」里领。
         if a.lane in ("new", "new2"):
             items = _apply_series_lock(items)
