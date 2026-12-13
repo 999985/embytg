@@ -3435,6 +3435,21 @@ def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
         "cap_gb": round(int(size) / 1e9, 2), "from_keep": True,
     }
 
+def keep_allowed(slot):
+    """「_keep 代传单」只能由**本机槽**领 —— 字节在控制面本地磁盘上。
+
+    2026-12-14 现场：外部 worker 在 main 里 slot=0（用它自己的 session），
+    却照样领到 from_keep 单；那份字节在控制面 `/opt/embytg-runner/_keep`，
+    远端节点本地没有 → run_one 的 KEEP_HIT 不命中 → `没有可下载的 job` →
+    download rc=1，同一单 20 秒一轮无限重领（node2 slot3「茶煲世家 S01E16」
+    窗口内 8 次，期望 675005777 字节 / 本地 0）。
+    """
+    try:
+        return int(slot or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
              store_ch, store_channels, slot, max_eps_scan=2, leased_load=None):
     missing = [int(x) for x in (item.get("missing") or [])]
@@ -3447,7 +3462,12 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
     # 2026-12-13（用户：「下载了不能说白下」）：本机 `_keep` 已有字节的集先试。
     # 这些集上次已整集下完、只是上传没成 —— 再领时走 KEEP_HIT，跳过源站下载，
     # 换一个号（代传）也能直接把这堆字节送上去。轮转只作用在「没有现成字节」那部分。
-    _keps = item_keep_eps(item)
+    # 2026-12-14：`_keep` 字节只在**本机**（控制面 `/opt/embytg-runner/_keep`）存在。
+    # 外部 worker 在 main 里 slot=0（用它自己的 session），领到 from_keep 单时本地
+    # 根本没有这份字节 → run_one 的 KEEP_HIT 不命中 → download rc=1 空转。
+    # 现场：node2 slot3 05:20 前连领 8 次「茶煲世家 S01E16」（本机 0 字节，期望 675005777），
+    # 每次 20 秒失败 → 同一单无限重领。只有本机槽（slot>=1）能领代传单。
+    _keps = item_keep_eps(item) if keep_allowed(slot) else set()
     if _keps:
         _first = [e for e in missing if e in _keps]
         missing = _first + [e for e in missing if e not in _keps]
@@ -5102,7 +5122,8 @@ def main():
         # 2026-12-13：`_keep` 里有整集字节的条目**不受停泊限制** —— 它不需要源站，
         # 只缺一次上传；而它之所以被停泊，往往正是那次失败（no_source/无源冷却）。
         # 不做这个豁免，刚下好的字节永远轮不到被传。
-        items = [x for x in items if (not item_parked(x, _hot)) or item_keep_eps(x)]
+        items = [x for x in items
+                 if (not item_parked(x, _hot)) or (keep_allowed(slot) and item_keep_eps(x))]
         # 2026-12-13：fill 里「每一集都在按集冷却」的死条目直接跳过，
         # 否则同一批条目每轮重走，attempts 被吃光 → 全 lane 空转。
         if a.lane == "fill":
@@ -5111,7 +5132,7 @@ def main():
             # 大多已经被失败冷却了（正是失败才留下字节），但它们不需要源站，
             # 只需要一次上传。否则刚下好的 4GB 永远送不上去。
             items = [x for x in items
-                     if (not item_all_eps_cooled(x, _hot)) or item_keep_eps(x)]
+                     if (not item_all_eps_cooled(x, _hot)) or (keep_allowed(slot) and item_keep_eps(x))]
             # 本机 `_keep` 里已有整集字节的条目排到最前 —— 谁在跑就先把这堆字节送上去
             # （跨号代传靠的就是这个顺序 + KEEP_HIT 的按文件名命中）。
             # 外部 worker（qwen）不参与：它的 _keep 在它自己机器上，没有这些字节。
