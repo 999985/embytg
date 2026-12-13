@@ -94,6 +94,17 @@ def _cred_busy(slot, env=None):
             if _owner_is_me(owner, _SL):
                 continue
             return owner
+        # E5xx：runner 槽位租约现在是 slot:N:<owner>（按 owner 区分机器），
+        # 也要按 slot LIKE 查，否则生产 lane 的槽位锁看不见。
+        for r in c.execute(
+                "select owner, expires from cred_leases "
+                "where slot=? and key like 'slot:%'", (int(slot),)).fetchall():
+            if float(r[1] or 0) <= time.time():
+                continue
+            owner = str(r[0] or "")
+            if _owner_is_me(owner, _SL):
+                continue
+            return owner
     finally:
         try:
             c.close()

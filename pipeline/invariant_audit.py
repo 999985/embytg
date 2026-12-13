@@ -261,6 +261,48 @@ def a2_archived_low(keys):
     return out
 
 
+def a2_open_split(rows):
+    """A2 拆两半：**待修集** vs **保留的旧 4K 副本**（E596，2026-12-14）。
+
+    为什么要拆：A2 的存量口径是**文件级**（一行一个 rel），而用户红线是「低画质不删、
+    高画质并存」。于是洗版车道每修好一集，旧的低码率 4K 仍按政策留在库里 → 文件级
+    计数**只增不减**，而 BACKLOG 里 A2 项的验收写的是「七天内下降 ≥50 集」——
+    修得越勤，数字越不动，下一轮就会判「没进展」并重复投入（与 M43/M75/M78 同族：
+    读数没错，量的对象不对）。
+
+    拆法（与 upgrade 队列的喂入口径一致，`build_three_queues._fake4k` 取的是「本集
+    最优那份」）：
+      · 待修集 = 该身份键下**最好的 2160p 也不达标**（还没有任何一份能看的 4K）；
+      · 旧副本 = 该集已经有达标的 2160p，这些低码率行只是并存保留的旧版本。
+
+    文件级集合 `bad["A2_fake4k"]` **不动**（swap_batch 的候选来自它，红线也要能数
+    到文件），这里只是额外给出「还能推进多少」。
+
+    rows = collect() 里那份 9 元组；返回 (open_keys:set, legacy_files:int)。
+    """
+    best4k, fake = {}, []
+    for rel, w, h, size, dur, _landed, kind, _note, tmdb in rows:
+        if not (w and h and size and dur):
+            continue                      # 没量过宽高/时长：归 A3 未探测，不在这里判
+        if tier_of(w, h) != "2160p":
+            continue
+        mbps = size * 8 / 1e6 / dur
+        ik = identity_key(rel, kind or "episode", tmdb)
+        if ik is None:                    # 没有 SxxExx 也没有 tmdb：退回文件自己
+            ik = ("rel", norm_key(rel))
+        if mbps > best4k.get(ik, 0.0):
+            best4k[ik] = mbps
+        if mbps < FLOOR4K:
+            fake.append(ik)
+    open_keys, legacy = set(), 0
+    for ik in fake:
+        if best4k.get(ik, 0.0) < FLOOR4K:
+            open_keys.add(ik)
+        else:
+            legacy += 1
+    return open_keys, legacy
+
+
 def dup_groups(rows, recent_rel=()):
     """把台账行按身份键分组并判定重复 —— C6 与 A7 的唯一实现。
 
@@ -307,6 +349,10 @@ def tier_of(w, h):
 
 
 A8_ALIVE = []   # 本轮被 read_verify 证明「真读过」的 A8 候选，不计入脏数据（留痕用）
+# E596（2026-12-14）：A2 的**集级拆解**。文件级口径（bad["A2_fake4k"]）是红线存量，
+# 但它把「已经修好、只是按用户红线留着旧副本」的集也算在里面 —— 并存修好的集永远
+# 减不掉，BACKLOG 的「A2 七天内下降」这条验收就永远不成立。这里给出可推进的那一半。
+A2_SPLIT = {"open": 0, "legacy": 0, "files": 0}
 
 
 def _a8_split_verified(rows, verify):
@@ -515,6 +561,11 @@ def collect():
         # 保留 key（哪怕清空）：main 只遍历 bad 的 key，pop 掉会让这批「已修」
         # 在报告里彻底消失（现有/新增/已修三列都不出现 = 观测不到）。
         bad["A2_fake4k"] = bad["A2_fake4k"] - _a2_exempt
+    # E596：集级拆解（待修集 / 已修但按红线留着旧副本）—— 文件级集合不变，
+    # 只是把「还能推进多少」单独报出来，让 BACKLOG 的验收有可测的数。
+    _open_keys, _legacy = a2_open_split(rows)
+    A2_SPLIT.update({"open": len(_open_keys), "legacy": _legacy,
+                     "files": len(bad.get("A2_fake4k") or ())})
 
     return bad, landed_of
 
@@ -653,6 +704,11 @@ def main():
                 out.append(line)
                 detail.append("%s %s" % (k, line.strip()))
 
+    if A2_SPLIT:
+        out.append("  A2 拆解：待修集 %d（本集最好的 4K 也不达标）/ 已修仍留旧副本 %d 份"
+                   " / 文件行合计 %d"
+                   % (A2_SPLIT.get("open", 0), A2_SPLIT.get("legacy", 0),
+                      A2_SPLIT.get("files", 0)))
     if new_total:
         msg = ("脏数据新增 %d 条，明细见 %s（各检查项已列出落地时间）"
                % (new_total, LOG_REL))
@@ -661,6 +717,7 @@ def main():
             import alert
             alert.alert("P1", "入库不变量", msg, {"new": new_total,
                                                 "classes": {k: len(v) for k, v in bad.items()},
+                                                "a2_split": dict(A2_SPLIT),
                                                 "detail": detail[:20]})
         except Exception as e:                                 # noqa: BLE001
             sent_ok = False

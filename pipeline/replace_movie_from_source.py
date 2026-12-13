@@ -467,6 +467,19 @@ def _slot_lease_holder(slot):
                 if pid and host in ("", "localhost") and not SL.pid_alive(pid):
                     continue                    # 持有者已死，只是租约没到期
                 return "%s@%s" % (owner, host or "?")
+            # E5xx：runner 槽位租约现在是 slot:N:<owner>（按 owner 区分机器），
+            # 除了按凭据指纹查，还要按 slot LIKE 查，否则生产 lane 的槽位锁看不见。
+            for r in c.execute(
+                    "select owner, host, expires from cred_leases "
+                    "where slot=? and key like 'slot:%'", (int(slot),)).fetchall():
+                owner, host, exp = str(r[0] or ""), str(r[1] or ""), float(r[2] or 0)
+                if exp <= now:
+                    continue
+                m = re.search(r"-(\d+)$", owner)
+                pid = int(m.group(1)) if m else 0
+                if pid and host in ("", "localhost") and not SL.pid_alive(pid):
+                    continue
+                return "%s@%s" % (owner, host or "?")
         finally:
             c.close()
     except Exception:                                          # noqa: BLE001

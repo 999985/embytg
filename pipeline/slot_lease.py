@@ -59,7 +59,16 @@ def cred_of(session):
 
 
 def key_for(slot, cred=""):
+    """凭据指纹或兼容的 slot:N 键（外部工具用）。"""
     return cred or ("slot:%d" % slot)
+
+
+def _eff_key(slot, owner, cred=""):
+    """租约主键：给了凭据指纹（acct:… / pc-bots）就用它；
+    没给（run_one 的 runner 槽位租约）按 owner 区分 —— 这样不同机器（如 PC 的
+    bot 池与 qwenpaw 的用户号）都用 slot5 也不会互相挡。slot:N 只留作兼容/手动工具。
+    """
+    return cred or ("slot:%d:%s" % (slot, owner))
 
 
 def _is_lock_err(e):
@@ -305,7 +314,7 @@ def _reserve_holder(slot):
 
 
 def acquire(slot, owner, ttl=DEFAULT_TTL, note="", cred=""):
-    key = key_for(slot, cred)
+    key = _eff_key(slot, owner, cred)
     host = socket.gethostname()
 
     def _do():
@@ -349,7 +358,7 @@ def acquire(slot, owner, ttl=DEFAULT_TTL, note="", cred=""):
 
 
 def renew(slot, owner, ttl=DEFAULT_TTL, cred=""):
-    key = key_for(slot, cred)
+    key = _eff_key(slot, owner, cred)
 
     def _do():
         c = conn()
@@ -372,7 +381,7 @@ def renew(slot, owner, ttl=DEFAULT_TTL, cred=""):
 
 
 def release(slot, owner, cred=""):
-    key = key_for(slot, cred)
+    key = _eff_key(slot, owner, cred)
 
     def _do():
         c = conn()
@@ -442,13 +451,13 @@ def main():
 
     if a.cmd == "acquire":
         ok, row = acquire(a.slot, a.owner, a.ttl, a.note, a.cred)
-        print(json.dumps({"ok": ok, "key": key_for(a.slot, a.cred), "holder": row}, ensure_ascii=False))
+        print(json.dumps({"ok": ok, "key": _eff_key(a.slot, a.owner, a.cred), "holder": row}, ensure_ascii=False))
         return 0 if ok else 1
     if a.cmd == "renew":
-        print(json.dumps({"ok": renew(a.slot, a.owner, a.ttl, a.cred), "key": key_for(a.slot, a.cred)}))
+        print(json.dumps({"ok": renew(a.slot, a.owner, a.ttl, a.cred), "key": _eff_key(a.slot, a.owner, a.cred)}))
         return 0
     if a.cmd == "release":
-        print(json.dumps({"ok": release(a.slot, a.owner, a.cred), "key": key_for(a.slot, a.cred)}))
+        print(json.dumps({"ok": release(a.slot, a.owner, a.cred), "key": _eff_key(a.slot, a.owner, a.cred)}))
         return 0
     if a.cmd == "claim":
         creds = [x.strip() for x in a.creds.split(",") if x.strip()]
