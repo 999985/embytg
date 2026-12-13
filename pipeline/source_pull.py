@@ -327,6 +327,12 @@ def _ep_err_put(k, msg):
 # 按源记一次能力（端点是否可用 / 最大可用 Limit），下次**第一次**就打对的组合。
 # 量级：14 行常量级，O(1) 读写，与 20 万集无关；TTL 7 天，到期重新探测（源站升级后能自愈）。
 _CAP_TTL = int(float(os.getenv("EMBYTG_SRC_CAP_TTL", str(7 * 86400))))
+# E595（2026-12-14 03:3x）：**「列集能力不可用」是一次观测的结论，不能凭它把源摘 7 天。**
+# 实证：02:30 手工探一个源里不存在的 sid(3791389) → /Items?ParentId= 404 →
+# shows_bad=1(12-12 的 400) + series_ok=0(忽略 SeriesId) + parent_ok=-1 → `_cap_dead` 恒真 →
+# 最大库 lite(28740 部) 整源退出轮转；而它退出后不再被请求，这份记忆 7 天不会更新（自锁）。
+# 现在「判死」只在 _DEAD_RETRY 内有效：过期放回来试一次。真死源 = 2 请求/6h，误判 = 6h 自愈。
+_DEAD_RETRY = int(float(os.getenv("EMBYTG_SRC_DEAD_RETRY", str(6 * 3600))))
 _CAP_MEM = {}          # label -> (ts, dict|None)；60s 进程内 memo，_cap_put 主动失效
 
 
@@ -363,7 +369,9 @@ def _cap_get(label, now):
             return None
         out = {"shows_bad": bool(shows_bad), "limit_ok": int(limit_ok or 0),
                "series_ok": -1 if series_ok is None else int(series_ok),
-               "parent_ok": int(parent_ok or 0)}
+               "parent_ok": int(parent_ok or 0),
+               # E595：判死要能过期，调用方得看见这条记忆的年龄
+               "ts": float(ts or 0)}
         _CAP_MEM[label] = (now, out)
         return out
     except Exception:                                            # noqa: BLE001
@@ -527,10 +535,17 @@ def _ep_by_parent_recursive(g, st, sid, fields, lim, want_season):
 
 
 def _cap_learn(label, original, used):
-    """一次成功调用后固化「端点 + 上限」。只在成功路径上调用，失败不写（失败另有负缓存）。"""
+    """一次成功调用后固化「端点 + 上限」。只在成功路径上调用，失败不写（失败另有负缓存）。
+
+    E595（2026-12-14 03:4x）：**小于 100 的 Limit 不许写进能力记忆。**
+    实证：02:29 一次手工探片用 `Limit=50` 成功，`limit_ok` 被写成 50；之后
+    `_ep_by_parent` 的整剧分页就按 50 走 —— 一部 2379 集的剧要 48 次请求 × 2.5s
+    ≈ 2 分钟（Limit=500 实测 200/0.51s，5 次请求）。50/5 这种是**调用方自己的探测页大小**，
+    不是端点上限的证据；代码自己的降级阶梯最低只到 100，所以 <100 一律不学。
+    """
     kw = {}
     m = _LIMIT_RE.search(used or "")
-    if m:
+    if m and int(m.group(2)) >= 100:
         kw["limit_ok"] = int(m.group(2))
     if _SHOWS_EP_RE.match(original or ""):
         # 原始要的是 /Shows，最终用 /Items 成功 = 该源没有 Shows 前缀；反之则确认可用。
@@ -586,21 +601,27 @@ def _ep_by_parent(g, st, label, path, cap=None):
     # 2026-12-07 [self-improve]：先试「单请求列全集」，失败再走季枚举。
     # 判据不是「省几次请求」而是**每次探测的请求数**：单请求=1，季枚举=1+N。
     if _flag_get(st.label, "parent_recur") is not False:
+        _per_show_404 = False
         try:
             ok, dr = _ep_by_parent_recursive(g, st, sid, fields, lim, want_season)
         except Exception as e:                                   # noqa: BLE001
-            # 端点级 400/404 = 这个源根本不支持这种形状，记下来，别每部剧重撞；
+            # 端点级 400 = 这个源根本不支持这种形状，记下来，别每部剧重撞；
+            # E595：404 是 per-show（sid 不存在），不能关掉整源的快路径（lite 实测被关 7 天）。
             # 网络/429 不记账，上抛给调用方重试（与季枚举的异常语义一致）。
-            if any(t in str(e) for t in ("400", "404")):
+            if "400" in str(e):
                 _flag_put(st.label, "parent_recur", False)
                 ok, dr = False, None
+            elif "404" in str(e):
+                ok, dr = False, None
+                _per_show_404 = True
             else:
                 raise
         if ok:
             return dr
         # ok=False = 这个源忽略 ParentId/Recursive（回整库/他剧）：记负数再退回季枚举，
         # 否则每部新剧都要先白烧一次请求才退回（今日 lite 每部剧 1 次 × 上千部 = 配额黑洞）。
-        _flag_put(st.label, "parent_recur", False)
+        if not _per_show_404:
+            _flag_put(st.label, "parent_recur", False)
         # 退回下面的季枚举（本剧照常取数）
     try:
         seas = g.get(st, "/Items?ParentId=%s&IncludeItemTypes=Season&Recursive=false"
@@ -697,9 +718,11 @@ def _ep_get(g, st, path):
             try:
                 d4 = _ep_by_parent(g, st, key[0], path, cap)
             except Exception as _e4:                            # noqa: BLE001
-                # 2026-11-29：只有**端点级**失败（400/404）才是源级事实。
-                # 网络/超时/429 只说明这次没取到，写 -1 会把源判死 7 天。
-                if any(s in str(_e4) for s in ("400", "404")):
+                # 2026-11-29：只有**端点级**失败才是源级事实。
+                # E595（2026-12-14）：404 是 **per-show**（这个 sid 在源里不存在/已删），
+                # 不是端点形状 —— 实测 02:30 一个不存在的 sid 就把 lite 判死 7 天。
+                # 只有 400（请求形状被端点拒绝）才是源级事实；404/网络/429 一律不写 -1。
+                if "400" in str(_e4):
                     _cap_put(key[0], parent_ok=-1)
                 raise
             if d4 is not None:
@@ -799,7 +822,8 @@ def _ep_get(g, st, path):
                 try:
                     d4 = _ep_by_parent(g, st, key[0], path, cap)
                 except Exception as _e4:                        # noqa: BLE001
-                    if any(s in str(_e4) for s in ("400", "404")):
+                    # E595：404 = per-show，不写源级 -1（见上一处注释）
+                    if "400" in str(_e4):
                         _cap_put(key[0], parent_ok=-1)
                     raise
                 if d4 is not None:
@@ -1058,7 +1082,12 @@ def _cap_dead(label, now):
     现在只有 ParentId 也失败（parent_ok=0）才算死。
     """
     cap = _cap_get(label, now)
-    return bool(cap and cap.get("shows_bad") and cap.get("series_ok") == 0
+    if not cap:
+        return False
+    if now - float(cap.get("ts") or 0) >= _DEAD_RETRY:
+        # E595：判死过期 → 放回轮转试一次（成功会立刻把 parent_ok/series_ok 写正）
+        return False
+    return bool(cap.get("shows_bad") and cap.get("series_ok") == 0
                 and int(cap.get("parent_ok") or 0) == -1)
 
 
