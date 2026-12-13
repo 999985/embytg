@@ -357,6 +357,15 @@ def too_low(size_bytes, dur_sec, qual):
 
 
 # ── 记账 ─────────────────────────────────────────────────────────────────
+def in_test_process():
+    """当前进程是不是测试进程（unittest/pytest 已加载）。
+
+    唯一实现：`_blocked_in_test` 与 `tgpipe._log_upgrade_blocked` 都调它 ——
+    测试上下文判据只能有一份（M53：同一个事实两份判据会一处绿一处红）。
+    """
+    return "unittest" in sys.modules or "pytest" in sys.modules
+
+
 def _blocked_in_test(env_key, default_path):
     """测试进程不许写生产账（2026-12-13 实测：未重定向 env 的用例每跑一遍就往
     quality_fallback.jsonl 留两行「剧 S1E5 1.8Mbps」假兜底，17 轮 34 行）。
@@ -366,7 +375,7 @@ def _blocked_in_test(env_key, default_path):
     """
     if env_key in os.environ:
         return None
-    if "unittest" in sys.modules or "pytest" in sys.modules:
+    if in_test_process():
         return ("quality_gate: 测试进程拒绝写生产账 %s（%s 未设置；用例请把 %s 指到临时文件）"
                 % (default_path, env_key, env_key))
     return None

@@ -1739,8 +1739,9 @@ def library_folders():
     return out
 
 
-UPGRADE_BLOCK_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                 "logs", "upgrade_blocked.jsonl")
+UPGRADE_BLOCK_LOG_DEFAULT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "logs", "upgrade_blocked.jsonl")
+UPGRADE_BLOCK_LOG = os.environ.get("UPGRADE_BLOCK_LOG") or UPGRADE_BLOCK_LOG_DEFAULT
 
 
 def upgrade_landing_ok(it):
@@ -1767,15 +1768,33 @@ def upgrade_landing_ok(it):
     return False, folder, "目标作品目录不在库内（同名不同作品？）"
 
 
+def _upgrade_block_log_path():
+    """记账路径：env 优先，其次模块属性（用例可改属性重定向）。"""
+    return os.environ.get("UPGRADE_BLOCK_LOG") or UPGRADE_BLOCK_LOG
+
+
 def _log_upgrade_blocked(it, folder, why):
+    p = _upgrade_block_log_path()
+    # E584（2026-12-13）：记账出口也是生产资源 —— 用例把假条目（某剧 tmdb=123）
+    # 喂进真判据时，这条闸会按真库判「目录不存在」并写生产账（20:09 全量回归后 5 行）。
+    # 与 M84 的 quality_fallback 34 行同一形状：只重定向「这一个用例」记不住下一个。
     try:
-        os.makedirs(os.path.dirname(UPGRADE_BLOCK_LOG), exist_ok=True)
+        import quality_gate as QG                  # 无循环依赖（只在 stdlib 之上）
+        if p == UPGRADE_BLOCK_LOG_DEFAULT and QG.in_test_process():
+            sys.stderr.write(
+                "tgpipe: 测试进程拒绝写生产账 %s（UPGRADE_BLOCK_LOG 未设置；"
+                "用例请把 T.UPGRADE_BLOCK_LOG 或 env 指到临时文件）\n" % p)
+            return
+    except Exception:                              # noqa: BLE001
+        pass                                       # 守卫自身故障不许改变记账行为
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
         rec = {"ts": int(time.time()), "ch": it.get("ch"), "msg": it.get("msg"),
                "title": it.get("title"), "year": it.get("year"), "tmdb": it.get("mid"),
                "kind": it.get("kind"), "season": it.get("season"), "episode": it.get("episode"),
                "qual": it.get("qual"), "folder": folder, "why": why,
                "name": it.get("name") or ""}
-        with open(UPGRADE_BLOCK_LOG, "a", encoding="utf-8") as f:
+        with open(p, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:                                        # noqa: BLE001
         pass

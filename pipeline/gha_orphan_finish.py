@@ -252,13 +252,27 @@ def _td_file_keys():
     return keys
 
 
-def td_has_rel(rel):
-    """teldrive 里是否已有该路径（文件名 + 父目录名，含软删）。"""
+def td_rel_state(rel):
+    """teldrive 里有没有该路径的行：True / False / **None=查不到**（三态，E573-1）。
+
+    None 与 False 必须分开：查不到时若当成「没有」，收尾会去登记一份可能重复的行；
+    若当成「有」，pc_upload 孤儿就永远收不了尾（本轮修的正是后者被写成「已收尾」）。
+    """
     try:
         return (os.path.basename(rel),
                 os.path.basename(os.path.dirname(rel))) in _td_file_keys()
     except (OSError, RuntimeError, subprocess.SubprocessError):
-        return True      # 查不到就当已存在：宁可不动，也不制造重复
+        return None
+
+
+def td_has_rel(rel):
+    """teldrive 里是否已有该路径（文件名 + 父目录名，含软删）。
+
+    未知一律按「有」处理（宁可不动，也不制造重复）—— 只有控制面清单用这个口径；
+    客户端/远程镜像来源改用 `td_rel_state`，因为「teldrive 有行、tg.db 无登记」
+    恰恰是它们要收尾的形状（E573-1）。
+    """
+    return td_rel_state(rel) is not False
 
 
 def qt(s):
@@ -948,8 +962,15 @@ def _scan_one(p, run_id, source, min_age_min, now, runs, keys, rels, ps):
             _k = str(d.get("key") or "")
             if not (_n and _rel and _k):
                 return None, None            # 半成品（upload 前写的），静默
-            if td_has_rel(_rel) or db_has_key(_k, _rel):
+            # E573-1（2026-12-13）：这里原来还有 `td_has_rel(_rel) or …`，于是
+            # 「teldrive 有行、tg.db 无登记」（pc_upload 传完就死、收尾没跑）被判
+            # 「tg.db 已登记」→ 落进 ALREADY_DONE_REASONS 静默忽略，孤儿永远收不了尾。
+            # 「已收尾」的唯一判据是台账：tg.db 登记了才算收过尾。
+            if db_has_key(_k, _rel):
                 raise RuntimeError("tg.db 已登记")
+            if td_rel_state(_rel) is None:
+                # 查不到 teldrive 就不能区分「没传」和「传了没登记」，不裁决。
+                raise RuntimeError("teldrive 探测不可用，不裁决")
             if ps is None:
                 # 远程节点镜像：判活只能靠那台机器的 ps。取不到就不动（宁可晚一轮，
                 # 也不跟正在收尾的进程抢同一单）。
@@ -1011,7 +1032,11 @@ def _scan_one(p, run_id, source, min_age_min, now, runs, keys, rels, ps):
             raise RuntimeError("仍有进程在跑该 run_id")
         if source and name in ps:
             raise RuntimeError("仍有进程在跑该文件（argv 含 %s）" % name)
-        if td_has_rel(rel):
+        # E573-1：只有控制面清单把「teldrive 有行」当已收尾（它必是 scp 成功的那份，
+        # 收尾由 gha_finish 原路径做）；客户端/远程镜像来源看到 teldrive 有行 =
+        # 「字节到了、收尾没跑」，交给 recover() 复用那一行补登记（register_from_manifest
+        # 按 rel 精确取既有 file_id，不会再建一行）。
+        if source is None and td_has_rel(rel):
             raise RuntimeError("teldrive 已有该文件")
         if db_has_key(key, rel):
             raise RuntimeError("tg.db 已登记")
@@ -1257,7 +1282,19 @@ def main():
             break
         n += 1
         log("  -> 收尾 %s" % i["name"])
-        res = recover(i)
+        try:
+            res = recover(i)
+        except Exception as e:                          # noqa: BLE001
+            # E573-1：客户端来源现在会走到「teldrive 已有行 → 复用 id 补登记」这条路，
+            # register_from_manifest 的 verify_td 片数/频道不符会 raise。以前这条路
+            # 不可达，raise 会打崩整轮扫描（后面排队的孤儿一个都不收）。记一次失败、
+            # 计数三振出局，下一轮继续收别人。
+            res = {"ok": False, "stage": "exception",
+                   "detail": str(e)[:300], "run_id": i["run_id"]}
+            try:
+                _bump_dead(i, res["detail"])
+            except Exception:                           # noqa: BLE001
+                pass
         write_journal(i["run_id"], res)
         if res.get("ok"):
             log("  OK %s stage=%s probe=%s" % (i["name"], res.get("stage"),
