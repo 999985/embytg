@@ -32,15 +32,20 @@ FLOOR = {"2160p": 2.0, "1080p": 0.8, "720p": 0.4, "SD": 0.0}
 LOWQ_FRESH_H = float(os.environ.get("LOWQ_FRESH_H", "26"))
 LOWQ_MAX_DRIFT = float(os.environ.get("LOWQ_MAX_DRIFT", "0.01"))
 
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import quality_gate as QG
+
 
 def tier_of(w, h):
-    if (w or 0) >= 3000 or (h or 0) >= 1800:
-        return "2160p"
-    if (w or 0) >= 1700 or (h or 0) >= 1000:
-        return "1080p"
-    if (w or 0) >= 1200 or (h or 0) >= 700:
-        return "720p"
-    return "SD"
+    """四档粗表（1440p 折成 1080p，属往低报）。
+
+    E556：判档委托唯一口径 `quality_gate.tier_canon` —— 手抄的 `w>=1700` 会把
+    1728x720 当 1080p（below_floor 会拿 1080p 地板去洗 720p 片），竖屏
+    1080x1920 会因没换边当 2160p。
+    """
+    t = QG.tier_canon(w or 0, h or 0)
+    return "SD" if t == "sd" else ("1080p" if t == "1440p" else t)
 
 
 def _rows(con=None):

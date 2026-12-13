@@ -25,6 +25,7 @@ import sys
 
 sys.path.insert(0, "/opt/embytg/pipeline")
 import chapanda as C
+import quality_gate as QG
 
 CAP_GB = 30.0
 FLOOR = {2160: 3.0, 1080: 1.5, 720: 0.6}
@@ -79,20 +80,19 @@ def probe(item):
 def tier_of(w, h):
     """画质档位（返回 2160/1080/720/0）。
 
-    E483：与 `invariant_audit.tier_of`（E479 后的唯一尺子）逐点一致 —— 竖屏先按
-    短边归一，再走原高度梯子。竖屏不再是 2160p，地板也就不会再按 4K 卡。
+    E556：判档委托唯一口径 `quality_gate.tier_canon`（竖屏换边 / E535 5:4 带 /
+    1080p 的 1800 宽度线都在那里）。本表是**有意折叠 1440p** 的粗档表：
+    1440p 折成 1080 属往低报（可接受），但绝不手抄阈值 —— 手抄的 `w>=1700`
+    曾把 1728x720 当 1080p，地板从 0.6 抬到 1.5，等于放低画质候选进来。
+    本模块 FLOOR 只有三档键，1440p 不落地，避免掉进 `FLOOR.get(t, 99)` 的兜底。
     """
-    if w > 0 and h > w:                        # 竖屏（1080x1920）：1920 行不是 2160p
-        w, h = h, w
-    # w == 0 = 源没报宽度：不许据此降档（4K 会被算成 1080p、地板从 3.0 掉到 1.5，
-    # 等于给假 4K 开后门）。此时按高判，与 E479 之前的入库口径一致。
-    if w >= 3000 or h >= 1800:
-        return 2160
-    if w >= 1700 or h >= 1000:
-        return 1080
-    if w >= 1200 or h >= 700:
-        return 720
-    return 0
+    w, h = int(w or 0), int(h or 0)
+    if w == 0 and h > 0:
+        # 源没报宽度：不许因换边降档（4K 会被算成 1080p、地板从 3.0 掉到 1.5，
+        # 等于给假 4K 开后门）。宽度未知时按高度判 = E479 之前的入库口径。
+        w = h
+    t = QG.tier_canon(w, h)
+    return {"2160p": 2160, "1440p": 1080, "1080p": 1080, "720p": 720}.get(t, 0)
 
 
 def annotate(p):

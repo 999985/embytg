@@ -21,6 +21,8 @@ import sqlite3
 import subprocess
 import time
 
+import quality_gate as QG
+
 PIPE = "/opt/embytg/pipeline"
 DB = os.path.join(PIPE, "tg.db")
 OUT = "/opt/embytg/www/coverage.html"
@@ -45,13 +47,13 @@ def clean_name(name):
 
 
 def tier(w, h):
-    if w >= 3000 or h >= 1800:
-        return "2160p"
-    if w >= 1700 or h >= 1000:
-        return "1080p"
-    if w >= 1200 or h >= 700:
-        return "720p"
-    return "SD"
+    """四档粗表（1440p 折成 1080p，属往低报）。
+
+    E556：判档委托唯一口径 `quality_gate.tier_canon` —— 手抄的 `w>=1700` 会把
+    1728x720 当 1080p、竖屏 1080x1920 会因没换边当 2160p。
+    """
+    t = QG.tier_canon(w or 0, h or 0)
+    return "SD" if t == "sd" else ("1080p" if t == "1440p" else t)
 
 
 def load():

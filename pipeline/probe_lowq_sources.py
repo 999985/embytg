@@ -159,16 +159,17 @@ _NAMETIER = ((re.compile(r"2160|4k|uhd", re.I), "2160p"),
 
 
 def tier_of(w, h):
-    """宽高 → 画质档（竖屏按短边）；判不出返回 ""。"""
+    """宽高 → 画质档（竖屏按短边）；判不出返回 ""。
+
+    E556：委托唯一口径 `quality_gate.tier_canon`（不是闸门 `tier()`）——
+    闸门更严，1916x798 这类 2.4:1 宽银幕 1080p 会被判成 720p，于是「现值 720p」
+    让一个 720p 候选也能过「档位不降」，等于把降档当升级。本模块 FLOOR_MBPS
+    有 1440p 键，真 1440p 保留。
+    """
     w, h = int(w or 0), int(h or 0)
     if not w and not h:
         return ""                       # 没有分辨率就没有档，别让 QG.tier 兜成 sd
-    if h > w:
-        w, h = h, w
-    try:
-        return QG.tier(w, h) or ""
-    except Exception:                                          # noqa: BLE001
-        return ""
+    return QG.tier_canon(w, h) or ""
 
 
 def label_tier(name):

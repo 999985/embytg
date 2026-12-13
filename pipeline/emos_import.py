@@ -36,6 +36,7 @@ import urllib.request
 sys.path.insert(0, "/opt/embytg/pipeline")
 import gha_state as GS                                     # noqa: E402
 import tgsrc_copy as TC                                    # noqa: E402  (upload/register 复用)
+import quality_gate as QG                                  # noqa: E402  (E556 唯一判档口径)
 
 BASE = "https://emos.enic65.eu.org"
 UA = "Hills Windows/1.5.1 (windows; 19041.vb_release.191206-1406)"
@@ -140,16 +141,13 @@ TGDB = os.path.join(HERE, "tg.db")
 
 
 def quality_from_dims(w, h):
-    w, h = int(w or 0), int(h or 0)
-    if h > w:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
-        w, h = h, w
-    if w >= 3000 or h >= 1800:
-        return "2160p"
-    if w >= 1700 or h >= 1000:
-        return "1080p"
-    if w >= 1200 or h >= 700:
-        return "720p"
-    return "SD"
+    """四档粗表（1440p 折成 1080p，属往低报；Q_ORDER 没有 1440p 键）。
+
+    E556：判档委托唯一口径 `quality_gate.tier_canon` —— 手抄的 `w>=1700` 会把
+    1728x720 当 1080p、竖屏 1080x1920 会因没换边当 2160p。
+    """
+    t = QG.tier_canon(w or 0, h or 0)
+    return "SD" if t == "sd" else ("1080p" if t == "1440p" else t)
 
 
 def q_rank(q):

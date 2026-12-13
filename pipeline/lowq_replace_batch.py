@@ -28,6 +28,7 @@ import sys
 import time
 
 import pt_reject
+import quality_gate as QG
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "tg.db")
@@ -47,16 +48,15 @@ REJ_TTL = {"no_candidate": 7, "no_better": 7, "dead_links": 1, "fail": 1}
 
 
 def tier_of(w, h):
-    w, h = w or 0, h or 0
-    if h > w:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
-        w, h = h, w
-    if w >= 3000 or h >= 1800:
-        return "2160p"
-    if w >= 1700 or h >= 1000:
-        return "1080p"
-    if w >= 1200 or h >= 700:
-        return "720p"
-    return "SD"
+    """四档粗表（1440p 折成 1080p，属往低报）。
+
+    E556：判档委托唯一口径 `quality_gate.tier_canon`。本模块的 FLOOR 只有
+    2160p/1080p/720p 三档键，1440p 不落地（否则会掉进 `FLOOR.get(t, 0.4)`
+    的兜底，把真 1440p 片按 SD 地板放过去）。手抄的 `w>=1700` 曾把 1728x720
+    当 1080p，low_movies 会拿 1080p 地板去洗一部 720p 片。
+    """
+    t = QG.tier_canon(w or 0, h or 0)
+    return "SD" if t == "sd" else ("1080p" if t == "1440p" else t)
 
 
 def low_movies():
