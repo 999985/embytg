@@ -1434,6 +1434,20 @@ def upgrade_duplicate(item, target, quality, old_rel):
     return key, ""
 
 
+def _pick_max_hosts():
+    """一集最多问几个源（0 = 全部）。
+
+    2026-12-13 用户口径：「我要一次性最好，而不是频道优先」。
+    原来 fill=6 / upgrade=5 / series=8 —— 拿到 6 个源的候选就收工，
+    第 7 个源的高码率文件永远轮不到；而「查一次源」是毫秒级 HTTP，
+    比一次下载（GB 级、分钟级）便宜两个数量级，没理由在这里省。
+    """
+    try:
+        return max(0, int(os.environ.get("EMBYTG_PICK_MAX_HOSTS", "0")))
+    except (TypeError, ValueError):
+        return 0
+
+
 def valid_candidates(cands, min_bytes, max_bytes, item=None, ctx=None):
     """体积/接口校验 + 画质闸门（quality_gate，两条线）。
 
@@ -3286,7 +3300,7 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                 # 那份根本轮不到。洗版已关闭，补集这一次就是定稿。
                 cands = SP.resolve_candidates(
                     g, item["series"], int(item["season"]), ep,
-                    exclude=HARD_EXCLUDE, max_hosts=6, year=item.get("year", 0),
+                    exclude=HARD_EXCLUDE, max_hosts=_pick_max_hosts(), year=item.get("year", 0),
                     order_labels=allowed, stats=_st_stats,
                     skip_pairs=parked_pairs_cached(), tmdb=item.get("tmdb") or 0)
         finally:
@@ -3525,7 +3539,7 @@ def try_upgrade(item, available_labels, leased, min_bytes, max_bytes, run_id,
         with contextlib.redirect_stdout(sys.stderr):
             cands = SP.resolve_candidates(
                 g, item["series"], int(item["season"]), int(item["ep"]),
-                exclude=HARD_EXCLUDE, max_hosts=5, year=item.get("year", 0),
+                exclude=HARD_EXCLUDE, max_hosts=_pick_max_hosts(), year=item.get("year", 0),
                 order_labels=allowed, stats=_st_stats,
                 skip_pairs=parked_pairs_cached(), tmdb=item.get("tmdb") or 0)
     finally:
@@ -3612,7 +3626,7 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
             # 洗版车道已关闭（入库一次到位），选源就是最后一次机会；
             # 多问 3 个源的成本是几次 Episodes 请求，省下的是一整集 3-5GB 的重下。
             sources = SP.resolve_series_all(
-                g, item["series"], exclude=HARD_EXCLUDE, max_hosts=8,
+                g, item["series"], exclude=HARD_EXCLUDE, max_hosts=_pick_max_hosts(),
                 year=item.get("year", 0), order_labels=allowed,
                 hint=(item.get("source_label"), item.get("source_series_id")),
                 stats=_sstat, tmdb=item.get("tmdb") or 0)

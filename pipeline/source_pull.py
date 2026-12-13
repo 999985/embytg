@@ -1648,7 +1648,15 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
             import best_pick as _BP
             _mb = float(quality.get("bitrate") or 0) / 1e6 or _BP.estimate_mbps(
                 quality.get("size") or 0, quality.get("runtime") or 0)
-            if _mb >= float(_BP.STD.get(_BP.tier_of(quality.get("label") or ""), 1e9)):
+            # 2026-12-13 用户口径：「我要一次性最好」。原来只要**达到标准档**
+            # （2160p 11.6）就收工，于是第 7 个源那份 20Mbps 的永远轮不到。
+            # 查询是毫秒级、下载是分钟级，不该在这里省。改成只有「远超标准档」
+            # （默认 2 倍，EMBYTG_PICK_STD_BREAK_X 可调）才提前收工。
+            try:
+                _x = float(os.environ.get("EMBYTG_PICK_STD_BREAK_X", "2.0"))
+            except (TypeError, ValueError):
+                _x = 2.0
+            if _mb >= _x * float(_BP.STD.get(_BP.tier_of(quality.get("label") or ""), 1e9)):
                 break
         except Exception:                                      # noqa: BLE001
             if int(quality.get("rank") or 0) >= 4:             # 兜底：老行为
