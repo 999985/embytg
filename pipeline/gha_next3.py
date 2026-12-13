@@ -1613,7 +1613,7 @@ def fill_target(item, ep, cands, min_bytes, max_bytes):
                                          item.get("series"), item.get("tmdb"),
                                          item.get("season"), ep))
 
-    # 2026-12-14（E587，质量官）：**假 4K 的持久拒绝要在排序之前摘。**
+    # 2026-12-14（E590，质量官）：**假 4K 的持久拒绝要在排序之前摘。**
     # 事故：下面 2026-12-08 的 `if c.get("qg_fake4k")` 判的是 `good[0]`，
     # 但 2026-11-30 引入的 rank 重建（`good = [good[i] for i in _idx]`）会先用
     # `best_pick.admit()` 把「2160p 但 <FLOOR 3.0」的候选丢掉 —— 假 4K 必然 <2.0，

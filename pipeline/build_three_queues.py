@@ -23,6 +23,10 @@ FILL_IN = os.path.join(HERE, ".autoingest_queue.json")
 OUT_NEW = os.path.join(HERE, ".gha_queue_new.json")
 OUT_FILL = os.path.join(HERE, ".gha_queue_fill.json")
 OUT_UPGRADE = os.path.join(HERE, ".gha_queue_upgrade.json")
+# E591：待修队列/低码清单的路径提成模块常量 —— 测试要能重定向，
+# 否则单测一跑就往生产 logs/lowq_repair_queue.json 上写（E584 同类事故）。
+REPAIR_QUEUE = os.path.join(HERE, "logs", "lowq_repair_queue.json")
+LOWQ_LIB = os.path.join(HERE, ".lowq_library.json")
 SE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,4})")
 ANCHOR = re.compile(r"\{tmdb=(\d+)\}", re.I)
 YEAR = re.compile(r"\((\d{4})\)")
@@ -31,12 +35,30 @@ YEAR = re.compile(r"\((\d{4})\)")
 def _series_norm(s):
     """剧名归一：去掉 ` (年份)` 与 ` {tmdb=N}`。
 
-    E588：待修队列的两个写入方存的格式不同（quality_watch 存纯剧名，
+    E591：待修队列的两个写入方存的格式不同（quality_watch 存纯剧名，
     audit_bitrate_backfill 存目录名），不归一化就没法与台账的剧名对上。
     """
     s = re.sub(r"\{tmdb=\d+\}", "", str(s or ""), flags=re.I)
     s = re.sub(r"\(\s*\d{4}\s*\)", "", s)
     return s.strip()
+
+
+def _std_mbps(tier):
+    """本档位的「标准档码率」（best_pick.STD 单一真源；缺档位退回 FLOOR）。
+
+    E591：待修队列由 quality_watch 按 STD 喂，消费侧必须用同一张表 ——
+    一刀切 2.0（STOCK_MIN_MBPS['2160p']）会把 2160p 9.5–11.5Mbps 的债判成「没问题」。
+    """
+    t = str(tier or "").strip().lower()
+    try:
+        import best_pick as bp
+        if t in bp.STD:
+            return float(bp.STD[t])
+        if t in bp.FLOOR:
+            return float(bp.FLOOR[t])
+    except Exception:                                      # noqa: BLE001
+        pass
+    return {"2160p": 11.6, "1080p": 4.5, "720p": 2.0, "sd": 0.8}.get(t, 99.0)
 
 
 def norm_title(s):
@@ -180,6 +202,8 @@ def load_upgrade(limit):
             "quality": q, "rank": rank, "rel": r["rel"],
             "size": int(r["size"] or 0),
             "dur": float(r["dur"] or 0),
+            # E591：带上实测高（待修条目回写 done 时要用它反推档位）
+            "h": int(r["height"] or 0),
         }
         # E537（2026-12-12 18:1x）：同一集现在可能有**多份文件**（并存 ` HQ` /
         # 换字节的降级副本 ` 低码` / 洗版 `-HQ`）。旧写法是 dict 直接赋值 =
@@ -211,7 +235,7 @@ def load_upgrade(limit):
             for x in rows:
                 if not isinstance(x, dict):
                     continue
-                # E588：audit_bitrate_backfill 写队列时 series 取的是目录名
+                # E591：audit_bitrate_backfill 写队列时 series 取的是目录名
                 # （`太平年 (2026) {tmdb=279446}`），quality_watch 写的是纯剧名。
                 # 不归一化 → 这批条目对 injection 完全不存在（18 条实测）。
                 _s = _series_norm(x.get("series") or "")
@@ -237,27 +261,14 @@ def load_upgrade(limit):
             _feed_lowq(_pending)
         except Exception:                                  # noqa: BLE001
             pass
-    # E588（2026-12-14）：**「待修」判据必须与喂队列那边同一个口径**。
+    # E591（2026-12-14）：**「待修」判据必须与喂队列那边同一个口径**。
     # 现场：quality_watch 按标准档（best_pick.STD：2160p 11.6 / 1080p 4.5 / 720p 2.0）
     # 把「低于标准档」的集写进 logs/lowq_repair_queue.json；这里却用一刀切
     # STOCK_MIN_MBPS['2160p']=2.0 判 low_bitrate，于是 2160p 9.5–11.5Mbps 的集
     # `_is_lowq=False` → rank>=4 直接 continue，**喂进去的债永远进不了 upgrade 队列**。
     # 实测 186 条待修里 137 条从未进过队列（黄金瞳 S01E06/07 = 3.2–3.5GB/2715s ≈ 9.5–10.4Mbps
-    # 一条都没有），最长待修 256h。现在统一走 best_pick.STD（单一真源），
+    # 一条都没有），最长待修 256h。现在统一走 _std_mbps（best_pick.STD 单一真源），
     # 没有标准档的档位（1440p）按 best_pick 的既定语义退回 FLOOR 兜底。
-    try:
-        import best_pick as _BP
-    except Exception:                                      # noqa: BLE001
-        _BP = None
-
-    def _std_mbps(tier):
-        t = str(tier or "").strip().lower()
-        if _BP is not None:
-            if t in _BP.STD:
-                return float(_BP.STD[t])
-            if t in _BP.FLOOR:
-                return float(_BP.FLOOR[t])
-        return {"2160p": 11.6, "1080p": 4.5, "720p": 2.0, "sd": 0.8}.get(t, 99.0)
     _veto_skip = 0
     candidates = []
     _cur_mbps = {}
@@ -269,11 +280,12 @@ def load_upgrade(limit):
             _hit = ((_name, season, ep) in lowq) or ((_name, ep) in lowq_any)
             _mbps = (float(v.get("size") or 0) * 8 / float(v["dur"]) / 1e6
                      if v.get("dur") and v.get("size") else 0.0)
-            # E588：判据用**本档位**标准档（与 quality_watch 同一真源），不再一刀切 2.0。
+            # E591：判据用**本档位**标准档（与 quality_watch 同一真源），不再一刀切 2.0。
             _is_lowq = bool(_hit and (_mbps <= 0 or _mbps < _std_mbps(v["quality"])))
             _ck = (_name, int(season), int(ep))
-            if _mbps > _cur_mbps.get(_ck, -1.0):
-                _cur_mbps[_ck] = _mbps
+            _prev_best = _cur_mbps.get(_ck)
+            if _prev_best is None or _mbps > _prev_best[0]:
+                _cur_mbps[_ck] = (_mbps, int(v.get("h") or 0))
             if v["rank"] >= 4 and not _is_lowq:
                 continue
             # 2026-12-08：假 4K 持久拒绝 —— 命中过的集不再反复搜源（TTL 30 天）
@@ -296,7 +308,7 @@ def load_upgrade(limit):
                 # 低码率集排最前：它们是「标 4K 却糊」的最差存量，
                 # 而且每部剧 PER_SERIES 只放 3 条 —— 排在 resolution 后面
                 # 就永远挤不进队列（实测 740 条只有 179 条进得去）。
-                # E588：priority 里**不再**带 (season, ep) —— 那会让「同剧第 4 集以后」
+                # E591：priority 里**不再**带 (season, ep) —— 那会让「同剧第 4 集以后」
                 # 永远输给固定几集（每轮重建结果相同 = 确定性饿死）。集号只作最后兜底，
                 # 同优先级内按「最差的先洗」+ 每轮轮换种子排。
                 "priority": (0 if _is_lowq else (2 if qmax < 4 else 1), v["rank"]),
@@ -320,7 +332,7 @@ def load_upgrade(limit):
         x["_pinned"] = True
         x["reason"] = "low_bitrate"
         x["priority"] = (-1,) + tuple(x["priority"][1:])
-    # E588：同优先级内「最差的先洗」（码率低的先），再按每 2 小时轮换的种子打散，
+    # E591：同优先级内「最差的先洗」（码率低的先），再按每 2 小时轮换的种子打散，
     # 保证同一部剧里第 4 集以后也能轮到（旧写法每轮结果完全一致 → 确定性饿死）。
     _seed = int(time.time() // 7200)
 
@@ -328,8 +340,12 @@ def load_upgrade(limit):
         return (hash((int(x.get("tmdb") or 0), int(x.get("season") or 0),
                       int(x.get("ep") or 0), _seed)) & 0xFFFF)
 
-    candidates.sort(key=lambda x: (x["priority"], round(float(x.get("mbps") or 0.0), 2),
-                                   _rot(x), x["tmdb"], x["season"], x["ep"]))
+    # 轮换放在码率之前：同优先级内先按每轮种子打散，再「最差的先洗」。
+    # 若码率在前，同剧各集码率各不相同 → 每轮排序完全一致，第 4 集以后照样饿死
+    # （实测 49 条一直进不去）。
+    candidates.sort(key=lambda x: (x["priority"], _rot(x),
+                                   round(float(x.get("mbps") or 0.0), 2),
+                                   x["tmdb"], x["season"], x["ep"]))
     # 2026-11-19：原来直接 candidates[:limit]，把「整部剧都没有 2160p」的剧（priority=2）
     # 整部挤掉 —— 航海王 1180 集一条都进不了 upgrade 队列。
     # 现在每部剧先取 PER_SERIES 条，再回填剩下的名额，长剧至少能进得来。
@@ -354,13 +370,10 @@ def load_upgrade(limit):
     return picked
 
 
-REPAIR_QUEUE = os.path.join(HERE, "logs", "lowq_repair_queue.json")
-
-
 def _sweep_repair_done(cur_mbps=None, path=None):
     """把**已经修好**的待修条目回写成 state=done。
 
-    E588（2026-12-14）：lowq_repair_queue.json 以前只增不减 —— 全仓只有三处写
+    E591（2026-12-14）：lowq_repair_queue.json 以前只增不减 —— 全仓只有三处写
     `state="pending"`，没有任何一处写 done。后果有两层：
       ① 台账撒谎：186 条待修里 3 条早就是达标片了，仍算「欠账」；
       ② 判据清不掉：quality_watch 的 P2（「这批将来都要 upgrade」）按同一批条目
@@ -371,7 +384,8 @@ def _sweep_repair_done(cur_mbps=None, path=None):
     """
     path = path or REPAIR_QUEUE
     try:
-        q = json.load(open(path, encoding="utf-8"))
+        with open(path, encoding="utf-8") as fh:
+            q = json.load(fh)
     except Exception:                                      # noqa: BLE001
         return 0
     if not isinstance(q, dict) or not q:
@@ -390,21 +404,27 @@ def _sweep_repair_done(cur_mbps=None, path=None):
                  int(v.get("ep") or 0))
         except (TypeError, ValueError):
             continue
-        mbps = cur_mbps.get(k)
-        if mbps is None:
+        cur = cur_mbps.get(k)
+        if cur is None:
             continue
+        if isinstance(cur, (tuple, list)):
+            mbps, height = float(cur[0]), int(cur[1] or 0)
+        else:
+            mbps, height = float(cur), 0
         tier = str(v.get("tier") or "").strip().lower()
-        if not tier:
-            # 老条目没存 tier：用记下的旧值反推档位不可靠，就按 2160p 标准档收紧不了，
-            # 这里跳过，等下一轮 quality_watch 补 tier。
-            continue
+        if tier not in ("2160p", "1080p", "720p", "sd"):
+            # 老条目没存 tier（audit_bitrate_backfill 写的那批 18 条）：
+            # 用**实测高**反推档位（与 quality_watch 的 _tier 同口径）；推不出就跳过，
+            # 宁可不动，不许误标 done。
+            tier = ("2160p" if height >= 1800 else "1080p" if height >= 1000
+                    else "720p" if height >= 700 else "sd" if height else "")
         std = {"2160p": 11.6, "1080p": 4.5, "720p": 2.0, "sd": 0.8}.get(tier)
         if std is None:
             continue
-        if float(mbps) >= std:
+        if mbps >= std:
             v["state"] = "done"
             v["done_at"] = now
-            v["done_mbps"] = round(float(mbps), 2)
+            v["done_mbps"] = round(mbps, 2)
             v["done_by"] = "queue_rebuild"
             changed += 1
     if changed:
