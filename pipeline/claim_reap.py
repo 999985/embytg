@@ -49,6 +49,11 @@ CLAIMS = os.path.join(HERE, ".gha_claims")
 RUNNER_SERVICE_TIMEOUT_S = 7200      # 见 /etc/systemd/system/embytg-runner.service
 SAFE_AGE_MIN = RUNNER_SERVICE_TIMEOUT_S / 60 + 30     # 150 分钟
 AGGRESSIVE_AGE_MIN = 45
+# 终态 claim 文件（status != running / 缺 status / 坏 JSON）的保留时长。
+# 回收循环对它们 continue（不该也不能再 gha_cancel 一次），但它们**从来没人删** ——
+# 见 sweep_terminal_claims() 的说明。72h 是「同一集的补救窗口」的 3 倍余量：
+# E569 的 claim 回填（gha_orphan_finish._claim_backfill）只在当天用得上。
+TERMINAL_CLAIM_TTL_H = float(os.environ.get("CLAIM_TERMINAL_TTL_H", "72"))
 # 非 slot1 的本机槽位（slot2/3/4）早期回收年龄：实测一集 6.6 GB 的上传要 40 分钟，
 # 但这三种判据同时成立时才用（无 work 目录 + 无进程引用 run_id），真在跑的上传必有 work 目录。
 EARLY_REAP_AGE_MIN = {"1": 5, "2": 30, "3": 30, "4": 30}
@@ -423,6 +428,98 @@ def sweep_slot_leases(apply=False, grace=180, now=None):
     return out
 
 
+CORRUPT_DIR_NAME = ".gha_claims_corrupt"
+
+
+def sweep_terminal_claims(apply=False, ttl_h=None, now=None, claims_dir=None):
+    """清掉**终态** claim 文件（永不回收也永不删除的那一类）。
+
+    ## 为什么需要（E570，E569 的遗留项）
+
+    `main` 的回收循环第一件事就是 `if status != "running": continue` —— 这一行是对的
+    （终态 claim 不该再走 `gha_cancel`，否则会对已经结束的会话重复释放、动别的 lane 的
+    东西），但它同时也是**唯一**处理 claim 文件的地方，于是：
+
+      ① 终态 claim 文件没人删 —— `.gha_claims` 只增不减。现场实测：
+         `fill.20261213_060905-slot1-fill-967018` / `…_062926-slot1-fill-7f780c`
+         （E568 白传那两轮，`status` 为 None）会一直留着。
+      ② 每轮清扫要把全部文件 `json.load` 一遍、还要 `claim_age_min` 一次 ——
+         O(N) 且 N 只增。按现在的产出（约 20–40 份/天）一年 ~1.4 万份，
+         与 CRON_COMMON §四「N = 20 万时耗时多少」的口径直接冲突。
+      ③ 坏 JSON 更糟：`json.load` 抛异常直接 `continue`，连 `checked` 都不计 ——
+         它既不会被修、也不会被报，谁都不知道它在那儿。
+
+    ## 判据（都不需要看进程，所以对外部 lane 也安全）
+
+    - 只处理 `*.json`（不含子目录、不含 quarantine）
+    - `status` 缺失 / `None` / 非 `running` → 终态；坏 JSON → 坏文件
+    - `mtime` 超过 `ttl_h`（默认 72h，`CLAIM_TERMINAL_TTL_H` 可覆盖）才动
+    - 终态文件里若还带 `run_id`，且心跳 fresh → **跳过**（保守：宁可留着）
+    - 终态 → `os.unlink`；坏文件 → 挪进 `.gha_claims_corrupt/`（保留证据，不静默丢）
+
+    ⚠ 这里释放的**不是**租约、**不是** media、也**不是** `gha_state` 的条目级 claim；
+    只删一个已经死掉的文件。活 claim（status=running）一个字节都不碰。
+    """
+    ttl_h = TERMINAL_CLAIM_TTL_H if ttl_h is None else float(ttl_h)
+    base = claims_dir or CLAIMS
+    now = time.time() if now is None else float(now)
+    out = []
+    corrupt_dst = os.path.join(os.path.dirname(base.rstrip("/")), CORRUPT_DIR_NAME) \
+        if claims_dir else os.path.join(HERE, CORRUPT_DIR_NAME)
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(base, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        age_h = (now - mtime) / 3600.0
+        if age_h <= ttl_h:
+            continue                      # 还在补救窗口内，别动
+        try:
+            with open(path, encoding="utf-8") as fh:
+                d = json.load(fh) or {}
+        except Exception:                                      # noqa: BLE001
+            out.append((name, age_h, "corrupt", apply and _mv_corrupt(path, corrupt_dst)))
+            continue
+        status = d.get("status")
+        if status == "running":
+            continue                      # 活 claim 归上面那个循环管
+        rid = str(d.get("run_id") or d.get("job_id") or "")
+        if rid:
+            try:
+                import gha_state as _GS
+                if _GS.hb_state(rid) == "fresh":
+                    continue              # 保守：心跳还新就不当终态
+            except Exception:                                  # noqa: BLE001
+                pass
+        if not apply:
+            out.append((name, age_h, str(status), False))
+            continue
+        try:
+            os.unlink(path)
+            out.append((name, age_h, str(status), True))
+        except OSError:
+            continue
+    return out
+
+
+def _mv_corrupt(path, dst):
+    try:
+        os.makedirs(dst, exist_ok=True)
+        os.replace(path, os.path.join(dst, os.path.basename(path)))
+        return True
+    except OSError:
+        return False
+
+
 def main():
     # 条目级 claim 的过期清理（2026-11-20）：TTL 到期的 key 必须放回去，
     # 否则某一集会被永久锁住、谁也领不了。
@@ -442,7 +539,27 @@ def main():
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--aggressive", action="store_true")
     ap.add_argument("--age-min", type=float, default=0)
+    ap.add_argument("--terminal-ttl-h", type=float, default=0,
+                    help="终态 claim 文件保留小时数（默认 CLAIM_TERMINAL_TTL_H=72）")
     a = ap.parse_args()
+
+    # E570：终态 claim 清理（只删死掉的文件，活 claim 不碰）。放在租约清理之后、
+    # 逐份 claim 循环之前 —— 这样循环里的 checked 计数只含「值得判活」的那些。
+    try:
+        _ttl = a.terminal_ttl_h or TERMINAL_CLAIM_TTL_H
+        _term = sweep_terminal_claims(apply=a.apply, ttl_h=_ttl)
+        if _term:
+            print("  终态 claim 清理（TTL %gh）: %s %d 个"
+                  % (_ttl, "已清" if a.apply else "可清", len(_term)))
+            for _nm, _age, _st, _done in _term[:6]:
+                print("    %s age=%.0fh status=%s %s"
+                      % (_nm, _age, _st, "→ 已删" if _done else ("→ 已隔离" if _st == "corrupt" and _done else "")))
+            if len(_term) > 6:
+                print("    …另 %d 个" % (len(_term) - 6))
+        else:
+            print("  终态 claim 清理（TTL %gh）: 0 个" % _ttl)
+    except Exception as _e:                                   # noqa: BLE001
+        print("  终态 claim 清理跳过: %s" % str(_e)[:60])
 
     try:
         _leases = sweep_slot_leases(apply=a.apply)
