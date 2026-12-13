@@ -107,20 +107,65 @@ def tmdb_of(rel):
     return int(m.group(1)) if m else 0
 
 
+QUAL_TOK = re.compile(r"\b(?:2160p|1080p|720p|480p|SD|4K|UHD|HQ|HDR|DV|WEB|WEB-DL|BluRay)\b", re.I)
+YEAR_RE = re.compile(r"[（(](\d{4})[）)]")
+
+
+def _is_tag(p):
+    """整段只由画质/版本 token 组成（`1080p`、`2160p HQ`）→ 不是标题。"""
+    return not QUAL_TOK.sub("", p).strip(" -")
+
+
+def title_year(rel):
+    """文件名 → (片名, 年份)。**只是兜底**：有 tmdb 时必须走 nfo_gen.fetch_movie。
+
+    2026-12-13（M84）：最小 NFO 原来把整个文件名当片名写进去，于是
+    `什么意思夫妇 (2026) {tmdb=1563608} - 1080p.nfo` 里
+    `<title>什么意思夫妇 (2026) {tmdb=1563608} - 1080p</title>`、`<year></year>`。
+    文件名里的 `{tmdb=}`/画质/版本标签是**入库标记**，不是片名；写 NFO 前必须剥掉。
+    剧集名（`剧 S01E05 - 标题 - 1080p`）取 SE 之后的第一段，没有标题段才退回剧名。
+    """
+    base = os.path.basename(os.path.splitext(rel)[0])
+    name = TMDB.sub("", base).strip()
+    year = ""
+    y = YEAR_RE.search(name)
+    if y:
+        year = y.group(1)
+    se = SE.search(name)
+    rest = name[se.end():] if se else name
+    parts = [p.strip() for p in rest.split(" - ") if p.strip()]
+    parts = [p for p in parts if not _is_tag(p)]
+    title = parts[0] if parts else ""
+    if not title:
+        head = name[:se.start()] if se else name
+        title = YEAR_RE.sub("", head).strip(" -")
+    title = YEAR_RE.sub("", title).strip(" -")
+    return title, year
+
+
 def repair(rel):
     """缺 .nfo 就地重建。返回写入路径或 None。唯一写入器，不自己拼 XML。"""
     ext = os.path.splitext(rel)[1].lower()
     if ext not in VIDEO_EXT:
         return None
     se = series_ep(rel)
-    if se and tmdb_of(rel):
+    tid = tmdb_of(rel)
+    if se and tid:
         import nfo_std
         s, e = se
-        return nfo_std.write_episode_nfo(_full(rel), tmdb_of(rel), s, e,
+        return nfo_std.write_episode_nfo(_full(rel), tid, s, e,
                                          fallback_title="第 %d 集" % e)
     import nfo_gen
-    return nfo_gen.write_minimal_nfo(_full(rel),
-                                     title=os.path.basename(os.path.splitext(rel)[0]))
+    if tid:                                   # 电影：有 tmdb 就有真元数据，别写文件名
+        try:
+            _it, res = nfo_gen.fetch_movie({"kind": "movie", "id": int(tid),
+                                            "media": _full(rel)})
+            if (res or {}).get("nfo"):
+                return res["nfo"]
+        except Exception as e:                                  # noqa: BLE001
+            print("  NFO: fetch_movie 失败 %s → 落最小 NFO" % str(e)[:70], flush=True)
+    title, year = title_year(rel)
+    return nfo_gen.write_minimal_nfo(_full(rel), title=title, year=year)
 
 
 def audit_group(rel, apply=True):

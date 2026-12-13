@@ -1903,7 +1903,20 @@ def upgrade_target(item, cands, min_bytes, max_bytes):
                                          item.get("series"), item.get("tmdb"),
                                          item.get("season"), item.get("ep")))
     if not good:
-        return None, "no_higher_quality" + ((":" + ",".join(reasons[:4])) if reasons else "")
+        # E572（2026-12-13）：**「候选全被尺寸闸拒掉」≠「源站没有更好版本」。**
+        # 事故：slot2 实测 0.06MB/s → 本轮单集上限被压到 0.35GB → 所有 4K/1GB+ 候选
+        # 都 `too_big` → 旧代码一律返回 no_higher_quality → 调用方按集写 7 天（阶梯
+        # 到 60 天）冷却。一天内把 341 条 upgrade 队列条目全钉死（08:38–15:14），
+        # 「745 集存量假 4K 没有修复车道」的真正原因就是这个自锁，而不是源站没药。
+        # 判据分解：**每一个**被拒候选都是 `too_big=` 才算尺寸问题（换台快号就能干）；
+        # 混进 `size=0`（源站没文件）等其他原因仍按「没有更高版本」处理。
+        _only_big = bool(reasons) and all("too_big=" in r for r in reasons)
+        _tag = "capped_by_budget" if _only_big else "no_higher_quality"
+        if _only_big:
+            print("upgrade: 候选全超本轮单集上限 %s E%s（%s）"
+                  % (str(item.get("series"))[:20], item.get("ep"),
+                     ",".join(reasons[:3])), file=sys.stderr, flush=True)
+        return None, _tag + ((":" + ",".join(reasons[:4])) if reasons else "")
     # 2026-12-08（用户红线：假 4K 不入库）：洗版也不许换成假 4K
     fake = [c for c in good if c.get("qg_fake4k")]
     if fake:
@@ -3824,6 +3837,14 @@ def try_upgrade(item, available_labels, leased, min_bytes, max_bytes, run_id,
                 _cap = float(os.environ.get("UPGRADE_NOJOB_CAP_DAYS", "60") or 60)
                 mark_new_done(_ck, days=_base, reason="no_higher_quality",
                               ladder=(_base, _cap))
+        elif str(why).startswith("capped_by_budget"):
+            # E572：尺寸闸拒收是**本 lane 太慢**，不是源站的事实。不写冷却、不写死
+            # 这一集 —— 换一台快号下一轮就能干（08:38–15:14 的 341 条就是这么被
+            # 误钉死的）。这里只留一行日志，供产能官看出「这条 lane 不够快」。
+            print("upgrade: 尺寸闸拒收 %s E%s（%s）—— 不记冷却，留给快号"
+                  % (str(item.get("series"))[:20], item.get("ep"), str(why)[:60]),
+                  file=sys.stderr, flush=True)
+            return None
         print("upgrade: 无候选 %s E%s（%s）listed=%s empty=%s errors=%s/%s"
               % (str(item.get("series"))[:20], item.get("ep"), str(why)[:30],
                  _st_stats.get("listed"), _st_stats.get("empty"),
@@ -4883,6 +4904,26 @@ def main():
                   % (a.max_size_gb, _lim, _gate_s, _mb,
                      os.getenv("EMBYTG_LANE_UPLOAD_BUDGET_SEC", "6000")),
                   file=sys.stderr, flush=True)
+            # E572（2026-12-13）：**upgrade 车道不许被压到「连一集 4K 都装不下」。**
+            # 这条车道的任务就是大文件；上限低于 UPGRADE_MIN_CAP_GB 时，后面 100% 会
+            # 把所有候选按 too_big 拒掉（实测 slot2 0.06MB/s → 0.35GB → 整晚 0 产出，
+            # 10 条/轮 × 4 源的白探还烧源站配额）。与 refuse 同款处置：交回租约、
+            # 号进冷却，本轮不领片；号变快（3h 后样本过期重测）自动回到池子。
+            try:
+                _up_floor = float(os.getenv("UPGRADE_MIN_CAP_GB", "1.0") or 0)
+            except (TypeError, ValueError):
+                _up_floor = 1.0
+            if a.lane.startswith("upgrade") and _up_floor > 0 and float(_lim) < _up_floor:
+                hold_lease(slot, _rid)
+                _cooled = cool_pool_slot(slot)
+                print("  upgrade 需要单集 ≥%.2fGB，slot%d 上限只有 %.2fGB → 不领片，冷却%s"
+                      % (_up_floor, slot, float(_lim),
+                         "已记" if _cooled else "写入失败"),
+                      file=sys.stderr, flush=True)
+                emit({"ok": False, "reason": "session_too_slow", "lane": a.lane,
+                      "detail": "upgrade_floor slot%d cap=%.2fGB < %.2fGB"
+                                % (slot, float(_lim), _up_floor)})
+                return 0
             a.max_size_gb = _lim
             max_bytes = int(_lim * 1e9)
         elif _lim is not None and _lim <= 0 and not slot:
