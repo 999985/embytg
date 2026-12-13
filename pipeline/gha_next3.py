@@ -1668,6 +1668,31 @@ def fill_target(item, ep, cands, min_bytes, max_bytes):
                       "%s S%sE%s" % (item.get("series"), item.get("season"), ep),
                       c.get("size"), 0, q, _m, "below_stock_floor")
         return None, "below_stock_floor(%sMbps)" % (("%.2f" % float(_m)) if _m else "?")
+    if not c.get("qg_admit") and os.environ.get("FILL_WAIT_BETTER", "1") == "1":
+        # 2026-12-13（用户：「最好的 fill 入库就是质量已经很好、不需要升级」）：
+        # **只到地板的那一版先不收，等一轮好版。**
+        # 依据：画质达标的编码批次一般在开播后数小时内到齐，而库里多一集 地板版
+        # 就等于将来多一次整集重下 + 并存一份（今天 45% 的新落地都是这么来的）。
+        # 代价被限制成**一次等待**：等过一轮（FILL_WAIT_HOURS，默认 6h）之后
+        # 无论有没有更好的版本都照收（fill-wait:… 标记 7 天内有效），
+        # 所以老缺口最多晚一轮，不会无限期空着（漏集红线不破）。
+        try:
+            _wk = "fill-wait:%d:S%d:E%d" % (int(item["tmdb"]), int(item["season"]), int(ep))
+        except (KeyError, TypeError, ValueError):
+            _wk = ""
+        _waited = bool(_wk) and _wk in new_done_hot_set()
+        if not _waited:
+            if _wk:
+                try:
+                    mark_new_done(_wk, days=7, reason="fill_wait_better")
+                except Exception:                          # noqa: BLE001
+                    pass
+            _m = (c.get("qg") or {}).get("mbps")
+            print("fill: 只到地板，等一轮好版 %s S%sE%s（%s Mbps，%s 小时后再收）"
+                  % (str(item.get("series"))[:20], item.get("season"), ep,
+                     ("%.2f" % float(_m)) if _m else "?", os.environ.get("FILL_WAIT_HOURS", "6")),
+                  file=sys.stderr, flush=True)
+            return None, "wait_better_std(%sMbps)" % (("%.2f" % float(_m)) if _m else "?")
     if not c.get("qg_admit"):
         # 无高画质源兜底：收入当前最高版本防空集，单独记账，不计入达标产出
         QG.log_fallback("fill", {"series": item.get("series"), "season": item.get("season"),
@@ -2329,7 +2354,7 @@ def _bump_burst_stat(source, reason):
 
 
 def mark_new_done(video_id, days: float = 7, reason="", escalate_days: float = 0,
-                  tmdb=None, source=None):
+                  tmdb=None, source=None, ladder=None):
     # 2026-11-15（E128）：**读-改-写必须加 flock。**
     # 五条 lane 并发写同一份 .gha_new_done.json，无锁时「后写覆盖先写」，
     # 刚记的冷却会凭空消失（同 E095 那族静默失效）。锁文件独立，避免动数据文件本身。
@@ -2351,6 +2376,25 @@ def mark_new_done(video_id, days: float = 7, reason="", escalate_days: float = 0
             # E419：prev 已取到，按规模闸门清掉早已结束的停泊再写回。
             if len(d) > NEW_DONE_PRUNE_AT:
                 prune_new_done(d)
+            # 2026-12-13（用户：「画质不高的按阶梯时间检测升级，比如 7 天、14 天」）：
+            # ladder=(base_days, cap_days) 时按**几何退避**算下次检查时间：
+            #   第 1 次 base，第 2 次 2×base，第 3 次 4×base …，封顶 cap，
+            #   再叠 ±10% 抖动，避免同一批集在同一秒一起回来砸源站。
+            # 理由：源站补片的概率随时间衰减 —— 刚查过没有，隔一天再查基本还是
+            # 没有；越往后新增版本的概率越低，检查间隔就该越长（等价于
+            # 「在固定重试预算下，把查询次数按其期望收益分配」）。
+            if ladder and ladder[0]:
+                try:
+                    _base, _cap = float(ladder[0]), float(ladder[1])
+                except (TypeError, ValueError, IndexError):
+                    _base, _cap = 7.0, 60.0
+                _n = int(prev.get("n") or 0) + 1 if prev.get("reason") == str(reason) else 1
+                _d = min(_base * (2 ** (_n - 1)), _cap)
+                _d *= 1.0 + (random.random() - 0.5) * 0.2
+                days = max(float(days), _d)
+                _ladder_n = _n
+            else:
+                _ladder_n = 0
             if escalate_days and prev.get("reason") == str(reason):
                 # E410：爆发闸门 —— 同一源在窗口内已经有一大批同 reason 的负记录，
                 # 说明是目录故障（一次坏应答可以连坐几千条），不是「逐条确认」。
@@ -2362,6 +2406,8 @@ def mark_new_done(video_id, days: float = 7, reason="", escalate_days: float = 0
             _rec = {"ts": int(time.time()),
                     "next_check": int(time.time() + float(days) * 86400),
                     "reason": str(reason or "")[:80]}
+            if _ladder_n:
+                _rec["n"] = _ladder_n
             # 2026-11-30（E239）：**负缓存要能按 (剧, 源) 查。**
             # 同一个 video_id 只属于队列里的那一条（crc32(源|series_id)），
             # 同一部剧换个源就是另一个 id —— 于是 hint_no_episodes 停泊了
@@ -3546,13 +3592,28 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                     # 与 `no_valid_source`（源答了「没有」）不是一回事：前者 8 分钟
                     # 就够源缓过来，6h 等于把整部剧冻半天。
                     _soft_un = soft_unavailable(why2)
+                    _wait_better = str(why2).startswith("wait_better_std")
                     _days = (SOFT_FAIL_COOL_MIN / 1440.0) if _soft_un \
-                        else (FILL_NO_SOURCE_COOL_HOURS / 24.0)
+                        else (float(os.environ.get("FILL_WAIT_HOURS", "6")) / 24.0
+                              if _wait_better else (FILL_NO_SOURCE_COOL_HOURS / 24.0))
                     _why_tag = "fill_soft_fail" if _soft_un else "fill_no_source"
                     try:
+                        # 2026-12-13（用户：「fill 就按你的时间检测或者不冷却检测也行」）：
+                        # **fill 走短阶梯，封顶 24 小时。**
+                        # 与 upgrade 的 7/14/28/56/60 天不同，因为两者性质不一样：
+                        #   · fill   = 这一集**根本没有**，观众看到的是缺失 → 正确性问题，
+                        #              宁快勿慢，但完全不冷却会让 3044 集缺口每轮把 16 个源
+                        #              各敲一遍，源被限流后所有车道一起遭殃；
+                        #   · upgrade= 已经有得看，只是画质可以更好 → 优化问题，用长阶梯。
+                        # 所以 fill 用 6h → 12h → 24h（封顶）的几何退避 + ±10% 抖动：
+                        # 新集上线后最迟 24 小时内一定会再问一次，而查过多次的老缺口
+                        # 不会再每小时骚扰源站。
                         mark_new_done(
                             _k3, days=_days,
-                            reason="%s:%s" % (_why_tag, str(why2)[:60]))
+                            reason="%s:%s" % (_why_tag, str(why2)[:60]),
+                            ladder=(None if (_soft_un or _wait_better) else
+                                    (FILL_NO_SOURCE_COOL_HOURS / 24.0,
+                                     float(os.environ.get("FILL_NO_SOURCE_CAP_H", "24")) / 24.0)))
                         print("fill: %s冷却 %s S%dE%d（%s，%s）" % (
                             "源不可用短" if _soft_un else "无源",
                             item.get("series"), _season, ep, str(why2)[:40],
@@ -3759,8 +3820,10 @@ def try_upgrade(item, available_labels, leased, min_bytes, max_bytes, run_id,
         if str(why).startswith("no_higher_quality"):
             _ck = upgrade_cool_key(item)
             if _ck:
-                mark_new_done(_ck, days=float(os.environ.get("UPGRADE_NOJOB_DAYS", "7") or 7),
-                              reason="no_higher_quality")
+                _base = float(os.environ.get("UPGRADE_NOJOB_DAYS", "7") or 7)
+                _cap = float(os.environ.get("UPGRADE_NOJOB_CAP_DAYS", "60") or 60)
+                mark_new_done(_ck, days=_base, reason="no_higher_quality",
+                              ladder=(_base, _cap))
         print("upgrade: 无候选 %s E%s（%s）listed=%s empty=%s errors=%s/%s"
               % (str(item.get("series"))[:20], item.get("ep"), str(why)[:30],
                  _st_stats.get("listed"), _st_stats.get("empty"),

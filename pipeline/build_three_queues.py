@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 
 HERE = "/opt/embytg/pipeline"
 DB = os.path.join(HERE, "tg.db")
@@ -41,11 +42,36 @@ def load_json(path, default):
 
 
 def write_json(path, obj):
+    """写队列文件。**空写保护**（2026-12-13）：无 env 直接跑 `--lane upgrade`
+    会把 2000 条队列写成 0 条（实测），下一个 tick 就一行不干。
+    旧文件非空、新内容为空、且没有显式声明「就是要清空」时，拒绝覆盖。"""
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False, indent=1)
     os.chmod(tmp, 0o600)
+    try:
+        items = (obj or {}).get("items") if isinstance(obj, dict) else None
+        if isinstance(items, list) and not items and os.path.exists(path):
+            try:
+                old = json.load(open(path, encoding="utf-8")).get("items") or []
+            except Exception:                              # noqa: BLE001
+                old = []
+            if old and os.environ.get("QUEUE_ALLOW_EMPTY_WRITE") != "1":
+                print("  ! %s 本轮生成 0 条，旧文件有 %d 条 → 拒绝覆盖"
+                      "（要清空置 QUEUE_ALLOW_EMPTY_WRITE=1）"
+                      % (os.path.basename(path), len(old)), file=sys.stderr, flush=True)
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                return len(old)
+    except Exception:                                      # noqa: BLE001
+        pass
     os.replace(tmp, path)
+    try:
+        return len((json.load(open(path, encoding="utf-8")) or {}).get("items") or [])
+    except Exception:                                      # noqa: BLE001
+        return len(items or [])
 
 
 def _ep_rank(ep):
@@ -367,10 +393,13 @@ def main():
             upgrade = []
             _note = ("政策关闭（2026-12-09）：入库一次到位，不做后期洗版；"
                      "UPGRADE_LANE=1 可恢复")
-        write_json(OUT_UPGRADE, {**meta, "lane": "upgrade", "items": upgrade,
+        _up_written = write_json(OUT_UPGRADE, {**meta, "lane": "upgrade", "items": upgrade,
                                  "note": _note})
         result["upgrade"] = len(upgrade)
         result["upgrade_path"] = OUT_UPGRADE
+        if isinstance(_up_written, int) and _up_written != len(upgrade):
+            result["upgrade"] = _up_written
+            result["upgrade_kept_prev"] = True
     print(json.dumps(result, ensure_ascii=False))
 
 

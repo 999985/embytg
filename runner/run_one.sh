@@ -874,7 +874,10 @@ fi
 #   可用 = 剩余 + 本 lane 自己的暂存（下一单开头 rm -rf $MEDIA_DIR）
 #          - DISK_GUARD 同款 8GiB 余量（同一个数，不另调参）
 # 装不下就等，不领 —— 空转一轮远好过领了再 cancel（后者还会被 claim_reap 记一笔）。
-DISK_HEADROOM_GB="${DISK_HEADROOM_GB:-8}"
+# 2026-12-13 用户「①可以」：预留从 8GB 抬到 15GB。
+# 为什么不是 35GB：现在整盘只剩 31GB，预留 35 会让 avail<1 → 直接 DISK_WAIT，那才是真停工。
+# 15GB 下当前 avail≈16GB，单集 3-7GB 仍能跑，且两条 lane 同时领也留得住余量。
+DISK_HEADROOM_GB="${DISK_HEADROOM_GB:-15}"
 disk_avail_gb() {
   local own=0 free=0
   [ -d "$MEDIA_DIR" ] && own=$(du -sk "$MEDIA_DIR" 2>/dev/null | cut -f1)
