@@ -311,6 +311,142 @@ def _bump_dead(item, detail):
         pass
 
 
+SIDECAR_SUFFIXES = (".nfo", "-poster.jpg", "-thumb.jpg", "-fanart.jpg")
+# 拒收回滚时等挂载上 Path 消失的上限（vfs/forget 之后通常 1–3 秒）
+PATH_GONE_TIMEOUT = float(os.getenv("TG_ORPHAN_PATH_GONE_S", "90") or 90)
+
+
+def sidecar_names(name):
+    """同一 stem 的侧车文件名 —— post_ingest 按视频名写 .nfo / 图，回滚要一起撤。"""
+    stem = os.path.splitext(str(name))[0]
+    return [stem + s for s in SIDECAR_SUFFIXES]
+
+
+def _active_file_ids(names):
+    """按名字取 active 文件行 id（只读；用于把这一轮写的侧车一起软删）。"""
+    if not names:
+        return []
+    sql = ("SET search_path TO teldrive,public; select id from files "
+           "where kind='file' and status='active' and name in (%s);"
+           % ",".join(qt(n) for n in names))
+    try:
+        r = subprocess.run(PSQL, input=sql.encode(), capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        log("  !! 侧车行查询失败：%s" % str(e)[:120])
+        return []
+    out = (r.stdout or b"").decode("utf-8", "replace")
+    return [ln.strip() for ln in out.splitlines()
+            if re.fullmatch(r"[0-9a-fA-F-]{36}", ln.strip())]
+
+
+def _vfs_forget_dir(dir_rel):
+    d = "/" + str(dir_rel).strip("/")
+    for ep in ("vfs/forget", "vfs/refresh"):
+        try:
+            subprocess.run(["rclone", "rc", ep, "dir=" + d],
+                           capture_output=True, timeout=90)
+        except (OSError, subprocess.SubprocessError) as e:
+            log("  ⚠ %s %s 失败：%s" % (ep, d, str(e)[:100]))
+
+
+def _wait_path_gone(path_abs, timeout=None, step=2.0):
+    deadline = time.time() + (PATH_GONE_TIMEOUT if timeout is None else timeout)
+    while time.time() < deadline:
+        if not os.path.exists(path_abs):
+            return True
+        time.sleep(step)
+    return not os.path.exists(path_abs)
+
+
+def _drop_ledger_rows(rel, key):
+    """撤掉本集在台账/state_key 里的残留行（这轮 scan 之前一般 0 行）。"""
+    n = 0
+    try:
+        con = sqlite3.connect(A.TGDB, timeout=30)
+        try:
+            with con:
+                n += con.execute("delete from resource_state where rel=?", (rel,)).rowcount
+                if key:
+                    n += con.execute("delete from state_key where k=?", (key,)).rowcount
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        log("  !! 台账回滚失败（%s）：%s" % (rel, str(e)[:120]))
+        return None
+    return n
+
+
+def _mark_dead(manifest_path, d, reason):
+    """manifest 标 dead —— 确定性拒收不重试（candidates() 见 dead 即跳过）。"""
+    d["dead"] = True
+    d["dead_reason"] = str(reason)[:200]
+    d["last_probe_ts"] = time.strftime("%F %T")
+    tmp = manifest_path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, manifest_path)
+        return True
+    except OSError:
+        return False
+
+
+def rollback_quality_reject(item, fid, detail):
+    """画质终检拒收的回滚 —— 把这一轮写下的东西全部撤掉，**字节不动**。
+
+    E559 把落地终检从 shadow 转成 block_fake4k 后，孤儿收尾（本脚本）没有回滚路径：
+    `recover()` 里 `verify_actual_emby` 抛 QualityReject 会直接冒泡出 `recover()`，
+    进程带着「teldrive 行 + 侧车 + Emby 条目都在、台账没有」的现场退出 —— 一次拒收
+    就是一个 C1 差值。所以先有回滚，才谈让本脚本吃同一策略（见 --floor-mode）。
+
+    顺序不可换：
+      ① 软删 teldrive 行（媒体 + 同 stem 侧车，只置 trashed，不删 TG 消息）
+      ② vfs/forget 让 Path 从挂载消失
+      ③ 确认 Path 真的不在了，才按精确 Path 删 Emby 条目
+      ④ 清台账/state_key 残留行
+      ⑤ manifest 标 dead
+    ③ 的前提不成立时**不动 Emby**：Emby 的 DELETE 会尝试删 Path 指向的文件，
+    路径还在就等于删字节（不可逆）。此时把差值留在账上并打日志，绝不假装修好。
+    """
+    d, name, rel = item["manifest"], item["name"], item["target_rel"]
+    target = F.target_abs(rel)
+    res: dict = {"action": "orphan_finish_quality_reject", "detail": str(detail)[:200]}
+    names = [name] + sidecar_names(name)
+    ids = [x for x in _active_file_ids(names) if x]
+    if fid and fid not in ids:
+        ids.insert(0, fid)
+    res["trashed"] = len([x for x in ids if rollback_file_row(x)])
+    res["expect_rows"] = len(ids)
+    _vfs_forget_dir(os.path.dirname(rel))
+    res["path_gone"] = _wait_path_gone(target)
+    if res["path_gone"]:
+        try:
+            res["emby_deleted"] = F.forget_emby_items_at(target)
+        except Exception as e:                                 # noqa: BLE001
+            res["emby_error"] = str(e)[:160]
+            log("  !! Emby 条目删除失败 %s：%s" % (rel, res["emby_error"]))
+    else:
+        res["emby_deleted"] = None
+        log("  !! 拒收回滚：%s 仍在挂载上，未删 Emby 条目（留 C1 差值，等人看）" % rel)
+    res["ledger_rows"] = _drop_ledger_rows(rel, item.get("key"))
+    res["dead"] = _mark_dead(item["path"], d, "quality_reject: %s" % str(detail)[:120])
+    try:
+        os.makedirs(os.path.dirname(DEAD_LEDGER), exist_ok=True)
+        with open(DEAD_LEDGER, "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "ts": time.strftime("%F %T"), "file_id": fid, "name": name,
+                "target": target, "tmdb": item.get("tmdb"),
+                "season": item.get("season"), "ep": item.get("ep"),
+                "detail": str(detail)[:300],
+                "action": "orphan_finish_quality_reject",
+                "path_gone": res["path_gone"],
+                "emby_deleted": res["emby_deleted"],
+            }, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return res
+
+
 def write_journal(run_id, obj):
     try:
         os.makedirs(JOURNAL_DIR, exist_ok=True)
@@ -895,8 +1031,17 @@ def recover(item):
         if not os.path.exists(nfo):
             res.update(ok=False, stage="nfo", detail=nfo)
             return res
-        F.verify_actual_emby(job, int(d["actual_width"]), int(d["actual_height"]),
-                             timeout=180, allow_missing=_pending)
+        try:
+            F.verify_actual_emby(job, int(d["actual_width"]), int(d["actual_height"]),
+                                 timeout=180, allow_missing=_pending)
+        except F.QualityReject as qr:
+            # E561：孤儿收尾现在也会吃落地终检（--floor-mode）。被拒时必须先回滚
+            # 自己刚写的行/侧车/Emby 条目，再记账 —— 否则一次拒收留一个 C1 差值。
+            res.update(ok=False, stage="quality", detail=str(qr)[:200],
+                       floor_mode=os.environ.get("QG_FLOOR_ENDCHECK") or "shadow",
+                       rollback=rollback_quality_reject(item, fid, str(qr)))
+            log("  REJECT %s %s" % (name, str(qr)[:140]))
+            return res
         if _pending:
             res["emby_pending"] = True
         F.run([sys.executable, os.path.join(HERE, "resource_state.py"), "--scan"],
@@ -927,7 +1072,14 @@ def main():
                          "0=不限，仅排查时用）")
     ap.add_argument("--no-remote", action="store_true",
                     help="不连远程节点拉清单镜像（只看本机；node_registry 读不到时也自动如此）")
+    ap.add_argument("--floor-mode", choices=["off", "shadow", "block", "block_fake4k"],
+                    default=None,
+                    help="落地终检策略（E561）。默认不覆盖 = shadow；取值与 gha_finish "
+                         "同口径。本脚本不 source runner.env，所以这里显式给，"
+                         "**不要**写进 systemd unit 的 Environment")
     a = ap.parse_args()
+    if a.floor_mode:
+        os.environ["QG_FLOOR_ENDCHECK"] = a.floor_mode
 
     rsum = {}
     if REMOTE_ON and not a.no_remote:

@@ -33,12 +33,13 @@ import urllib.request
 
 sys.path.insert(0, "/opt/embytg/pipeline")
 import chapanda as C
+import best_pick as BP
+import quality_gate as QG
 
 QUEUE = "/opt/embytg/pipeline/logs/chapanda_queue.json"
 DONE = "/opt/embytg/pipeline/logs/chapanda_done.json"
 DL = "/opt/chapanda/dl"
 HOST = "https://live.chapanda.sbs"
-FLOOR = {2160: 3.0, 1080: 1.5, 720: 0.6}
 GENRE_MAP = [
     ("动作", "动作片"), ("冒险", "动作片"), ("喜剧", "喜剧片"), ("惊悚", "惊悚片"),
     ("恐怖", "惊悚片"), ("悬疑", "惊悚片"), ("科幻", "科幻片"), ("犯罪", "犯罪片"),
@@ -122,11 +123,26 @@ def probe(path):
     d = json.loads(r.stdout or "{}")
     st = (d.get("streams") or [{}])[0]
     fmt = d.get("format") or {}
+    w = int(st.get("width") or 0)
     h = int(st.get("height") or 0)
     dur = float(fmt.get("duration") or 0)
     size = float(fmt.get("size") or 0)
     mbps = size * 8 / 1e6 / dur if dur else 0
-    return {"height": h, "dur": dur, "mbps": mbps, "size_gb": size / 1e9}
+    return {"width": w, "height": h, "dur": dur, "mbps": mbps, "size_gb": size / 1e9}
+
+
+def gate(info):
+    """画质闸：档位 = `quality_gate.tier_canon`，地板 = `best_pick.FLOOR`（E562）。
+
+    旧实现按 `info["height"]` 判档，两个真错（库内实测同一形状的量）：
+      3840x1608 宽银幕 4K（5088 行）→ h<1800 被判 1080p，地板 1.5 而不是 3.0，
+      2.0Mbps 的糊 4K 会被当「达标 1080p」收进来（1.5–3.0 这一档库里就有 2081 行）；
+      1080x1920 竖屏（16 行）→ h>=1800 被判 2160p，地板 3.0，2.5Mbps 的正常竖屏片被误杀。
+    返回 (ok, tier, floor)。
+    """
+    tier = QG.tier_canon(info.get("width") or 0, info.get("height") or 0)
+    floor = float(BP.FLOOR.get(tier, 0) or 0)
+    return float(info.get("mbps") or 0) >= floor, tier, floor
 
 
 def main():
@@ -169,16 +185,17 @@ def main():
     title = str(it["name"]).strip()
     year = it.get("year") or ""
     anchor = "%s (%s) {tmdb=%s}" % (title, year, it["tmdb"])
-    tier = "2160p" if it["height"] >= 1800 else ("1080p" if it["height"] >= 1000 else "720p")
 
     print("下载中…", flush=True)
     path, total = download(it)
     info = probe(path)
-    print("下载完成 %.2f GB → ffprobe %dp %.2f Mbps 时长 %.0fs"
-          % (info["size_gb"], info["height"], info["mbps"], info["dur"]), flush=True)
-    tier2 = 2160 if info["height"] >= 1800 else (1080 if info["height"] >= 1000 else 720)
-    if info["mbps"] < FLOOR.get(tier2, 99):
-        print("✘ 低于地板（%.2f < %.1f），丢弃" % (info["mbps"], FLOOR.get(tier2, 99)))
+    print("下载完成 %.2f GB → ffprobe %dx%d %.2f Mbps 时长 %.0fs"
+          % (info["size_gb"], info["width"], info["height"], info["mbps"], info["dur"]), flush=True)
+    okq, tier, floor = gate(info)                  # E562：档位/地板都走唯一真源
+    print("画质闸：%s %.2f Mbps（地板 %.1f）→ %s"
+          % (tier, info["mbps"], floor, "过" if okq else "低于地板"), flush=True)
+    if not okq:
+        print("✘ 低于地板（%.2f < %.1f），丢弃" % (info["mbps"], floor))
         os.remove(path)
         return 3
 

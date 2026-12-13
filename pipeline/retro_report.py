@@ -136,6 +136,18 @@ MIGRATE_WINDOW_H = float(os.environ.get("RETRO_MIGRATE_WINDOW_H", "24"))
 # err），台账唯一真源是 upload_health.py —— 这里只读它，不另算一套。
 INGEST_WINDOW_H = float(os.environ.get("RETRO_INGEST_WINDOW_H", "24"))
 
+# 2026-12-13（E560，自我改进）：**契约指标窗口化**。contract_health() 原来把
+# 200 行尾巴里的**每一次**采样都算进相等率 —— 包括 2026-12-09 12:06 那条
+# `td=25156 / led=25156 / emby=25357`（Emby 索引多出 201 条幽灵，同日 19:35
+# 已自愈）。后果：四天后复盘报的仍是「26 次采样 / 相等率 80.8% / 真不一致 1」，
+# 而窗口内 26 行里最近 21 行全相等 —— 拿一个三天前自愈的瞬时抖动指导今天的
+# 工作（SELF_IMPROVE §1 第 3 问「哪里在骗我」）。同文件的 ingest_health /
+# migrate_stats 都早已窗口化，这里是最后一条没窗的。
+# 判据：① 只统计窗口内采样；② 窗口外的整段**显式折叠成一行**（不许静默丢，
+# 否则「观测不到」就成了「正常」）；③ 窗口内 0 次采样时退回全量并置
+# window_fallback（生产者停写本身就是信号，不能报成 null/空白）。
+CONTRACT_WINDOW_H = float(os.environ.get("RETRO_CONTRACT_WINDOW_H", "24"))
+
 
 def _stat_block(cost, ok, fail, reasons, fail_elapsed, elapsed_only=None):
     n = ok + fail
@@ -268,16 +280,36 @@ def _c1_nums(r):
     return got[:3] if len(got) >= 3 else None
 
 
-def contract_health():
-    rows, used = [], None
-    for p in _contract_paths():
-        rows = read_jsonl(p, 200)
-        if rows:
-            used = p
-            break
-    if not rows:
+def _row_epoch(r):
+    """采样行的时刻（epoch 秒）。生产方写本地时间串 `iso`，老 schema 是 `ts`。
+
+    取不到返回 None —— 这类行**没有时效**，一律留在窗口内（折叠掉等于隐瞒）。
+    老 schema 的 `ts` 若小到不是现实时间（如测试里的 1 / 2），同样按「无时效」处理。
+    """
+    raw = r.get("iso")
+    if raw is None:
+        raw = r.get("ts")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        v = float(raw)
+        if v > 1e11:                        # 毫秒
+            v /= 1000.0
+        return v if v > 1e8 else None
+    s = str(raw or "").strip().replace("T", " ")
+    if len(s) < 16:
         return None
+    try:
+        return time.mktime(time.strptime(s[:19], "%Y-%m-%d %H:%M:%S"))
+    except (ValueError, TypeError):
+        return None
+
+
+def _c1_count(rows):
+    """按 C1 三元组分类计数。滞后 ≠ 真不一致：刚落地的行还没进台账时，生产方
+    用 grace_skip 记账；只有差集超过宽限、或生产方已判 pass=false，才算红线破了
+    （C1 相等率低时要分清这两种，否则每次批量落地都会把红线刷成「不一致」）。
+    """
     equal = lag = mismatch = unknown = 0
+    last_mismatch = None
     for r in rows:
         nums = _c1_nums(r)
         if nums is None:
@@ -290,25 +322,66 @@ def contract_health():
             grace = int(r.get("grace_skip") or 0)
         except (TypeError, ValueError):
             grace = 0
-        # 滞后 ≠ 真不一致：刚落地的行还没进台账时，生产方用 grace_skip 记账。
-        # 只有差集超过宽限、或生产方已判 pass=false，才算红线破了（C1 相等率低
-        # 时要分清这两种，否则每次批量落地都会把红线刷成「不一致」）。
         if r.get("pass") is not False and grace > 0 and (max(nums) - min(nums)) <= grace:
             lag += 1
         else:
             mismatch += 1
-    n = equal + lag + mismatch
+            last_mismatch = r.get("iso") or r.get("ts")
+    return {"equal": equal, "lag": lag, "mismatch": mismatch,
+            "unknown": unknown, "last_mismatch": last_mismatch}
+
+
+def contract_health(win_h=None):
+    """C1 契约健康：只统计**窗口内**采样；窗口外的采样折叠成一行显式报出。
+
+    2026-12-13（E560）：窗口化 —— 一个三天前就自愈的瞬时差值（[td/led/emby]
+    201 条幽灵）不该永久占着「真不一致 1 条」，把今天的相等率压到 80.8%。
+    折叠不是隐藏：`folded` 里带条数、真不一致数、最近一次时间，报告照样印出来。
+    """
+    rows, used = [], None
+    for p in _contract_paths():
+        rows = read_jsonl(p, 200)
+        if rows:
+            used = p
+            break
+    if not rows:
+        return None
+    win = CONTRACT_WINDOW_H if win_h is None else float(win_h)
+    now = time.time()
+    recent, older = [], []
+    for r in rows:
+        t = _row_epoch(r)
+        # 无时效的行 + 窗口内的行 → 窗口内（宁可多算，不许静默丢）
+        if t is None or (now - t) <= win * 3600.0:
+            recent.append(r)
+        else:
+            older.append(r)
+    fallback = False
+    if not recent:                          # 生产者停写：退回全量，但标记出来
+        recent, older, fallback = rows, [], True
+    cur = _c1_count(recent)
+    old = _c1_count(older)
+    stamps = [t for t in (_row_epoch(r) for r in rows) if t is not None]
+    out = {"source": used, "window_h": win, "window_fallback": fallback,
+           "stale_h": round((now - max(stamps)) / 3600.0, 1) if stamps else None,
+           "folded": {"samples": old["equal"] + old["lag"] + old["mismatch"],
+                      "mismatch": old["mismatch"], "lag": old["lag"],
+                      "last_mismatch": old["last_mismatch"]},
+           "equal": cur["equal"], "lag": cur["lag"], "mismatch": cur["mismatch"],
+           "unknown": cur["unknown"]}
+    n = cur["equal"] + cur["lag"] + cur["mismatch"]
     if not n:
-        return {"samples": len(rows), "equal_ratio": None, "equal": 0, "lag": 0,
-                "mismatch": 0, "unknown": unknown, "source": used}
+        out.update({"samples": len(recent), "equal_ratio": None,
+                    "settled_ratio": None})
+        return out
     last = rows[-1]
-    return {"samples": n, "equal_ratio": round(100.0 * equal / n, 1),
-            "settled_ratio": round(100.0 * (equal + lag) / n, 1),
-            "equal": equal, "lag": lag, "mismatch": mismatch, "unknown": unknown,
-            "source": used,
-            "latest": {"iso": last.get("iso"), "td": last.get("td"),
-                       "led": last.get("led"), "emby": last.get("emby"),
-                       "pass": last.get("pass")}}
+    out.update({
+        "samples": n, "equal_ratio": round(100.0 * cur["equal"] / n, 1),
+        "settled_ratio": round(100.0 * (cur["equal"] + cur["lag"]) / n, 1),
+        "latest": {"iso": last.get("iso"), "td": last.get("td"),
+                   "led": last.get("led"), "emby": last.get("emby"),
+                   "pass": last.get("pass")}})
+    return out
 
 
 def _alert_kind(r):
@@ -443,10 +516,18 @@ def main():
             detail = "（相等 %d / 滞后 %d / 真不一致 %d%s）" % (
                 ct["equal"], ct["lag"], ct["mismatch"],
                 "，无法解析 %d" % ct["unknown"] if ct.get("unknown") else "")
-        print("  契约      %d 次采样，C1 相等率 %s%%%s%s"
+        fold = ""
+        if ct.get("folded", {}).get("mismatch"):
+            fold = "；窗口外 %d 次已折叠（真不一致 %d，最近一次 %s）" % (
+                ct["folded"]["samples"], ct["folded"]["mismatch"],
+                ct["folded"].get("last_mismatch") or "未知")
+        if ct.get("window_fallback"):
+            fold += "；窗口 %gh 内 0 次采样，已退回全量（最新 %s 小时前）" % (
+                ct.get("window_h") or 0, ct.get("stale_h"))
+        print("  契约      %d 次采样，C1 相等率 %s%%%s%s%s"
               % (ct["samples"], ct["equal_ratio"], detail,
                  "，来源 %s" % os.path.relpath(ct["source"], "/opt/embytg")
-                 if ct.get("source") else ""))
+                 if ct.get("source") else "", fold))
     if al:
         lv = " ".join("%s %d" % (k, v) for k, v in al.get("by_level") or []) or "-"
         print("  告警 24h  %d 条（送达 %d / 去重 %d）%s；类型 %s"

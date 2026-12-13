@@ -25,10 +25,15 @@ import sys
 
 sys.path.insert(0, "/opt/embytg/pipeline")
 import chapanda as C
+import best_pick as BP
 import quality_gate as QG
 
 CAP_GB = 30.0
-FLOOR = {2160: 3.0, 1080: 1.5, 720: 0.6}
+# E562：地板数字唯一真源 = `best_pick.FLOOR`。本模块的 tier 是 int 粗档（1440p 有意
+# 折叠成 1080，往低报可接受），所以只派生三档；原先手抄的 3.0/1.5/0.6 会在 FLOOR
+# 改值时静默漂移（E248 就改过一次 2.0→3.0）。
+FLOOR = {int(k[:-1]): v for k, v in BP.FLOOR.items()
+         if k in ("2160p", "1080p", "720p")}
 
 
 def mine_tmdb():

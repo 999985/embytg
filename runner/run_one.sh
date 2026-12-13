@@ -804,16 +804,35 @@ SIZE_ARG=""
 if [ "${TG_SLOW_SLOT_GATE:-1}" != "0" ]; then
   SLOW_VERDICT="$("$VENV" "$BASE/slow_slot.py" "$SLOT" 2>>"$BASE/logs/slow_slot.err" | head -1)"
   # 2026-12-13 用户口径：「不要摘掉，并且给他并发数就行，他慢就给他慢慢传就行」。
-  # SLOW_SLOT_FORCE_GO="2,5" 里的槽位：**不让路、不缩体积上限**，按车道默认上限领，
-  # 只是传得慢（预算同步放宽，见下面 EMBYTG_LANE_UPLOAD_BUDGET_SEC）。
+  # SLOW_SLOT_FORCE_GO="2,5" 里的槽位：**不让路**，按「本号实测吞吐 × 预算」领片，
+  # 只是传得慢。
   # 并发不是越多越快 —— pc_upload.jobs_for_rate 的现场 A/B（同号同文件）：
   # 1 并发 0.663MB/s，2 并发 0.202，4/8 并发约 0.19。限速号按**连接**分额度，
   # 多开只是把额度切碎。所以「给并发」落成「给活 + 放宽预算」，不动段并发。
   case ",${SLOW_SLOT_FORCE_GO:-}," in
     *",$SLOT,"*)
       SLOW_VERDICT="go"
-      export EMBYTG_LANE_UPLOAD_BUDGET_SEC="${TG_SLOW_FORCE_BUDGET_SEC:-21600}"
-      log "SLOW_SLOT_FORCE_GO slot=$SLOT 按车道默认上限领（预算 ${EMBYTG_LANE_UPLOAD_BUDGET_SEC}s，慢慢传）"
+      # E563（2026-12-13 12:5x）：**「慢慢传」的预算不能超过墙钟能给的量。**
+      # 12:04–12:43 slot2 连领 5 个 1.09–1.12GB、5 次 ETA_TOO_SLOW、0 字节入库：
+      #   领片侧按 EMBYTG_LANE_UPLOAD_BUDGET_SEC=21600 算 cap，0.066MB/s →
+      #   0.066×21600×0.8 = 1.14GB，于是 1.09GB 的集被当成「预算内能传完」；
+      #   上传侧 E466 的早停判据取 TG_UPLOAD_TIMEOUT(7200)−300 = 6900s，
+      #   同一集 ETA 16026s > 6900 → 每轮 8 分钟判死。**两个数各写各的。**
+      # 墙钟一动就是四个闸门一起动（TG_UPLOAD_TIMEOUT／外层 timeout／
+      # gha_state.SLOT_TTL 3h／claim_reap 150min 硬上限），所以这里不擅自拉长，
+      # 而是把预算**夹到墙钟能给的上限**：cap 随之落到 0.36GB，只领传得完的集。
+      # 要真给 6h，走 BACKLOG「长单四闸门同源」整批改，别只改这一行。
+      _want="${TG_SLOW_FORCE_BUDGET_SEC:-21600}"
+      case "$_want" in ''|*[!0-9]*) _want=21600 ;; esac
+      _wall="${TG_UPLOAD_TIMEOUT:-7200}"
+      case "$_wall" in ''|*[!0-9]*) _wall=7200 ;; esac
+      _wall_bud=$(( _wall > 600 ? _wall - 300 : 6000 ))
+      if [ "$_want" -gt "$_wall_bud" ]; then
+        log "SLOW_SLOT_FORCE_GO slot=$SLOT 预算 ${_want}s > 墙钟 ${_wall}s 能给的上限 → 取 ${_wall_bud}s（要真给长单见 BACKLOG：四闸门同源）"
+        _want="$_wall_bud"
+      fi
+      export EMBYTG_LANE_UPLOAD_BUDGET_SEC="$_want"
+      log "SLOW_SLOT_FORCE_GO slot=$SLOT 不让路，按实测吞吐领片（预算 ${EMBYTG_LANE_UPLOAD_BUDGET_SEC}s＝墙钟 ${_wall}s−300s）"
       ;;
   esac
   case "$SLOW_VERDICT" in

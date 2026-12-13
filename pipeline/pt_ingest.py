@@ -35,6 +35,7 @@ sys.path.insert(0, HERE)
 
 import best_pick as BP                                          # noqa: E402
 import ingest_quota as Q                                        # noqa: E402
+import quality_gate as QG                                       # noqa: E402  (E562 唯一判档口径)
 import read_verify as RV                                        # noqa: E402
 import replace_movie_from_source as R                           # noqa: E402
 
@@ -67,16 +68,20 @@ def probe(path):
 
 
 def quality_gate(info):
-    """按 best_pick.FLOOR 判：低于地板线不入库（与 HTTP 源同一口径）。"""
-    h = info.get("height") or 0
-    w = info.get("width") or 0
-    # 宽优先：3840x1636（宽银幕 4K）按高度会被误判成 1080p
-    tier = ("2160p" if (w >= 3000 or h >= 2000) else
-            "1080p" if (w >= 1800 or h >= 1000) else
-            "720p" if (w >= 1200 or h >= 700) else "sd")
+    """按 `best_pick.FLOOR` 判：低于地板线不入库（与 HTTP 源同一口径）。
+
+    E562（2026-12-13）：档位**必须**委托 `quality_gate.tier_canon`。旧实现自己手抄了
+    一套 `w>=3000 or h>=2000` 的映射：没有 1440p 档、也不换边判竖屏 ——
+    2560x1440 被折成 1080p（地板 1.5，比 1440p 该有的 2.0 松一档，2.0Mbps 的 1440p
+    会被当「达标 1080p」放进来），而 1080x1920 竖屏 1080p 被判成 2160p（地板 3.0，
+    2.5Mbps 的正常竖屏片被误杀）。库内实测两种形状分别 12 行 / 16 行。
+    """
+    w = int(info.get("width") or 0)
+    h = int(info.get("height") or 0)
+    tier = QG.tier_canon(w, h)
     floor = float(BP.FLOOR.get(tier, 0) or 0)
-    ok = info["mbps"] >= floor
-    return ok, "%s %.2f Mbps（地板 %.1f）" % (tier, info["mbps"], floor)
+    mbps = float(info.get("mbps") or 0)
+    return mbps >= floor, "%s %.2f Mbps（地板 %.1f）" % (tier, mbps, floor)
 
 
 def _leased_slots():
