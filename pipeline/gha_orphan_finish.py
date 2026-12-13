@@ -137,14 +137,52 @@ def read_json(path):
         return None
 
 
+CLAIM_YOUNG_MIN = 10          # 刚写下的 claim 可能还没写第一份心跳，给 10 分钟宽限
+
+
+def _claim_live(d, ps):
+    """这份 claim 的 run 是否还活着。判据与 claim_reap 同源（E569）。
+
+    2026-12-13 现场：`熔城 S01E09` 两份 9 小时前的 `from_keep` 死单（清单里没有
+    status 字段）。claim_reap 的第一行就是 `if status != "running": continue`
+    → 这两份**永远不会被清**；而本函数原来只看「文件在不在」，把它们当活动 claim
+    → 回拉成功的 1.70GB 永远收不了尾。两个模块对同一批文件给出相反结论，是 bug。
+
+    三态判活（和 claim_reap 一致，只是方向相反）：
+      · 心跳 fresh        → 活（run_one 每 30s 写 run/<run_id>.hb）
+      · 进程 argv 有 run_id → 活（看不到心跳时的第二证据）
+      · claim 不到 10 分钟  → 活（刚写下、心跳还没落盘的竞态，保守）
+      其余一律当死单，不再永久挡路。
+    """
+    rid = str(d.get("run_id") or d.get("job_id") or "")
+    try:
+        if rid and GS.hb_state(rid) == "fresh":
+            return True
+    except Exception:                                        # noqa: BLE001
+        pass
+    if rid and ps and rid in ps:
+        return True
+    try:
+        return (time.time() - os.path.getmtime(
+            os.path.join(CLAIM_DIR, "%s.json" % rid)) if rid else 0) < CLAIM_YOUNG_MIN * 60
+    except OSError:
+        return False
+
+
 def claim_guard():
-    """所有活动 claim 的 (run_id, key, target_rel) 集合。"""
+    """所有**还活着**的 claim 的 (run_id, key, target_rel) 集合。"""
     runs, keys, rels = set(), set(), set()
+    try:
+        ps = process_guard()
+    except Exception:                                        # noqa: BLE001
+        ps = ""
     for p in glob.glob(os.path.join(CLAIM_DIR, "*.json")):
         if "lost+found" in p:
             continue
         d = read_json(p)
         if not isinstance(d, dict):
+            continue
+        if not _claim_live(d, ps):
             continue
         if d.get("run_id"):
             runs.add(str(d["run_id"]))
