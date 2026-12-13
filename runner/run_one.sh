@@ -396,6 +396,33 @@ log() {
   fi
 }
 
+# ── E567（2026-12-13）：lane 目录自愈不能只挂在启动器（start_lane.sh）上 ──────
+# 事实（BACKLOG 12-13 12:4x）：node2 的 start_lane 进程 PID 368916 起于 12-11 16:30，
+# 早于 E507；改文件不改内存 → runner-4/run_one.sh 被写成真文件（mtime 12-12 06:51）后，
+# 一整天 PROVISION 行 0 条，只能靠人手 relink。本次漂的是 run_one.sh（启动器每轮从农场
+# cp 快照，故未受损）；若漂的是 gha_download.py/gha_upload.py/lane_policy.py（被 $BASE/
+# 直接调用）就是 E511/M57 复现（陈旧副本遮住农场修复 → 静默 rc=2 白领单）。
+# 机制修法：**每轮进 run_one 先自 provision**。run_one.sh 每次都是启动器现从农场取的
+# 快照，所以这条与启动器进程的年龄无关；启动器重启与否都不再决定自愈是否存在。
+# 只对自己独占的 lane 目录做：本机共享 BASE（/opt/embytg-runner）→ $BASE-$SLOT 不存在，自动跳过。
+# 关掉：EMBYTG_SELF_PROVISION=0。返回码永不影响本轮（provision 失败只记一行）。
+self_provision() {
+  [ "${EMBYTG_SELF_PROVISION:-1}" = "1" ] || return 0
+  local root="${EMBYTG_RUNNER_BASE_ROOT:-/opt/embytg-runner}"
+  local lane="$root-$SLOT" out line
+  # 注意：独占 lane 上 BASE 就是 lane 自己（node2 的 BASE=/opt/embytg-runner-N），
+  # 所以这里**不能**用「lane != BASE」过滤；本地共享 BASE 上 $BASE-$SLOT 根本不存在，
+  # 一条 -d 就够（slot1/2 因此天然跳过，不会去动别人的目录）。
+  [ -d "$lane" ] || return 0
+  [ -f "$root/provision_lane.sh" ] || return 0
+  out="$(bash "$root/provision_lane.sh" "$SLOT" 2>&1 | tail -2)"
+  while IFS= read -r line; do
+    [ -n "$line" ] && log "PROVISION_SELF $line"
+  done <<< "$out"
+  return 0
+}
+self_provision   # E567: PROVISION_SELF 行出现在每轮 START 之前即生效
+
 # 2026-12-04（E357）：_keep 只做「下一单硬链接复用」，不是仓库。
 # 事故：AWS 四条 lane 的 _keep 一天攒到 41G（最老 12-03），磁盘 91%，
 # DISK_GUARD 让每条 lane 都「领到单、0 字节成功」（client_logscan 误报成掉号）。

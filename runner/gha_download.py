@@ -367,6 +367,67 @@ def apply_actual_quality(job_file, payload, job, target, probe):
     return new_target
 
 
+def probe_and_gate(job_file, payload, job, target):
+    """对**本地这份字节**做真实画质探测 + 全部画质闸 + 名称修正；返回（可能改名的）target。
+
+    2026-12-13（E568）：原来这段只存在于下载成功后的路径里。`from_keep`（本地已有整集字节、
+    job 没有 source_url）走的是 main 里的短路分支，**探测与画质闸全被跳过** —— 后果两条：
+      ① 上传完成后 gha_upload 因 job 缺 actual_width/height/quality 直接 SystemExit，
+         字节已经在 TG 里但登记没发生（14:54 熔城 S01E09 2160p 1.70GB，13/13 段全落地、白传）；
+      ② 假 4K / 低于地板线的字节绕过整条画质链直接入库（与用户「入库前先看清质量」相反）。
+    判据只有一条：只要这份字节要入库，就必须过一次 ffprobe 和同样的闸 —— 不分它从哪来。
+    """
+    try:
+        probe = probe_media(target)
+    except Exception as e:  # noqa: BLE001
+        raise QualityRejected("真实画质探测失败：%s" % str(e)[:300])
+    actual_rank = Q_RANK.get(probe["quality"], 0)
+    # 2026-12-08：**假 4K 入库否决**（用户红线：一票否决）。
+    # 以前这里只比分辨率档位不看码率 —— 温暖的弦 S01E01 3820x2160 实际 1.50 Mbps，
+    # 12-07 照样入库，再靠事后洗版去捞，等于自己制造返工。
+    if probe.get("quality") == "2160p" and float(probe.get("duration") or 0) > 0:
+        _mbps = os.path.getsize(target) * 8.0 / float(probe["duration"]) / 1e6
+        if _mbps < 2.0:
+            raise QualityRejected(
+                "假 4K 拒收：2160p 实测只有 %.2f Mbps（门槛 2.0）" % _mbps)
+
+    if job.get("lane") == "new" and actual_rank < 2:
+        raise QualityRejected(
+            "实测画质低于新增线门槛：%s (%dx%d)" % (
+                probe["quality"], probe["width"], probe["height"]))
+    if job.get("lane") == "fill" and actual_rank < 1:
+        raise QualityRejected(
+            "实测画质低于补缺线门槛：%s (%dx%d)" % (
+                probe["quality"], probe["width"], probe["height"]))
+    if job.get("lane") == "upgrade":
+        old_rank = Q_RANK.get(
+            str(job.get("old_quality") or "sd").lower(), 0)
+        if actual_rank <= old_rank:
+            # 2026-12-04：low_bitrate 的替换是**同档位**（2160p→2160p），
+            # 分辨率不可能提升。判据改成「同档且新体积 ≥ 旧 ×1.3」——
+            # 同集同片长，体积比即码率比（任务口径：码率 >1.3× 才算换）。
+            _old_size = int(job.get("old_size") or 0)
+            _same_rank_ok = (
+                str(job.get("reason") or "") == "low_bitrate"
+                and actual_rank == old_rank
+                and _old_size > 0
+                and os.path.getsize(target) >= 1.3 * _old_size)
+            if not _same_rank_ok:
+                raise QualityRejected(
+                    "洗版实测画质未提升：%s <= %s (%dx%d)" % (
+                        probe["quality"], job.get("old_quality"),
+                        probe["width"], probe["height"]))
+    try:
+        target = apply_actual_quality(job_file, payload, job, target, probe)
+    except Exception as e:  # noqa: BLE001
+        raise QualityRejected("真实画质修正失败：%s" % str(e)[:300])
+    print("MEDIA=%s\nSIZE=%d\nACTUAL=%dx%d %s\nSUBS=%d %s" % (
+        target, os.path.getsize(target), probe["width"],
+        probe["height"], probe["quality"], probe.get("subs", 0),
+        probe.get("subs_langs", "")))
+    return target
+
+
 def _load_old_manifest(path, total, chunk):
     try:
         d = json.load(open(path, encoding="utf-8"))
@@ -868,6 +929,15 @@ def main():
         if _exp and _have == _exp:
             print("本地已有完整文件，跳过下载：%s（%d 字节）"
                   % (job.get("name"), _have), flush=True)
+            # 2026-12-13（E568）：**「本地已有」不等于「可以入库」**。这里必须和下载路径
+            # 走同一个 probe_and_gate（画质闸 + 名称修正 + 写 actual_*），否则
+            # ① gha_upload 会因缺字段在字节全传完后才失败（白传一整集）；
+            # ② 假 4K / 低于地板线的字节绕过画质链。rc 语义与下载路径一致：闸拒收 = 5。
+            try:
+                probe_and_gate(a.job, payload, job, _t)
+            except QualityRejected as e:  # noqa: BLE001
+                print("QUALITY_REJECTED: %s" % e, file=sys.stderr)
+                raise SystemExit(5)
             raise SystemExit(0)
         raise SystemExit("没有可下载的 job（本地 %d / 期望 %d 字节）" % (_have, _exp))
     os.makedirs(a.out_dir, exist_ok=True)
@@ -916,54 +986,7 @@ def main():
     for attempt in range(1, DOWNLOAD_RETRIES + 1):
         try:
             operation()
-            try:
-                probe = probe_media(target)
-            except Exception as e:  # noqa: BLE001
-                raise QualityRejected("真实画质探测失败：%s" % str(e)[:300])
-            actual_rank = Q_RANK.get(probe["quality"], 0)
-            # 2026-12-08：**假 4K 入库否决**（用户红线：一票否决）。
-            # 以前这里只比分辨率档位不看码率 —— 温暖的弦 S01E01 3820x2160 实际 1.50 Mbps，
-            # 12-07 照样入库，再靠事后洗版去捞，等于自己制造返工。
-            if probe.get("quality") == "2160p" and float(probe.get("duration") or 0) > 0:
-                _mbps = os.path.getsize(target) * 8.0 / float(probe["duration"]) / 1e6
-                if _mbps < 2.0:
-                    raise QualityRejected(
-                        "假 4K 拒收：2160p 实测只有 %.2f Mbps（门槛 2.0）" % _mbps)
-            
-            if job.get("lane") == "new" and actual_rank < 2:
-                raise QualityRejected(
-                    "实测画质低于新增线门槛：%s (%dx%d)" % (
-                        probe["quality"], probe["width"], probe["height"]))
-            if job.get("lane") == "fill" and actual_rank < 1:
-                raise QualityRejected(
-                    "实测画质低于补缺线门槛：%s (%dx%d)" % (
-                        probe["quality"], probe["width"], probe["height"]))
-            if job.get("lane") == "upgrade":
-                old_rank = Q_RANK.get(
-                    str(job.get("old_quality") or "sd").lower(), 0)
-                if actual_rank <= old_rank:
-                    # 2026-12-04：low_bitrate 的替换是**同档位**（2160p→2160p），
-                    # 分辨率不可能提升。判据改成「同档且新体积 ≥ 旧 ×1.3」——
-                    # 同集同片长，体积比即码率比（任务口径：码率 >1.3× 才算换）。
-                    _old_size = int(job.get("old_size") or 0)
-                    _same_rank_ok = (
-                        str(job.get("reason") or "") == "low_bitrate"
-                        and actual_rank == old_rank
-                        and _old_size > 0
-                        and os.path.getsize(target) >= 1.3 * _old_size)
-                    if not _same_rank_ok:
-                        raise QualityRejected(
-                            "洗版实测画质未提升：%s <= %s (%dx%d)" % (
-                                probe["quality"], job.get("old_quality"),
-                                probe["width"], probe["height"]))
-            try:
-                target = apply_actual_quality(a.job, payload, job, target, probe)
-            except Exception as e:  # noqa: BLE001
-                raise QualityRejected("真实画质修正失败：%s" % str(e)[:300])
-            print("MEDIA=%s\nSIZE=%d\nACTUAL=%dx%d %s\nSUBS=%d %s" % (
-                target, os.path.getsize(target), probe["width"],
-                probe["height"], probe["quality"], probe.get("subs", 0),
-                probe.get("subs_langs", "")))
+            target = probe_and_gate(a.job, payload, job, target)
             return 0
         except QualityRejected as e:
             print("QUALITY_REJECTED: %s" % e, file=sys.stderr)
