@@ -17,6 +17,9 @@ import time
 BASE = os.getenv("EMBYTG_RUNNER_BASE", "/opt/embytg-runner")
 STATE = os.getenv("EMBYTG_LANE_STATE", os.path.join(BASE, "lane_state.json"))
 LANES = ("new", "fill", "upgrade")
+# 2026-12-13 用户定的执行顺序：**先补集、再洗画质、最后才是新增**。
+# 这条顺序就是政策本身（份额轮盘作废）：fill 永远第一位。
+PRIORITY = ("fill", "upgrade", "new")
 # 2026-11-19：fill 从 1/4 提到 2/5。
 # 依据：近 6h fill 18 次成功 0 失败（源站确实有这些缺集），
 # 而队列里躺着 404 季 / 7387 集已知缺口；new 是「发现新剧」，fill 是「补完已有剧」，
@@ -95,7 +98,7 @@ def _wheel():
 # 和 upgrade（画质升级，存量 1000+ 集待换）。顺序上 fill 永远排第一（run_one.sh），
 # 这里只决定「谁是主力」。
 # 可用 EMBYTG_LANE_WHEEL="0,12,8" 覆盖（new,fill,upgrade）。
-TARGET_WHEEL = _wheel_from_env() or (("fill",) * 12 + ("upgrade",) * 8)
+TARGET_WHEEL = _wheel_from_env() or ("fill",) * 20   # 严格顺序（2026-12-13）：轮盘不再决定份额
 
 PIPELINE = os.getenv("EMBYTG_PIPELINE", "/opt/embytg/pipeline")
 QUEUE_FILE = {
@@ -193,12 +196,30 @@ def _pressure():
 
 
 def _order(data):
-    """返回本次尝试的 lane 顺序：**第一条是份额指定的主力 lane**。
+    """本次尝试的 lane 顺序：**严格优先级 fill → upgrade → new**。
 
-    排序决定不了份额（第一条永远成功、后面永远轮不到），所以主力 lane 由
-    rotation 计数器在 TARGET_WHEEL 上走；其余 lane 按欠活量兜底，
-    保证主力 lane 冷却/空队列时不会空转。
+    2026-12-13 用户口径（原话）：「其实不符合我的想法……先 fill 再 upgrade 再 new，
+    并且 new 是一部剧一部来，一直按照这个顺序进行下去」。
+
+    所以份额轮盘作废：顺序本身就是政策。第一条永远是 fill，只有当 fill
+    冷却/队列空（真没活可领）才轮到 upgrade，再轮到 new。
+    `_queue_len(l) == 0` 才跳过（-1=读不到仍算可用，宁可问一次）。
     """
+    if os.environ.get("EMBYTG_LANE_WHEEL_LEGACY") == "1":
+        return _order_wheel(data)
+    active = [lane for lane in LANES if not data["lanes"][lane]["done"]]
+    if not active:
+        return ["new"]
+    now = int(time.time())
+    ready = [lane for lane in active
+             if int(data["lanes"][lane].get("backoff_until") or 0) <= now]
+    if not ready:
+        return []
+    return [l for l in PRIORITY if l in ready and _queue_len(l) != 0]
+
+
+def _order_wheel(data):
+    """旧的份额轮盘（保留仅作回退：EMBYTG_LANE_WHEEL_LEGACY=1）。"""
     active = [lane for lane in LANES if not data["lanes"][lane]["done"]]
     if not active:
         return ["new"]

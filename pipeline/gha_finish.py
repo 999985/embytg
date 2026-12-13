@@ -623,25 +623,16 @@ def emby_episode_paths(job):
 
 
 def episode_rank(episode):
+    import quality_gate as QG      # 与 quality_from_dims 同一真源（E548/E555）
     for stream in (episode.get("MediaStreams") or []):
         if (stream.get("Type") or "").lower() != "video":
             continue
         width = int(stream.get("Width") or 0)
         height = int(stream.get("Height") or 0)
-        if height > width:                              # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
-            width, height = height, width
-        if height >= 1800 or width >= 3000:
-            return 4
-        if height >= 1400 or width >= 2400:
-            return 3
-        # E535：与 quality_from_dims 同一条 5:4 低行数档（1280x1024 → 720p 档）
-        if 1000 <= height < 1050 and width < 1700:
-            return 1
-        if height >= 1000 or width >= 1800:
-            return 2
-        if height >= 700 or width >= 1200:
-            return 1
-        return 0
+        # E548/E555：这里曾是第七份手抄表（1440p `h>=1400 or w>=2400`）。Emby 侧
+        # 的「哪份算当前版本」与收尾/审计必须同一把尺子，否则并列版本排序会让
+        # 低档副本冒充当前版本。委托 quality_gate.tier_canon，不再手抄阈值。
+        return QG.RANK[QG.tier_canon(width, height)]
     return -1
 
 

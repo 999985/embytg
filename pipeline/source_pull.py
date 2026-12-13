@@ -1198,15 +1198,13 @@ def quality_of(episode):
     if not bitrate and size and runtime_ticks:
         bitrate = int(size * 8 / (runtime_ticks / 10000000.0))
     name = "%s %s" % (episode.get("Name") or "", ms.get("Path") or ms.get("Name") or "")
+    # E548/E555：这里曾是第八份手抄表（1440p `h>=1400 or w>=2400`）。库存表的
+    # 档位必须与收尾/审计/命名同一把尺子，否则「有药/没药」和「名==实」各说各话。
     label, rank = "sd", 0
-    if height >= 1800 or width >= 3000:
-        label, rank = "2160p", 4
-    elif height >= 1400 or width >= 2400:
-        label, rank = "1440p", 3
-    elif height >= 1000 or width >= 1800:
-        label, rank = "1080p", 2
-    elif height >= 700 or width >= 1200:
-        label, rank = "720p", 1
+    if width or height:
+        import quality_gate as QG
+        label = QG.tier_canon(width, height)
+        rank = QG.RANK[label]
     elif not width and not height:
         low = name.lower()
         if "2160p" in low or "4k" in low:

@@ -61,19 +61,23 @@ def _ep_rank(ep):
 
 
 def quality_of(width, height, rel):
+    """宽高 → (档位, rank)。**唯一口径** = `quality_gate.tier_canon`（E548/E555）。
+
+    这里以前是第六份手抄表（1440p 用 `h>=1400 or w>=2400`，且缺 E535 的
+    5:4 低行数带 → 1280x1024 在队列里算 1080p、在库里算 720p）：同一部片
+    「队列认为该升」与「审计认为已达标」互相作证，洗版永远不出计划。
+    现在只有「宽高都缺」才退回文件名兜底，其余一律委托 canon。
+    """
+    import sys
+
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import quality_gate as QG
+
     w, h = int(width or 0), int(height or 0)
-    if h > w:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
-        w, h = h, w
-    if h >= 1800 or w >= 3000:
-        return "2160p", 4
-    if h >= 1400 or w >= 2400:
-        return "1440p", 3
-    if h >= 1000 or w >= 1800:
-        return "1080p", 2
-    if h >= 700 or w >= 1200:
-        return "720p", 1
-    if h > 0 or w > 0:
-        return "sd", 0
+    if w or h:
+        t = QG.tier_canon(w, h)
+        return t, QG.RANK[t]
     low = (rel or "").lower()
     if "2160p" in low or "4k" in low:
         return "2160p", 4

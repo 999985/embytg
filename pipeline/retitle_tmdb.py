@@ -68,6 +68,28 @@ def update_ledger(c, rel, new_rel, tmdb=0, drop_id=False):
                      tuple(vals)).rowcount
 
 
+def _backfill_emby_item(new_rel, ids):
+    """把送扫拿到的新条目 id 写回台账（emby_item/emby_at），返回命中行数。
+
+    E548b（2026-12-13）：改名 = 删旧条目 + 建新条目，**id 必然变**。以前只做
+    删/建不写回，台账就永远指着那个已被删除的 id；C1 只比 rel 集合，看不见
+    id 漂移，于是一批「按 id 取条目」的调用方（PlaybackInfo / 海报 / 卡片）
+    全部 404，症状看起来像「文件坏了」。只改这两列，不碰 rel/宽高（那是 step1 的活）。
+    """
+    ids = [str(x) for x in (ids or []) if x]
+    if not ids or not new_rel:
+        return 0
+    n = _tg_write(lambda c: c.execute(
+        "update resource_state set emby_item=?, emby_at=? where rel=?",
+        (ids[-1], int(time.time()), new_rel)))
+    if n:
+        print("  台账：emby_item → %s" % ids[-1])
+    else:
+        print("  台账：emby_item 未命中（该 rel 不在 resource_state）：%s"
+              % os.path.basename(new_rel)[:40])
+    return n
+
+
 def _tg_write(body):
     """tg.db 的每次写都走 tgstore._write_tx（BEGIN IMMEDIATE 排队 + 有界重试）。
 
@@ -504,6 +526,11 @@ def main():
         else:
             print("  送扫 %s：Created %s / Refreshed %s"
                   % (os.path.basename(new_rel)[:40], _r.get("Created"), _r.get("Refreshed")))
+            # 2026-12-13（E548b）：改名后 Emby 会给新条目 id，台账里的 emby_item 必须跟着换。
+            # 以前这里只删旧条目 + 送扫，emby_item 留的是**已被删除**的旧 id ——
+            # 任何按 id 取条目的调用方（PlaybackInfo / 海报 / 卡片）都会落到 404，
+            # 而 C1 只比 rel 集合，看不见 id 漂移（实测存量 9 条：8 条历史 + 本轮 1 条）。
+            _backfill_emby_item(new_rel, _r.get("ids") or [])
     except Exception as e:                                       # noqa: BLE001
         print("  改名后 Emby 同步失败：%s" % str(e)[:80])
 

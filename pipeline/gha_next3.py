@@ -3554,11 +3554,33 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
     return None
 
 
+def upgrade_cool_key(item):
+    """upgrade 车道的**按集**冷却键（2026-12-13）。
+
+    实测：upgrade 队列 2000 条，一整天 `no_higher_quality` 反复重试 —— 老剧的
+    低画质集在 16 个源里**根本没有更高版本**，但没有任何一处记「查过了、没有」，
+    于是每轮都重问一遍全部源（10 条/次尝试 × 2000 条）。这是纯浪费请求，
+    也让 upgrade 车道看起来"在干活"而实际零产出。
+
+    键用 upgrade-ep:tmdb:S:E —— **不能用 fill 的季级键**，否则一集没更好的版本
+    会把整季（含真缺集）一起停 7 天。
+    """
+    try:
+        return "upgrade-ep:%d:S%d:E%d" % (int(item.get("tmdb")), int(item.get("season")),
+                                          int(item.get("ep")))
+    except (TypeError, ValueError):
+        return ""
+
+
 def try_upgrade(item, available_labels, leased, min_bytes, max_bytes, run_id,
                 store_ch, store_channels, slot, lane="upgrade", leased_load=None):
     old_rel = str(item.get("current_rel") or "")
     old_abs = os.path.join(A.MNT_ROOT, old_rel.replace("/", os.sep))
     if not old_rel or not os.path.exists(old_abs):
+        return None
+    # 已确认「全源都没有更高版本」的集，冷却期内 0 次源查询直接跳过。
+    _ck = upgrade_cool_key(item)
+    if _ck and _ck in new_done_hot_set():
         return None
     season, ep, why = effective_position(item, old_rel)
     if why:
@@ -3595,6 +3617,15 @@ def try_upgrade(item, available_labels, leased, min_bytes, max_bytes, run_id,
         GS.charge_guard(g)
         chosen, why = upgrade_target(item, cands, min_bytes, max_bytes)
     if not chosen:
+        # 2026-12-13：**没有更高版本 → 记下来，别每轮重问全源。**
+        # 老剧低画质集在 16 个源里常常确实没有更高版本，旧逻辑每轮都重探一次，
+        # 2000 条队列等于空转。记 7 天按集冷却（UPGRADE_NOJOB_DAYS），
+        # 只挡 upgrade 这一条路径，fill 的季级冷却不受影响。
+        if str(why).startswith("no_higher_quality"):
+            _ck = upgrade_cool_key(item)
+            if _ck:
+                mark_new_done(_ck, days=float(os.environ.get("UPGRADE_NOJOB_DAYS", "7") or 7),
+                              reason="no_higher_quality")
         print("upgrade: 无候选 %s E%s（%s）listed=%s empty=%s errors=%s/%s"
               % (str(item.get("series"))[:20], item.get("ep"), str(why)[:30],
                  _st_stats.get("listed"), _st_stats.get("empty"),
@@ -3619,6 +3650,48 @@ def try_upgrade(item, available_labels, leased, min_bytes, max_bytes, run_id,
     if pre_dup:
         job["pre_dup"] = True
     return job
+
+
+_NEW_LOCK = os.path.join(HERE, ".gha_new_series_lock.json")
+
+
+def _set_series_lock(tmdb, job):
+    """一部剧一部来（2026-12-13 用户口径）：记下正在补的那部剧。
+
+    以前 new 车道是「哪个条目轮到就领哪集」，同一轮的六条 lane 常常各领一部剧的
+    一集，等于同时开六部剧、每部都只补一集 —— 用户要的是**一部剧补完再换下一部**。
+    这里只写一个锁文件，领片成功时更新。
+    """
+    try:
+        with open(_NEW_LOCK, "w", encoding="utf-8") as fh:
+            json.dump({"tmdb": int(tmdb), "series": str(job.get("series") or ""),
+                       "ep": job.get("ep"), "ts": int(time.time())},
+                      fh, ensure_ascii=False)
+        os.chmod(_NEW_LOCK, 0o600)
+    except (TypeError, ValueError, OSError):
+        pass
+
+
+def _apply_series_lock(items):
+    """new 车道只从「正在补的那部剧」里领活；那部剧补完才换下一部。"""
+    try:
+        with open(_NEW_LOCK, encoding="utf-8") as fh:
+            d = json.load(fh)
+        t = int(d.get("tmdb") or 0)
+    except (OSError, ValueError, TypeError):
+        return items
+    if not t:
+        return items
+    same = [x for x in items if int(x.get("tmdb") or 0) == t]
+    if same:
+        print("new: 按剧推进，锁定 %s（队内 %d 条）" % (d.get("series"), len(same)),
+              file=sys.stderr, flush=True)
+        return same
+    try:
+        os.remove(_NEW_LOCK)
+    except OSError:
+        pass
+    return items
 
 
 def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
@@ -3825,6 +3898,8 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
         lambda t: make_job(lane, item2, t["season"], t["ep"], t["target"],
                            t["candidate"], t["key"], store_ch, store_channels,
                            slot, run_id, cap_bytes=max_bytes))
+    if job:
+        _set_series_lock(item.get("tmdb"), job)
     return job, ""
 
 
@@ -4566,6 +4641,9 @@ def main():
         # 2026-11-15：fill/upgrade 条目没有 video_id，以前这里读 None → 永远不进
         # 冷却过滤 → 陈旧的 fill item 每轮都被重新探测。改走 item_cool_key()。
         items = [x for x in items if not item_parked(x, _hot)]
+        # 2026-12-13：new 一部剧一部来 —— 只从「正在补的那部剧」里领。
+        if a.lane in ("new", "new2"):
+            items = _apply_series_lock(items)
         if not items:
             emit({"ok": False, "reason": "no_job", "lane": a.lane,
                   "detail": "all_cooldown:%d" % len(_hot)})

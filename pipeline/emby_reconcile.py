@@ -110,6 +110,48 @@ def classify(ledger, emby_paths, exists, fresh=None):
     return ghosts, ledger_gap, missing
 
 
+def ledger_ids():
+    """台账里的 (rel → emby_item)。只读，用于查 id 漂移。"""
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
+    rows = dict(con.execute(
+        "select rel, coalesce(emby_item,'') from resource_state").fetchall())
+    con.close()
+    return rows
+
+
+def id_drift(items, led_ids, root_prefix="/mnt/embytg/"):
+    """台账 emby_item 与 Emby 实际条目 id 不一致的行 → [(rel, old, new)]。
+
+    E548b（2026-12-13）：改名 / 换字节都会「删旧条目 + 建新条目」，id 必然变。
+    retitle_tmdb 现在自己写回（入口挡住），但历史数据与别的重建路径仍会漂：
+    台账指着一个已被删除的 id，任何按 id 取条目（PlaybackInfo/海报/卡片）都 404，
+    看起来像「文件坏了」。C1 只比 rel 集合，这类漂移它天生看不见 —— 所以单独查。
+    """
+    out = []
+    for rel, old in led_ids.items():
+        if not old:
+            continue
+        cur = items.get(root_prefix + rel) or items.get(rel)
+        if cur and str(cur) != str(old):
+            out.append((rel, str(old), str(cur)))
+    return out
+
+
+def apply_id_drift(drift):
+    """把漂移的 emby_item 改回真值（只动 emby_item/emby_at 两列）。"""
+    if not drift:
+        return 0
+    import tgstore
+    def _do(c):
+        n = 0
+        for rel, _old, new in drift:
+            n += c.execute(
+                "update resource_state set emby_item=?, emby_at=? where rel=?",
+                (new, int(time.time()), rel)).rowcount
+        return n
+    return tgstore._write_tx(tgstore._get_conn(), _do)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true")
@@ -139,6 +181,10 @@ def main():
     print("  缺失条目（台账有、Emby 无）: %d" % len(missing))
     for m in missing[:8]:
         print("   +", m[-52:])
+    drift = id_drift(items, ledger_ids())
+    print("  台账 id 漂移（emby_item 指向已删条目）: %d" % len(drift))
+    for d in drift[:8]:
+        print("   ~", d[0][-52:], d[1], "→", d[2])
     if not a.apply:
         return 0
 
@@ -149,6 +195,8 @@ def main():
         r = ES.scan_paths([os.path.join(ROOT, m) for m in missing[:200]])
         print("  已送扫: %s" % {k: v for k, v in (r or {}).items() if k in
                                 ("Created", "Refreshed", "PathNotFound")})
+    if drift:
+        print("  已修 id 漂移: %d 行" % apply_id_drift(drift))
     return 0
 
 
