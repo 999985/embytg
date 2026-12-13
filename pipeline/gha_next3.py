@@ -1903,7 +1903,7 @@ def upgrade_target(item, cands, min_bytes, max_bytes):
                                          item.get("series"), item.get("tmdb"),
                                          item.get("season"), item.get("ep")))
     if not good:
-        # E572（2026-12-13）：**「候选全被尺寸闸拒掉」≠「源站没有更好版本」。**
+        # E574（2026-12-13）：**「候选全被尺寸闸拒掉」≠「源站没有更好版本」。**
         # 事故：slot2 实测 0.06MB/s → 本轮单集上限被压到 0.35GB → 所有 4K/1GB+ 候选
         # 都 `too_big` → 旧代码一律返回 no_higher_quality → 调用方按集写 7 天（阶梯
         # 到 60 天）冷却。一天内把 341 条 upgrade 队列条目全钉死（08:38–15:14），
@@ -3838,7 +3838,7 @@ def try_upgrade(item, available_labels, leased, min_bytes, max_bytes, run_id,
                 mark_new_done(_ck, days=_base, reason="no_higher_quality",
                               ladder=(_base, _cap))
         elif str(why).startswith("capped_by_budget"):
-            # E572：尺寸闸拒收是**本 lane 太慢**，不是源站的事实。不写冷却、不写死
+            # E574：尺寸闸拒收是**本 lane 太慢**，不是源站的事实。不写冷却、不写死
             # 这一集 —— 换一台快号下一轮就能干（08:38–15:14 的 341 条就是这么被
             # 误钉死的）。这里只留一行日志，供产能官看出「这条 lane 不够快」。
             print("upgrade: 尺寸闸拒收 %s E%s（%s）—— 不记冷却，留给快号"
@@ -4904,7 +4904,7 @@ def main():
                   % (a.max_size_gb, _lim, _gate_s, _mb,
                      os.getenv("EMBYTG_LANE_UPLOAD_BUDGET_SEC", "6000")),
                   file=sys.stderr, flush=True)
-            # E572（2026-12-13）：**upgrade 车道不许被压到「连一集 4K 都装不下」。**
+            # E574（2026-12-13）：**upgrade 车道不许被压到「连一集 4K 都装不下」。**
             # 这条车道的任务就是大文件；上限低于 UPGRADE_MIN_CAP_GB 时，后面 100% 会
             # 把所有候选按 too_big 拒掉（实测 slot2 0.06MB/s → 0.35GB → 整晚 0 产出，
             # 10 条/轮 × 4 源的白探还烧源站配额）。与 refuse 同款处置：交回租约、
@@ -4913,7 +4913,8 @@ def main():
                 _up_floor = float(os.getenv("UPGRADE_MIN_CAP_GB", "1.0") or 0)
             except (TypeError, ValueError):
                 _up_floor = 1.0
-            if a.lane.startswith("upgrade") and _up_floor > 0 and float(_lim) < _up_floor:
+            if (a.lane.startswith("upgrade") and slot and _up_floor > 0
+                    and float(_lim) < _up_floor):
                 hold_lease(slot, _rid)
                 _cooled = cool_pool_slot(slot)
                 print("  upgrade 需要单集 ≥%.2fGB，slot%d 上限只有 %.2fGB → 不领片，冷却%s"

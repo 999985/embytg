@@ -1526,7 +1526,17 @@ def dedupe(items, state, idx=None):
         key = f'{it["kind"]}|{anchors[0]}|{tail}|{qual}'
         it["key"] = key
         def _try_upgrade(why):
-            """该条是否值得当升级收下：体积 ≥ 旧文件×1.3 才收，且只记一条候选。"""
+            """该条是否值得当升级收下：体积 ≥ 旧文件×1.3 才收，且只记一条候选。
+
+            E578：先过「落地目录存在」闸 —— 判重是标题锚点、落地是 tmdb 锚点时，
+            同名不同作品会被判成「库内已有同画质」然后凭空开出一个新剧目录。
+            """
+            ok_land, folder, why_land = upgrade_landing_ok(it)
+            if not ok_land:
+                _log_upgrade_blocked(it, folder, why_land)
+                print("# 升级落点不在库内（%s）：%s → 不按升级收"
+                      % (folder, why_land), file=sys.stderr)
+                return False
             try:
                 import upgrade_probe as _up
                 ok, new, old = _up.compare(it, sizes, anchors, qual, tail)
@@ -1674,9 +1684,12 @@ def _tmdb_mid(name, year, kind="tv"):
     return mid
 
 
-def file_name(it):
-    """中文规范名 + TMDB ID 锚点；剧集 ID 写在文件夹名（Emby 精确识别 Series），文件名按 SxxExx。"""
-    _real_qual(it)
+def series_folder(it):
+    """作品目录名（电影 = 影片目录，剧集 = 剧目录）：中文规范名 + TMDB ID 锚点。
+
+    E578（2026-12-13）从 file_name 里拆出来：判重侧要知道「这一条会落到哪个作品目录」，
+    才能判断它到底是「在已有分集旁边并存」还是「凭空开一个新剧」。名字只在这里生成一次。
+    """
     name = it.get("meta_name") or it["title"]
     year = it.get("year") or "0000"
     if not (it.get("src") in ID_SRCS and it.get("mid")):
@@ -1684,11 +1697,88 @@ def file_name(it):
         if _m:
             it["mid"], it["src"] = _m, "tmdb"
     anchor = f' {{tmdb={it["mid"]}}}' if (it.get("src") in ID_SRCS and it.get("mid")) else ""
+    return f"{name} ({year}){anchor}"
+
+
+def file_name(it):
+    """中文规范名 + TMDB ID 锚点；剧集 ID 写在文件夹名（Emby 精确识别 Series），文件名按 SxxExx。"""
+    _real_qual(it)
+    folder = series_folder(it)
     if it["kind"] == "movie":
-        base = f"{name} ({year}){anchor}"
-        return base, f'{base} - {it["qual"]}.mp4'
-    folder = f"{name} ({year}){anchor}"
+        return folder, f'{folder} - {it["qual"]}.mp4'
+    name = it.get("meta_name") or it["title"]
     return folder, f'{name} S{it["season"]:02d}E{it["episode"]:02d} - {it["qual"]}.mp4'
+
+
+TG_DB_P = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg.db")
+_LIB_FOLDERS: dict = {"v": None}
+_SEASON_RE = re.compile(r"^(Season\s+\d+|Specials|Season\s+00)$", re.I)
+
+
+def library_folders():
+    """库内所有作品目录名（只读 tg.db 的 rel）；读不到返回 None（= 不知道，不判死）。"""
+    if _LIB_FOLDERS["v"] is not None:
+        return _LIB_FOLDERS["v"]
+    out = set()
+    try:
+        import sqlite3 as _sq
+        con = _sq.connect("file:%s?mode=ro" % TG_DB_P, uri=True, timeout=20)
+        try:
+            for (rel,) in con.execute("select rel from resource_state"):
+                parts = (rel or "").split("/")
+                if len(parts) >= 3:
+                    out.add(parts[-3] if _SEASON_RE.match(parts[-2]) else parts[-2])
+                elif len(parts) == 2:
+                    out.add(parts[-2])
+        finally:
+            con.close()
+    except Exception as e:                                   # noqa: BLE001
+        print("# 库目录索引读取失败（升级闸按旧行为放行）：%s" % str(e)[:80], file=sys.stderr)
+        return None
+    _LIB_FOLDERS["v"] = out
+    return out
+
+
+UPGRADE_BLOCK_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                 "logs", "upgrade_blocked.jsonl")
+
+
+def upgrade_landing_ok(it):
+    """升级（同集并存）只允许落在**库内已存在的作品目录**里。返回 (ok, folder, why)。
+
+    E578（2026-12-13）实测：`武动乾坤 S01E05 - 2160p-HQ.mp4`（2019 年那部 tmdb=87007 的分集，
+    3840x1608 / 25.8min）被写进 `TV/国产剧/武动乾坤 (2018) {tmdb=73078}/Season 01/` ——
+    库里从此多出一个只含 1 集的「武动乾坤 (2018)」。
+    机制：判重按「归一标题」锚点命中了 87007 的同集（库内已有同画质 → 走升级），
+    落地却按最强锚点（频道自称 tmdb=73078）生成目录。**同一部作品在读的一侧被合并、
+    在写的一侧被拆开**，于是凭空多出一个剧。目录不存在 = 这条不是「在已有分集旁边并存」，
+    一律不当升级收（skip 掉不落字节），并记一行账供认片复盘。
+    """
+    folder = series_folder(it)
+    if not it.get("mid"):
+        # 认不出 tmdb（搜索失败/离线）→ 目录名没有锚点，跟库里的目录永远对不上。
+        # 不知道就不判死（M57）：不能让一次 TMDB 抖动把整条升级车道变成 skip。
+        return True, folder, "无 tmdb 锚点，不判落点"
+    lib = library_folders()
+    if lib is None:
+        return True, folder, "库目录索引不可读，按旧行为放行"
+    if folder in lib:
+        return True, folder, ""
+    return False, folder, "目标作品目录不在库内（同名不同作品？）"
+
+
+def _log_upgrade_blocked(it, folder, why):
+    try:
+        os.makedirs(os.path.dirname(UPGRADE_BLOCK_LOG), exist_ok=True)
+        rec = {"ts": int(time.time()), "ch": it.get("ch"), "msg": it.get("msg"),
+               "title": it.get("title"), "year": it.get("year"), "tmdb": it.get("mid"),
+               "kind": it.get("kind"), "season": it.get("season"), "episode": it.get("episode"),
+               "qual": it.get("qual"), "folder": folder, "why": why,
+               "name": it.get("name") or ""}
+        with open(UPGRADE_BLOCK_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:                                        # noqa: BLE001
+        pass
 
 
 async def apply(items, state, dry=False, c=None, dst=None):

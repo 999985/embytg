@@ -1371,6 +1371,15 @@ if [ "$DOWNLOAD_RC" -ne 0 ]; then
   elif [ "$DOWNLOAD_RC" -eq 5 ]; then
     log "DOWNLOAD rejected by real-quality probe; see $WORK/download.log"
     cancel_claim quality_rejected
+  elif [ "$DOWNLOAD_RC" -eq 7 ]; then
+    # E581：源站限流/拒绝/5xx（403/429/522…）—— 源**暂时**没供上，文件在。
+    # 罚源退避（它确实没给），但**不许**把这一集当「缺片」冻 1~30 天。
+    log "DOWNLOAD throttled/refused by source (transient); see $WORK/download.log"
+    cancel_claim download_throttled --source-failed
+  elif [ "$DOWNLOAD_RC" -eq 8 ]; then
+    # E581：连接/本地异常（超时/断连/磁盘）—— 我方问题，连源都不罚
+    log "DOWNLOAD transport/local failure (ours); see $WORK/download.log"
+    cancel_claim download_failed_ours
   else
     log "DOWNLOAD failed rc=$DOWNLOAD_RC; see $WORK/download.log"
     cancel_claim source_download_failed --source-failed

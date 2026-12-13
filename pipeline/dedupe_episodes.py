@@ -88,6 +88,21 @@ def tmdb_of(dir_path):
     return int(m.group(1)) if m else 0
 
 
+def unprobed(items):
+    """组内「宽高/时长未知」的成员（Emby 尚未探测 / 台账探测欠账）。
+
+    E579（2026-12-13）：刚登记的文件在 Emby 里先建条目、后填 MediaStreams。
+    `classify_identity_group` 对宽高为 0 的一律判 dup（判据侧是对的：不可知不放行），
+    但**删**这一侧不能拿「不可知」当「重复」—— 换字节/并存通道落地的高画质那份，
+    如果 dedupe 在探测填好之前跑，就会把刚并存的 HQ 删掉（本轮实测：
+    武动乾坤 S01E05 归位后 30 分钟内 dry-run 就列出「删: - 2160p HQ.mp4/1150MB」）。
+    M57：不知道不判死。返回该组的未探测 rel 列表（空 = 可继续按判据处理）。
+    """
+    return [i["rel"] for i in items
+            if not (i.get("width") or 0) or not (i.get("height") or 0)
+            or not (i.get("duration") or 0)]
+
+
 def label_of(it):
     nm = os.path.basename(it["rel"]).lower()
     if "2160" in nm or (it["width"] or 0) >= 3000 or (it["height"] or 0) >= 1800:
@@ -142,6 +157,11 @@ def main():
                   % (key[0].split("/")[-1][:28], key[2]))
             continue
         items = dups[key]
+        unk = unprobed(items)
+        if unk:
+            print("  跳过 %s E%d：组内 %d 份探测欠账（宽高/时长未知，不判重复）"
+                  % (key[0].split("/")[-1][:28], key[2], len(unk)))
+            continue
         if cutoff and any((i["landed_at"] or 0) > cutoff for i in items):
             print("  跳过 %s E%d：组内有 %.0f 分钟内落地的文件"
                   % (key[0].split("/")[-1][:28], key[2], a.min_age_min))

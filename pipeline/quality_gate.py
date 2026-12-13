@@ -357,9 +357,31 @@ def too_low(size_bytes, dur_sec, qual):
 
 
 # ── 记账 ─────────────────────────────────────────────────────────────────
+def _blocked_in_test(env_key, default_path):
+    """测试进程不许写生产账（2026-12-13 实测：未重定向 env 的用例每跑一遍就往
+    quality_fallback.jsonl 留两行「剧 S1E5 1.8Mbps」假兜底，17 轮 34 行）。
+
+    返回 None = 允许写；返回字符串 = 拒绝原因。判据是「跑在 unittest/pytest 里
+    且没有显式把账指到别处」——显式重定向的用例照常记账（账要有真出处）。
+    """
+    if env_key in os.environ:
+        return None
+    if "unittest" in sys.modules or "pytest" in sys.modules:
+        return ("quality_gate: 测试进程拒绝写生产账 %s（%s 未设置；用例请把 %s 指到临时文件）"
+                % (default_path, env_key, env_key))
+    return None
+
+
 def log_reject(kind, name, size, dur, qual, mbps_val, extra=""):
     """被闸门拦下的都留痕，方便事后看「是不是误杀」。"""
     p = os.environ.get("QG_REJECT_LOG") or "/opt/embytg/pipeline/logs/quality_gate.jsonl"
+    _whynot = _blocked_in_test("QG_REJECT_LOG", p)
+    if _whynot:
+        try:
+            sys.stderr.write(_whynot + "\n")
+        except Exception:                                      # noqa: BLE001
+            pass
+        return
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "a", encoding="utf-8") as f:
@@ -374,6 +396,13 @@ def log_reject(kind, name, size, dur, qual, mbps_val, extra=""):
 def log_fallback(where, detail):
     """无高画质源兜底入库的记账（不计入达标产出）。"""
     p = os.environ.get("QG_FALLBACK_LOG", "/opt/embytg/pipeline/logs/quality_fallback.jsonl")
+    _whynot = _blocked_in_test("QG_FALLBACK_LOG", p)
+    if _whynot:
+        try:
+            sys.stderr.write(_whynot + "\n")
+        except Exception:                                      # noqa: BLE001
+            pass
+        return
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
         rec = {"ts": int(time.time()), "where": where}

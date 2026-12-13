@@ -84,6 +84,39 @@ class SourceHTTPError(RuntimeError):
         self.retry_after = float(retry_after or 0)
 
 
+# ── 2026-12-13（E581，复盘官）：**下载失败必须带证据，不许一律当「源站缺片」。**
+# 旧实现里 main() 的 except 分支对所有异常都 `return 2`，run_one 于是统一记
+# `cancel_claim source_download_failed --source-failed`：这一集走
+# 1/2/4/8/16/30 天长退避，源同时被降额。实测 12-12 19:25→12-13 17:45 的
+# 29 次下载失败，能取到证据的 18 次**全部**是 HTTP 403(13)/429(4)/522(1)，
+# **0 次 404/410** —— 没有一次是「源站没有这一集」，29 集却被冻 ≥24h
+# （≥696 集·小时）并把源罚了一遍。
+# 判据：源站明确说没有（404/410）才长退避；限流/拒绝/5xx 是源的**暂时**状态
+# （换源或等一会儿就能下）→ short 档；连接/本地异常归我方 → short 档且不罚源。
+DL_RC_SRC = 2          # 源站缺片（404/410）—— 长阶梯
+DL_RC_THROTTLED = 7    # 源站限流/拒绝/5xx —— short 档 + 罚源退避（源确实没供上）
+DL_RC_OURS = 8         # 连接/本地异常 —— short 档，不罚源
+
+_TX_RE = re.compile(r"timed out|timeout|reset by peer|refused|incomplet|SSL|EOF|"
+                    r"temporar|broken pipe|RemoteDisconnected|Connection", re.I)
+
+
+def exc_rc(exc):
+    """下载异常 → 退避类别退出码（纯函数，单测直接调，不发网络）。"""
+    status = int(getattr(exc, "status", 0) or 0)
+    if status:
+        return DL_RC_SRC if status in (404, 410) else DL_RC_THROTTLED
+    msg = str(exc)
+    m = re.search(r"HTTP\s*(\d{3})", msg) or re.search(r"\b(4\d\d|5\d\d)\b", msg)
+    if m:
+        code = int(m.group(1))
+        return DL_RC_SRC if code in (404, 410) else DL_RC_THROTTLED
+    if isinstance(exc, (ConnectionError, TimeoutError)) or _TX_RE.search(msg):
+        return DL_RC_OURS
+    # 原因不明 → 保守，与 gha_state.ep_fail_class 的「未知按 src」同一把尺子
+    return DL_RC_SRC
+
+
 def retry_wait(attempt, exc):
     """第 attempt 次失败后要睡多久。429 单独抬高（限流是按时间窗放的）。"""
     wait = min(RETRY_BASE * attempt, RETRY_CAP)
@@ -998,7 +1031,13 @@ def main():
             if attempt >= DOWNLOAD_RETRIES:
                 print("DOWNLOAD_FAILED after %d attempts: %r" % (attempt, e),
                       file=sys.stderr)
-                return 2
+                # E581：把「为什么失败」写进退出码，别让它在下游被抹平成一种
+                _rc = exc_rc(e)
+                print("DOWNLOAD_FAIL_RC=%d kind=%s" % (
+                    _rc, {DL_RC_SRC: "src", DL_RC_THROTTLED: "throttled",
+                          DL_RC_OURS: "ours"}.get(_rc, "src")),
+                    file=sys.stderr, flush=True)
+                return _rc
             wait = retry_wait(attempt, e)
             print("DOWNLOAD_RETRY %d/%d in %ss: %r" % (
                 attempt, DOWNLOAD_RETRIES, wait, e), file=sys.stderr, flush=True)

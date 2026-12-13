@@ -1358,13 +1358,20 @@ EP_FAIL_OURS_HARD = int(os.environ.get("EP_FAIL_OURS_HARD") or 8)
 # 连续 EP_FAIL_SLOW_HARD 次都是慢，才算这份文件在所有源上都拿不到，交回长阶梯。
 EP_FAIL_SLOW_BASE_MIN = float(os.environ.get("EP_FAIL_SLOW_BASE_MIN") or 60.0)
 EP_FAIL_SLOW_HARD = int(os.environ.get("EP_FAIL_SLOW_HARD") or 6)
-_EP_SLOW_KEYS = ("too_slow", "slow_download", "download_slow")
+_EP_SLOW_KEYS = ("too_slow", "slow_download", "download_slow",
+                 # E581（2026-12-13）：源站限流/拒绝/5xx（403/429/522）不是缺片。
+                 # 实测 24h 29 次下载失败里 18 次有证据的全部是这三类，0 次 404；
+                 # 它们走长阶梯就是「一集因源站限流被冻一天」。同 slow 档处理：
+                 # 60min 起翻倍、6h 封顶，连续 6 次才交回长阶梯。
+                 "download_throttled", "throttled")
 _EP_SRC_KEYS = ("source", "quality", "bad_source", "no_valid_source")
 # 2026-11-21：sources_unavailable = 源站暂时不可用（429/超时/证书/连接），
 # 不是「源站没有这一集」。必须走分钟级短退避，否则一次 429 就把整集冻 6 小时，
 # 队列看起来「没活」，实际是我们在自己锁自己。
 _EP_OURS_KEYS = ("upload", "manifest", "resume_scan", "claim", "slot", "session", "tg_",
-                 "emby", "sources_unavailable")
+                 "emby", "sources_unavailable",
+                 # E581：本地/连接异常（rc=8），连源都不该罚
+                 "download_failed_ours")
 
 
 def ep_fail_class(reason):
