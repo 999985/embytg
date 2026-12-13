@@ -366,8 +366,20 @@ LANE_HOLD_WARN_SEC = int(os.environ.get("TIMER_AUDIT_LANE_HOLD_SEC", 1200))
 #   source_budget   —— 源日额度闸门：额度用完就换源，条目回队列。不是崩溃。
 # 这两类只记 job_reject；真正该看的「领到活却下载/上传失败」（download_rc_* /
 # zero_progress / upload_rc_*）仍然照报 —— 别把真故障一起静音。
+#
+# 2026-12-13（E586）：**上传侧的同一个闸门漏了名字。** run_one.sh 把 pc_upload
+# 的 rc=7 写成 reason="eta_too_slow"（pc_upload.py:E216 的整单 ETA 闸门：按实测
+# 速率推剩余 ETA 超预算就早停，manifest 已完成区段全保留、claim 立刻释放、下一
+# 轮换号续传 —— 和 source_too_slow 是同一类「这个号现在跑不完」，不是文件坏）。
+# 但 POLICY_REASONS 里只有 source_too_slow，于是 21:30 的巡检把当天 5 次
+# eta_too_slow 当成整单失败，报出「整单失败×7」（另 2 条是 E566/E568 已修的
+# keep 路径错误）。判据按「谁写了这个 reason、是不是设计内让路」对齐，不按字符串
+# 猜：真实吞吐下滑有 upload_zero/upload_fail 的按号 P2 兜底，成批放弃有
+# POLICY_SPIKE 兜底，所以这里只记 job_reject 不会静音真故障。
 POLICY_REASONS = {"quality_rejected", "resume_scan_needs_user_session",
                   "source_too_slow", "source_budget",
+                  # 上传侧 E216 闸门（run_one.sh: upload rc=7 → eta_too_slow）
+                  "eta_too_slow",
                   # 2026-12-11（E483）：pc_upload rc=9 = 凭据闸门拒绝（同一份 session
                   # 已被别的进程持有）。run_one 在 stage=upload 时映射成 lease_busy，
                   # 但其它 stage 仍会漏成 upload_rc_9 —— 语义相同，都是让路，不是失败。

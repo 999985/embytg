@@ -141,6 +141,14 @@ def sh(cmd, timeout=120):
         return -1, "", str(e)[:200]
 
 
+def _stdout_is_tty():
+    """cron 下 stdout 是管道 → 不再 echo（日志唯一出口是 HLOG）。"""
+    try:
+        return bool(sys.stdout is not None and sys.stdout.isatty())
+    except Exception:
+        return False
+
+
 def audit(phase, observe, decision, action="", result="", t0=None):
     rec = {"ts": now(), "phase": phase, "observe": observe,
            "decision": decision, "action": action, "result": result,
@@ -152,7 +160,12 @@ def audit(phase, observe, decision, action="", result="", t0=None):
         rec["ts"], phase, str(observe)[:110], str(decision)[:90], str(result)[:90])
     with open(HLOG, "a", encoding="utf-8") as f:
         f.write(line + "\n")
-    print(line, flush=True)
+    # E585（2026-12-13）：单写者。audit 既写 HLOG 又 print，而 cron 把 stdout 重定向到
+    # ops1_autopilot.cron.log —— 每条日志在盘上两份（实测 3.28MB 与 3.25MB 同内容），
+    # 且两份会分叉：traceback 只进 cron.log，人读的 HLOG 里看不到崩在哪。
+    # cron 已改成 `>/dev/null 2>> cron.log`，只有 stdout 是 tty（人工跑）才回显。
+    if _stdout_is_tty():
+        print(line, flush=True)
     return rec
 
 
