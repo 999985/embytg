@@ -153,8 +153,19 @@ def repair(rel):
     if se and tid:
         import nfo_std
         s, e = se
-        return nfo_std.write_episode_nfo(_full(rel), tid, s, e,
-                                         fallback_title="第 %d 集" % e)
+        # 2026-12-13（cron 巡检）：**拿不到真标题就不写占位**。
+        # 以前无条件传 fallback_title="第 N 集"：一次 TMDB 15s 超时就把这一集永久写成
+        # 「第 5 集」，而同目录 1080p 版是「岩玄大师」——库里同一个 (S,E) 两版标题不一致，
+        # post_ingest 抽样必判 FAIL，且没人再回头修（=静默坏数据）。
+        # 现在：重试一次；仍无真标题 → 返回 None，由 main() 记 unfixable + P1 告警，
+        # 下一轮扫描继续重试（NFO 缺失是可重试状态，写错标题是不可重试的污染）。
+        info = nfo_std.episode_info(tid, s, e)
+        if not info.get("title"):
+            time.sleep(2)
+            info = nfo_std.episode_info(tid, s, e)
+        if not info.get("title"):
+            return None
+        return nfo_std.write_episode_nfo_info(_full(rel), s, e, info)
     import nfo_gen
     if tid:                                   # 电影：有 tmdb 就有真元数据，别写文件名
         try:

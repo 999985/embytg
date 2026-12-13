@@ -91,21 +91,28 @@ def nfo_and_scan(meta, apply=False):
         return True, "dry"
     mnt = meta.get("mnt") or "/opt/embytg/mnt/embytg"
     folder = os.path.join(mnt, meta["folders"].lstrip("/"))
-    video = None
+    # 2026-12-13（cron 巡检）：**目录里所有版本都要写 NFO**，不能只写第一个。
+    # 以前 `break` 在第一支视频上：升级落 -HQ 进已有目录时，老版有 NFO、新版没有，
+    # 之后由 sidecar_selfcheck 补 —— 那条路径当年会落「第 N 集」占位（同集两版标题不一致）。
+    videos = []
     try:
         for name in sorted(os.listdir(folder)):
             if name.lower().endswith((".mkv", ".mp4", ".ts")):
-                video = os.path.join(folder, name)
-                break
+                videos.append(os.path.join(folder, name))
     except Exception as e:                                  # noqa: BLE001
         return False, "目录不可读: %s（teldrive 可能还没同步）" % str(e)[:60]
-    if not video:
+    if not videos:
         return False, "目录里还没有视频文件（teldrive 未同步完）"
     try:
         import nfo_std
-        nfo_std.write_episode_nfo(video, int(meta.get("tmdb") or 0),
-                                  int(meta.get("season") or 0), int(meta.get("ep") or 0))
-        return True, "NFO 已写"
+        wrote = 0
+        for video in videos:
+            if nfo_std.write_episode_nfo(video, int(meta.get("tmdb") or 0),
+                                         int(meta.get("season") or 0), int(meta.get("ep") or 0)):
+                wrote += 1
+        if not wrote:
+            return False, "NFO 失败: TMDB 无该集标题（留待重试）"
+        return True, "NFO 已写 %d/%d 个版本" % (wrote, len(videos))
     except Exception as e:                                  # noqa: BLE001
         return False, "NFO 失败: %s" % str(e)[:80]
 

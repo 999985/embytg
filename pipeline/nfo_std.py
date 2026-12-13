@@ -82,8 +82,14 @@ def episode_info(series_tmdb, season, ep):
                 break
     except Exception:                                        # noqa: BLE001
         info = {}
-    _CACHE[key] = info
-    _save()
+    # 2026-12-13（cron 巡检）：**失败结果不许进缓存**。
+    # 以前 `except → info={}` 也写进 .nfo_tmdb_cache.json，一次 TMDB 超时就把这一集
+    # 永久钉成「没有标题」，后续 write_episode_nfo 一路落 fallback 占位标题
+    # （实测 武动乾坤 S01E05 HQ 被写成「第 5 集」，同目录 1080p 版却是「岩玄大师」）。
+    # 只有拿到真数据才缓存；空结果下次重试。
+    if info.get("title"):
+        _CACHE[key] = info
+        _save()
     return info
 
 
