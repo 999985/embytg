@@ -803,6 +803,32 @@ def session_slot(active, run_id=None):
         _m2 = _re2.search(r"slot(\d+)", str(run_id or ""))
         if _m2:
             _mine = int(_m2.group(1))
+    # E564（2026-12-13 13:23 现场）：**本机 lane 的号必须钉死，不许借号。**
+    # 事故：slot2 的 lane（池表 0.066MB/s）领活时 slot1 的号空着 →
+    # session_slot 按「最闲 + 限速降级」把 1 排在前面并租到它（job.json
+    # tg_session_slot=1），于是 E174 的尺寸闸按 **slot1 的 1.13MB/s** 算出 4.0GB，
+    # 领下一个 1.70GB 的 2160p；而 gha_upload.upload_session_slot() 对绑定了
+    # RUNNER_SLOT 的 lane 一律用**自己的号**（--session-slot 2, 0.066MB/s）→
+    # ETA 24000s > 预算 6900s，传 3 段即弃、白下 1.7GB 源站流量。
+    # 借号对上传零帮助（上传恒定用 RUNNER_SLOT），只会让尺寸闸按别人的速度算。
+    # 判据：有归属槽就只租它；它忙/冷却/不存在 → no_session（等地，不借）。
+    if _mine:
+        if _mine not in _cand:
+            print("session_slot: 自己的槽 %d 不在本机 session 键里（拒绝借号）"
+                  % _mine, file=sys.stderr)
+            return 0
+        try:
+            _cool0 = pool_cooling()
+        except Exception:                                  # noqa: BLE001
+            _cool0 = {}
+        if _mine in _cool0:
+            print("session_slot: 自己的槽 slot%d 在池冷却中（剩 %d 分，不借号）"
+                  % (_mine, round(_cool0[_mine] / 60.0)), file=sys.stderr)
+            return 0
+        if GS.slot_lease(_mine, run_id or ("next3-%d" % os.getpid())):
+            return _mine
+        _no_slot_diag([_mine], run_id)
+        return 0
     if _mine and _mine in _cand:
         order = [_mine] + [s for s in sorted(_cand, key=lambda s: (counts.get(s, 0), s))
                            if s != _mine]
@@ -3280,12 +3306,85 @@ def make_job(lane, item, season, ep, target, candidate, key, store_ch, store_cha
     return job
 
 
+
+def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
+                  slot, run_id):
+    """用本机 `_keep` 里**已下好的整集文件**造一个 job（代传，不需要源站）。
+
+    2026-12-13 用户口径：「下载了不能说白下吧，不是能重复利用吗，或者让其他号代传」。
+
+    慢号整集下完却传不上去时，run_one 会 KEEP_SAVE 把文件挪进 `_keep`。
+    以前这些字节再也没有被用过（队列游标继续往后走）。这里直接用文件名造 job：
+    size 取真实文件大小 → run_one 的 KEEP_HIT(`EXPECT_SIZE == HAVE_SIZE`）命中，
+    硬链接回工作目录，**跳过源站下载**，只走上传。换哪个号来跑都行。
+    """
+    root = A.MNT_ROOT
+    lib = strip_lib(item["lib"])
+    # 目录**必须用队列项里已有的那个**（形如「希尔达 (2018) {tmdb=82456}」）。
+    # 自己拼会漏掉年份 → 传完变成一个新的剧目录，库里多出一部假剧。
+    dirname = item.get("dir") or "%s {tmdb=%s}" % (item["series"], item["tmdb"])
+    season_dir = "Season %02d" % int(season) if int(season) > 0 else "Specials"
+    rel = "%s/%s/%s/%s" % (lib, dirname, season_dir, fname)
+    path = os.path.join(root, rel.replace("/", os.sep))
+    try:
+        size = os.path.getsize(os.path.join(_keep_dir(), fname))
+    except OSError:
+        return None
+    m = re.search(r"-\s*(2160p|1080p|720p|576p|480p|sd)\b", fname, re.I)
+    quality = (m.group(1).lower() if m else "")
+    if not quality or not size:
+        return None
+    key = A.state_key_for(int(item["tmdb"]), int(season), int(ep), fname)
+    return {
+        "job_id": "%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), os.urandom(3).hex()),
+        "run_id": run_id, "lane": lane, "coexist": False, "queue_lane": lane,
+        "series": item["series"], "tmdb": int(item["tmdb"]), "lib": lib,
+        "dir": dirname, "season": int(season), "ep": int(ep), "key": key,
+        "target_rel": rel, "folders": os.path.dirname(rel), "name": fname,
+        "size": int(size), "runtime": 0, "quality": quality,
+        "store_channel_id": store_ch, "store_channels": store_channels,
+        "source_label": "local_keep", "source_ua": "", "source_url": "",
+        "source_headers": {}, "tg_session_slot": slot,
+        "cap_gb": round(int(size) / 1e9, 2), "from_keep": True,
+    }
+
 def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
              store_ch, store_channels, slot, max_eps_scan=2, leased_load=None):
     missing = [int(x) for x in (item.get("missing") or [])]
+    # 2026-12-13（用户：「下载了不能说白下」）：本机 `_keep` 已有字节的集先试。
+    # 这些集上次已整集下完、只是上传没成 —— 再领时走 KEEP_HIT，跳过源站下载，
+    # 换一个号（代传）也能直接把这堆字节送上去。
     if missing:
         offset = int(time.time() // 1800) % len(missing)
         missing = missing[offset:] + missing[:offset]
+    # 2026-12-13（用户：「下载了不能说白下」）：本机 `_keep` 已有字节的集先试。
+    # 这些集上次已整集下完、只是上传没成 —— 再领时走 KEEP_HIT，跳过源站下载，
+    # 换一个号（代传）也能直接把这堆字节送上去。轮转只作用在「没有现成字节」那部分。
+    _keps = item_keep_eps(item)
+    if _keps:
+        _first = [e for e in missing if e in _keps]
+        missing = _first + [e for e in missing if e not in _keps]
+        print("fill: _keep 复用优先 %s S%s %s（本机已有字节）"
+              % (str(item.get("series"))[:20], item.get("season"), sorted(_keps)[:6]),
+              file=sys.stderr, flush=True)
+        # **代传**：本机已有整集文件 → 直接造 job，不碰源站。谁跑到这一条谁就传，
+        # 慢号下好的字节由快号送上去（run_one 的 KEEP_HIT 会硬链接回来跳过下载）。
+        for _e in _first:
+            _fn = keep_filename(item, _e)
+            if not _fn:
+                continue
+            _kj = make_keep_job("fill", item,
+                                int(item.get("season")), _e, _fn,
+                                store_ch, store_channels, slot, run_id)
+            if not _kj:
+                continue
+            _abs = os.path.join(A.MNT_ROOT, _kj["target_rel"].replace("/", os.sep))
+            if os.path.exists(_abs):
+                continue          # 已经在库里了，别再传一遍
+            print("fill: _keep 代传 %s S%sE%s（%s，%.2fGB，跳过源站下载）"
+                  % (str(item.get("series"))[:20], item.get("season"), _e, _fn,
+                     _kj["size"] / 1e9), file=sys.stderr, flush=True)
+            return _kj
     # 2026-11-15（E128）：**跳过已经确认「在库」的集。**
     # 原来只记 duplicate 不落冷却，队列里的陈旧 missing 每轮都会重扫一遍源站。
     _hot = new_done_hot_set()
@@ -3728,6 +3827,77 @@ def _apply_series_lock(items):
     except OSError:
         pass
     return items
+
+
+def _keep_dir():
+    return os.environ.get("KEEP_DIR") or "/opt/embytg-runner/_keep"
+
+
+_KEEP_IDX = {"ts": 0.0, "eps": set(), "files": {}}
+
+
+def keep_resident_eps(ttl=60.0):
+    """本机 `_keep` 里已经下好、但还没上去的集（按 (剧名小写, 季, 集) 索引）。
+
+    2026-12-13 用户口径：「下载了不能说白下吧，不是能重复利用吗，或者让其他号代传」。
+
+    现状：慢号 slot2 每次整集下完 → 上传超时 → `KEEP_SAVE` 把文件挪进 `_keep`，
+    一共攒了 4.0GB（魔法★探险家 E12 / 希尔达 E12、E06 / 紧急呼救 E07）。
+    但这些集**再也没有被领过** —— 队列游标继续往后走，`KEEP_HIT` 只在
+    「同一个集名再次被领」时才命中，所以攒下来的字节等于报废。
+
+    修法：把 _keep 里的集做成索引，领片时优先领它们 → 换一个号（代传）或同一号
+    下一轮直接 `KEEP_HIT`（跳来源站下载，只走上传）。
+    """
+    now = time.time()
+    if _KEEP_IDX["eps"] and now - _KEEP_IDX["ts"] < ttl:
+        return _KEEP_IDX["eps"]
+    eps = set()
+    files = {}
+    try:
+        for n in os.listdir(_keep_dir()):
+            m = re.match(r"^(.+?)\s+S(\d{1,2})E(\d{1,4})\b", n)
+            if m:
+                _k = (m.group(1).strip().lower(), int(m.group(2)), int(m.group(3)))
+                eps.add(_k)
+                files[_k] = n
+    except OSError:
+        pass
+    _KEEP_IDX["eps"] = eps
+    _KEEP_IDX["files"] = files
+    _KEEP_IDX["ts"] = now
+    return eps
+
+
+def keep_filename(item, ep):
+    """(剧, 季, 集) → 本机 `_keep` 里的文件名（没有就返回空）。"""
+    keep_resident_eps()
+    try:
+        k = (str(item.get("series") or "").strip().lower(),
+             int(item.get("season")), int(ep))
+    except (TypeError, ValueError):
+        return ""
+    return _KEEP_IDX.get("files", {}).get(k) or ""
+
+
+def item_keep_eps(item, keep=None):
+    """这条队列项里，哪些集在本机 `_keep` 有现成字节。"""
+    keep = keep_resident_eps() if keep is None else keep
+    if not keep:
+        return set()
+    try:
+        name = str(item.get("series") or "").strip().lower()
+        s = int(item.get("season"))
+    except (TypeError, ValueError):
+        return set()
+    out = set()
+    for e in (item.get("missing") or []):
+        try:
+            if (name, s, int(e)) in keep:
+                out.add(int(e))
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def item_all_eps_cooled(item, hot):
@@ -4708,12 +4878,28 @@ def main():
             _hot = new_done_hot_set()
         # 2026-11-15：fill/upgrade 条目没有 video_id，以前这里读 None → 永远不进
         # 冷却过滤 → 陈旧的 fill item 每轮都被重新探测。改走 item_cool_key()。
-        items = [x for x in items if not item_parked(x, _hot)]
+        # 2026-12-13：`_keep` 里有整集字节的条目**不受停泊限制** —— 它不需要源站，
+        # 只缺一次上传；而它之所以被停泊，往往正是那次失败（no_source/无源冷却）。
+        # 不做这个豁免，刚下好的字节永远轮不到被传。
+        items = [x for x in items if (not item_parked(x, _hot)) or item_keep_eps(x)]
         # 2026-12-13：fill 里「每一集都在按集冷却」的死条目直接跳过，
         # 否则同一批条目每轮重走，attempts 被吃光 → 全 lane 空转。
         if a.lane == "fill":
             _before = len(items)
-            items = [x for x in items if not item_all_eps_cooled(x, _hot)]
+            # 注意：`_keep` 里有整集字节的条目**不许**被这条跳过 —— 它们的集
+            # 大多已经被失败冷却了（正是失败才留下字节），但它们不需要源站，
+            # 只需要一次上传。否则刚下好的 4GB 永远送不上去。
+            items = [x for x in items
+                     if (not item_all_eps_cooled(x, _hot)) or item_keep_eps(x)]
+            # 本机 `_keep` 里已有整集字节的条目排到最前 —— 谁在跑就先把这堆字节送上去
+            # （跨号代传靠的就是这个顺序 + KEEP_HIT 的按文件名命中）。
+            # 外部 worker（qwen）不参与：它的 _keep 在它自己机器上，没有这些字节。
+            if not is_external_run(_rid):
+                _kall = keep_resident_eps()
+                if _kall:
+                    _kfirst = [x for x in items if item_keep_eps(x, _kall)]
+                    if _kfirst:
+                        items = _kfirst + [x for x in items if x not in _kfirst]
             if len(items) < _before:
                 print("fill: 跳过 %d 条全集冷却的条目（剩 %d 条可尝试）"
                       % (_before - len(items), len(items)), file=sys.stderr, flush=True)
@@ -4776,6 +4962,16 @@ def main():
                 print("  同源在飞降权 %d 条（%s）" % (
                     _dem, ",".join("%s×%d" % (k, v) for k, v in sorted(_busy.items()))),
                     file=sys.stderr, flush=True)
+    # 2026-12-13：**`_keep` 里的集必须先过源闸门。** 它们根本不需要源站 ——
+    # 字节已经在本地，只缺一次上传。而下面的循环对「source_label 不在本轮可用源」的
+    # 条目直接 break，这些集（源还限着流）就永远排不到。提到最前并放行。
+    _kall = keep_resident_eps() if (a.lane == "fill" and not is_external_run(_rid)) else set()
+    if _kall:
+        _kfirst = [x for x in items if item_keep_eps(x, _kall)]
+        if _kfirst:
+            items = _kfirst + [x for x in items if x not in _kfirst]
+            print("fill: _keep 代传优先 %d 条（本机已有整集字节）"
+                  % len(_kfirst), file=sys.stderr, flush=True)
     attempts = 0
     # 2026-11-14：no_job 只告诉我们“试了 N 条都跳过”，不告诉为什么。
     # 排查时只能猜（cooldown？series_active？no_source？）。
@@ -4789,7 +4985,7 @@ def main():
         #   平均 50 集/部 —— 说明 hint 本身可靠，失败都是"拿了错的源去试"造成的。）
         if item.get("source_label") in _skip_labels:
             continue
-        if _aset and item.get("source_label") not in _aset:
+        if _aset and item.get("source_label") not in _aset and not item_keep_eps(item, _kall):
             break
         if attempts >= a.max_attempts:
             break
