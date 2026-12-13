@@ -43,6 +43,18 @@ def _series_norm(s):
     return s.strip()
 
 
+def _a2_floor():
+    """假 4K 线（2160p 且码率低于这条线 = A2）。
+
+    E593（2026-12-14）：**达标线只许从 quality_gate.STOCK_MIN_MBPS 取**（E592 契约）。
+    以前 build_three_queues 完全不知道这条线，A2 只能靠 `.lowq_library.json`
+    这份 12-04 的一次性快照 + 人喂的 lowq_repair_queue 才能进队列 ——
+    快照之后落地的假 4K 对 upgrade 车道**不存在**（实测 A2=748、队列只覆盖 226）。
+    """
+    import quality_gate as qg
+    return float(qg.STOCK_MIN_MBPS["2160p"])
+
+
 def _std_mbps(tier):
     """本档位的「标准档码率」（best_pick.STD 单一真源；缺档位退回 FLOOR）。
 
@@ -281,7 +293,16 @@ def load_upgrade(limit):
             _mbps = (float(v.get("size") or 0) * 8 / float(v["dur"]) / 1e6
                      if v.get("dur") and v.get("size") else 0.0)
             # E591：判据用**本档位**标准档（与 quality_watch 同一真源），不再一刀切 2.0。
-            _is_lowq = bool(_hit and (_mbps <= 0 or _mbps < _std_mbps(v["quality"])))
+            # E593（2026-12-14）：**A2 假 4K 由台账现算，不再依赖名单。**
+            # 现场：invariant_audit 判 A2=748，队列只覆盖 226，差额 522 集全在
+            # 「不在 lowq 名单里」——.lowq_library.json 是 12-04 的快照，之后落地的
+            # 假 4K 只有被人/巡检写进 lowq_repair_queue.json 才进得来。判据的三列
+            # （quality/size/dur）本来就在台账里，名单只是它的过期副本。
+            # 代价：每轮重建多算一次除法；收益：红线存量债不会再隐形。
+            _fake4k = bool(str(v.get("quality") or "").strip().lower() == "2160p"
+                           and _mbps > 0 and _mbps < _a2_floor())
+            _is_lowq = bool(_fake4k
+                            or (_hit and (_mbps <= 0 or _mbps < _std_mbps(v["quality"]))))
             _ck = (_name, int(season), int(ep))
             _prev_best = _cur_mbps.get(_ck)
             if _prev_best is None or _mbps > _prev_best[0]:
@@ -313,6 +334,10 @@ def load_upgrade(limit):
                 # 同优先级内按「最差的先洗」+ 每轮轮换种子排。
                 "priority": (0 if _is_lowq else (2 if qmax < 4 else 1), v["rank"]),
                 "mbps": round(_mbps, 2),
+                # E593：A2 标记要带到选取阶段 —— 它必须**不受 PER_SERIES 限制**。
+                # 实测：修好判据后队列里 low_bitrate 仍只有 496 条、足迹 30 集只进 3 集，
+                # 因为第一趟按「每剧每季 3 条」就填满了 2000 个名额，回填那一步永远轮不到。
+                "a2": _fake4k,
             })
     # 2026-12-09：定点洗版名单 config/upgrade_pin.json（[{"tmdb":N,"series":"名"}]）。
     # 背景：86-不存在的战区- 23 集全是真 1080p（2.35–5.12Mbps），过不了 <2.0 的
@@ -354,7 +379,7 @@ def load_upgrade(limit):
     for x in candidates:
         k = (x["tmdb"], x["season"])
         n = seen.get(k, 0)
-        if (x.get("_pinned") or n < PER_SERIES) and len(picked) < limit:
+        if (x.get("_pinned") or x.get("a2") or n < PER_SERIES) and len(picked) < limit:
             picked.append(x)
             seen[k] = n + 1
         else:
@@ -366,6 +391,7 @@ def load_upgrade(limit):
     for x in picked:
         x.pop("priority", None)
         x.pop("_pinned", None)
+        x.pop("a2", None)
     _sweep_repair_done(_cur_mbps)
     return picked
 
