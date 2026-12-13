@@ -65,6 +65,7 @@ sys.path.insert(0, HERE)
 import gha_finish as F            # noqa: E402  复用已验证的登记/探测/验收逻辑
 import autoingest as A            # noqa: E402
 import gha_state as GS            # noqa: E402
+import best_pick as BP            # noqa: E402  E569：地板唯一真源（best_pick.FLOOR）
 
 MANIFEST_DIR = (os.getenv("TG_MANIFEST_DIR")
                 or os.path.join(HERE, "_gha_manifests"))
@@ -821,6 +822,71 @@ def remote_process_guard(node_name, ssh_run=None):
         return None
 
 
+CLAIM_DIR = os.path.join(HERE, ".gha_claims")
+
+
+def _claim_backfill(d):
+    """清单缺目标元数据时，从**同一份上传留下的 claim 文件**里补齐（E569）。
+
+    2026-12-13 现场：`from_keep` 路径（本地已有整集字节、下载期不探针、不写目标路径）
+    产出的清单只有 name/src/parts；gha_download 正常路径会写 target_rel/folders/key，
+    所以这类孤儿在 `_scan_one` 的第二道判据「manifest 缺 name/target_rel/folders/key」
+    就死了 —— 回拉工具（本文件的立项理由）跑成功了也注不进库（熔城 S01E09：13 片
+    1.70GB、md5 全对、PROBE 2160p 14.48Mbps，仍然 0 登记）。
+
+    补的是**同一 run 的既有事实**，不猜：`fill.<ts>-slotN-fill-<id>.json` 就是上传时
+    写下的那份 claim，里面有 name/target_rel/folders/key/quality/size。判据用
+    (name, size) 同时相等，且只填**缺的字段**，已有的一个字不改。
+    """
+    need = [k for k in ("target_rel", "folders", "key", "quality") if not d.get(k)]
+    if not need:
+        return d
+    name, size = str(d.get("name") or ""), int(d.get("total_size") or
+                                              sum(int(x.get("plain_size") or 0)
+                                                  for x in (d.get("parts") or [])))
+    if not name or not size:
+        return d
+    try:
+        files = [os.path.join(CLAIM_DIR, f) for f in os.listdir(CLAIM_DIR)
+                 if f.endswith(".json")]
+    except OSError:
+        return d
+    best = None
+    for fp in files:
+        try:
+            c = json.load(open(fp, encoding="utf-8"))
+        except Exception:                                   # noqa: BLE001
+            continue
+        if not isinstance(c, dict) or c.get("name") != name:
+            continue
+        if int(c.get("size") or 0) != size:
+            continue
+        if not (c.get("target_rel") and c.get("key")):
+            continue
+        if best is None or os.path.getmtime(fp) > best[0]:
+            best = (os.path.getmtime(fp), c, fp)
+    if not best:
+        return d
+    _, c, fp = best
+    filled = []
+    for k in need:
+        if c.get(k):
+            d[k] = c[k]
+            filled.append(k)
+    # claim 里的 target_rel/folders 是**相对库根**的（"国产剧/熔城 …/Season 01/x.mp4"），
+    # 而台账/挂载口径带库前缀（"TV/国产剧/…"）。不归一就直接拿去登记，文件会挂到
+    # 不存在的 TV 外目录（A10 orphan_parent 的同一个坑）。判据只看 key 的 tv 前缀，
+    # 不猜：电影单 key 是 `movie|…`，不会走到这里。
+    if str(d.get("key") or "").startswith("tv|"):
+        for k in ("target_rel", "folders"):
+            v = str(d.get(k) or "")
+            if v and not v.startswith("TV/"):
+                d[k] = "TV/" + v
+    if filled:
+        log("清单缺 %s → 从 claim %s 补齐" % ("/".join(filled), os.path.basename(fp)))
+    return d
+
+
 def _scan_one(p, run_id, source, min_age_min, now, runs, keys, rels, ps):
     """对一份清单跑判据：返回 (item, reason)。
 
@@ -832,6 +898,7 @@ def _scan_one(p, run_id, source, min_age_min, now, runs, keys, rels, ps):
     d = read_json(p)
     if not isinstance(d, dict) or not d.get("done"):
         return None, None
+    _claim_backfill(d)                 # E569：缺目标的清单先按 (name,size) 回查 claim
     item = {"run_id": run_id, "path": p, "manifest": d}
     if source:
         item["source"] = source
@@ -863,9 +930,28 @@ def _scan_one(p, run_id, source, min_age_min, now, runs, keys, rels, ps):
         if w <= 0 or h <= 0:
             raise RuntimeError("manifest 缺实测分辨率")
         actual = F.quality_from_dims(w, h)
-        if str(d.get("quality") or "").lower() != actual:
-            raise RuntimeError("画质与实测不符：%s != %s"
-                               % (d.get("quality"), actual))
+        declared = str(d.get("quality") or "").strip().lower()
+        if declared:
+            if declared != actual:
+                raise RuntimeError("画质与实测不符：%s != %s"
+                                   % (d.get("quality"), actual))
+        else:
+            # E569（2026-12-13）：`from_keep`（本地已有整集字节、下载期不探针）写出的清单里
+            # **没有 quality 字段**——而本工具的立项理由正是「分片全在 TG、清单缺实测画质」。
+            # 旧判据 `None != 2160p` 恒真，于是这类孤儿永远收不了尾（熔城 S01E09 回拉成功、
+            # md5 通过、PROBE 2160p 14.48Mbps，仍被 `画质与实测不符：None != 2160p` 挡住）。
+            # 声明缺失时以实测为准，但**不放松入口闸**：按实测档位过 best_pick 地板，
+            # 假 4K / 低码率照样拒（E505：闸门不许比自己写出的名字更松）。
+            dur = float(d.get("actual_duration") or 0)
+            size = sum(int(p["plain_size"]) for p in d["parts"])
+            mbps = size * 8.0 / dur / 1e6 if dur > 0 else 0.0
+            floor = float(BP.FLOOR.get(actual, 0) or 0)
+            if dur <= 0 or mbps < floor:
+                raise RuntimeError("清单无声明画质：实测 %s %.2fMbps < 地板 %.1f"
+                                   % (actual, mbps, floor))
+            d["quality"] = actual          # 回填声明，之后的轮次走正常比对
+            log("清单无声明画质 → 以实测 %s（%.2fMbps ≥ 地板 %.1f）为准：%s"
+                % (actual, mbps, floor, os.path.basename(p)))
         name, rel = str(d.get("name") or ""), str(d.get("target_rel") or "")
         folders, key = str(d.get("folders") or ""), str(d.get("key") or "")
         if not (name and rel and folders and key):
