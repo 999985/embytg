@@ -4332,6 +4332,49 @@ def lane_rate_mbps(slot, path=None, max_age_sec=3 * 3600, now=None):
     return mb
 
 
+def rate_slot_of(slot, run_id=None):
+    """E571：E174 吞吐闸该按**哪个槽**的实测速度算。
+
+    事故（M79 的半边）：外部 lane（AWS 3-7 / PC）不租本机号，领片时 `slot=0`，
+    而 E174 的量速入口是 `lane_rate_mbps(slot)` → 池表里没有 "0" 号 → 返回未知
+    → **整段限流被跳过**，只剩 run_one 自己传的 `--max-size-gb`。于是「控制面
+    算出来的尺寸闸」对四台外部机器一律失效：号被限到 0.2MB/s 时照样能领 5GB
+    （12-12 04:54 的 5.78GB 单就是这么建的，白传 22 分钟）。
+
+    外部 lane 的号就是 run_id 里的 `slotN`（run_one.sh 生成），租约是 0 但**账号
+    不是 0**。所以量速要用它：slot>0 就是它；slot==0 时从 run_id 解析；解析不到
+    → 0（= 未测量，行为与改动前完全一致，不猜）。
+    """
+    try:
+        s = int(slot or 0)
+    except (TypeError, ValueError):
+        s = 0
+    if s > 0:
+        return s
+    m = re.search(r"slot(\d+)", str(run_id or ""))
+    return int(m.group(1)) if m else 0
+
+
+def gate_verdict(lim_gb, base_gb, has_lease):
+    """E571：尺寸闸的三种出口（纯函数，把「外部 lane 只压小不判死」钉在测试里）。
+
+    - lim<=0 且**有本机租约**（本地 lane，账号身份确定）→ `refuse`：不领片、号冷却；
+    - lim<=0 且无租约（外部 lane，池样本按槽号索引、同号未必同号）→ `keep`：照常领片，
+      否则一份别人家的慢样本就能把活 lane 饿死；
+    - 0 < lim < base → `cap`；其余 → `keep`。
+    """
+    if lim_gb is None:
+        return "keep"
+    try:
+        lim = float(lim_gb)
+        base = float(base_gb)
+    except (TypeError, ValueError):
+        return "keep"
+    if lim <= 0:
+        return "refuse" if has_lease else "keep"
+    return "cap" if lim < base else "keep"
+
+
 UPLOAD_BUDGET_MARGIN = float(os.getenv("EMBYTG_UPLOAD_BUDGET_MARGIN", "0.8"))
 MIN_VIABLE_JOB_GB = float(os.getenv("EMBYTG_MIN_VIABLE_JOB_GB", "0.25"))
 SLOW_COOL_SEC = float(os.getenv("EMBYTG_SLOW_COOL_SEC", "1800"))
@@ -4812,9 +4855,13 @@ def main():
     # 单会话模式下每条 lane 绑定一个账号，0.06MB/s 的号领到 3.5–5.4GB 的集
     # 就必然撞 timeout（E171：11 小时白烧 + 11 集源站配额）。
     if not _size_explicit:
-        _mb = lane_rate_mbps(slot)
+        # E571：外部 lane 的 slot 是 0（用自带 session），但账号有号 —— 量速按
+        # run_id 里的 slotN 查池表，否则「0 号没有样本」会让整段限流被跳过。
+        _gate_s = rate_slot_of(slot, _rid)
+        _mb = lane_rate_mbps(_gate_s)
         _lim = rate_limited_max_gb(a.max_size_gb, _mb)
-        if _lim <= 0:
+        _verdict = gate_verdict(_lim, a.max_size_gb, bool(slot))
+        if _verdict == "refuse":
             # E234（2026-11-29 08:05「整单失败×44」）：这个号现在连最小一集都传不完——
             # 领片只会白跑 11 分钟 + 一次整片源站下载，然后记一条整单失败。
             # 所以不领片、不下载、不记失败：租约交回、号进冷却，lane 空转等好号。
@@ -4831,13 +4878,21 @@ def main():
                                os.getenv("EMBYTG_LANE_UPLOAD_BUDGET_SEC", "6000"),
                                MIN_VIABLE_JOB_GB)})
             return 0
-        if _lim < a.max_size_gb:
+        if _verdict == "cap":
             print("  单集上限 %.2fGB → %.2fGB（slot%s 实测 %.2fMB/s × %ss 上传预算）"
-                  % (a.max_size_gb, _lim, slot, _mb,
+                  % (a.max_size_gb, _lim, _gate_s, _mb,
                      os.getenv("EMBYTG_LANE_UPLOAD_BUDGET_SEC", "6000")),
                   file=sys.stderr, flush=True)
             a.max_size_gb = _lim
             max_bytes = int(_lim * 1e9)
+        elif _lim is not None and _lim <= 0 and not slot:
+            # E571：外部 lane 的池样本按「槽号」索引，而同一槽号在不同机器上未必是
+            # 同一个号（BACKLOG 里 kk 抢 slot5 就是现成的例子）。拿别人的慢样本把
+            # 一个活 lane 判死＝新造一种饿死，所以外部 lane **只压小、不判死**：
+            # 照常领片，靠它自己的 ETA/僵死闸收尾。
+            print("  slot%s 实测 %.3fMB/s：外部 lane 只压小不判死"
+                  "（样本可能与本机同号不同号），本轮不设上限"
+                  % (_gate_s or "?", _mb), file=sys.stderr, flush=True)
 
     # 2026-12-10（E457）：**磁盘预算只是「上限的上限」。**
     # run_one.sh 领单前算过本机可用空间（剩余 + 自己的暂存 - 8G 余量），
