@@ -29,6 +29,13 @@ import time
 import urllib.parse
 
 import requests
+import urllib3
+
+# E622：probe_source() 的 verify=False 每次探测都会让 urllib3 发一条
+# InsecureRequestWarning。cf.sfcj.org 一次失败的 fill 就在 next.err 里刷了
+# 32779 条（占该文件 67%，~8MB），把真错误淹没、还随 logship 白传。
+# 只屏蔽这一类警告，不改 verify=False 的行为（源站证书本来就无法校验）。
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
