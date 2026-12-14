@@ -32,6 +32,7 @@ import sqlite3
 import subprocess
 import sys
 import random
+from prewarm import background_io, disk_ready
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -467,6 +468,19 @@ def main():
                     help="本轮墙钟预算：到点干净收尾（E298：别让 systemd 的 "
                          "TimeoutStartSec=1800 中途 kill 掉整轮）")
     a = ap.parse_args()
+    if not (a.rel or a.stats or a.prune_ghosts or a.backfill or a.retry):
+        ap.print_help()
+        return 0
+    if a.rel or a.stats or a.prune_ghosts:
+        return run(a)
+    with background_io() as acquired:
+        if not acquired or not disk_ready(48 << 20):
+            print('后台读任务繁忙或磁盘余量不足，延后读回验证')
+            return 0
+        return run(a)
+
+
+def run(a):
 
     c = conn(True)
     if a.rel:
@@ -495,9 +509,6 @@ def main():
         return 0
 
     n = a.backfill or (200 if a.retry else 0)
-    if not n:
-        ap.print_help()
-        return 0
     if not a.rel:
         b = busy()
         if b and not a.force:
@@ -535,7 +546,21 @@ def main():
     t0 = time.time()
     done = 0
     contended_hits = 0
+    next_check = time.monotonic() + 5
     for i, (rel, rot) in enumerate(todo, 1):
+        if not disk_ready(48 << 20):
+            print('磁盘余量不足，本轮停止')
+            break
+        if not a.force and time.monotonic() >= next_check:
+            next_check = time.monotonic() + 5
+            if busy():
+                print('挂载写回开始，本轮停止')
+                break
+            if not contended:
+                contended = uploads_active()
+        if contended and i > max(1, a.contended_max):
+            print('本轮已达到上传争用期间的读回上限')
+            break
         if a.max_seconds and time.time() - t0 > a.max_seconds:
             print("  ⏹ 预算 %.0fs 用尽，本轮停在 %d/%d（累计失败 %d）"
                   % (a.max_seconds, i - 1, len(todo), bad), flush=True)

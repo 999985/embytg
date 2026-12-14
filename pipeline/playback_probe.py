@@ -24,6 +24,8 @@
 import argparse
 import json
 import os
+import math
+import sqlite3
 import random
 import statistics
 import subprocess
@@ -53,7 +55,7 @@ def pick(n, kind=""):
     base, tok = emby()
     types = "Episode" if kind == "episode" else ("Movie" if kind == "movie" else "Movie,Episode")
     q = _up.urlencode({"Recursive": "true", "IncludeItemTypes": types,
-                       "Fields": "Path", "Limit": "400"})
+                       "Fields": "Path,MediaSources", "Limit": "400", "SortBy": "Random"})
     with _ur.urlopen("%s/Items?%s&api_key=%s" % (base, q, tok), timeout=40) as f:
         d = json.loads(f.read().decode("utf-8", "ignore"))
     its = d.get("Items") or []
@@ -91,35 +93,79 @@ def probe_item(base, tok, it):
             "ttfb": round(t1 - t0, 3), "speed": (got - 1) / dur, "bytes": got}
 
 
+def summarize(samples):
+    good = [sample for sample in samples if sample and sample['code'] in (200, 206)]
+    times = sorted(sample['ttfb'] for sample in good)
+    return dict(attempts=len(samples), n=len(good), failures=len(samples) - len(good),
+                range_ok=sum(sample['code'] == 206 for sample in good),
+                success_rate=round(len(good) / len(samples), 4) if samples else None,
+                ttfb_median=round(statistics.median(times), 3) if times else None,
+                ttfb_p90=times[math.ceil(len(times) * .90) - 1] if times else None,
+                ttfb_p95=times[math.ceil(len(times) * .95) - 1] if times else None,
+                speed_median_mbps=round(statistics.median(row['speed'] for row in good) * 8 / 1e6, 1) if good else None)
+
+
+def record(samples, path):
+    db = sqlite3.connect(path, timeout=3)
+    try:
+        now = int(time.time())
+        with db:
+            db.execute('CREATE TABLE IF NOT EXISTS probe(ts INTEGER, kind TEXT, tier TEXT, codec TEXT, code INTEGER, ttfb REAL, speed REAL)')
+            db.execute('CREATE INDEX IF NOT EXISTS probe_ts ON probe(ts)')
+            db.executemany('INSERT INTO probe VALUES(?,?,?,?,?,?,?)', [
+                (now, kind, tier, codec, (row or {}).get('code', 0), (row or {}).get('ttfb'), (row or {}).get('speed'))
+                for kind, tier, codec, row in samples])
+            db.execute('DELETE FROM probe WHERE ts < ?', (now - 90 * 86400,))
+    finally:
+        db.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=20)
     ap.add_argument("--kind", default="")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument('--record', action='store_true')
     a = ap.parse_args()
+    if a.n <= 0:
+        ap.error('n must be positive')
+    if a.record:
+        from prewarm import background_io, disk_ready
+        with background_io() as acquired:
+            if not acquired or not disk_ready(64 << 20):
+                print('后台读任务繁忙或磁盘余量不足，推迟采样')
+                return 0
+            return run(a)
+    return run(a)
+
+
+def run(a):
+    from quality_gate import tier_canon
 
     base, tok = emby()
     res = []
+    samples = []
     for it in pick(a.n, a.kind):
-        rel = it.get("Path") or it.get("Name") or ""
+        source = (it.get('MediaSources') or [{}])[0]
+        video = next((stream for stream in source.get('MediaStreams') or [] if stream.get('Type') == 'Video'), {})
+        tier = tier_canon(video['Width'], video['Height']) if video.get('Width') and video.get('Height') else 'unknown'
         x = probe_item(base, tok, it)
+        samples.append((it.get('Type', 'unknown'), tier, video.get('Codec', 'unknown'), x))
         if x and x["code"] in (200, 206):
             res.append(x)
+    out = summarize([sample[-1] for sample in samples])
+    if a.record:
+        record(samples, os.path.join(HERE, 'logs', 'playback.sqlite'))
     if not res:
-        print("  没有取到样本（检查 Emby token / 路径）")
+        print(json.dumps(out) if a.json else '没有成功样本')
         return 1
-    tt = [x["ttfb"] for x in res]
-    sp = [x["speed"] for x in res]
-    out = {"n": len(res),
-           "ttfb_median": round(statistics.median(tt), 3),
-           "ttfb_p90": round(sorted(tt)[int(len(tt) * 0.9) - 1], 3),
-           "speed_median_mbps": round(statistics.median(sp) * 8 / 1e6, 1)}
     if a.json:
-        out["samples"] = res[:10]
+        if not a.record:
+            out["samples"] = res[:10]
         print(json.dumps(out, ensure_ascii=False))
     else:
         print("=== 起播基线（%d 个真实条目）===" % out["n"])
-        print("  首字节时间  中位 %.3fs   P90 %.3fs" % (out["ttfb_median"], out["ttfb_p90"]))
+        print('  成功 %(n)d/%(attempts)d，首字节中位 %(ttfb_median).3fs，P95 %(ttfb_p95).3fs' % out)
         print("  首段吞吐    中位 %.1f Mbps" % out["speed_median_mbps"])
         for x in sorted(res, key=lambda y: -y["ttfb"])[:5]:
             print("    %.3fs %6.1fMbps  %s" % (x["ttfb"], x["speed"] * 8 / 1e6, x["rel"][-60:]))

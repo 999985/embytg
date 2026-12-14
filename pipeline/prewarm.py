@@ -13,6 +13,7 @@
     python3 prewarm.py --limit 5 --dry                # 只看会预热哪些
 """
 import argparse
+from contextlib import contextmanager
 import fcntl
 import shutil
 import json
@@ -29,6 +30,17 @@ PIPE = HERE
 HEAD_MB = 32
 API = "http://127.0.0.1:8080"
 RESERVE = 8 * 1024 ** 3
+
+
+@contextmanager
+def background_io(path='/run/lock/embytg-prewarm.lock'):
+    with open(path, 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
 
 
 def disk_ready(request_bytes):
@@ -103,11 +115,9 @@ def main():
         ap.error('hours, limit and mb must be positive')
     if a.dry:
         return run(a)
-    with open('/run/lock/embytg-prewarm.lock', 'a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print('预热已在运行，跳过')
+    with background_io() as acquired:
+        if not acquired:
+            print('后台读任务已在运行，跳过')
             return 0
         return run(a)
 

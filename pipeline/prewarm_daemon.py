@@ -45,6 +45,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from prewarm import background_io, disk_ready
 
 ROOT = "/opt/embytg"
 MNT = os.path.join(ROOT, "mnt/embytg")
@@ -290,6 +291,8 @@ def cold_files(limit, stats=None):
 
 
 def probe(host, cpath, timeout):
+    if not disk_ready(64 << 20):
+        return None
     # 必须调 /bin/ffprobe（= shim 包装层）才会写缓存；调 REAL 真身虽 rc=0 但不落缓存。
     # 12:39 实测踩过：20/20 探测成功但缓存 +0，全被误记进 skip。
     cmd = ["docker", "exec", "emby", "/bin/ffprobe", "-i", "file:" + cpath] + ARGV
@@ -311,6 +314,15 @@ def main():
     ap.add_argument("--timeout", type=int, default=45)
     ap.add_argument("--full", action="store_true", help="忽略回暖结论，强制全量扫描")
     a = ap.parse_args()
+    a.concurrency = max(1, min(a.concurrency, 4))
+    with background_io() as acquired:
+        if not acquired or not disk_ready(a.concurrency * (64 << 20)):
+            log('后台读任务繁忙或磁盘空间不足，本轮跳过')
+            return
+        return run(a)
+
+
+def run(a):
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     c = cfg()
@@ -326,7 +338,7 @@ def main():
 
     # G1/G2
     st = emby_scan_state(tok)
-    if st == "Running":
+    if st in ('Running', '?'):
         log("G1 FAIL: Scan media library Running，本轮跳过（不抢 FUSE）")
         return
     busy = busy_agents()
@@ -383,7 +395,7 @@ def main():
         log("G3 PASS: 冷文件 %d 条（本轮上限 %d，全量 %s 目录 %.1fs）；G4 并发=%d；G5 单文件超时=%ds"
             % (len(files), a.max, stats.get("dirs"), _walk_s, a.concurrency, a.timeout))
     before = len(glob.glob(os.path.join(CACHE, "*.json")))
-    ok = timeout_list = 0
+    ok = timeout_list = deferred = 0
     with ThreadPoolExecutor(max_workers=a.concurrency) as ex:
         futs = {ex.submit(probe, h, cp, a.timeout): (h, cp) for h, cp in files}
         for f in as_completed(futs):
@@ -392,10 +404,15 @@ def main():
                 good = f.result()
             except Exception:
                 good = False
-            if good:
+            if good is None:
+                deferred += 1
+            elif good:
                 ok += 1
             else:
                 timeout_list += 1
+    if deferred:
+        log('磁盘余量不足，延后 %d 条，保留原水位' % deferred)
+        return
     after = len(glob.glob(os.path.join(CACHE, "*.json")))
 
     # G5：超时/失败的文件记入 skip，避免反复卡（本机实测存在 D 状态卡死文件）
