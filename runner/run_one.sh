@@ -1382,6 +1382,28 @@ if [ "${TG_RESUME_SCAN_MODE:-strict}" = "skip" ]; then
   RESUME_ARGS="--resume --skip-resume-scan"
   log "RESUME_SCAN_SKIP name=$MEDIA_NAME (bot session, fresh name)"
 fi
+ROUND_STAGE=preflight
+# E614（2026-12-14，复盘官）：**凭据闸门前置到下载之前。**
+# 实测 24h：13 次上传失败里 2 条 rc=9（SESSION_LEASE_DENIED /
+# SESSION_LEASED_ELSEWHERE），台账 bytes 675.0MB + 1385.9MB —— 2.06GB 源站
+# 流量在「拒绝上传」之前就下完了，还各白占一轮 lane 租约（attempt 1/2 都撞）。
+# 预检 rc=9 时这一轮**一个字节都不下**，并且用结构化 reason 释放 claim。
+if [ -n "${SLOT:-}" ] && [ "${SLOT:-0}" != "0" ]; then
+  if "$VENV" "$BASE/pc_upload.py" --preflight --session-slot "$SLOT" >"$WORK/preflight.log" 2>&1; then
+    :
+  else
+    PRE_RC=$?
+    if [ "$PRE_RC" -eq 9 ]; then
+      PRE_ERR=$(grep -aoE "SESSION_LEASE[A-Z_]*" "$WORK/preflight.log" 2>/dev/null | head -1)
+      log "PREFLIGHT_LEASE_DENIED rc=9 ${PRE_ERR:-SESSION_LEASE_DENIED} skip_bytes=$JOB_BYTES (下载前拒绝)"
+      cancel_claim "${PRE_ERR:-SESSION_LEASE_DENIED}" --cred-busy
+      CLAIM_ACTIVE=0
+      exit 9
+    fi
+    # 预检自身坏了不许停摆：只记一行，照常下载（fail open）。
+    log "PREFLIGHT_SKIPPED rc=$PRE_RC（非租约冲突，照常下载）"
+  fi
+fi
 ROUND_STAGE=download
 timeout "$TG_DOWNLOAD_TIMEOUT" "$VENV" "$BASE/gha_download.py" --job "$JOB" --out-dir "$MEDIA_DIR" $RESUME_ARGS --chunk-mib 128 >"$WORK/download.log" 2>&1
 DOWNLOAD_RC=$?
@@ -1469,8 +1491,19 @@ if [ "$UPLOAD_OK" != "1" ]; then
   # 2026-12-14：AuthKeyDuplicated / AUTH_KEY_UNREGISTERED 是**账号级**故障
   # （授权直接作废），必须能被分类出来并上报账号台账，否则只会在 worker 维度
   # 被剔除一次、换个机器又去试同一个号。
-  UP_ERR=$(grep -a -E "ZERO_PROGRESS|ETA_TOO_SLOW|STALL_NO_PART|worker 超时|FloodWait|RPC 超时|QuotaRest|no manifest|AuthKeyDuplicated|AUTH_KEY_DUPLICATED|AUTH_KEY_UNREGISTERED" "$WORK/upload.log" \
+  UP_ERR=$(grep -a -E "ZERO_PROGRESS|ETA_TOO_SLOW|STALL_NO_PART|worker 超时|FloodWait|RPC 超时|QuotaRest|no manifest|AuthKeyDuplicated|AUTH_KEY_DUPLICATED|AUTH_KEY_UNREGISTERED|SESSION_LEASE_DENIED|SESSION_LEASED_ELSEWHERE|SESSION_LEASE_RACE|缺少真实画质/登记字段" "$WORK/upload.log" \
             | tail -1 | tr -d '\r' | cut -c1-180)
+  # E614（2026-12-14，复盘官）：词表没命中 ≠ 没有原因。实测 24h 13 次失败里
+  # 3 条（23%）err 为空，retro 报成不可行动的 `no_err`：
+  #   ① 熔城 S01E09 —— 13/13 段全传完（1.70GB/630s）后收尾报「job 缺少真实
+  #      画质/登记字段」，整份上传被丢掉，台账却什么都没记；
+  #   ②③ 两条凭据租约拒绝（见上面预检那段的 2.06GB）。
+  # 兜底取 upload.log 最后一行非空内容：宁可记一条原文，也不要留空账。
+  if [ -z "$UP_ERR" ]; then
+    UP_ERR=$(grep -av '^[[:space:]]*$' "$WORK/upload.log" 2>/dev/null \
+              | tail -1 | tr -d '\r' | cut -c1-180)
+    [ -n "$UP_ERR" ] && UP_ERR="TAIL: $UP_ERR"
+  fi
   case "$UP_ERR" in
     *AuthKeyDuplicated*|*AUTH_KEY_DUPLICATED*|*AUTH_KEY_UNREGISTERED*)
       # B-2026-12-14-02：上报必须带 run/host，否则台账里只有槽号，

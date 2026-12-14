@@ -212,16 +212,60 @@ def _write(con, body, tries=8):
             raise
 
 
+# 显式覆盖（测试/迁移用）。**空 = HERE/tg.db，且必须按调用时解析**：
+# 老测试（test_claims）靠 `GS.HERE = tmp` 隔离数据库，路径若在 import 时算死，
+# 它们就会写到生产 tg.db 上（实测：4 例直接失败）。
+CLAIM_DB = os.environ.get("EMBYTG_CLAIM_DB") or ""
+
+
+def claim_db_path():
+    """claim 库路径（唯一解析口）：env/显式覆盖优先，否则 `HERE/tg.db`。"""
+    return CLAIM_DB or os.path.join(HERE, "tg.db")
+
+
+def ensure_claim_schema(con):
+    """`job_claim` 必须有 `run_id` 列（E614，幂等迁移）。
+
+    2026-12-14：这张表原来只有 (key, worker, ts, ttl) —— **行本身不知道自己是哪个 run**。
+    后果是「claim 文件不在了」这条路径完全无人收尾：`gha_cancel` 先 `find_claim(run_id)`，
+    找不到就静默 `{"ok": true, "reason": "no_claim"}` 返回，`release_item` 一次都不调，
+    于是那一集被行锁满 ttl=4h（E587 ②；M92 的同族，E598 只补了文件侧）。
+    加一列让「行」自带身份：cancel 能按 run_id 归还、read_claims 不再靠 ±180s 猜、
+    claim_reap 能判「行还在但文件没了 = 谁都收不了尾」。
+
+    迁移纪律（references/state-file-migrations.md）：老行为 NULL → 读侧必须按旧启发式兜底，
+    不能把 NULL 当「没有 claim」；这里的读侧兜底在 `read_claims()` / `sweep_orphan_claim_rows()`。
+    """
+    try:
+        cols = {r[1] for r in con.execute("pragma table_info(job_claim)")}
+    except Exception:                                       # noqa: BLE001
+        return False
+    if "run_id" in cols:
+        return True
+    try:
+        con.execute("alter table job_claim add column run_id text")
+        con.commit()
+        return True
+    except Exception:                                       # noqa: BLE001
+        # 并发迁移：另一个进程刚加过这一列
+        try:
+            cols = {r[1] for r in con.execute("pragma table_info(job_claim)")}
+        except Exception:                                   # noqa: BLE001
+            return False
+        return "run_id" in cols
+
+
 def _claim_db():
     """建连 + 探测。**探测失败必须关掉再抛**（同 slot_lease.conn 的形状）：
     撞锁/建表失败时若把连接丢给 GC，claim 枚举每轮漏一个 fd，
     `ulimit -n` 撞上才以 `Too many open files` 暴露，那时已难回溯。"""
-    con = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=60)
+    con = sqlite3.connect(claim_db_path(), timeout=60)
     try:
         con.execute("PRAGMA busy_timeout=60000")
         _write(con, lambda c: c.execute(
             "create table if not exists job_claim("
             "key text primary key, worker text, ts integer, ttl integer)"))
+        _write(con, ensure_claim_schema)
     except BaseException:
         con.close()
         raise
@@ -340,24 +384,52 @@ def item_key(job):
     return "%s|S%sE%s" % (raw, int(job.get("season") or 0), int(job.get("ep") or 0))
 
 
-def claim_item(key, worker, ttl=None):
-    """抢一集。返回 True 表示抢到；别人已抢且未过期返回 False。"""
+def claim_item(key, worker, ttl=None, run_id=None):
+    """抢一集。返回 True 表示抢到；别人已抢且未过期返回 False。
+
+    2026-12-14（E614）：`run_id` 落进行本身。没有它时，「claim 文件不在了」的
+    那一行谁都收不了尾（gha_cancel 只能 no_claim，锁满 4h）。缺省 None 保持
+    所有老调用方的行为；同一 worker 重领自己的行时会**补写** run_id（迁移前的空行）。
+    """
     if not key:
         return True
     ttl = int(ttl or ITEM_TTL)
     now = int(time.time())
+    _rid = str(run_id or "").strip() or None
     con = _claim_db()
     try:
         def _body(c):
             c.execute("delete from job_claim where ts + ttl < ?", (now,))
-            cur = c.execute("insert or ignore into job_claim(key, worker, ts, ttl) "
-                            "values(?,?,?,?)", (key, worker, now, ttl))
+            cur = c.execute("insert or ignore into job_claim(key, worker, ts, ttl, run_id) "
+                            "values(?,?,?,?,?)", (key, worker, now, ttl, _rid))
             if cur.rowcount:
                 return True
-            row = c.execute("select worker from job_claim where key=?",
+            row = c.execute("select worker, run_id from job_claim where key=?",
                             (key,)).fetchone()
-            return bool(row and row[0] == worker)
+            if not (row and row[0] == worker):
+                return False
+            if _rid and not row[1]:
+                c.execute("update job_claim set run_id=? where key=?", (_rid, key))
+            return True
         return _write(con, _body)
+    finally:
+        con.close()
+
+
+def claim_rows_by_run(run_id, now=None):
+    """按 run_id 取 `job_claim` 里仍在有效期内的行 → [(key, worker, ts, ttl)]。
+
+    E614：这是「claim 文件不在时」唯一能证明「我这个 run 还占着哪些集」的地方。
+    """
+    rid = str(run_id or "").strip()
+    if not rid:
+        return []
+    now = int(now if now is not None else time.time())
+    con = _claim_db()
+    try:
+        return list(con.execute(
+            "select key, worker, ts, ttl from job_claim where run_id=? and ts+ttl>=?",
+            (rid, now)).fetchall())
     finally:
         con.close()
 
@@ -540,7 +612,7 @@ def read_claims(include_legacy=True):
     try:
         con = _claim_db()
         rows = con.execute(
-            "select key, worker, ts, ttl from job_claim where ts+ttl>=?",
+            "select key, worker, ts, ttl, run_id from job_claim where ts+ttl>=?",
             (int(time.time()),)).fetchall()
     except Exception:                                       # noqa: BLE001
         rows = []
@@ -554,10 +626,19 @@ def read_claims(include_legacy=True):
 
     out = []
     used = set()
-    for key, worker, ts, ttl in rows:
+    for row in rows:
+        key, worker, ts, ttl = row[0], row[1], row[2], row[3]
+        rid = str(row[4] or "") if len(row) > 4 else ""     # 迁移前的行为 NULL
         best, best_dt = None, 1e9
         for i, d in enumerate(files):
             if i in used:
+                continue
+            # E614：行自带 run_id 时**精确配对**（±180s 只是老行的兜底；
+            # 同一 worker 连跑两轮、间隔 <3 分钟时旧判据会串到别人的文件上）
+            if rid and str(d.get("run_id") or "") == rid:
+                best, best_dt = i, 0.0
+                break
+            if rid:
                 continue
             dw = str(d.get("worker") or "")
             if dw and worker and dw.split(":")[-1] != str(worker).split(":")[-1]:
@@ -1833,6 +1914,14 @@ def abandon_run(run_id):
             worker = job.get("worker") or worker_id(run_id)
             if release_item(key, worker):
                 freed_items += 1
+        # E614：文件可能已经不在（终态清扫/隔离/写失败），但**行**还锁着这一集。
+        # 行自带 run_id 之后，这条路径是「这个 run 还占着哪些集」唯一的证据。
+        for _k, _w, _ts, _ttl in claim_rows_by_run(run_id):
+            try:
+                if release_item(_k, _w or None):
+                    freed_items += 1
+            except Exception:                               # noqa: BLE001
+                pass
         if path and os.path.exists(path):
             os.remove(path)
     except Exception:                                       # noqa: BLE001

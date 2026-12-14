@@ -520,6 +520,100 @@ def _mv_corrupt(path, dst):
         return False
 
 
+# ── E614：`job_claim` 里有行、claim 文件却没了 ─────────────────────────────
+ORPHAN_ROW_MIN_AGE_MIN = float(os.environ.get("CLAIM_ORPHAN_ROW_MIN_AGE_MIN", "30"))
+
+
+def sweep_orphan_claim_rows(apply=False, min_age_min=None, now=None, claims_dir=None):
+    """`job_claim` 里有行、但对应 claim 文件没了 → **谁都收不了尾**的那一类。
+
+    为什么这一定是孤儿（可证明）：`gha_finish` 与 `gha_cancel` 都先 `find_claim(run_id)`，
+    文件不在就只剩 `no_claim`，于是这一集被行锁到 ttl（4h）：同 worker 能反复重领自己的行
+    （E598 现场 8 次白传 11.09GB 的加速器），别的机器 4 小时领不到这一集。
+    E598 只补了「文件里必须有 status/ts」；这条路是**文件不在**时的那一半（E587 ②）。
+
+    判据（三条同时成立才动，M79 纪律：看不见 ≠ 死了）：
+      ① 行仍在有效期，且 age ≥ min_age（默认 30 分钟；`claim_item` 与 `write_claim`
+         之间的窗口是毫秒级，30 分钟是这一层的余量）；
+      ② 没有任何 claim 文件带这个 run_id；老行 `run_id` 为 NULL 时按「worker 相同 +
+         ts 相差 ≤180s」的旧判据找，找不到才算；
+      ③ 心跳不是 fresh（fresh = 这一轮真的在跑）。
+    只删 `job_claim` 行，不碰租约、不碰 media、不删文件。返回 [(key, worker, age_min)]。
+    """
+    min_age = ORPHAN_ROW_MIN_AGE_MIN if min_age_min is None else float(min_age_min)
+    base = claims_dir or CLAIMS
+    now = time.time() if now is None else float(now)
+    try:
+        import gha_state as _GS
+    except Exception:                                          # noqa: BLE001
+        return []
+    docs = []
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        names = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        p = os.path.join(base, name)
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding="utf-8") as fh:
+                d = json.load(fh)
+        except Exception:                                      # noqa: BLE001
+            continue
+        if isinstance(d, dict):
+            docs.append(d)
+    rids = {str(d.get("run_id") or d.get("job_id") or "") for d in docs}
+    rids.discard("")
+
+    try:
+        con = _GS._claim_db()                                  # noqa: SLF001
+        try:
+            rows = list(con.execute(
+                "select key, worker, ts, ttl, run_id from job_claim where ts+ttl>=?",
+                (int(now),)).fetchall())
+        finally:
+            con.close()
+    except Exception:                                          # noqa: BLE001
+        return []
+
+    out = []
+    for key, worker, ts, ttl, rid in rows:
+        age_min = (now - float(ts or 0)) / 60.0
+        if age_min < min_age:
+            continue
+        rid = str(rid or "")
+        if rid:
+            if rid in rids:
+                continue
+            try:
+                if _GS.hb_state(rid) == "fresh":
+                    continue
+            except Exception:                                  # noqa: BLE001
+                pass
+        else:
+            # 迁移前的老行：用文件侧的旧启发式找得到就不动
+            found = False
+            for d in docs:
+                dw = str(d.get("worker") or "")
+                if dw and worker and dw.split(":")[-1] != str(worker).split(":")[-1]:
+                    continue
+                if abs(float(d.get("ts") or 0) - float(ts or 0)) <= 180:
+                    found = True
+                    break
+            if found:
+                continue
+        if apply:
+            try:
+                _GS.release_item(key, worker or None)
+            except Exception:                                  # noqa: BLE001
+                continue
+        out.append((key, worker, age_min))
+    return out
+
+
 def main():
     # 条目级 claim 的过期清理（2026-11-20）：TTL 到期的 key 必须放回去，
     # 否则某一集会被永久锁住、谁也领不了。
@@ -541,6 +635,8 @@ def main():
     ap.add_argument("--age-min", type=float, default=0)
     ap.add_argument("--terminal-ttl-h", type=float, default=0,
                     help="终态 claim 文件保留小时数（默认 CLAIM_TERMINAL_TTL_H=72）")
+    ap.add_argument("--orphan-min-age-min", type=float, default=0,
+                    help="job_claim 行没有 claim 文件时，至少多少分钟才回收（默认 30）")
     a = ap.parse_args()
 
     # E570：终态 claim 清理（只删死掉的文件，活 claim 不碰）。放在租约清理之后、
@@ -560,6 +656,24 @@ def main():
             print("  终态 claim 清理（TTL %gh）: 0 个" % _ttl)
     except Exception as _e:                                   # noqa: BLE001
         print("  终态 claim 清理跳过: %s" % str(_e)[:60])
+
+    # E614：`job_claim` 行还在、claim 文件没了 —— 这一集谁都收不了尾（4h 锁）。
+    # 放在逐份 claim 循环之前：循环只处理有文件的那些，这条补的是「没有文件」的。
+    try:
+        _orph = sweep_orphan_claim_rows(
+            apply=a.apply,
+            min_age_min=(a.orphan_min_age_min or ORPHAN_ROW_MIN_AGE_MIN))
+        if _orph:
+            print("  孤儿 claim 行（无文件）: %s %d 条"
+                  % ("已回收" if a.apply else "可回收", len(_orph)))
+            for _k, _w, _ag in _orph[:6]:
+                print("    %s [%s] age=%.0fmin" % (_k, _w or "?", _ag))
+            if len(_orph) > 6:
+                print("    …另 %d 条" % (len(_orph) - 6))
+        else:
+            print("  孤儿 claim 行（无文件）: 0 条")
+    except Exception as _e:                                   # noqa: BLE001
+        print("  孤儿 claim 行回收跳过: %s" % str(_e)[:60])
 
     try:
         _leases = sweep_slot_leases(apply=a.apply)

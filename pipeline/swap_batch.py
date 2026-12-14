@@ -50,6 +50,18 @@ CONTRACT = os.path.join(HERE, "integrity_contract.py")
 # 由 systemd-tmpfiles / 重启自然清理；名字带 pid 保证进程间不共享。
 PROBE_OUT = os.environ.get("LOWQ_PROBE_OUT") or os.path.join(
     tempfile.gettempdir(), "embytg_lowq_probe.%d.json" % os.getpid())
+
+
+def _logdir():
+    """日志目录：默认 `HERE/logs`（与原来一致），`SWAP_BATCH_LOGDIR` 可覆盖。
+
+    E615：测试会真跑 `run_episode` 的日志分支，子进程全量输出（`swap_child_*.log`）
+    原先固定写在生产 `logs/` 里 —— 12-14 12:51 的一次全量回归还在生产目录留了一份
+    `swap_child_y_S01E01…log`。目录改成调用时解析，测试指到临时目录。
+    """
+    return os.environ.get("SWAP_BATCH_LOGDIR") or os.path.join(HERE, "logs")
+
+
 LOG = os.environ.get("SWAP_BATCH_LOG") or os.path.join(HERE, "logs", "swap_batch.log")
 STATE = os.environ.get("SWAP_BATCH_STATE") or os.path.join(
     HERE, "state", "swap_batch_result_%s.json" % time.strftime("%Y%m%d_%H%M"))
@@ -129,6 +141,21 @@ def rec_matches(rec, rel):
     return os.path.basename(got) == os.path.basename(rel)
 
 
+def fresh_record(d, t0, slack=2.0):
+    """探针输出是不是**本次调用**写的（E615）。
+
+    PROBE_OUT 名字只带 pid。pid 会被复用：12-13 02:30/02:37 的两份
+    `/tmp/embytg_lowq_probe.<pid>.json` 到 12-14 还躺在系统临时目录里，同 pid 的
+    新进程读到就是**上一次的候选**。rel 一样时 `rec_matches` 认不出（自证），
+    rel 不一样时才靠它挡成「串台」。所以按下笔时间判：顶层 ts 必须 ≥ 本次开始。
+    """
+    try:
+        ts = float((d or {}).get("ts") or 0)
+    except (TypeError, ValueError):
+        return False
+    return ts >= float(t0) - float(slack)
+
+
 def probe(rel, cur_mbps=0.0, timeout=1500):
     """跑唯一探针出口，返回该集的候选（含源站 item id）。零写入、零下载。"""
     env = dict(os.environ)
@@ -146,6 +173,10 @@ def probe(rel, cur_mbps=0.0, timeout=1500):
         rec = (d.get("probes") or [{}])[0]
     except (OSError, ValueError, IndexError) as e:
         log("  探源结果读不出：%s" % e)
+        return None
+    if not fresh_record(d, t0):
+        log("  探源结果不是本次写的（ts=%s，本次起于 %.0f）→ 作废（pid 复用/旧文件）"
+            % ((d or {}).get("ts"), t0))
         return None
     if not rec_matches(rec, rel):
         log("  探源结果串台：要 %s，文件里是 %s → 本次探源作废（不选源、不施工）"
@@ -376,7 +407,7 @@ def _dump_child_log(rel, attempt, rc, secs, stdout, stderr):
     细节决定下一轮是「换号」「换并发」还是「换源」，所以整段落盘，结果 JSON 仍只带 tail。
     """
     name = re.sub(r"[^\w.\-]+", "_", rel.rsplit("/", 1)[-1])[:80]
-    path = os.path.join(HERE, "logs", "swap_child_%s.log" % name)
+    path = os.path.join(_logdir(), "swap_child_%s.log" % name)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a", encoding="utf-8") as f:

@@ -118,7 +118,48 @@ def main():
         # 取消操作本来就是「把这个 claim 关掉」，所以必须包含 failed。
         path, job = GS.find_claim(a.run_id, include_failed=True)
         if not path:
-            print(json.dumps({"ok": True, "reason": "no_claim"},
+            # 2026-12-14（E614 = E587 ② 的剩下一半）：**文件不在 ≠ 没占着这一集。**
+            # 那时行还锁在 `job_claim` 里到 ttl=4h，同 worker 可以反复重领自己的行
+            # （E598 现场 8 次白传 11.09GB 的加速器），别的机器则 4 小时领不到。
+            # 行现在自带 run_id，按它归还；判活照 M79 纪律：心跳 fresh 且**不是**
+            # 消费方自己 ssh 回来收尾时不动（外部 lane 控制面看不见进程）。
+            _rows = []
+            try:
+                _rows = GS.claim_rows_by_run(a.run_id)
+            except Exception:                           # noqa: BLE001
+                _rows = []
+            if _rows:
+                _hb = "missing"
+                try:
+                    _hb = GS.hb_state(a.run_id)
+                except Exception:                       # noqa: BLE001
+                    pass
+                _ip = caller_ip()
+                if _hb == "fresh" and not _ip and not a.force:
+                    print(json.dumps({"ok": False, "reason": "no_claim_live",
+                                      "run_id": a.run_id,
+                                      "detail": "claim 文件不在但行仍在、心跳 fresh（本机调用方）："
+                                                "会有一轮在跑，先不动；确认要停请加 --force",
+                                      "force_hint": "--force"}, ensure_ascii=False))
+                    return 0
+                _freed = []
+                for _k, _w, _ts, _ttl in _rows:
+                    try:
+                        if GS.release_item(_k, _w or None):
+                            _freed.append(_k)
+                    except Exception:                   # noqa: BLE001
+                        pass
+                try:
+                    GS.release_slot_by_run(a.run_id)
+                except Exception:                       # noqa: BLE001
+                    pass
+                if _freed:
+                    print(json.dumps({"ok": True, "reason": "released_by_run_id",
+                                      "run_id": a.run_id, "keys": _freed,
+                                      "detail": "claim 文件不在，按 job_claim.run_id 归还"},
+                                     ensure_ascii=False))
+                    return 0
+            print(json.dumps({"ok": True, "reason": "no_claim", "run_id": a.run_id},
                              ensure_ascii=False))
             return 0
         # 2026-12-13（M79）：**取消入口必须先分清「它是不是还在干」。**

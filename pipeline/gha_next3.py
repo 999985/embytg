@@ -3606,7 +3606,11 @@ def fill_make_job_first_ok(item, season, ep, target, candidate, key, cands,
 
 
 def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
-             store_ch, store_channels, slot, max_eps_scan=2, leased_load=None):
+             store_ch, store_channels, slot, max_eps_scan=2, leased_load=None,
+             keep_slot=None):
+    """`slot` = 用哪个 session（远端 lane 是 0，用它自带 session）；
+    `keep_slot` = 这一单会在**哪台机器的槽位**上跑（判 `_keep` 字节只认它，
+    远端 lane 的 slot 是 0 但它的机器有自己编号 —— E612）。"""
     # 2026-12-14 用户口径：「补集的时候补的是整个剧集、同季补、并且最新优先」。
     #   同季 : item 本身就是「一部剧的一季」，这一个 item 补完才轮到下一季 —— 不再
     #          用 30 分钟轮转把同一季的集打散到不同轮次（旧行为：缺 10 集时每轮随机
@@ -3622,7 +3626,8 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
     # 根本没有这份字节 → run_one 的 KEEP_HIT 不命中 → download rc=1 空转。
     # 现场：node2 slot3 05:20 前连领 8 次「茶煲世家 S01E16」（本机 0 字节，期望 675005777），
     # 每次 20 秒失败 → 同一单无限重领。只有本机槽（slot>=1）能领代传单。
-    _keps = item_keep_eps(item, slot=slot) if keep_allowed(slot) else set()
+    _ks = slot if keep_slot is None else keep_slot
+    _keps = item_keep_eps(item, slot=_ks) if keep_allowed(_ks) else set()
     if _keps:
         _first = [e for e in missing if e in _keps]
         missing = _first + [e for e in missing if e not in _keps]
@@ -3632,13 +3637,13 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
         # **代传**：本机已有整集文件 → 直接造 job，不碰源站。谁跑到这一条谁就传，
         # 慢号下好的字节由快号送上去（run_one 的 KEEP_HIT 会硬链接回来跳过下载）。
         for _e in _first:
-            _fn = keep_filename(item, _e, slot=slot)
+            _fn = keep_filename(item, _e, slot=_ks)
             if not _fn:
                 continue
             _kj = make_keep_job("fill", item,
                                 int(item.get("season")), _e, _fn,
                                 store_ch, store_channels, slot, run_id,
-                                keep_files=keep_files_for_call(slot))
+                                keep_files=keep_files_for_call(_ks))
             if not _kj:
                 continue
             _abs = os.path.join(A.MNT_ROOT, _kj["target_rel"].replace("/", os.sep))
@@ -4099,8 +4104,16 @@ def _keep_dir():
 # 因此 `gha_next3 --keep-b64 <b64>` 由 run_one 用**本机** `_keep` 清单带入；
 # 没带（老调用方/手工调试）才退回控制面本地目录的老行为。
 _ASKER_KEEP = None          # None = 没有上报；{} = 上报了但本机没有字节
+# 调用方是不是**本机**（false = 远端 lane / PC）。远端没上报时**不许**回落到
+# 控制面目录：那正是 E587 的形状（把 A 机器的字节发给 B 机器 → KEEP_HIT 不命中）。
+_ASKER_IS_LOCAL = True
 _LOCAL_KEEP_IDX = {"ts": 0.0, "files": {}}
 LOCAL_KEEP_TTL = float(os.environ.get("EMBYTG_KEEP_IDX_TTL") or 60)
+
+
+def set_asker_local(flag):
+    global _ASKER_IS_LOCAL
+    _ASKER_IS_LOCAL = bool(flag)
 
 
 def parse_keep_listing(txt):
@@ -4136,10 +4149,13 @@ def keep_files_for_call(slot=None):
     """这一轮可以复用的 `_keep` 字节 {文件名: 字节}。
 
     ① 提问方上报过 → 只认上报（那才是**要跑这单的机器**上的字节）；
-    ② 没上报 → 退回控制面本地目录（老行为，slot1/2 与手工调用走这条）。
+    ② 没上报且调用方是本机 → 退回控制面本地目录（老行为，slot1/2 与手工调用走这条）；
+    ③ 没上报且调用方是远端 → **空**（不许拿控制面的字节冒充远端机器的字节）。
     """
     if _ASKER_KEEP is not None:
         return _ASKER_KEEP
+    if not _ASKER_IS_LOCAL:
+        return {}
     now = time.time()
     if _LOCAL_KEEP_IDX["files"] and now - _LOCAL_KEEP_IDX["ts"] < LOCAL_KEEP_TTL:
         return _LOCAL_KEEP_IDX["files"]
@@ -5164,6 +5180,12 @@ def main():
             emit({"ok": False, "reason": "no_session",
                   "detail": "所有 TG session 均被占用（租约未释放或 TTL 未到）"})
             return 0
+    # 2026-12-14（E612）：`_keep` 判据要的是「这单会在**哪台机器的槽位**上跑」——
+    # 远端 lane 的 session slot 是 0（用自带 session），可它的机器有自己的编号
+    # （run_id 里的 slotN）；拿 0 去判会让远端自己的 `_keep` 字节永远发不出去。
+    # 同时把「调用方是不是本机」告诉 keep 索引：远端没上报时不许回落控制面目录（E587）。
+    _kslot = slot or rate_slot_of(0, _rid)
+    set_asker_local(not _is_ext)
     # E174：慢号不许领「它算不完」的大文件。
     # 单会话模式下每条 lane 绑定一个账号，0.06MB/s 的号领到 3.5–5.4GB 的集
     # 就必然撞 timeout（E171：11 小时白烧 + 11 集源站配额）。
@@ -5334,7 +5356,7 @@ def main():
         # 只缺一次上传；而它之所以被停泊，往往正是那次失败（no_source/无源冷却）。
         # 不做这个豁免，刚下好的字节永远轮不到被传。
         items = [x for x in items
-                 if (not item_parked(x, _hot)) or (keep_allowed(slot) and item_keep_eps(x, slot=slot))]
+                 if (not item_parked(x, _hot)) or (keep_allowed(_kslot) and item_keep_eps(x, slot=_kslot))]
         # 2026-12-13：fill 里「每一集都在按集冷却」的死条目直接跳过，
         # 否则同一批条目每轮重走，attempts 被吃光 → 全 lane 空转。
         if a.lane == "fill":
@@ -5343,13 +5365,13 @@ def main():
             # 大多已经被失败冷却了（正是失败才留下字节），但它们不需要源站，
             # 只需要一次上传。否则刚下好的 4GB 永远送不上去。
             items = [x for x in items
-                     if (not item_all_eps_cooled(x, _hot)) or (keep_allowed(slot) and item_keep_eps(x, slot=slot))]
+                     if (not item_all_eps_cooled(x, _hot)) or (keep_allowed(_kslot) and item_keep_eps(x, slot=_kslot))]
             # `_keep` 里已有整集字节的条目排到最前 —— 谁在跑就先把这堆字节送上去
             # （跨号代传靠的就是这个顺序 + KEEP_HIT 的按文件名命中）。
             # 2026-12-14（E612）：字节在**这台机器**上（远端 lane 也有自己的 `_keep`），
             # 判据用提问方上报的清单；没有字节的机器一条都排不到前面。
-            if keep_allowed(slot):
-                _kall = keep_resident_eps(slot=slot)
+            if keep_allowed(_kslot):
+                _kall = keep_resident_eps(slot=_kslot)
                 if _kall:
                     _kfirst = [x for x in items if item_keep_eps(x, _kall)]
                     if _kfirst:
@@ -5422,7 +5444,7 @@ def main():
     # 2026-12-14（E612）：字节在**提问方那台机器**上（否侧远端 lane 的 `_keep` 永远
     # 进不了优先队列，E587 ①）。清单由 run_one `--keep-b64` 上报，`keep_allowed`
     # 已经是「这台机器上报了字节」，不再按 is_external_run 一刀切。
-    _kall = keep_resident_eps(slot=slot) if (a.lane == "fill" and keep_allowed(slot)) else set()
+    _kall = keep_resident_eps(slot=_kslot) if (a.lane == "fill" and keep_allowed(_kslot)) else set()
     if _kall:
         _kfirst = [x for x in items if item_keep_eps(x, _kall)]
         if _kfirst:
@@ -5463,7 +5485,8 @@ def main():
             if a.lane == "fill":
                 job = try_fill(item, available_labels, leased, min_bytes, max_bytes,
                                a.run_id, store_ch, store_channels, slot,
-                               a.max_eps_scan, leased_load=leased_load)
+                               a.max_eps_scan, leased_load=leased_load,
+                               keep_slot=_kslot)
             elif a.lane in ("upgrade", "upgrade2"):
                 job = try_upgrade(item, available_labels, leased, min_bytes, max_bytes,
                                   a.run_id, store_ch, store_channels, slot,
@@ -5606,7 +5629,8 @@ def main():
             "slot%s" % _slot_m.group(1) if _slot_m else "local")
         if os.environ.get("EMBYTG_HOST"):
             _worker = "%s:%s" % (os.environ["EMBYTG_HOST"], _worker)
-        if not GS.claim_item(_wkey, _worker):
+        if not GS.claim_item(_wkey, _worker,
+                             run_id=job.get("run_id") or a.run_id):
             skip_reasons["claim_taken"] = skip_reasons.get("claim_taken", 0) + 1
             attempts += 1
             continue

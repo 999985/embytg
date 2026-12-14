@@ -1005,6 +1005,59 @@ def _lease_owner_is_mine(owner, me, alive, self_pid=None, ancestors=None):
     return bool(me) and me != "localhost" and me in o
 
 
+def lease_conflict(session_slot, sess_str, now=None):
+    """E614：**只读**判定「这个号现在是不是被别的进程/机器占着」。
+
+    为什么要有：凭据闸门原来只在入口 `_lease_gate()` 里判，而 run_one 是
+    **先下源、再上传** —— 闸门拒绝时这次源站下载已经付过钱了。
+
+    实测（2026-12-14 12:4x，本轮复盘的 24h 窗口）：13 次上传失败里 3 条
+    `err` 为空（retro 报成不可行动的 no_err），其中 2 条就是
+    `SESSION_LEASED_ELSEWHERE` / `SESSION_LEASE_DENIED`（rc=9），台账 `bytes`
+    675.0MB + 1385.9MB = **2.06GB 源站流量在「拒绝上传」之前就下完了**，
+    而且每条还各占一轮 lane 租约（attempt 1 与 attempt 2 都撞）。
+
+    口径与 `_lease_gate()` 完全一致（同一份 `cred_leases`、同一个
+    `_lease_owner_is_mine`），否则就成了第二套判据。
+    返回 (key, owner) = 冲突；None = 没冲突或查不了（fail open，绝不停摆）。
+    """
+    _pipe = "/opt/embytg/pipeline"
+    if os.path.isdir(_pipe) and _pipe not in sys.path:
+        sys.path.insert(0, _pipe)
+    try:
+        import slot_lease as _SL
+    except ImportError:
+        return None
+    import socket as _socket
+    _now = time.time() if now is None else float(now)
+    try:
+        _cred = _SL.cred_of(sess_str)
+        _key = _SL.key_for(int(session_slot), _cred)
+        _me = _socket.gethostname()
+        _ancestors = _proc_ancestors()
+        _c = _SL.conn()
+        try:
+            _rows = {}
+            for _k in (_key, "slot:%d" % int(session_slot)):
+                _r = _c.execute(
+                    "select owner, host, expires from cred_leases where key=?",
+                    (_k,)).fetchone()
+                if _r:
+                    _rows[_k] = _r
+        finally:
+            _c.close()
+    except Exception as _e:                                # noqa: BLE001
+        print("  ! 租约预检失败（按无冲突继续）: %s: %s"
+              % (type(_e).__name__, str(_e)[:80]), flush=True)
+        return None
+    for _k, _r in _rows.items():
+        if float(_r[2] or 0) > _now and not _lease_owner_is_mine(
+                _r[0], _me, _SL.pid_alive, self_pid=os.getpid(),
+                ancestors=_ancestors):
+            return (_k, _r[0])
+    return None
+
+
 def _lease_gate(session_slot, sess_str):
     """跨机凭据闸门（E349 / E406）：同一 session 只允许一台机器在用。
 
@@ -1053,12 +1106,13 @@ def _lease_gate(session_slot, sess_str):
     finally:
         _c.close()
 
-    for _k, _r in _rows.items():
-        if float(_r[2] or 0) > _now and not _mine(_r[0]):
-            print("SESSION_LEASED_ELSEWHERE slot=%s 凭据 %s 的锁 %s 正被 %s 持有，"
-                  "拒绝上传（同一 session 双 IP 登录会让账号永久失效）"
-                  % (session_slot, _cred, _k, _r[0]), flush=True)
-            raise SystemExit(9)
+    # E614：冲突判定只留一份实现（lease_conflict），闸门与 --preflight 同口径。
+    _cf = lease_conflict(int(session_slot), sess_str, now=_now)
+    if _cf:
+        print("SESSION_LEASED_ELSEWHERE slot=%s 凭据 %s 的锁 %s 正被 %s 持有，"
+              "拒绝上传（同一 session 双 IP 登录会让账号永久失效）"
+              % (session_slot, _cred, _cf[0], _cf[1]), flush=True)
+        raise SystemExit(9)
 
     _row = _rows.get(_key)
     _owner = "pc_upload-%s-%d" % (_me, os.getpid())
@@ -1414,7 +1468,7 @@ def _correct_name_quality(name, src):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("src")
+    ap.add_argument("src", nargs="?", default=None)
     ap.add_argument("--name", default=None)
     ap.add_argument("--chunk-mib", type=int, default=512)
     ap.add_argument("--jobs", type=int, default=8)
@@ -1427,7 +1481,33 @@ def main():
                     help="单个区段 worker 的最长等待秒数；0=按账号实测吞吐自动推算（E167）")
     ap.add_argument("--no-md5", action="store_true",
                     help="续传时本地文件可能是稀疏文件，不计算全文件 MD5")
+    ap.add_argument("--preflight", action="store_true",
+                    help="只做入口预检（凭据租约），不读源文件、不上传；"
+                         "冲突时 rc=9（E614：run_one 下载前调用）")
     a = ap.parse_args()
+
+    # E614（2026-12-14）：入口预检模式 —— run_one 在**下载之前**调用，
+    # 把「这个号已被别的进程/机器占着」判在花钱之前。判据复用 lease_conflict()
+    # （与 _lease_gate 同一份），这里不 acquire、不写库、不碰源文件。
+    if a.preflight:
+        _pslot = int(a.session_slot or 0)
+        _psess = SESSIONS_BY_SLOT.get(_pslot) or (
+            SESSIONS[0] if len(SESSIONS) == 1 else "")
+        if not _pslot or not _psess:
+            print("preflight_skip 本机没有 slot%s 的会话（放行，绝不停摆）"
+                  % (_pslot or "-"), flush=True)
+            raise SystemExit(0)
+        _pcf = lease_conflict(_pslot, _psess)
+        if _pcf:
+            print("SESSION_LEASE_DENIED slot=%s 凭据锁 %s 正被 %s 持有，"
+                  "拒绝上传（下载前预检，省一次源站下载）"
+                  % (_pslot, _pcf[0], _pcf[1]), flush=True)
+            raise SystemExit(9)
+        print("PREFLIGHT_OK slot=%s" % _pslot, flush=True)
+        raise SystemExit(0)
+
+    if not a.src:
+        ap.error("缺少源文件路径（--preflight 模式除外）")
 
     # 2026-11-16（E147）：自适应判据抽成纯函数（可单测），并修正 E139 的两处缺陷。
     #   ① 试探轮必须有「近期真的快过」的证据才开 —— 否则全池都慢时，25% 的任务
