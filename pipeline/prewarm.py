@@ -13,6 +13,8 @@
     python3 prewarm.py --limit 5 --dry                # 只看会预热哪些
 """
 import argparse
+import fcntl
+import shutil
 import json
 import os
 import sqlite3
@@ -26,6 +28,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PIPE = HERE
 HEAD_MB = 32
 API = "http://127.0.0.1:8080"
+RESERVE = 8 * 1024 ** 3
+
+
+def disk_ready(request_bytes):
+    try:
+        return all(shutil.disk_usage(path).free >= RESERVE + request_bytes
+                   for path in ('/', '/opt/embytg/cache', '/var/lib/docker'))
+    except OSError:
+        return False
 
 
 def api_token():
@@ -55,6 +66,9 @@ def file_id_of(name):
 
 
 def warm(fid, mb=HEAD_MB):
+    remaining = mb * 1024 ** 2
+    if remaining <= 0 or not disk_ready(remaining):
+        return False, 'disk guard'
     tok = api_token()
     if not tok:
         return False, "no api token"
@@ -66,12 +80,14 @@ def warm(fid, mb=HEAD_MB):
     try:
         with ur.urlopen(req, timeout=120) as r:
             n = 0
-            while True:
-                b = r.read(1 << 20)
+            if r.status != 206 or not r.headers.get('Content-Range', '').startswith('bytes 0-'):
+                return False, 'invalid range response'
+            while n < remaining:
+                b = r.read(min(1 << 20, remaining - n))
                 if not b:
                     break
                 n += len(b)
-        return True, "%.1fMB %.1fs" % (n / 1e6, time.time() - t0)
+        return n > 0, "%.1fMB %.1fs" % (n / 1e6, time.time() - t0)
     except Exception as e:                                  # noqa: BLE001
         return False, str(e)[:70]
 
@@ -83,11 +99,32 @@ def main():
     ap.add_argument("--mb", type=int, default=HEAD_MB)
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
+    if min(a.mb, a.limit, a.hours) <= 0:
+        ap.error('hours, limit and mb must be positive')
+    if a.dry:
+        return run(a)
+    with open('/run/lock/embytg-prewarm.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('预热已在运行，跳过')
+            return 0
+        return run(a)
+
+
+def run(a):
 
     rows = recent_items(a.hours, a.limit)
     print("  最近 %dh 入库 %d 条，开始预热头部 %dMB" % (a.hours, len(rows), a.mb))
     ok = fail = skip = 0
     for rel, size, ts in rows:
+        if not a.dry:
+            if not disk_ready(a.mb * 1024 ** 2):
+                print('预热暂停，无法确认预热后仍有 8 GiB 可用空间')
+                break
+            if subprocess.run(['systemctl', 'is-active', '--quiet', 'embytg-readverify.service']).returncode == 0:
+                print('预热暂停，读回验证进行中')
+                break
         name = os.path.basename(str(rel or ""))
         if not name:
             continue

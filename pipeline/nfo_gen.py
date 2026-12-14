@@ -398,10 +398,28 @@ def already_done(it):
         return False
 
 
+def overview_with_en_fallback(md, kind, mid):
+    """zh-CN 无简介时按 en-US 兜底（E572），只补 overview，其余字段仍以 zh-CN 为准。
+
+    为什么：NFO 的 <plot> 为空 = Emby 条目 Overview 为空，用户看到的是「无简介」；
+    英文简介比空好，且 nfo_episodes_tmdb.py:265 的剧集标题早有同一条 en-US 兜底
+    （项目内唯一先例，不是新造轮子）。失败或两边都空 → 保持空，不写盘假装完成。
+    """
+    if md.get("overview"):
+        return md
+    en = http_json("%s/%s/%s?language=en-US" % (TMDB_API, kind, mid))
+    if not en or not en.get("overview"):
+        return md
+    md = dict(md)
+    md["overview"] = en["overview"]
+    return md
+
+
 def fetch_movie(it):
     md = http_json("%s/movie/%s?language=zh-CN&append_to_response=credits" % (TMDB_API, it["id"]))
     if not md or not md.get("id"):
         return it, None
+    md = overview_with_en_fallback(md, "movie", it["id"])
     try:
         if not md.get("poster_path"):
             note_no_poster(it["id"])
@@ -415,6 +433,7 @@ def fetch_tv(it):
     md = http_json("%s/tv/%s?language=zh-CN&append_to_response=credits" % (TMDB_API, it["id"]))
     if not md or not md.get("id"):
         return it, None
+    md = overview_with_en_fallback(md, "tv", it["id"])
     try:
         if not md.get("poster_path"):
             note_no_poster(it["id"])

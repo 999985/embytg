@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dedupe_movies.py —— 同一部电影多份文件时留最优、其余直接删。
+"""dedupe_movies.py —— 同一部电影多份文件时登记待复核项，保留原件。
 
 用户 2026-11-19：「机器人这个有点问题 很多结果有两部电影甚至更多」。
 根因：电影的去重键没统一 —— 机器人转存落地成 `片名 (年) {tmdb=N} - 1080p.mp4`，
@@ -7,7 +7,7 @@
 三种写法同一部片互相认不出，于是一部片进三条。
 
 本脚本按 **tmdb id 优先**（三种写法都能抽出来）+ 片名年份兜底分组，
-每组保留**分辨率档最高、同档体积最大**的一份（`_better_key`），其余走 drop_old 五处清理。
+按实测分辨率档、同档体积推荐主版本，--apply 只登记隔离清单。
 
 口径（2026-12-12 指挥官，E513，与 C6 统一成一份判据）：
     **合法多版本不删**，只收「真重复」。判定不在这里写第二份，直接调
@@ -24,6 +24,7 @@
     python3 dedupe_movies.py --apply
 """
 import argparse
+from dedupe_episodes import quarantine, label_of, safe_pair
 import collections
 import os
 import re
@@ -46,18 +47,7 @@ def tmdb_of(rel):
     return ""
 
 
-def label_of(name):
-    n = name.lower()
-    if "2160" in n or "4k" in n:
-        return "2160p"
-    if "1080" in n:
-        return "1080p"
-    if "720" in n:
-        return "720p"
-    return "sd"
-
-
-_TIER = {"2160p": 3, "1080p": 2, "720p": 1, "sd": 0}
+_TIER = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "sd": 0}
 
 
 def _better_key(i):
@@ -72,8 +62,9 @@ def _better_key(i):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--apply", action="store_true")
-    ap.add_argument("--dry-run", action="store_true")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--dry-run", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
     a = ap.parse_args()
 
@@ -92,7 +83,7 @@ def main():
             key = ("name", (m.group(1).strip(), m.group(2))) if m else ("one", rel)
         groups[key].append({"rel": rel, "size": size or 0, "duration": dur or 0,
                             "vcodec": vc or "", "width": w or 0, "height": h or 0,
-                            "label": label_of(os.path.basename(rel))})
+                            "label": label_of({'width': w or 0, 'height': h or 0})})
 
     multi = {k: v for k, v in groups.items() if len(v) > 1}
     # 口径统一（E513）：合法多版本（同目录高低画质并存 / ` HQ` 真 4K 换假 4K）
@@ -109,7 +100,6 @@ def main():
         print("  保留 %-34s：合法多版本 %d 份（C6 同判据，不删）"
               % (os.path.basename(legal[key][0]["rel"])[:34], len(legal[key])))
     done = 0
-    freed = 0
     for key in sorted(dups, key=lambda k: -len(dups[k])):
         if a.limit and done >= a.limit:
             break
@@ -117,21 +107,12 @@ def main():
         ranked = sorted(items, key=_better_key, reverse=True)
         if not ranked:
             continue
-        win = ranked[0]
-        keep = win["rel"]
-        kill = [i for i in items if i["rel"] != keep]
-        print("  留 %-34s %5dMB，删 %d 个" % (os.path.basename(keep)[:34],
-              next(i["size"] for i in items if i["rel"] == keep) / 1e6, len(kill)))
-        if not a.apply:
-            done += 1
-            continue
-        for k in kill:
-            subprocess.run([sys.executable, os.path.join(HERE, "drop_old.py"),
-                            "--path", k["rel"], "--force"], capture_output=True, text=True, timeout=300)
-            freed += k["size"]
+        keep = ranked[0]['rel'] if safe_pair(items) else None
+        print("  %s，待复核 %d 个" % (os.path.basename(ranked[0]['rel'])[:34], len(items) - 1))
+        if a.apply:
+            quarantine('movie', items, keep)
         done += 1
-    print("  处理 %d 组%s%s" % (done, "，释放 %.1fGB" % (freed / 1e9) if a.apply else "",
-                               "" if a.apply else "（dry-run）"))
+    print("  处理 %d 组%s" % (done, "（仅登记）" if a.apply else "（dry-run）"))
     return 0
 
 

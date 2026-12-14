@@ -781,49 +781,12 @@ if [ "$SLOT" = "1" ]; then
   fi
 fi
 
-if [ "$MODE" = "auto" ]; then
-  LANES_ORDER="$("$VENV" "$POLICY" next 2>/dev/null || echo new)"
-  # 2026-11-19（E183）：policy.next 返回的是**全局**推荐窗口（当前固定两格 new/fill），
-  # 四条 lane 拿到同一份候选 → 前两条被别人 claim 走后，剩下的一律 LANE_BUSY → IDLE_NO_JOB。
-  # 实测 slot2 连续 1389 次重启全是 `LANE_BUSY lane=new/fill` 后 exit 0。
-  #
-  # 但 upgrade **暂时不能**放进兜底：实测启用后第一条 upgrade claim 就卡死在收尾——
-  # `verify_upgrade_emby()` 要求 `len(matching)==1 且 old 消失`，而本项目按
-  # 「多版本共存、不删旧文件」执行，新旧两个文件同时在 Emby 里就是 2 条，永远不可能收敛。
-  # 等收尾判据支持多版本（或多版本命名被 Emby 合并成单条）后再打开。
-  # 2026-12-13 用户口径「fill>upgrade>new，追新优先」：
-  # auto 模式的兜底顺序改成 fill → upgrade → new。
-  # upgrade 原被排除是因为 verify_upgrade_emby 要求「旧文件消失」，与多版本同存冲突；
-  # gha_next3 现在会给 upgrade claim 打 coexist=true，收尾判据已支持并存，可以放进来。
-  for _L in fill upgrade new; do
-    case " $LANES_ORDER " in *" $_L "*) ;; *) LANES_ORDER="$LANES_ORDER $_L" ;; esac
-  done
-else
-  # 2026-11-17（E163）：**固定车道的 runner 在 NOJOB 之后必须能换道，不能空转。**
-  #
-  # 事故形状：slot4 用 LANE=fill 固定，而 fill 队列只有 12 条、大部分集已冷却 →
-  # 实测今日 24 次 `NOJOB lane=fill`，每 15.5 分钟一次（03:44→06:04 连续），
-  # 这一条 lane 整天基本在 IDLE_NO_JOB；同时 upgrade 队列压着 2000 条、
-  # new 队列实际待扫 2706 条。五条 lane 里白扔一条 ≈ 20% 产能。
-  #
-  # 原因不是「fill 没事干」这件事本身，而是 `LANES_ORDER="$MODE"` 把这个事实
-  # 变成了「这条 lane 不许干别的」。固定车道的**优先级**要保留（fill 永远先试
-  # fill），但**独占性**没有理由 —— claim 是全局加锁的，多条 lane 抢同一队列
-  # 不会重复领片（同一 state_key 只能被一个 claim 拿走）。
-  LANES_ORDER="$MODE"
-  # 2026-12-13 用户口径：「fill>upgrade>new，追新优先」。
-  # 追更/补集在 fill 车道，所以它必须排第一；升级次之；new 已关闭（NEW_LANE_ON=0）。
-  for L in fill upgrade new; do
-    [ "$L" = "$MODE" ] && continue
-    LANES_ORDER="$LANES_ORDER $L"
-  done
-fi
+case "$MODE" in
+  new[2-5]) LANES_ORDER="fill upgrade $MODE new" ;;
+  upgrade2) LANES_ORDER="fill upgrade2 upgrade new" ;;
+  *) LANES_ORDER="fill upgrade new" ;;
+esac
 log "START mode=$MODE candidates=$LANES_ORDER"
-# 2026-12-13：车道顺序由 lane_policy 的**严格优先级**决定（fill→upgrade→new），
-# 份额轮盘与 rotation 已删除；这里不再有「推进轮转」这一步。
-# 2026-12-13：份额轮盘已废止（lane_policy 改成严格优先级 fill→upgrade→new），
-# 没有 rotation 可推进，`policy advance` 不再调用。命令本身保留为空操作，
-# 兼容还在跑旧脚本的节点。
 
 # 2026-11-19（E182）：**上传断流闸门**，必须在领 claim 之前问。
 # 03:42–05:41 那两小时：每条 claim 都先把整集从源站下完（配额硬顶），

@@ -3,7 +3,7 @@ name: check
 # 只在代码变更时做静态检查与回归测试，不碰任何凭据、不跑上片。
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
   workflow_dispatch:
 
@@ -17,19 +17,22 @@ jobs:
           python-version: "3.12"
       - name: 语法检查
         run: |
-          python -m compileall -q pipeline runner || exit 1
+          python -m compileall -q pipeline
       - name: shell 语法
         run: |
           fail=0
-          while IFS= read -r f; do bash -n "$f" || fail=1; done < <(find pipeline runner -name '*.sh')
+          while IFS= read -r f; do bash -n "$f" || fail=1; done < <(git ls-files 'pipeline/*.sh' 'runner/*.sh')
           exit $fail
+      - name: 画质、隔离、预热和补集关键回归
+        working-directory: pipeline
+        run: PYTHONPATH=tests python -m unittest test_safe_pair test_e513_dedupe_respects_coexist test_e579_dedupe_skips_unprobed test_dedupe_canonical_labels test_best_pick test_prewarm_guard test_fill_refresh
       # 说明：pipeline/tests 里不少用例依赖生产环境的路径与状态文件，
       # 在 runner 上必然失败；所以只做「能不能跑起来」的信号，不卡红。
       - name: 回归测试（不阻断）
         continue-on-error: true
         run: |
           if [ -d pipeline/tests ]; then
-            python -m unittest discover -s pipeline/tests -v || true
+            python -m unittest discover -s pipeline/tests -v
           else
             echo "no tests dir"
           fi

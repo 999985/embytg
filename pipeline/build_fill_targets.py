@@ -14,7 +14,7 @@
 
 - 只处理「库里已有 ≥1 集」的剧（全新剧走 new 车道，不归 fill）。
 - 跳过 Season 00（特别篇）：编号体系不同，补了会污染正片。
-- 单季集数 > 800 视为 TMDB 数据异常，跳过该季（航海王按篇章拆季，不会触发）。
+- 单季集数 > 800 进入复核列表，避免凭总数推断编号。
 - `--limit-series` / `--limit-missing-per-series` 控制单轮规模，长连载剧分多轮推进。
 
 ## 用法
@@ -25,6 +25,9 @@
         # 长连载剧专项：把某部剧排到最前，本轮只放 20 集
 """
 import argparse
+import datetime
+import shutil
+import tempfile
 import json
 import os
 import re
@@ -36,7 +39,8 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "tg.db")
-CACHE = os.path.join(HERE, ".tmdb_season_cache.json")
+LEGACY = os.path.join(HERE, ".tmdb_season_cache.json")
+CACHE = os.path.join(HERE, ".fill_seasons.json")
 OUT = os.path.join(HERE, ".autoingest_queue.json")
 CONF = "/opt/embytg/config.json"
 EP_RE = re.compile(r"S(\d{2})E(\d{2,4})", re.I)
@@ -58,8 +62,10 @@ def _cache_load():
     global _CACHE
     if _CACHE is None:
         try:
-            _CACHE = json.load(open(CACHE, encoding="utf-8"))
-        except Exception:                                  # noqa: BLE001
+            with open(CACHE if os.path.exists(CACHE) else LEGACY, encoding='utf-8') as stream:
+                _CACHE = {key: row for key, row in json.load(stream).items()
+                          if isinstance(row, dict) and row.get('counts')}
+        except FileNotFoundError:
             _CACHE = {}
     return _CACHE
 
@@ -67,12 +73,9 @@ def _cache_load():
 def _cache_save():
     if _CACHE is None:
         return
-    try:
-        tmp = CACHE + ".tmp"
-        json.dump(_CACHE, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
-        os.replace(tmp, CACHE)
-    except Exception:                                      # noqa: BLE001
-        pass
+    with tempfile.NamedTemporaryFile('w', dir=os.path.dirname(CACHE), delete=False) as stream:
+        json.dump(_CACHE, stream, ensure_ascii=False)
+    os.replace(stream.name, CACHE)
 
 
 def tmdb_season_counts(tmdb_id, season=None):
@@ -83,21 +86,20 @@ def tmdb_season_counts(tmdb_id, season=None):
     并且优先按单季缓存键 `<tmdb>|<season>` 命中（现有缓存就是这种键）。
     """
     cache = _cache_load()
-    if season is not None:
-        hit = cache.get("%d|%d" % (tmdb_id, season))
-        if isinstance(hit, dict) and hit.get("counts"):
-            return {int(k): int(v) for k, v in hit["counts"].items()}
-    else:
-        hit = cache.get("%d|all" % tmdb_id)
-        if isinstance(hit, dict) and hit.get("counts"):
-            return {int(k): int(v) for k, v in hit["counts"].items()}
+    key = "%d|%s" % (tmdb_id, season if season is not None else "all")
+    hit = cache.get(key, {})
+    previous = {int(number): int(count) for number, count in hit.get('counts', {}).items()}
+    ttl = 7 * 86400 if hit.get('historical') else 12 * 3600
+    if previous and 0 <= time.time() - float(hit.get('ts') or 0) < ttl:
+        return previous
 
     if _API_LEFT[0] <= 0 or time.time() > _DEADLINE[0]:
-        return {}
+        return previous
     _API_LEFT[0] -= 1
     tok = str(cfg("tmdb_token") or "")
     base = "https://api.themoviedb.org/3/tv/%d" % tmdb_id
     counts = {}
+    metadata = {}
     try:
         if season is not None:
             url = base + "/season/%d?language=zh-CN" % season
@@ -107,6 +109,12 @@ def tmdb_season_counts(tmdb_id, season=None):
             eps = d.get("episodes") or []
             if eps:
                 counts[int(season)] = len(eps)
+                dates = {int(entry['episode_number']): entry.get('air_date') for entry in eps
+                         if int(entry.get('episode_number') or 0) > 0}
+                if dates:
+                    metadata['dates'] = dates
+                    cutoff = (datetime.date.today() - datetime.timedelta(days=90)).isoformat()
+                    metadata['historical'] = all(day and day < cutoff for day in dates.values())
         else:
             req = urllib.request.Request(base + "?language=zh-CN",
                                          headers={"Authorization": "Bearer " + tok})
@@ -117,11 +125,22 @@ def tmdb_season_counts(tmdb_id, season=None):
                 if n > 0:
                     counts[n] = int(s.get("episode_count") or 0)
     except Exception:                                      # noqa: BLE001
-        return {}
+        return previous
     if counts:
-        key = "%d|%s" % (tmdb_id, season if season is not None else "all")
-        cache[key] = {"counts": {str(k): v for k, v in counts.items()}, "ts": int(time.time())}
-    return counts
+        cache[key] = dict(metadata, counts={str(number): count for number, count in counts.items()}, ts=int(time.time()))
+    return counts or previous
+
+
+def missing_numbers(tmdb, season, total, existing, review):
+    if total > 800:
+        review.append(dict(tmdb=tmdb, season=season, total=total))
+        return []
+    dates = _cache_load().get('%d|%d' % (tmdb, season), {}).get('dates')
+    if dates:
+        today = datetime.date.today().isoformat()
+        return sorted(int(number) for number, day in dates.items()
+                      if day and day <= today and int(number) not in existing)
+    return [number for number in range(1, total + 1) if number not in existing]
 
 
 def load_have():
@@ -175,7 +194,7 @@ def main():
     _DEADLINE[0] = time.time() + a.time_budget
     have = load_have()
     items = []
-    full_missing = {}
+    review = []
     # focus 剧必须最先算：否则 800 部剧的扫描会先把 TMDB 预算吃光，
     # 轮到它时预算为 0 → 算出「无缺口」（2026-11-19 实测踩到）。
     focus_items = []
@@ -184,9 +203,7 @@ def main():
         for season in sorted(sfs["eps"]):
             cnt = tmdb_season_counts(a.focus, season)
             total = int(cnt.get(season) or 0)
-            if total <= 0 or total > 800:
-                continue
-            miss = [e for e in range(1, total + 1) if e not in sfs["eps"][season]]
+            miss = missing_numbers(a.focus, season, total, sfs['eps'][season], review)
             if miss:
                 focus_items.append({"tmdb": a.focus, "lib": sfs["lib"], "dir": sfs["title"],
                                     "series": (sfs["title"] or "").split(" (")[0],
@@ -201,7 +218,9 @@ def main():
             file=sys.stderr, flush=True)
 
     done = 0
-    for tmdb, s in have.items():
+    for tmdb in sorted(have, key=lambda series: min((float(_cache_load().get('%d|%d' % (series, number), {}).get('ts') or 0)
+                                                    for number in have[series]['eps']), default=0)):
+        s = have[tmdb]
         if tmdb == a.focus:
             continue
         done += 1
@@ -210,10 +229,8 @@ def main():
         for season in sorted(s["eps"]):
             counts = tmdb_season_counts(tmdb, season)
             total = int(counts.get(season) or 0)
-            if total <= 0 or total > 800:
-                continue
             have_eps = s["eps"][season]
-            missing = [e for e in range(1, total + 1) if e not in have_eps]
+            missing = missing_numbers(tmdb, season, total, have_eps, review)
             if not missing:
                 continue
             items.append({
@@ -222,81 +239,10 @@ def main():
                 "season": season, "missing": _rotate(missing, a.limit_missing_per_series),
                 "total_missing": len(missing),
             })
-            full_missing[(tmdb, season)] = missing
-
-    # ── 配额分桶（2026-12-03 重做）─────────────────────────────────────
-    # 原来一律「缺口小的优先」，实测后果：全库 815 个有缺口的季、31,267 集缺口，
-    # 其中 65%（20,291 集）落在「缺 50 集以上」的长连载里 —— 而这类永远排不进
-    # 前 400，因为每天都有更小的缺口冒出来（新剧开播、退档重下）。
-    # 结果：长剧永远停在开头的几集，看着像坏库；短缺口也被新缺口不断插队。
-    #
-    # 现在按「缺口大小」分三桶，固定比例分配 400 个席位，并给长连载分段推进：
-    #   小缺口 ≤10   60%  → 快速补完，剧集变完整（用户感知最强）
-    #   中缺口 11-50 30%  → 稳步推进
-    #   长缺口 >50   10%  → 每部每轮只前进 8 集，保证「每天都在长」
-    # 桶内排序：完成度高（缺得少）优先，同分按 tmdb 稳定排序。
-    import collections as _c
-    if focus_items:
-        items = focus_items + [x for x in items if x["tmdb"] != a.focus]
-
-    def _bucket(x):
-        m = x["total_missing"]
-        return "s" if m <= 10 else ("m" if m <= 50 else "l")
-
-    buckets = _c.defaultdict(list)
-    for x in items:
-        buckets[_bucket(x)].append(x)
-    for k in buckets:
-        buckets[k].sort(key=lambda x: (x["total_missing"], x["tmdb"], x["season"]))
-
-    # 长连载：本轮最多放 8 集/部，避免一部剧吃掉整个队列。
-    # 窗口按轮次旋转（_rotate），否则第 9 集以后的洞永远补不到。
-    for x in buckets["l"]:
-        x["missing"] = _rotate(full_missing.get((x["tmdb"], x["season"]), x["missing"]), 8)
-
-    slots = {"s": int(a.limit_series * 0.60), "m": int(a.limit_series * 0.30)}
-    slots["l"] = a.limit_series - slots["s"] - slots["m"]
-    # 席位没用完的桶，把余量让给还有货的桶（空桶不浪费）
-    for k in ("s", "m", "l"):
-        if len(buckets[k]) < slots[k]:
-            spare = slots[k] - len(buckets[k])
-            slots[k] = len(buckets[k])
-            for k2 in ("s", "m", "l"):
-                if len(buckets[k2]) > slots[k2]:
-                    take = min(spare, len(buckets[k2]) - slots[k2])
-                    slots[k2] += take
-                    spare -= take
-                    if spare <= 0:
-                        break
-
-    # 交错输出，而不是「小缺口全排前面」。
-    # 这一步是必须的：队列每 2 小时重建一次，而一天只消化 30–60 集；
-    # 如果把 240 个小缺口排在前 240 位，长连载永远排在消费不到的位置 ——
-    # 分桶配额等于白做（2026-12-03 第一版就踩了这个坑）。
-    # 按席位比例轮转：约 6 小 : 3 中 : 1 长 循环，保证队头就有长连载。
-    picked = focus_items[:]
-    idx = {"s": 0, "m": 0, "l": 0}
-    _pat = []
-    for k, n in (("s", slots["s"]), ("m", slots["m"]), ("l", slots["l"])):
-        _pat += [k] * n
-    # 按比例铺开：每 10 个一组（6s/3m/1l），不足的桶按剩余比例补
-    _order, _left = [], {k: slots[k] for k in ("s", "m", "l")}
-    while sum(_left.values()) > 0:
-        for k in ("s", "s", "s", "s", "s", "s", "m", "m", "m", "l"):
-            if _left.get(k, 0) > 0:
-                _order.append(k)
-                _left[k] -= 1
-        if not any(_left.values()):
-            break
-    for k in _order:
-        if idx[k] < min(slots[k], len(buckets[k])):
-            picked.append(buckets[k][idx[k]])
-            idx[k] += 1
-    picked = picked[: a.limit_series]
-    print("  分桶：小缺口 %d 席 / 中缺口 %d 席 / 长连载 %d 席（候选 %d/%d/%d）"
-          % (slots["s"], slots["m"], slots["l"],
-             len(buckets["s"]), len(buckets["m"]), len(buckets["l"])))
-    items = picked
+    items.sort(key=lambda row: (row['tmdb'], row['season']))
+    available = max(0, a.limit_series - len(focus_items))
+    items = focus_items + (_rotate(items, available, span=21600) if available else [])
+    print('  长季待复核 %d 个' % len(review))
 
     total_eps = sum(len(x["missing"]) for x in items)
     print("  系列 %d 个 / 缺集 %d 集" % (len(items), total_eps))
@@ -307,13 +253,13 @@ def main():
         f = next((x for x in items if x["tmdb"] == a.focus), None)
         print("  focus %s: %s" % (a.focus, ("S%02d 本轮 %d 集" % (f["season"], len(f["missing"]))) if f else "无缺口"))
 
-    _cache_save()
     if a.dry:
         return 0
+    _cache_save()
     if os.path.exists(OUT):
-        os.replace(OUT, OUT + ".bak.%s" % time.strftime("%H%M"))
+        shutil.copyfile(OUT, OUT + '.bak.%s' % time.strftime('%H%M'))
     meta = {"ts": int(time.time()), "source": "build_fill_targets.py",
-            "series": len(items), "episodes": total_eps}
+            "series": len(items), "episodes": total_eps, "review": review}
     tmp = OUT + ".tmp"
     json.dump({**meta, "items": items}, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
     os.replace(tmp, OUT)

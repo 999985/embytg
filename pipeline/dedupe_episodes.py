@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""dedupe_episodes.py —— 同一集有多份**重复**文件时，留最好的，其余直接删。
-
-用户 2026-11-19：「不用移出到某个地方 直接删了 保持整洁度和完美度」。
+"""dedupe_episodes.py —— 为同集重复文件生成待复核记录，保留所有原件。
 
 口径（2026-12-12 指挥官，E513，与 C6 统一成一份判据）：
     **合法多版本不删**，只收「真重复」。判据不在这里写第二份，直接调
@@ -16,7 +14,7 @@
     收掉 —— 用户口径「高画质并存、客户端默认高画质」在生产里从未成立过。
 
 选留规则与 best_pick 一致：分辨率档 > 编解码(HEVC/AV1 优先) > 码率。
-删除走 drop_old.py 的五处清理（TG 消息 / teldrive / 台账 / state_key / Emby）。
+--apply 只写隔离清单，不更改媒体或台账。
 
 用法：
     python3 dedupe_episodes.py --dry-run            # 只报告
@@ -108,15 +106,28 @@ def label_of(it):
     return QG.tier_canon(it.get("width"), it.get("height"))
 
 
-def keep_path(items):
+def quarantine(kind, items, keep):
+    directory = os.path.join(HERE, 'logs')
+    os.makedirs(directory, exist_ok=True)
+    db = sqlite3.connect(os.path.join(directory, 'dedupe_review.sqlite'), timeout=5)
+    try:
+        with db:
+            db.execute('CREATE TABLE IF NOT EXISTS pending (kind TEXT, snapshot TEXT, preferred TEXT, '
+                       'first_seen INTEGER, PRIMARY KEY(kind, snapshot))')
+            snapshot = json.dumps(sorted(items, key=lambda item: item['rel']), sort_keys=True, ensure_ascii=False)
+            db.execute('INSERT OR IGNORE INTO pending VALUES(?,?,?,?)', (kind, snapshot, keep, int(time.time())))
+    finally:
+        db.close()
+
+
+def safe_pair(items):
     if len(items) != 2 or unprobed(items) or any((item.get('size') or 0) <= 0 for item in items):
         return None
     if len({item['rel'] for item in items}) != 2:
         return None
     if len({os.path.dirname(item['rel']) for item in items}) != 1:
         return None
-    ranked = BP.rank_candidates([dict(item, label=label_of(item)) for item in items])
-    return ranked[0]['rel'] if ranked else None
+    return True
 
 
 def main():
@@ -143,9 +154,8 @@ def main():
 
     legal = {k: v for k, v in multi.items() if _cls(v) == "version"}
     dups = {k: v for k, v in multi.items() if k not in legal}
-    winners = {key: keep_path(items) for key, items in dups.items()}
-    print("  同集多文件 %d 组（合法多版本 %d 组保留），可删 %d 个真重复，待核查 %d 组"
-          % (len(multi), len(legal), sum(bool(path) for path in winners.values()), len(dups)))
+    print("  同集多文件 %d 组（合法多版本 %d 组保留），旧口径可删 %d 个真重复，仅待复核"
+          % (len(multi), len(legal), sum(len(items) - 1 for items in dups.values())))
     for key in sorted(legal):
         print("  保留 %-28s E%-3d：合法多版本 %d 份（C6 同判据，不删）%s"
               % (key[0].split("/")[-1][:28], key[2], len(legal[key]),
@@ -172,25 +182,23 @@ def main():
             print("  跳过 %s E%d：组内有 %.0f 分钟内落地的文件"
                   % (key[0].split("/")[-1][:28], key[2], a.min_age_min))
             continue
-        keep_rel = winners[key]
-        if not keep_rel:
-            print("  %s E%d：无法安全选出唯一保留路径，跳过" % (key[0].split("/")[-1][:24], key[2]))
+        view = [dict(item, label=label_of(item)) for item in items]
+        ranked = BP.rank_candidates(view) if safe_pair(items) else []
+        if not ranked:
+            if a.apply:
+                quarantine('episode', items, None)
+            print("  %s E%d：无法安全选出唯一保留路径，整组待复核" % (key[0].split("/")[-1][:24], key[2]))
+            done += 1
             continue
+        keep_rel = ranked[0]['rel']
         kill = [i["rel"] for i in items if i["rel"] != keep_rel]
-        print("  %-28s E%-3d 留 %s，删 %d 个（%s）"
+        print("  %-28s E%-3d 建议留 %s，待复核 %d 个（%s）"
               % (key[0].split("/")[-1][:28], key[2],
                  os.path.basename(keep_rel)[-18:], len(kill),
                  ", ".join("%s/%.0fMB" % (os.path.basename(k)[-14:], next(i["size"] for i in items if i["rel"] == k) / 1e6)
                            for k in kill[:3])))
-        if not a.apply:
-            done += 1
-            continue
-        for k in kill:
-            r = subprocess.run([sys.executable, os.path.join(HERE, "drop_old.py"),
-                                "--path", k, "--force"], capture_output=True, text=True, timeout=300)
-            tail = [l for l in (r.stdout or "").splitlines() if "已删除" in l or "拒绝" in l]
-            if tail:
-                print("     ", tail[-1].strip())
+        if a.apply:
+            quarantine('episode', items, keep_rel)
         done += 1
     print("  处理 %d 组%s" % (done, "" if a.apply else "（dry-run）"))
     return 0
