@@ -1002,6 +1002,31 @@ def _source_yield_tier(rec):
     return 2
 
 
+def cooled_sources(labels):
+    """返回处于「冷却中 / 永久 disabled」的源 label 集合（一次加锁读完）。
+
+    2026-12-14（B-03）：fill 的候选链 `make_job → fill_target → valid_candidates`
+    从不查冷却账，只有 `eligible_sources()` 判 —— 而 fill 只把它当**排序**用，
+    于是 goemby/lite 冷却期间仍被逐候选 probe（实测 goemby 16 分钟 778 次、
+    lite 17 分钟 3350 次）。这里给出与 `eligible_sources()` 完全同口径的判据
+    （同一份账、同一个 now），供候选层剔除，不再另立一套。
+    """
+    labels = [str(x) for x in (labels or []) if x]
+    if not labels:
+        return set()
+    now = time.time()
+    out = set()
+    with _budget_lock():
+        d = _load_budget_unlocked()
+        for label in labels:
+            rec = _source_record(d, label, now)
+            if (rec.get("disabled")
+                    or float(rec.get("cooldown_until") or 0) > now
+                    or float(rec.get("download_cooldown_until") or 0) > now):
+                out.add(label)
+    return out
+
+
 def eligible_sources(labels, leased=None, load=None):
     """Return a rotated, least-used source order allowed by the shared budget.
 

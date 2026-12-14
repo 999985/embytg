@@ -1517,7 +1517,20 @@ def valid_candidates(cands, min_bytes, max_bytes, item=None, ctx=None):
     """
     out = []
     reasons = []
+    # 2026-12-14（B-03）：**冷却/disabled 的源不进候选。** 冷却只在
+    # `eligible_sources()` 判，而 fill 只拿它排序 → 冷却期照样逐候选 probe
+    # （goemby 16 分钟 778 次、lite 17 分钟 3350 次）。这里整条剔除，
+    # 全被剔除时上层得到空候选（本轮无货），而不是「换下一个候选」空转。
+    try:
+        _cooled = GS.cooled_sources(
+            [str((c.get("st").label if c.get("st") else "") or "") for c in cands])
+    except Exception:                                   # noqa: BLE001
+        _cooled = set()
     for c in cands:
+        _lab = str((c.get("st").label if c.get("st") else "") or "")
+        if _lab and _lab in _cooled:
+            reasons.append("%s:source_cooled" % _lab)
+            continue
         why = invalid_candidate(c["episode"], c["size"], min_bytes, max_bytes)
         if why:
             reasons.append("%s:%s" % (c["st"].label, why))
@@ -1672,8 +1685,11 @@ def fill_target(item, ep, cands, min_bytes, max_bytes):
         # 凡是原因里含 429 / timeout / proxy / ssl 的，一律归为「暂时不可用」，
         # 走分钟级短退避，等源缓过来立刻重试。
         _r = " ".join(str(x).lower() for x in (reasons or []))
+        # 2026-12-14（B-03）：候选全被「源在冷却/disabled」剔掉 ≠ 源站没有这一集。
+        # 按 6h 无源冷却会把真缺口冻半天；冷却源通常分钟级就回池 → 走短退避。
         _soft = any(k in _r for k in ("429", "timeout", "timed out", "proxy",
-                                      "ssl", "certificate", "connection", "refused"))
+                                      "ssl", "certificate", "connection", "refused",
+                                      "source_cooled"))
         if _soft:
             return None, "sources_unavailable" + ((":" + ",".join(reasons[:4])) if reasons else "")
         return None, "no_valid_source" + ((":" + ",".join(reasons[:4])) if reasons else "")
@@ -3466,15 +3482,125 @@ def keep_allowed(slot):
         return False
 
 
+def fill_make_job_first_ok(item, season, ep, target, candidate, key, cands,
+                           make, check, min_bytes, max_bytes, log=None,
+                           record=None, max_tries=None, max_per_label=None):
+    """fill 车道：候选预检失败时换下一个候选，**每个候选最多试一次**（E607）。
+
+    2026-12-14 事故（slot2，07:54–08:11）：`try_fill` 的候选重试循环从
+    `_cands_left` 里挑出下一个候选后**没有把它摘掉**，同一个坏候选被重试
+    3350 次（next.err 3350 行同一源、job.json 0 字节、17 分钟 0 产出，
+    最后被 `lane=fill 锁持有 1200s 超过上限` 杀掉）。每轮只走纯 Python 分支，
+    连源站请求都不发 —— 所以从「请求量」和「冷却账」两头都看不出问题。
+
+    规则（本函数是 fill 换候选的唯一实现，调用方只处理返回值）：
+      ① 选中即摘除：失败过的候选绝不再次进入 make；
+      ② 单源失败达 `FILL_CAND_PER_LABEL`（默认 2）次 → 余下同源候选本轮作废
+         （与 new 车道 `_note_preflight_run_skip` 同口径）；
+      ③ 总尝试封顶 `FILL_CAND_TRIES`（默认 6），封顶时打一行，不无声空转；
+      ④ 记账失败只打一行、继续换候选 —— 吞异常等于让状态账静默失真。
+    返回 job；None = 本轮这些候选都拿不到（调用方继续处理别的集）。
+    """
+    if log is None:
+        def log(m):
+            print(m, file=sys.stderr, flush=True)
+    if record is None:
+        def record(bs):
+            if isinstance(bs, TooBig):
+                return                       # M80：上限是本轮的，源/集都不记罚
+            reason = str(getattr(bs, "reason", "") or "")
+            label = str(getattr(bs, "label", "") or "")
+            if not label:
+                return
+            if reason.startswith("source_preflight_not_video"):
+                GS.record_preflight_failure(
+                    label, ep_cool_key(item, season, ep) or getattr(bs, "key", "") or "",
+                    reason)
+            elif reason.startswith("source_busy"):
+                return                       # E526：429 是我们自己的并发额度，不是源坏
+            else:
+                GS.record_source_failure(label, reason)
+    try:
+        _lim_tries = int(max_tries if max_tries is not None
+                         else os.environ.get("FILL_CAND_TRIES", "6"))
+    except (TypeError, ValueError):
+        _lim_tries = 6
+    try:
+        _lim_per = int(max_per_label if max_per_label is not None
+                       else os.environ.get("FILL_CAND_PER_LABEL", "2"))
+    except (TypeError, ValueError):
+        _lim_per = 2
+    _lim_tries = max(1, _lim_tries)
+    _lim_per = max(1, _lim_per)
+
+    def _label_of(x):
+        try:
+            return str(x["st"].label or "")
+        except Exception:                    # noqa: BLE001
+            return ""
+
+    left = [x for x in (cands or []) if x is not candidate]
+    seen = {}
+    rec_err = False
+    c = candidate
+    tries = 0
+    while True:
+        tries += 1
+        if tries > _lim_tries:
+            log("fill: 候选尝试达上限 %d 次，本轮放弃 %s S%dE%d（最后失败源 %s，E607）"
+                % (_lim_tries, item.get("series"), int(season), int(ep),
+                   _label_of(c) or "?"))
+            return None
+        try:
+            return make("fill", item, season, ep, target, c, key)
+        except (BadSource, TooBig) as _bs:
+            lab = str(getattr(_bs, "label", "") or "") or _label_of(c)
+            try:
+                record(_bs)
+            except Exception as _rec:        # noqa: BLE001
+                if not rec_err:
+                    rec_err = True
+                    log("fill: 失败状态没记上（%s），本轮继续换候选但该源/集不会被冷却"
+                        % str(_rec)[:120])
+            seen[lab] = int(seen.get(lab, 0)) + 1
+            if isinstance(_bs, TooBig):
+                log("fill: %s 实测 %.2fGB > 本轮上限 %.2fGB，换下一个候选（M80）"
+                    % (lab[:40], _bs.actual_gb, _bs.cap_gb))
+            elif str(getattr(_bs, "reason", "") or "").startswith("source_busy"):
+                log("fill: 源 %s 并发额度占满(429)，换下一个候选（E526）" % lab)
+            else:
+                log("fill: 源 %s 不是视频，换下一个候选（E132c，%s）"
+                    % (lab, str(getattr(_bs, "reason", "") or "")[:40]))
+            if seen[lab] >= _lim_per:
+                _before = len(left)
+                left = [x for x in left if _label_of(x) != lab]
+                if len(left) != _before:
+                    log("fill: 源 %s 本轮先失败 %d 次，余下 %d 个同源候选作废（E607）"
+                        % (lab, seen[lab], _before - len(left)))
+            nxt = None
+            while left:
+                _x = left.pop(0)             # 选中即摘除：失败过的不再进 make
+                _ch, _w = fill_target(item, ep, [_x], min_bytes, max_bytes)
+                if _ch:
+                    nxt = _ch
+                    break
+            if not nxt:
+                return None
+            target, c = nxt
+            key, why = check(item, int(season), ep, target, c["quality"]["label"])
+            if why:
+                return None
+
+
 def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
              store_ch, store_channels, slot, max_eps_scan=2, leased_load=None):
-    missing = [int(x) for x in (item.get("missing") or [])]
-    # 2026-12-13（用户：「下载了不能说白下」）：本机 `_keep` 已有字节的集先试。
-    # 这些集上次已整集下完、只是上传没成 —— 再领时走 KEEP_HIT，跳过源站下载，
-    # 换一个号（代传）也能直接把这堆字节送上去。
-    if missing:
-        offset = int(time.time() // 1800) % len(missing)
-        missing = missing[offset:] + missing[:offset]
+    # 2026-12-14 用户口径：「补集的时候补的是整个剧集、同季补、并且最新优先」。
+    #   同季 : item 本身就是「一部剧的一季」，这一个 item 补完才轮到下一季 —— 不再
+    #          用 30 分钟轮转把同一季的集打散到不同轮次（旧行为：缺 10 集时每轮随机
+    #          取 2 集，一季要跨好几小时才补完，中间还插进别的剧）。
+    #   最新 : 集号**降序**（正在播的剧，最新一集最要紧），季与剧的先后由队列排序决定
+    #          （build_three_queues.load_fill：年份↓、季↓）。
+    missing = sorted({int(x) for x in (item.get("missing") or [])}, reverse=True)
     # 2026-12-13（用户：「下载了不能说白下」）：本机 `_keep` 已有字节的集先试。
     # 这些集上次已整集下完、只是上传没成 —— 再领时走 KEEP_HIT，跳过源站下载，
     # 换一个号（代传）也能直接把这堆字节送上去。轮转只作用在「没有现成字节」那部分。
@@ -3730,54 +3856,17 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
         # 实测 goemby.entertang.work 对「火线家族 S1E7」返回的不是视频
         # （probe total=0 magic=BAD），而 make_job() 抛 BadSource 会一路冒到
         # run_one.sh，这一轮就白跑；下一轮又选中同一个候选（同序），形成死循环。
-        # 改成：记一次源失败（进冷却，下游不再选它）+ 换下一个候选继续试。
-        _cands_left = [x for x in (cands or []) if x is not c]
-        while True:
-            try:
-                return make_job("fill", item, item["season"], ep, target, c, key,
-                                store_ch, store_channels, slot, run_id,
-                                cap_bytes=max_bytes)
-            except (BadSource, TooBig) as _bs:
-                _oversize = isinstance(_bs, TooBig)
-                try:
-                    if _oversize:
-                        # M80：源/条目都不记罚（上限是本轮的），只换候选。
-                        pass
-                    elif str(_bs.reason).startswith("source_preflight_not_video"):
-                        # 条目级缺陷：退避这一集，源不动（第 N 次连败才升级，见 gha_state）
-                        GS.record_preflight_failure(
-                            _bs.label, ep_cool_key(item, _season, ep) or _bs.key, _bs.reason)
-                    elif str(_bs.reason).startswith("source_busy"):
-                        # E526：429 并发额度占满 = 我们自己几路在取流，不是源坏。
-                        # 记源级失败会把 lite 冷却 10~30 分钟，直接打死主力源；只换候选。
-                        print("fill: 源 %s 并发额度占满(429)，换下一个候选（E526）"
-                              % _bs.label, file=sys.stderr, flush=True)
-                    else:
-                        GS.record_source_failure(_bs.label, _bs.reason)
-                except Exception:                          # noqa: BLE001
-                    pass
-                if _oversize:
-                    print("fill: %s 实测 %.2fGB > 本轮上限 %.2fGB，换下一个候选（M80）"
-                          % (_bs.label[:40], _bs.actual_gb, _bs.cap_gb),
-                          file=sys.stderr, flush=True)
-                else:
-                    print("fill: 源 %s 不是视频，换下一个候选（E132c）" % _bs.label,
-                          file=sys.stderr, flush=True)
-                _nxt = None
-                for _x in _cands_left:
-                    _t2, _c2 = None, None
-                    _ch2, _w2 = fill_target(item, ep, [_x], min_bytes, max_bytes)
-                    if _ch2:
-                        _nxt = _ch2
-                        break
-                    _cands_left.remove(_x)
-                if not _nxt:
-                    break
-                target, c = _nxt
-                key, why = check_existing(item, int(item["season"]), ep,
-                                          target, c["quality"]["label"])
-                if why:
-                    break
+        # 2026-12-14（E607）：换候选必须把失败的那个摘掉 —— 见
+        # `fill_make_job_first_ok`（唯一实现，含单源/总数上限）。
+        _job = fill_make_job_first_ok(
+            item, item["season"], ep, target, c, key, cands,
+            make=lambda lane, it, se, e2, tg, cd, ky: make_job(
+                lane, it, se, e2, tg, cd, ky, store_ch, store_channels, slot,
+                run_id, cap_bytes=max_bytes),
+            check=check_existing, min_bytes=min_bytes, max_bytes=max_bytes)
+        if _job:
+            return _job
+        break
     # 2026-11-15 根因修复（狂怒追缉 17 条 / 王冠 3 条 duplicate，「同一剧每轮反复」）：
     # fill 车道**整条 item 都没有产出 job** 时，以前直接 return None —— 不落任何冷却。
     # 于是队列游标每轮转回来又重走一遍：episode_anywhere() 命中 → duplicate_log，

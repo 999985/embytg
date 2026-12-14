@@ -181,6 +181,25 @@ def load_fill():
         item["missing"] = sorted({int(e) for e in (x.get("missing") or [])})
         if item["missing"]:
             items.append(item)
+    # 2026-12-14 用户口径「最新优先」：新剧先、新季先、缺得多的季先。
+    # 以前按 .autoingest_queue.json 的原始顺序（大致是建库顺序），正在播的剧
+    # 会排在几百部老剧后面。
+    def _year(x):
+        """年份：优先显式字段，其次从目录名「剧名 (2020) {tmdb=…}」里取。
+
+        实测 fill 队列条目**没有 year 字段**（只有 dir/series/season/missing），
+        直接读 year 全是 0 → 排序退化、只剩「季」这一维，「新剧优先」等于没做。
+        """
+        v = x.get("year")
+        if v not in (None, "") and str(v).isdigit():
+            return int(v)
+        m = re.search(r"\((\d{4})\)", str(x.get("dir") or ""))
+        return int(m.group(1)) if m else 0
+
+    items.sort(key=lambda x: (-_year(x),
+                              -(int(x.get("season") or 0)
+                                if str(x.get("season") or "").isdigit() else 0),
+                              -len(x["missing"])))
     return items
 
 

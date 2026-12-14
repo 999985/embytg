@@ -87,11 +87,15 @@ ORACLE_FLAG = os.path.join(HERE, ".oracle_media_ingest.disabled")
 
 
 def enabled():
-    """入库总开关（**本机出口**；当前数据面 = 甲骨文本机 slot1/2 + 个人 PC 间歇）。
+    """历史离线开关（**不表示本机不上片**）。
 
-    2026-12-14：旧注释写「上片只归韩国 runner，本机只做控制面」—— 韩国节点 2026-11 已退役，
-    本机 slot1/2 就是数据面。注释不改会让人把「本机不该上片」当规则，误停生产出口。
-    两个来源任一关闭即停：`.oracle_media_ingest.disabled` 文件（autoingest 也读它）或配置 ingest_enabled=false。"""
+    2026-11-11 置位的 `.oracle_media_ingest.disabled` 属于「上片归韩国 runner」那套口径；
+    韩国节点已退役，**本机 slot1/2 就是数据面**（2026-12-14 实测今日 119 条落盘）。
+    今天它只剩两个读点：`autoingest.py`（旧 TG 消费路，未常驻）、`ops1_autopilot/daily`
+    的 G0 自检（两个 unit 都是 inactive）。**真实额度闸门不在这里**，在 `ingest_quota`
+    的日/月额度 + runner 侧的 `budget_gate` 快照。
+    所以：本函数返回 False 只说明「旧路是停的」，不得据此判定生产停摆，也不得据此放开额度。
+    """
     if os.path.exists(ORACLE_FLAG):
         return False
     return bool(cfg().get("ingest_enabled", True))
