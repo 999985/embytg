@@ -260,6 +260,45 @@ def stall_window_measured(chunk_bytes, mbps, ceiling, safety=1.5, floor=600,
     return int(w)
 
 
+def watchdog_stall_secs(base, plan_gate=0, floor=600):
+    """租约看门狗（兜底判据）的凝滞阈值 —— **必须晚于主判据的僵死闸门**。
+
+    2026-12-14 15:2x 现场（slot2）：主判据按实测速率算出 `僵死闸门=943s`，
+    看门狗却写死 `LEASE_STALL_SECS=900s`，于是兜底先开火退出 →
+    主判据那条 E350 上界上报（`chunk/elapsed` + `cap=True`，min() 直接压到
+    真实量级）永远走不到；池子只拿到「半衰」（2.856→1.43MB/s），下一轮照旧
+    选 171MiB 分片，在 0.11MB/s 的号上要 25 分钟才落地 → 13:36/13:56/14:27
+    连撞三次、两次白下 1.10GB。
+
+    兜底的语义是「主判据该响却没响（进程卡在非 iter 的代码里）」，不是
+    「比主判据更早判死」。主判据给了闸门就让它先说话；没给（还没进 iter /
+    老调用方）才用 base。
+    """
+    try:
+        b = float(base or 0)
+        g = float(plan_gate or 0)
+        fl = float(floor or 0)
+    except (TypeError, ValueError):
+        return 900
+    return int(max(fl, b, g))
+
+
+def stall_rate_bound(chunk_bytes, secs):
+    """零落地 ⇒ 单连接速率必然 **< chunk/secs**（与 E350 同一口径的硬上界）。
+
+    与 `_report_locked(cap=True)` 的 `min(旧值, 上界)` 配合才有意义：上界不是
+    样本，是「T 秒里连一段都没传完」这件硬事实反推出来的天花板。
+    """
+    try:
+        cb = float(chunk_bytes or 0)
+        sc = float(secs or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if cb <= 0 or sc <= 0:
+        return 0.0
+    return cb / sc / 1e6
+
+
 def session_slot_no(sessions, active_sessions, session_slot=0):
     """本次上传实际用的**账号槽位**（池表按真实槽位记账，不按数组下标）。
 
@@ -923,10 +962,16 @@ def _lease_stall_watchdog():
         if not st:
             continue
         last = float(st.get("last_part") or st.get("held_at") or 0)
-        if last and (time.time() - last) > LEASE_STALL_SECS:
-            print("SESSION_LEASE_STALL slot=%s %.0fs 无区段落地（阈值 %ds）"
-                  "→ 释放租约退出，lane 可立即重试"
-                  % (st.get("slot"), time.time() - last, LEASE_STALL_SECS), flush=True)
+        # 2026-12-14（self-improve）：闸门取 max(兜底, 主判据给的僵死闸门)。
+        # 主判据（_iter_completed 的 _stall）通常比这里晚几十秒，它自己会带着
+        # E350 的硬上界收尾；兜底提前退出等于把更准的判据掐掉。
+        _gate = watchdog_stall_secs(LEASE_STALL_SECS, st.get("stall_gate"))
+        _idle = (time.time() - last) if last else 0.0
+        if last and _idle > _gate:
+            print("SESSION_LEASE_STALL slot=%s %.0fs 无区段落地（阈值 %ds，"
+                  "主判据闸门 %s）→ 释放租约退出，lane 可立即重试"
+                  % (st.get("slot"), _idle, _gate,
+                     int(st.get("stall_gate") or 0) or "-"), flush=True)
             # 2026-12-14（产能官 15:0x，slot2 现场）：**闸门自己必须向池子报告**。
             # 池里 slot2 停在 2.856MB/s（13:18 一次 11.8MB/s 的成功把它抬上去），
             # 实际已跌到 0.11MB/s（ss 实测 5 并发各 0.02）；分片按 2.856 算成
@@ -936,9 +981,16 @@ def _lease_stall_watchdog():
             # 三次共 5.5GB 源站下载全废。零落地与 E350 同一判据，这里补报：
             # mbps=None + stall_no_part → tg_pool 半衰该号速率并冷却 1800s
             # （startswith 令 _trip=1），下一轮才可能选小分片/单并发。
+            # 真兜底才走到这里：必须交出**同一口径的硬上界**（E350），
+            # 不能只给 None 让池子半衰 —— 半衰（2.856→1.43）仍比真实值高一个
+            # 数量级，下一轮照样选大分片、照样零落地。
+            _cb = st.get("chunk_bytes")
+            _bnd = stall_rate_bound(_cb, _idle)
             try:
-                TP.report(int(st["slot"]), False, None,
-                          "stall_no_part lease_watchdog %ds" % LEASE_STALL_SECS)
+                TP.report(int(st["slot"]), False, _bnd if _bnd > 0 else None,
+                          "stall_no_part lease_watchdog %ds chunk=%sMiB bound=%.3fMB/s"
+                          % (_gate, ("%d" % (int(_cb) // 1048576)) if _cb else "?",
+                             _bnd), cap=bool(_bnd > 0))
             except Exception as _pr_e:                     # noqa: BLE001
                 print("POOL_REPORT_FAIL stall_no_part: %s" % _pr_e, flush=True)
             _lease_release_final()
@@ -1971,6 +2023,12 @@ def main():
     if _stall > 0:
         print("  僵死闸门=%ds（这么久还没有任何区段落地 → 判僵死，交回 claim）"
               % _stall, flush=True)
+        if _LEASE:
+            # 2026-12-14（self-improve）：看门狗是兜底，需要两样东西才判得准：
+            # ①主判据的闸门（不得比它更早判死）；②一段的字节数（真兜底时用
+            # chunk/idle 交上界）。只在这一刻发布，**不含**MD5/RPC 的前置耗时。
+            _LEASE.update({"stall_gate": int(_stall), "chunk_bytes": int(chunk),
+                           "jobs": int(a.jobs)})
     try:
         for fu in _iter_completed(futs, _stall):
             idx, length, session_no = futs[fu]
