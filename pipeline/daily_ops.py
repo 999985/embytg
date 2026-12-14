@@ -1002,14 +1002,24 @@ def main():
                             "Fields": "Path,ProductionYear", "Limit": "5000"})
         _d = json.loads(_ur.urlopen(_b + "/Items?" + _q + "&api_key=" + _t, timeout=40).read())
         _seen = {}
+        # E59x（2026-12-14）：合法并存版本被当「同档重复」误报。
+        # 洗版车道按设计落 `… 1080p-HQ` / `… 1080p-hq`（invariant_audit.COEX_SUFFIXES），
+        # 换字节车道的降级侧落 `… 1080p 低码`；去档后与旧片同键，上一版判据
+        # 每组必红（超级倒霉日 (2026) 1080p vs 1080p-HQ 实测）。判据跟
+        # invariant_audit 同一份常量走，不自己再编一套（M68）。
+        try:
+            from invariant_audit import COEX_SUFFIXES as _COEX, COEX_LOW_SUFFIXES as _COEX_LOW
+        except Exception:                                            # noqa: BLE001
+            _COEX, _COEX_LOW = (" HQ", "-HQ", "-hq"), (" 低码", " 旧")
         for _it in _d.get("Items") or []:
             _p = _it.get("Path") or ""
             _base = os.path.basename(_p)
-            # 用**文件名**做键，不用 Emby 的 Name：Emby 会把「王牌 (2025)」误认成
-            # 「王牌保镖 (2017)」，按 Name+年份分组会误报（真重复 = 同名文件出现两份）
-            _key = re.sub(r"\s*-\s*(2160p|1080p|720p|SD).*$", "", os.path.splitext(_base)[0])
+            _stem = os.path.splitext(_base)[0]
+            _key = re.sub(r"\s*-\s*(2160p|1080p|720p|SD).*$", "", _stem)
             _qm = re.search(r"-\s*(2160p|1080p|720p|SD)", _base)
             _ql = _qm.group(1) if _qm else "?"
+            if _stem.endswith(_COEX) or _stem.endswith(_COEX_LOW):
+                _ql += "|coexist"   # 合法多版本：与旧片同档、不同版本，不算重复
             _seen.setdefault((_key.strip(), _ql), []).append(_p)
         _dups = {k: v for k, v in _seen.items() if len(v) > 1}
         if _dups:
