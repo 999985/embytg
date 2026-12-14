@@ -883,6 +883,7 @@ if [ "${TG_SLOW_SLOT_GATE:-1}" != "0" ]; then
         _want="$_wall_bud"
       fi
       export EMBYTG_LANE_UPLOAD_BUDGET_SEC="$_want"
+      _SLOW_FORCE_HIT=1
       log "SLOW_SLOT_FORCE_GO slot=$SLOT 不让路，按实测吞吐领片（预算 ${EMBYTG_LANE_UPLOAD_BUDGET_SEC}s＝墙钟 ${_wall}s−300s）"
       ;;
   esac
@@ -950,6 +951,27 @@ if [ "${TG_SLOW_SLOT_GATE:-1}" != "0" ]; then
       esac
       ;;
   esac
+  # ── E618（2026-12-14）：**FORCE_GO 只决定「让不让路」，不决定「领多大的片」。**
+  # 现场（甲骨文本机 slot2，池表 0.03–0.04MB/s，17:00–17:35）：
+  #   · slow_slot 用默认 6000s 算 cap=0.19GB < 0.25 最小可干量 → skip；
+  #   · FORCE_GO 分支把它改写成裸 `go`（没有 cap），E563 注释里「cap 随之落到
+  #     0.36GB，只领传得完的集」在代码路径上从未发生；
+  #   · 结果连领 1.12GB / 759MB 的集，每轮传 2 段（~16MB）就 ETA_TOO_SLOW
+  #     （剩余 1093MB÷0.03=33156s / 742MB÷0.03=22235s > 预算 21300s），0 字节入库。
+  # 修法：预算定稿之后（含 E565 长单夹值）用**同一把尺子**重算 cap —— slow_slot
+  # 带 SLOW_SLOT_FORCE_CAP=1 时永不让路，只把真实 cap 交出来；领不到 <=cap 的片
+  # 就是 no_job（一次索引查询），比领一集必然传不完的（整集下载 + P1）便宜得多。
+  if [ "${_SLOW_FORCE_HIT:-0}" = "1" ]; then
+    _capv="$(SLOW_SLOT_FORCE_CAP=1 "$VENV" "$BASE/slow_slot.py" "$SLOT" 2>>"$BASE/logs/slow_slot.err" | head -1)"
+    case "$_capv" in
+      "go "*)
+        SLOW_VERDICT="go ${_capv#go }"
+        log "SLOW_SLOT_FORCE_CAP slot=$SLOT 按预算 ${EMBYTG_LANE_UPLOAD_BUDGET_SEC:-未设}s 重算 cap=${_capv#go }GB（只领传得完的片）" ;;
+      *)
+        SLOW_VERDICT="go"
+        log "SLOW_SLOT_FORCE_CAP_UNAVAILABLE slot=$SLOT slow_slot 未给出 cap（${_capv:-无输出}）→ 本轮不设大小上限" ;;
+    esac
+  fi
   case "$SLOW_VERDICT" in
     skip|skip\ *)
       # 2026-12-12（E510）：**skip 的等待时间由判据自己给。**

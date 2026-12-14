@@ -3433,7 +3433,7 @@ def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
     **提问方那台机器**上（node2 各 lane 自己的 `_keep`），控制面看不见。清单由
     run_one 用 `--keep-b64` 上报，这里只查清单；清单里没有这一份就返回 None。
 
-    E617（2026-12-14 17:30）：**代传单也必须过本轮的实测体积闸（M80）。**
+    E619（2026-12-14 17:30）：**代传单也必须过本轮的实测体积闸（M80）。**
     现场：slot2 实测 0.04MB/s → 本轮单集上限 0.70GB，`make_keep_job` 却照旧从
     `_keep` 清单里造出 1.12GB 的单（cap_gb 还被写成 1.12 = 文件大小），
     1.12GB ÷ 0.04MB/s = 28000s > 21300s 预算 → 必然 ETA_TOO_SLOW；
@@ -3463,7 +3463,7 @@ def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
     quality = (m.group(1).lower() if m else "")
     if not quality or not size:
         return None
-    # E617：代传单过 M80（本轮实测体积闸）。超了抛 TooBig，让调用方换号/等余量。
+    # E619：代传单过 M80（本轮实测体积闸）。超了抛 TooBig，让调用方换号/等余量。
     if cap_bytes:
         _cap = int(float(cap_bytes or 0))
         if _cap > 0 and int(size) > _cap:
@@ -3665,9 +3665,9 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                                     keep_files=keep_files_for_call(_ks),
                                     cap_bytes=max_bytes)
             except TooBig as _bs:
-                # E617：这一集的本机字节比本轮上限还大，本号按实测吞吐必然传不完。
+                # E619：这一集的本机字节比本轮上限还大，本号按实测吞吐必然传不完。
                 # 只跳过它，别把整条 item 放弃 —— 够快的号下一轮照样能代传。
-                print("fill: _keep 代传跳过 %s S%sE%s（%.2fGB > 本轮上限 %.2fGB，E617）"
+                print("fill: _keep 代传跳过 %s S%sE%s（%.2fGB > 本轮上限 %.2fGB，E619）"
                       % (str(item.get("series"))[:20], item.get("season"), _e,
                          _bs.actual_gb, _bs.cap_gb), file=sys.stderr, flush=True)
                 continue

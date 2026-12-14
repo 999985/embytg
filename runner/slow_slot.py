@@ -230,6 +230,19 @@ def main():
         me = _evid
     cap = me * max(60.0, budget) * margin / 1000.0
     if cap < min_viable:
+        # E618（2026-12-14）：FORCE_GO 槽（「不摘掉，慢慢传」）要的是**上限**，不是「让路」。
+        # 现场：slot2 池表 0.03–0.04MB/s，默认 6000s 预算下 cap 0.19GB < 0.25 最小可干量
+        # → skip；run_one 的 FORCE_GO 分支把它改写成裸 `go`（不带 cap），于是每轮领
+        # 1.12GB / 759MB，传 2 段就撞 ETA_TOO_SLOW（33156s/22235s > 预算 21300s），
+        # 0 字节入库 —— E563 说的「cap 随之落到 0.36GB」在代码路径上从未发生。
+        # 强制领片时仍要交出真实 cap（可能小于最小可干量）：宁可领不到（no_job，
+        # 一轮只花一次索引查询）也不要领一集必然传不完的（整集下载 + 一条 P1）。
+        if os.environ.get("SLOW_SLOT_FORCE_CAP") == "1":
+            print("go %.2f" % cap)
+            print("  slot%d 强制领片（FORCE_GO，预算 %.0fs）：预算内只能传 %.2fGB"
+                  "（< %.2f 最小可干量），本轮只领 <=%.2fGB 的片"
+                  % (slot, max(60.0, budget), cap, min_viable, cap), file=sys.stderr)
+            return 0
         due, why = _probe_due(slot, sample_age, probe_sec)
         if due:
             print("go %.2f" % min_viable)
