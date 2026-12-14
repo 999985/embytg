@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """upgrade 2000 队筛选：用源缓存（只读，0 请求）把「已确认无更高版本」的条目
-标记 3 天冷却，并把「缓存里有更高候选」的条目排到队首，让 upgrade lane 先做有
+短暂冷却，并把「缓存里有更高候选」的条目排到队首，让 upgrade lane 先做有
 结果的工作，不再把时间烧在无解的条目上。
+
+2026-12-14（E611）：**本工具只读缓存，判断不接触源站 —— 它无权长期冻结生产。**
+05:0x 旧判据（只比档位）一次性把 1029 条 A2 假 4K 写成 `no_higher_quality`
+并冷却 **3 天**，upgrade 车道从 06:31 起 A2 零产出、连续 no_job。根因不是那
+一次判据错，而是「缓存层判断 → 3 天生产冷却」这条链把一次误判放大成了三天
+的产能冻结。现在：本工具的标记只用短冷却（SCREEN_COOL_H，默认 6h）+ 独立
+reason `screen_no_cache_candidate`，到期自动重探；**长期判定只由探针路径
+（gha_next3.try_upgrade）在真正问过源站之后写**。
 
 用法（在 /opt/embytg/pipeline 下）：
     python3 screen_upgrade_queue.py                 # 只看统计
@@ -23,6 +31,10 @@ sys.path.insert(0, HERE)
 import source_pull as SP  # noqa: E402
 import quality_gate as QG  # noqa: E402  E605：档位下限的单一真源
 RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "sd": 0}
+# E611：缓存层判断的冷却上限。它不接触源站，所以只能做「本轮先跳过」，
+# 不能像探针路径那样记 7 天 —— 一次误判不得冻结三天产能。
+SCREEN_COOL_H = float(os.environ.get("SCREEN_COOL_H", "6") or 6)
+SCREEN_REASON = "screen_no_cache_candidate"
 # 只在这些主要活跃源里比对；死/无 token 源不算「没缓存」。
 ACTIVE = [
     "lite.cn2gias.uk", "emby.bangumi.ca", "39.96.113.82-mirror",
@@ -84,6 +96,29 @@ def classify(item, series_max, floor=None):
     return "no_higher"
 
 
+def mark_no_higher(items):
+    """缓存层「暂无更高候选」→ 短冷却（SCREEN_COOL_H），返回标记条数。
+
+    E611：唯一实现。原来这段写在 main() 里 days=3 + reason=no_higher_quality，
+    与探针路径共用同一个 reason，事后无法区分「真问过源站没有」与「缓存里没看到」，
+    也没法只清掉误判的那批。现在两个维度都分开：
+      · reason = screen_no_cache_candidate（只可能来自本工具）
+      · 冷却 6h 上限，到期自动重探，误判最长只损失半天
+    """
+    import gha_next3 as G
+    n = 0
+    for it in items:
+        try:
+            k = G.upgrade_cool_key(it)
+            if not k:
+                continue
+            G.mark_new_done(k, days=SCREEN_COOL_H / 24.0, reason=SCREEN_REASON)
+            n += 1
+        except Exception as e:  # noqa: BLE001
+            print("  mark fail", it.get("series"), it.get("ep"), e)
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true")
@@ -100,13 +135,9 @@ def main():
             no_hi.append(it)
     print("total=%d candidate(likely)=%d no_higher(unlikely)=%d" % (len(items), len(cand), len(no_hi)))
     if a.apply:
-        # 标记 no_higher 3 天冷却（upgrade 专用 key）
-        import gha_next3 as G
-        for it in no_hi:
-            try:
-                G.mark_new_done(G.upgrade_cool_key(it), days=3, reason="no_higher_quality")
-            except Exception as e:  # noqa: BLE001
-                print("  mark fail", it.get("series"), it.get("ep"), e)
+        # 标记 no_higher：只写短冷却 + 独立 reason（E611，见 mark_no_higher 说明）
+        marked = mark_no_higher(no_hi)
+        print("  marked=%d cool=%.1fh reason=%s" % (marked, SCREEN_COOL_H, SCREEN_REASON))
         # 重排：candidate(likely) 最前，no_higher(unlikely) 最后
         q["items"] = cand + no_hi
         q["note"] = "screened %s candidate_likely=%d no_higher_unlikely=%d" % (
