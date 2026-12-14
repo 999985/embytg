@@ -43,6 +43,39 @@ HIST = os.path.join(HERE, ".nfo_gap_history.json")
 PLACEHOLDER = re.compile(r"^第\s*\d+\s*[集期]$|^Episode\s*\d+$", re.I)
 
 
+def _tmdb_id_for_dir(sdir):
+    """取剧目录的 tmdb id：目录名 `{tmdb=ID}` 锚点优先，缺失时按剧名查 catalog 兜底。
+
+    2026-12-15 巡检根因：历史剧/特殊来源入库时目录名可能漏写锚点（如「一旦被发现
+    就完了 (2026)」，catalog 里其实有 tmdb_id=327129）。两个源判据以前只认目录名
+    锚点，无锚点就保守判「源有真标题」→ 收尾恒 FAIL、claim 不释放、每天巡检红；
+    E436 给 episode_has_real_title 加了 404 豁免却同样卡在锚点走不到。统一在此兜底，
+    让源判据不再被「命名缺锚点」致盲。catalog 是权威台账，比目录名可靠。
+    """
+    m = re.search(r"\{tmdb=(\d+)\}", sdir)
+    if m:
+        return m.group(1)
+    try:
+        name = os.path.basename(os.path.normpath(sdir))
+        base = re.sub(r"\s*\(\d{4}\)\s*$", "", name).strip()
+        con = sqlite3.connect("file:%s?mode=ro" % os.path.join(HERE, "tg.db"),
+                              uri=True, timeout=5)
+        try:
+            for key in (name, base):
+                if not key:
+                    continue
+                row = con.execute(
+                    "select tmdb_id from catalog where title=? and tmdb_id>0 limit 1",
+                    (key,)).fetchone()
+                if row:
+                    return str(row[0])
+        finally:
+            con.close()
+    except Exception:                                          # noqa: BLE001
+        pass
+    return None
+
+
 def emby(path, timeout=60):
     req = urllib.request.Request(EMBY + path, headers={"X-Emby-Token": TOKEN})
     return json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode())
@@ -119,19 +152,21 @@ def source_placeholders(lib, sdir, season=1, cache={}):
     _key = (sdir, int(season or 1))
     if _key in cache:
         return cache[_key]
-    m = re.search(r"\{tmdb=(\d+)\}", sdir)
-    if not m:
+    tid = _tmdb_id_for_dir(sdir)
+    if not tid:
         cache[_key] = (0, 0)
         return cache[_key]
     try:
         k = CFG["tmdb_api_key"]
         u = "%s/tv/%s/season/%d?api_key=%s&language=zh-CN" % (
-            CFG["tmdb_api"], m.group(1), int(season or 1), k)
+            CFG["tmdb_api"], tid, int(season or 1), k)
         d = json.loads(urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"}),
                                               timeout=25).read().decode())
         names = [e.get("name") or "" for e in d.get("episodes", [])]
         good = sum(1 for n in names if n and not PLACEHOLDER.match(n))
         cache[_key] = (len(names), good)
+    except urllib.error.HTTPError as e:                            # 404=源无此季，视为整季无真标题
+        cache[_key] = (1, 0) if e.code == 404 else (0, 0)
     except Exception:                                              # noqa: BLE001
         cache[_key] = (0, 0)
     return cache[_key]
@@ -159,8 +194,8 @@ def episode_has_real_title(lib, sdir, ep_no, season=None, cache={}):
     key = (sdir, int(season or 0), int(ep_no))
     if key in cache:
         return cache[key]
-    m = re.search(r"\{tmdb=(\d+)\}", sdir)
-    if not m:
+    tid = _tmdb_id_for_dir(sdir)
+    if not tid:
         cache[key] = True                  # 判不了就当有标题（保守：报出来）
         return cache[key]
     try:
@@ -169,7 +204,7 @@ def episode_has_real_title(lib, sdir, ep_no, season=None, cache={}):
             sm = re.search(r"Season\s*(\d+)", sdir, re.I)
             season = int(sm.group(1)) if sm else 1
         u = "%s/tv/%s/season/%d?api_key=%s&language=zh-CN" % (
-            CFG["tmdb_api"], m.group(1), int(season), k)
+            CFG["tmdb_api"], tid, int(season), k)
         d = json.loads(urllib.request.urlopen(
             urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"}),
             timeout=25).read().decode())
