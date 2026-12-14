@@ -108,10 +108,22 @@ def label_of(it):
     return QG.tier_canon(it.get("width"), it.get("height"))
 
 
+def keep_path(items):
+    if len(items) != 2 or unprobed(items) or any((item.get('size') or 0) <= 0 for item in items):
+        return None
+    if len({item['rel'] for item in items}) != 2:
+        return None
+    if len({os.path.dirname(item['rel']) for item in items}) != 1:
+        return None
+    ranked = BP.rank_candidates([dict(item, label=label_of(item)) for item in items])
+    return ranked[0]['rel'] if ranked else None
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--apply", action="store_true")
-    ap.add_argument("--dry-run", action="store_true")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--dry-run", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--min-age-min", type=int, default=30,
                     help="组内任一文件落地不足 N 分钟则跳过（默认 30，防撞正在收尾的 job）")
@@ -131,9 +143,9 @@ def main():
 
     legal = {k: v for k, v in multi.items() if _cls(v) == "version"}
     dups = {k: v for k, v in multi.items() if k not in legal}
-    total_kill = sum(len(v) - 1 for v in dups.values())
-    print("  同集多文件 %d 组（合法多版本 %d 组保留），可删 %d 个真重复"
-          % (len(multi), len(legal), total_kill))
+    winners = {key: keep_path(items) for key, items in dups.items()}
+    print("  同集多文件 %d 组（合法多版本 %d 组保留），可删 %d 个真重复，待核查 %d 组"
+          % (len(multi), len(legal), sum(bool(path) for path in winners.values()), len(dups)))
     for key in sorted(legal):
         print("  保留 %-28s E%-3d：合法多版本 %d 份（C6 同判据，不删）%s"
               % (key[0].split("/")[-1][:28], key[2], len(legal[key]),
@@ -160,15 +172,10 @@ def main():
             print("  跳过 %s E%d：组内有 %.0f 分钟内落地的文件"
                   % (key[0].split("/")[-1][:28], key[2], a.min_age_min))
             continue
-        view = [{"label": label_of(i), "size": i["size"], "duration": i["duration"],
-                 "vcodec": i["vcodec"]} for i in items]
-        ranked = BP.rank_candidates(view)
-        if not ranked:
-            print("  %s E%d：全部候选都不达标，跳过（不冒险删）" % (key[0].split("/")[-1][:24], key[2]))
+        keep_rel = winners[key]
+        if not keep_rel:
+            print("  %s E%d：无法安全选出唯一保留路径，跳过" % (key[0].split("/")[-1][:24], key[2]))
             continue
-        win = ranked[0]
-        keep_rel = next(i["rel"] for i, v in zip(items, view)
-                        if v["size"] == win["size"] and v["label"] == win["label"])
         kill = [i["rel"] for i in items if i["rel"] != keep_rel]
         print("  %-28s E%-3d 留 %s，删 %d 个（%s）"
               % (key[0].split("/")[-1][:28], key[2],
