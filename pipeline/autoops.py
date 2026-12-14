@@ -45,7 +45,8 @@ LOCK = "/tmp/autoops.lock"
 MAX_ACTIONS_PER_CYCLE = 5
 COOLDOWN = {"autoingest_run": 3600, "mount_restart": 1800, "refresh_lib": 600, "purge_trash": 21600,
             "nfo_fill": 1800, "refresh_series": 1800, "restart_container": 1800, "alert": 3600,
-            "gha_watch": 1800, "restart_emby": 1800, "pt_disk_guard": 21600, "pt_seed_topup": 43200}
+            "gha_watch": 1800, "restart_emby": 1800, "pt_disk_guard": 21600, "pt_seed_topup": 43200,
+            "ingest_paused_note": 86400}
 DISK_WARN_GB, DISK_CRIT_GB = 20.0, 12.0
 # PT 下载盘：/opt/pt 里的种下完就一直在做种（H&R 未开启，删种不违约），
 # 不清理会一路吃盘（实测 9.8G 躺着 4 个老种）。低于这个值就清最老的，保留最新 KEEP 个。
@@ -1532,7 +1533,7 @@ def gha_watch(st, f, dry):
     # 但**永远不外发告警**（send_alert 会走 alert.py 的 SMTP 发到用户邮箱）。
     if why:
         audit("gha_watch_retired", code="suppressed", sev="info", msg=why,
-              why="GHA 已退役+上片归韩国阿里云；该判据为过期噪音，按用户指令消除")
+              why="GHA 已退役；该判据为过期噪音，按用户指令消除（§九：本机 slot1/2 是当前数据面）")
         print("  [retired] GHA 看护已停用，仅本地留痕：%s" % why)
     else:
         audit("gha_ok", ep=ep)
@@ -1687,7 +1688,14 @@ def auto_ingest(st, f, dry):
     # 「集数暂时不涨」是正常状态不是故障。这里整体退役该路由：只本地留痕，绝不发外发告警。
     # 韩国 runner 的健康由 runner_report.py(只报告不邮件) + 韩国侧 healthcheck.sh 负责，不归本脚本。
     if os.path.exists(os.path.join(HERE, ".oracle_media_ingest.disabled")):
-        audit("ingest_paused", code="no_op", why="本机入库已停用；上片归韩国阿里云 runner；GHA 已退休，不再做 GHA 看护/停摆告警")
+        # 2026-12-15 更正（§九/ingest_quota.enabled）：韩国 runner 早已退役，本机 slot1/2 才是数据面。
+        # 旧文案「上片归韩国阿里云 runner」每 40min 写一行（33 天 1229 行）既违反禁令又是纯噪音。
+        # 降噪：只在冷却到期时留痕一次（每天最多一条），对外口径与 ingest_quota 一致。
+        if cooled(st, "ingest_paused_note"):
+            audit("ingest_paused", code="no_op",
+                  why="本机入库未停用：slot1/2 是当前数据面（ingest_quota.enabled 口径）；"
+                      "GHA 及退役上片路由均已停用，该路由 no_op 仅本地留痕、不外发告警")
+            mark(st, "ingest_paused_note")
         return
     if not cooled(st, "autoingest_run"):
         return
