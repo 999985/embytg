@@ -400,11 +400,18 @@ def sweep_slot_leases(apply=False, grace=180, now=None):
         if GS._hb_fresh(run_id, max_age=grace):                # 持有者活着
             continue
         # 心跳文件可能被子进程遗落/被清掉，而上传还在跑（run_one 只绑父进程存活，
-        # 心跳子进程自己先没了就没有新心跳）。再加一条硬证据：run_id 出现在某个
-        # 活进程 argv 里（gha_upload.py --job work/<run_id>/job.json）。
+        # 心跳子进程自己先没了就没有新心跳）。再加一条硬证据：持有者进程是否还活着。
+        # 2026-12-15（03:2x，E628）：原来这里调 autofix._run_in_cmdline()，只认 argv
+        # 里带 runner 标记（gha_upload/run_one/gha_next3/pc_upload）的进程。夜间补版
+        # emos-night-<pid> 的 run_id 是**内部 PID**，不在 argv 里，脚本名 emos_night.py
+        # 也不在那四个标记里 → 三重判活全落空 → 活着的 slot1 租约被当僵尸释放
+        # （autofix.jsonl 02:35/03:05 两轮 fixed slot1.lock，实况 PID 3902460 仍在跑
+        # emos_import.py）。slot1 是 Shadrach 永久号，一旦被别的 lane 领到 → 双 IP
+        # 并发 → AuthKeyDuplicated，不可逆。
+        # 改用 gha_state._run_is_alive()——与 acquire_slot 判活同一个函数（单一真源），
+        # 且已覆盖「<name>-<pid> 按 pid 判活 / 心跳优先 / argv 完整匹配」三种情形。
         try:
-            import autofix as _AF
-            if _AF._run_in_cmdline(run_id):
+            if GS._run_is_alive(run_id):
                 continue
         except Exception:                                      # noqa: BLE001
             pass

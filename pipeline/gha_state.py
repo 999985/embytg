@@ -1787,7 +1787,15 @@ def _run_is_alive(run_id):
     # 只靠下面的 argv 匹配永远查不到 → 被判孤儿 → 别的 lane 抢走同一个 TG 账号。
     # 实测：emos 领到 slot1 后 slot1.lock 凭空消失，同一账号上出现两条上传通道。
     _head, _sep, _pid = rid.rpartition("-")
-    if _sep and _pid.isdigit() and _head.replace("_", "").isalnum():
+    # 2026-12-15（E628）：head 允许连字符。原来的 `replace("_","").isalnum()` 把
+    # `emos-night-3902460` 判成「不是 <name>-<pid> 形式」——因为 `emos-night`
+    # 含 `-`，isalnum() 为 False → 进不了按 pid 判活分支 → 活着的夜间补版进程
+    # 被当死人，slot1 租约被 sweep_slot_leases 释放（双 IP / AuthKeyDuplicated）。
+    # 合法的 <name>-<pid> 前缀还可以带 `-`（emos-night / next3 等），只要求每个
+    # 字符是字母/数字/下划线/连字符即可；仍然挡住 `20261214_...-slot2-new-9cc63f`
+    # 这类尾段是随机串（非纯数字）的 run_id，不误伤。
+    _head_ok = bool(_head) and all(c.isalnum() or c in "_-" for c in _head)
+    if _sep and _pid.isdigit() and _head_ok:
         try:
             os.kill(int(_pid), 0)
             return True
