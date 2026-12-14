@@ -1462,7 +1462,9 @@ if [ "$UPLOAD_OK" != "1" ]; then
             | tail -1 | tr -d '\r' | cut -c1-180)
   case "$UP_ERR" in
     *AuthKeyDuplicated*|*AUTH_KEY_DUPLICATED*|*AUTH_KEY_UNREGISTERED*)
-      ssh_o "cd /opt/embytg/pipeline && python3 accounts.py event --slot $SLOT --kind auth_dup" \
+      # B-2026-12-14-02：上报必须带 run/host，否则台账里只有槽号，
+      # 事后在 work/<run_id>/upload.log 里对不上原文（07:45 那次就是这样丢的）。
+      ssh_o "cd /opt/embytg/pipeline && EMBYTG_ACTOR=run_one python3 accounts.py event --slot $SLOT --kind auth_dup --detail 'run=${RUN_KEY:-?} host=$(hostname) rc=${UPLOAD_RC:-?}'" \
         >>"$BASE/logs/account_event.log" 2>&1 || true
       log "ACCOUNT_AUTH_DUP slot=$SLOT 已上报账号台账（连续 2 次将隔离并 P1）"
       ;;

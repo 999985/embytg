@@ -155,6 +155,98 @@ def source_health(reqs):
             for h, v in per_host.items()}
 
 
+def ep_id_human(video_id):
+    """把两种历史失败键格式变成人可读的一行（报表要点名到具体集）。
+
+    `tv|id:37270|(1, 2)|1080p` / `fill-ep:49294:S1:E5` → `tmdb37270 S01E02`。
+    解析不了就原样返回（宁可难看，不要丢条目）。
+    """
+    try:
+        import gha_state as _GS
+        ident = _GS.parse_ep_identity(video_id)
+        if ident:
+            return "tmdb%d S%02dE%02d" % ident
+    except Exception:                                          # noqa: BLE001
+        pass
+    return str(video_id or "?")
+
+
+def ep_fail_breakdown(ep_fail, now=None):
+    """把按集失败表按「原因类别 × 退避阶梯」拆开 —— 报表与改进清单的**唯一判据**。
+
+    两次踩过的坑，都是把不同性质的东西数在一起，导致清单指错方向：
+      · 2026-11-19（类别维度）：upload_failed（我方 TG 上传抖动）被写成「源站缺片」。
+      · 2026-12-14（时间维度）：只要 `next_check` 没到期就数进「源站缺片退避」，
+        于是刚失败 1~2 次、冷却 1 天的**正常重试**每天把这条抬到 P1（505/622/62/37），
+        建议「标 DEAD 60 天」—— 正确做法是等它自己升级。
+    长期与否只认退避阶梯本身（`gha_state.ep_cool_days`），不另定阈值：
+    冷却天数 >= `EP_FAIL_LONG_DAYS`（默认 3 天，env 可覆盖）才算长期缺片。
+    """
+    import gha_state as _GS
+    now = time.time() if now is None else now
+    cooling = [k for k, v in (ep_fail or {}).items()
+               if isinstance(v, dict) and now < float(v.get("next_check") or 0)]
+    cls_of = {k: _GS.ep_fail_class((ep_fail.get(k) or {}).get("reason")) for k in cooling}
+    src = [k for k in cooling if cls_of.get(k) == "src"]
+    slow = [k for k in cooling if cls_of.get(k) == "slow"]
+    ours = [k for k in cooling if k not in set(src) and k not in set(slow)]
+
+    def _cool_days_of(k):
+        r = ep_fail.get(k) or {}
+        try:
+            n = int(r.get("fails_cls") or r.get("fails") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        try:
+            return float(_GS.ep_cool_days(n))
+        except Exception:                                          # noqa: BLE001
+            return 0.0
+
+    long_days = float(_GS.EP_FAIL_LONG_DAYS)
+    src_long = [k for k in src if _cool_days_of(k) >= long_days]
+    src_short = [k for k in src if k not in set(src_long)]
+    return {"cooling": cooling, "cls_of": cls_of, "src": src, "slow": slow,
+            "ours": ours, "src_long": src_long, "src_short": src_short,
+            "long_days": long_days}
+
+
+def ep_long_backlog(rep_ep_fail):
+    """长期缺片才派 P1 活，且点名到集；短退避再多也不派（会自愈）。
+
+    阈值 `EMBYTG_SELF_AUDIT_LONG_MIN`（默认 5）。返回 None = 无此项。
+    """
+    n_long = int(rep_ep_fail.get("cooling_src_long") or 0)
+    if n_long < int(os.environ.get("EMBYTG_SELF_AUDIT_LONG_MIN") or 5):
+        return None
+    names = "、".join(ep_id_human(k) for k in (rep_ep_fail.get("long_items") or [])[:5]) or "—"
+    return {"p": 1,
+            "item": "%d 集在**源站缺片长期退避**里（另有 %d 集短退避=正常重试）"
+                    % (n_long, int(rep_ep_fail.get("cooling_src_short") or 0)),
+            "why": "冷却已按阶梯拉到 >=%.0f 天：这些集在多个冷却周期都下不动，再撞只是烧配额。"
+                   "点名：%s" % (float(rep_ep_fail.get("long_days") or 3), names),
+            "fix": "逐条先在源站复核该集是 404 缺片还是路径/画质选错（src_guard 点名搜）；"
+                   "确认源站真没有才标 DEAD（60 天），有片则换源重试。短退避不要动",
+            "cost": "小"}
+
+
+def src_latency_ordering_present(src=None):
+    """慢源后置是否真的在排序里（判据与实现同源，避免清单指向已完成的事）。
+
+    2026-11-25 起 `gha_state.eligible_sources()` 的排序键第三位是
+    `slow = 1 if lat_ms >= SRC_SLOW_MS`；`src_guard.order()` 同口径。
+    这里读那段源码做判断：**被回退/重写掉时清单会自动重新派活**，
+    不需要在文档里再抄一份「已实现」的结论（抄了必然漂）。
+    """
+    if src is None:
+        try:
+            import inspect
+            import gha_state as _GS
+            src = inspect.getsource(_GS.eligible_sources)
+        except Exception:                                          # noqa: BLE001
+            return True      # 读不到就别派活（宁可少报，不制造重复劳动）
+    return ("lat_ms" in src) and ("slow" in src)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--window-days", type=int, default=7)
@@ -250,19 +342,14 @@ def main():
         ep_fail = {}
     _now = time.time()
     _today = time.strftime("%Y-%m-%d")
-    _cooling = [k for k, v in ep_fail.items()
-                if isinstance(v, dict) and _now < float(v.get("next_check") or 0)]
-    # 2026-11-19：冷却条目必须按类别拆开报。原来一律写成「源站长期缺片」，
-    # 而实测 48/81 条是 upload_failed —— 报表把人指向「换源/标 DEAD」，
-    # 真问题（TG 上传通道）反而看不见。类别判定与 gha_state.ep_fail_class 同一实现。
-    # 2026-11-21：再加一档 slow（源站慢、文件在）—— 它既不是缺片也不是我方故障，
-    # 混进任何一边都会让清单指错方向（实测 20 条在冷却里 10 条是它）。
-    import gha_state as _GS
-    _cls_of = {k: _GS.ep_fail_class((ep_fail.get(k) or {}).get("reason")) for k in _cooling}
-    _cool_src = [k for k in _cooling if _cls_of.get(k) == "src"]
-    _cool_slow = [k for k in _cooling if _cls_of.get(k) == "slow"]
-    _cool_ours = [k for k in _cooling
-                  if k not in set(_cool_src) and k not in set(_cool_slow)]
+    _b = ep_fail_breakdown(ep_fail, _now)
+    _cooling = _b["cooling"]
+    _cls_of = _b["cls_of"]
+    _cool_src = _b["src"]
+    _cool_slow = _b["slow"]
+    _cool_ours = _b["ours"]
+    _cool_src_long = _b["src_long"]
+    _cool_src_short = _b["src_short"]
     _today_fail = [k for k, v in ep_fail.items()
                    if isinstance(v, dict)
                    and time.strftime("%Y-%m-%d", time.localtime(float(v.get("last") or 0))) == _today]
@@ -276,6 +363,11 @@ def main():
         "total": len(ep_fail), "cooling": len(_cooling), "today": len(_today_fail),
         "cooling_src": len(_cool_src), "cooling_slow": len(_cool_slow),
         "cooling_ours": len(_cool_ours),
+        # 2026-12-14：比例分开报 —— 短退避是正常重试，长期才是缺口
+        "cooling_src_long": len(_cool_src_long),
+        "cooling_src_short": len(_cool_src_short),
+        "long_days": float(_b["long_days"]),
+        "long_items": sorted(_cool_src_long)[:8],
         "by_reason": collections.Counter(
             str(v.get("reason") or "?")[:40] for v in ep_fail.values()
             if isinstance(v, dict)).most_common(5),
@@ -326,11 +418,10 @@ def main():
                           % (rep["prod"]["episodes"], _split),
                    "fix": _advice,
                    "cost": "中"})
-    if rep["ep_fail"].get("cooling_src", 0) >= 20:
-        bl.append({"p": 1, "item": "%d 集在**源站缺片**退避里" % rep["ep_fail"]["cooling_src"],
-                   "why": "源站侧反复失败，已按指数退避冷却；冷却期满还会再撞，除非换源或标 DEAD",
-                   "fix": "缺口报告里标 DEAD（60 天不再尝试）+ 对这批剧换源站；原因分布见 §4",
-                   "cost": "小"})
+    # 2026-12-14：**只对「长期」派活**，且点名到集（判据在 ep_long_backlog 单处）。
+    _long_item = ep_long_backlog(rep["ep_fail"])
+    if _long_item:
+        bl.append(_long_item)
     if rep["ep_fail"].get("cooling_slow", 0) >= 3:
         _n_slow = rep["ep_fail"]["cooling_slow"]
         bl.append({"p": 1 if _n_slow >= 10 else 2,
@@ -354,10 +445,17 @@ def main():
                    "fix": "upload_failed→看 runner 日志/orphan_finish；source_*→换源",
                    "cost": "小"})
     slow = [h for h, v in rep["sources"].items() if v["avg_ms"] > 3000]
-    if slow:
-        bl.append({"p": 2, "item": "源响应慢：%s" % ",".join(slow[:3]),
-                   "why": "平均 > 3s，拖慢整条入库链",
-                   "fix": "在 src_guard 里按 avg 延迟加权排序（慢源后置）",
+    # 2026-12-14（自省）：**改进清单不许指向已经存在的机制。** 这条从 12-11 起
+    # 每天重复「在 src_guard 里按 avg 延迟加权排序（慢源后置）」，可它 2026-11-25
+    # 就上线了：`gha_state.eligible_sources()` 的排序键第三位就是
+    # `slow = 1 if lat_ms >= SRC_SLOW_MS`（EMA 由 charge_guard 落盘、跨日保留），
+    # `src_guard.order()` 同口径。照着这条「再实现一遍」只会改坏现有排序。
+    # 判据与代码同源：先读那段的实现，确实没有才派活（被回退时会自动重新出现）。
+    if slow and not src_latency_ordering_present():
+        bl.append({"p": 2, "item": "源响应慢：%s（且慢源后置未实现）" % ",".join(slow[:3]),
+                   "why": "平均 > 3s，拖慢整条入库链；eligible_sources 里没有按延迟排序",
+                   "fix": "在 gha_state.eligible_sources / src_guard.order 的排序键加 lat_ms，"
+                          "阈值用 SRC_SLOW_MS（env 可覆盖）；先跑单测再上生产",
                    "cost": "小"})
     lowsrc = [h for h, v in rep["sources"].items()
               if v["n"] - v.get("miss", 0) >= 5 and v.get("rate_ok", v["rate"]) < 50]
@@ -426,6 +524,13 @@ def main():
     for h, v in sorted(rep["sources"].items(), key=lambda x: -x[1]["n"])[:8]:
         lines.append("- %-24s %4d 次  成功率 %5.1f%%（剔除404 %5.1f%%，缺片 %d）  平均 %d ms"
                      % (h, v["n"], v["rate"], v.get("rate_ok", v["rate"]), v.get("miss", 0), v["avg_ms"]))
+    if rep["sources"]:
+        _sl = [h for h, v in rep["sources"].items() if v.get("avg_ms", 0) > 3000]
+        if _sl:
+            lines.append("- 慢源（avg>3s）：%s —— 已在 eligible_sources 排序里后置"
+                         "（lat_ms 第三顺位，%s）"
+                         % ("、".join(_sl[:4]),
+                            "实现已确认" if src_latency_ordering_present() else "实现缺失→见改进清单"))
     lines.append("")
     lines.append("## 巡检/自愈")
     o = rep["ops"]
@@ -435,9 +540,14 @@ def main():
     lines.append("")
     lines.append("## 失败记忆 / 队列停泊")
     e = rep["ep_fail"]
-    lines.append("- 按集退避表 %d 条：冷却中 %d / 今日新增失败 %d"
+    lines.append("- 按集退避表 %d 条：冷却中 %d（源站长期 %d / 源站短 %d = 正常重试）/ 今日新增失败 %d"
                  "（旧表 `.autoingest_failed` %d 条属退役链路，只留痕不派活）"
-                 % (e["total"], e["cooling"], e["today"], e["legacy_retired"]))
+                 % (e["total"], e["cooling"], e.get("cooling_src_long", 0),
+                    e.get("cooling_src_short", 0), e["today"], e["legacy_retired"]))
+    if e.get("long_items"):
+        lines.append("- 长期缺片点名（>=%.0f 天退避）：%s"
+                     % (e.get("long_days") or 3,
+                        "、".join(ep_id_human(k) for k in e["long_items"])))
     if e["by_reason"]:
         lines.append("- 失败原因：" + "；".join("%s ×%d" % (r, n) for r, n in e["by_reason"]))
     pk = rep.get("parked") or {}

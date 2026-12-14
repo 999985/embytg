@@ -27,12 +27,14 @@ CLI：
     python3 accounts.py event --slot 3 --kind relogin_ok
     python3 accounts.py set --slot 3 --state parked --until 2026-12-15T08:00
     python3 accounts.py set --slot 3 --state active
+    python3 accounts.py history [--slot 3]   # 谁在几点把谁改成什么（追责用）
 """
 import argparse
 import datetime
 import fcntl
 import json
 import os
+import socket
 import sys
 import time
 
@@ -53,6 +55,32 @@ DEFAULT = {
 
 # 连续多少次 AuthKeyDuplicated 判为「需要人重登」
 AUTH_DUP_LIMIT = int(os.getenv("EMBYTG_AUTH_DUP_LIMIT", "2"))
+# 每条历史只留最近 N 条：台账要能回答「谁在几点把谁放出来的」，但不得无限长
+HIST_MAX = int(os.getenv("EMBYTG_ACCOUNT_HIST", "5"))
+
+
+def _who():
+    """谁在动这本账：脚本名 / PID / 主机。
+
+    B-2026-12-14-02 的教训：07:45 刚判 needs_relogin，07:52 隔离就没了，
+    却查不到是谁清的 —— 因为 record_event 收了 detail 从不落盘、set_state
+    什么都不记。任何状态变化现在都留痕，且带调用方身份。
+    """
+    src = os.getenv("EMBYTG_ACTOR") or ""
+    if not src:
+        # `python3 -m unittest` 这类 argv[0] 不带 .py，退到第一个 .py 参数，
+        # 再不行就用解释器名 —— 宁可粗也不能空。
+        cand = [os.path.basename(x) for x in sys.argv if x]
+        src = next((c for c in cand if c.endswith(".py")), "") or cand[0] if cand else "python"
+    return {"src": (src or "python")[:60], "pid": os.getpid(),
+            "host": socket.gethostname()[:40]}
+
+
+def _push(bucket, entry):
+    """只留最近 HIST_MAX 条（默认 5），防止台账随事件无限膨胀。"""
+    bucket.append(entry)
+    if len(bucket) > HIST_MAX:
+        del bucket[:-HIST_MAX]
 
 
 def _blank(slot):
@@ -133,6 +161,8 @@ def record_event(slot, kind, detail=""):
             a = acc.setdefault("auth_dup", {"count": 0, "last_ts": 0})
             a["count"] = int(a.get("count") or 0) + 1
             a["last_ts"] = now
+            _push(a.setdefault("history", []),
+                  dict(ts=now, detail=detail, count=a["count"], **_who()))
             if a["count"] >= AUTH_DUP_LIMIT:
                 acc["state"] = "needs_relogin"
                 acc["state_reason"] = "AuthKeyDuplicated x%d" % a["count"]
@@ -148,21 +178,32 @@ def record_event(slot, kind, detail=""):
         else:
             raise ValueError("未知事件: %s" % kind)
         acc["updated"] = now
-        return old, state_of(acc, now)
+        new = state_of(acc, now)
+        if old != new:
+            _push(acc.setdefault("state_history", []),
+                  dict(ts=now, frm=old, to=new, reason=acc.get("state_reason") or kind,
+                       detail=detail, kind=kind, **_who()))
+        return old, new
 
     return _with_lock(_apply)
 
 
-def set_state(slot, state, until=None, reason=""):
+def set_state(slot, state, until=None, reason="", detail=""):
+    """人工/脚本改状态 —— **每一次都留痕**，含 from→to、原因、调用方。"""
     slot = str(slot)
 
     def _apply(d):
         acc = d["accounts"].setdefault(slot, _blank(slot))
+        old = state_of(acc)
+        now = int(time.time())
         acc["state"] = state
         acc["state_reason"] = reason
         acc["state_until"] = int(until or 0)
-        acc["updated"] = int(time.time())
-        return state_of(acc)
+        acc["updated"] = now
+        _push(acc.setdefault("state_history", []),
+              dict(ts=now, frm=old, to=state, reason=reason or "set",
+                   detail=detail, kind="set", **_who()))
+        return state_of(acc, now)
 
     return _with_lock(_apply)
 
@@ -194,6 +235,10 @@ def main():
                     choices=("active", "needs_relogin", "parked", "disabled"))
     st.add_argument("--until", default="")
     st.add_argument("--reason", default="")
+    st.add_argument("--detail", default="")
+    hi = sub.add_parser("history")
+    hi.add_argument("--slot", default="")
+    hi.add_argument("--n", type=int, default=5)
     a = ap.parse_args()
 
     if a.cmd == "show":
@@ -223,14 +268,44 @@ def main():
                 import alert as A
                 A.alert("P1", "account_needs_relogin",
                         "slot%s 连续 AuthKeyDuplicated，已隔离（需人重新登录）" % a.slot,
-                        {"slot": a.slot, "src": "accounts"})
+                        {"slot": a.slot, "src": "accounts",
+                         # B-2026-12-14-02 ②：告警必须带 run/host，才能回到
+                         # work/<run_id>/upload.log 里对出原文（07:45 那次全仓零命中）
+                         "detail": (a.detail or "")[:180]})
             except Exception:                               # noqa: BLE001
                 pass
         return 0
 
     if a.cmd == "set":
-        s = set_state(a.slot, a.state, _parse_until(a.until), a.reason)
+        s = set_state(a.slot, a.state, _parse_until(a.until), a.reason, a.detail)
         print("slot%s → %s" % (a.slot, s))
+        return 0
+
+    if a.cmd == "history":
+        # 追责视图：每一条都带 「时间 / from→to / 原因 / 谁（src pid@host）」
+        want = ([a.slot] if a.slot else
+                sorted(load()["accounts"], key=lambda k: int(k)))
+        for slot in want:
+            acc = load()["accounts"].get(slot) or {}
+            print("== slot%s %s (%s)" % (slot, acc.get("state") or "-",
+                                         acc.get("username") or acc.get("user_id") or "-"))
+            rows = (acc.get("state_history") or [])[-a.n:]
+            if not rows:
+                print("   （无状态变更记录）")
+            for r in rows:
+                print("   %s  %s → %s  %s%s  by %s pid=%s@%s"
+                      % (time.strftime("%m-%d %H:%M", time.localtime(r.get("ts") or 0)),
+                         r.get("frm") or "?", r.get("to") or "?",
+                         r.get("reason") or "", ("  "+str(r.get("detail"))[:80]) if r.get("detail") else "",
+                         r.get("src") or "?", r.get("pid") or "-", r.get("host") or "-"))
+            dup = ((acc.get("auth_dup") or {}).get("history") or [])[-a.n:]
+            if dup:
+                print("   auth_dup:")
+                for r in dup:
+                    print("     %s  #%s  %s  by %s pid=%s@%s"
+                          % (time.strftime("%m-%d %H:%M", time.localtime(r.get("ts") or 0)),
+                             r.get("count"), (r.get("detail") or "")[:80],
+                             r.get("src") or "?", r.get("pid") or "-", r.get("host") or "-"))
         return 0
     raise SystemExit(2)
 

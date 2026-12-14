@@ -1390,6 +1390,12 @@ EP_FAIL_TRIP = int(os.environ.get("EP_FAIL_TRIP") or 3)      # 连续失败几�
 EP_FAIL_COOL_DAYS = float(os.environ.get("EP_FAIL_COOL_DAYS") or 1.0)   # 触发后的基准冷却
 EP_FAIL_COOL_MAX_DAYS = float(os.environ.get("EP_FAIL_COOL_MAX_DAYS") or 30.0)
 EP_FAIL_PRUNE_DAYS = float(os.environ.get("EP_FAIL_PRUNE_DAYS") or 90.0)
+# 2026-12-14（自省）：**「短退避」不是「长期缺片」**。报表侧一直只数
+# `next_check` 未到期的条数，于是每天刚失败第 1~2 次（冷却 1 天）的正常重试
+# 也被写成「N 集在源站缺片退避里」并升 P1，建议「标 DEAD 60 天」—— 四天连续
+# 62/505/622/37 次误报，真正该长的条目反而被这堆短退避淹掉。
+# 判据唯一真源 = 退避阶梯本身（ep_cool_days）：冷却天数 >= 本值才算「长期」。
+EP_FAIL_LONG_DAYS = float(os.environ.get("EMBYTG_EP_FAIL_LONG_DAYS") or 3.0)
 # 2026-11-19（自省）：冷却必须按**原因类别**分开。实测 `.gha_ep_fail.json` 81 条里
 # 48 条原因是 `upload_failed` —— 那是**我们自己**的 TG 上传失败（重试就能好），
 # 却被套上了「源站缺片」那套 1→2→4→8→30 天的指数退避：一次上传抖动就把这一集
