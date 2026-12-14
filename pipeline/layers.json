@@ -150,6 +150,7 @@
   "catalog_enrich.py",
   "catalog_ep_backfill.py",
   "catalog_sync.py",
+  "catalog_v2.py",
   "channel_fill.py",
   "check_caps.py",
   "check_endings.py",
