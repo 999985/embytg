@@ -962,11 +962,16 @@ def _session_slots():
     # 2026-12-14：**账号级隔离**。`accounts.json` 里 needs_relogin/parked/disabled
     # 的槽不参与候选 —— AuthKeyDuplicated 会作废整个授权，只靠 worker_health 剔除
     # 「worker」挡不住同一个号换台机器再试一次。台账是账号的唯一真源。
+    #
+    # E624：台账**读不出来**时按「一个槽都别用」处理（宁可这一轮空转），
+    # 不许 `except: _blocked=set()` —— 那等于「没有任何号被隔离」，
+    # 会让已判死的号再被派活（AuthKeyDuplicated 是永久废号，红线）。
     try:
         import accounts as ACC
         _blocked = ACC.blocked_slots()
-    except Exception:                                      # noqa: BLE001
-        _blocked = set()
+    except Exception as _e:                                # noqa: BLE001
+        log("ACCOUNTS_UNREADABLE %s：本轮不派活（账号隔离状态未知）" % str(_e)[:160])
+        return []
     return sorted(slots - reserved_slots() - remote_slots() - _blocked)
 
 

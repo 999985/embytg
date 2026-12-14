@@ -96,12 +96,37 @@ def _empty():
             "accounts": {k: _blank(k) for k in DEFAULT}}
 
 
-def load():
+class LedgerCorrupt(RuntimeError):
+    """账本文件存在但读不出来。**绝不当成空账继续写** —— 那会把隔离状态清零。"""
+
+
+def _parse_raw():
+    """读原始账本。返回 (dict|None, err)：文件不存在 → (None, None)。"""
+    if not os.path.exists(PATH):
+        return None, None
     try:
-        d = json.load(open(PATH, encoding="utf-8"))
-    except (OSError, ValueError):
+        with open(PATH, encoding="utf-8") as fh:
+            return json.load(fh), None
+    except (OSError, ValueError) as e:            # noqa: BLE001
+        return None, e
+
+
+def load():
+    """读账本（只读用途）。
+
+    文件不存在 → 空账（首次运行）。
+    文件存在但**读不出来** → 也不当成空账用：打一行 stderr，返回空账只为让读侧
+    不炸；写路径 `_with_lock()` 会拒绝继续，见那里的注释。
+    """
+    d, err = _parse_raw()
+    if err is not None:
+        sys.stderr.write("accounts: 账本读不出来（%s）—— 本次按「无隔离信息」处理，"
+                         "写入会被拒绝，先人工修 %s\n" % (err, PATH))
+        return _empty()
+    if d is None:
         return _empty()
     if not isinstance(d, dict) or "accounts" not in d:
+        sys.stderr.write("accounts: 账本结构不对（缺 accounts）—— 写入会被拒绝\n")
         return _empty()
     for k in DEFAULT:
         d["accounts"].setdefault(k, _blank(k))
@@ -118,10 +143,26 @@ def _save(d):
 
 
 def _with_lock(fn):
+    """读-改-写，全程持锁。
+
+    2026-12-14（E624）：账本**存在但读不出来**时拒绝写入，而不是拿空账覆盖。
+    实测 `load()` 读失败会安静返回空账，紧接着任一次 `record_event(ok)` 就把
+    整本写回「全部 active」—— 07:45 判的 needs_relogin 就是这么在 07:52 消失的
+    （B-2026-12-14-02）。隔离是安全语义，读不到就当没隔离等于自己把闸门拆了。
+    """
     os.makedirs(os.path.dirname(PATH), exist_ok=True)
     with open(PATH + ".lock", "a+") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
-        d = load()
+        d, err = _parse_raw()
+        if err is not None:
+            raise LedgerCorrupt("账号台账读不出来（%s）：拒绝用空账覆盖 %s" % (err, PATH))
+        if d is None:
+            d = _empty()
+        elif not isinstance(d, dict) or "accounts" not in d:
+            raise LedgerCorrupt("账号台账结构不对（缺 accounts）：拒绝覆盖 %s" % PATH)
+        else:
+            for k in DEFAULT:
+                d["accounts"].setdefault(k, _blank(k))
         out = fn(d)
         _save(d)
         return out
@@ -137,10 +178,20 @@ def state_of(acc, now=None):
 
 
 def blocked_slots(now=None):
-    """被挡的槽号集合（needs_relogin / parked 未到期 / disabled）。"""
+    """被挡的槽号集合（needs_relogin / parked 未到期 / disabled）。
+
+    E624：账本读不出来时**抛错**而不是返回空集。空集 = 「没有任何号被隔离」，
+    调度会把一个已被判 AuthKeyDuplicated 的号重新派活 → 号直接废掉（红线）。
+    读侧调用方必须明确选择失败方向，不许静默当成「没隔离」。
+    """
     now = time.time() if now is None else now
+    d, err = _parse_raw()
+    if err is not None:
+        raise LedgerCorrupt("账号台账读不出来（%s）：无法判断哪些号被隔离" % (err,))
+    if not isinstance(d, dict) or "accounts" not in d:
+        raise LedgerCorrupt("账号台账结构不对（缺 accounts）：无法判断哪些号被隔离")
     out = set()
-    for slot, acc in load()["accounts"].items():
+    for slot, acc in d["accounts"].items():
         if state_of(acc, now) in ("needs_relogin", "parked", "disabled"):
             out.add(int(slot))
     return out
@@ -256,11 +307,19 @@ def main():
         return 0
 
     if a.cmd == "blocked":
-        print(" ".join(str(x) for x in sorted(blocked_slots())))
+        try:
+            print(" ".join(str(x) for x in sorted(blocked_slots())))
+        except LedgerCorrupt as e:
+            sys.stderr.write("%s\n" % e)
+            return 3
         return 0
 
     if a.cmd == "event":
-        old, new = record_event(a.slot, a.kind, a.detail)
+        try:
+            old, new = record_event(a.slot, a.kind, a.detail)
+        except LedgerCorrupt as e:
+            sys.stderr.write("%s\n" % e)
+            return 3
         print("slot%s %s → %s" % (a.slot, old, new))
         if a.kind == "auth_dup" and new == "needs_relogin":
             try:
@@ -277,7 +336,11 @@ def main():
         return 0
 
     if a.cmd == "set":
-        s = set_state(a.slot, a.state, _parse_until(a.until), a.reason, a.detail)
+        try:
+            s = set_state(a.slot, a.state, _parse_until(a.until), a.reason, a.detail)
+        except LedgerCorrupt as e:
+            sys.stderr.write("%s\n" % e)
+            return 3
         print("slot%s → %s" % (a.slot, s))
         return 0
 

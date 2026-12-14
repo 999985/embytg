@@ -592,7 +592,12 @@ class H(http.server.SimpleHTTPRequestHandler):
             body = json.loads(self.rfile.read(ln).decode() or "{}")
         except Exception:                                      # noqa: BLE001
             body = {}
-        if u.path == "/api/fav":
+        if u.path == "/api/v2/watchlist":
+            try:
+                self._json(catalog_v2.watchlist(body))
+            except (ValueError, TypeError, OverflowError):
+                self.send_error(400, "invalid watchlist request")
+        elif u.path == "/api/fav":
             self._json(api_toggle("fav", body))
         elif u.path == "/api/req":
             self._json(api_toggle("req", body))
