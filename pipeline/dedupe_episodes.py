@@ -40,6 +40,7 @@ DB = os.path.join(HERE, "tg.db")
 sys.path.insert(0, HERE)
 import best_pick as BP                                        # noqa: E402
 import invariant_audit as IA                                  # noqa: E402  C6 同一判据
+import quality_gate as QG                                     # noqa: E402
 
 
 def load():
@@ -104,14 +105,7 @@ def unprobed(items):
 
 
 def label_of(it):
-    nm = os.path.basename(it["rel"]).lower()
-    if "2160" in nm or (it["width"] or 0) >= 3000 or (it["height"] or 0) >= 1800:
-        return "2160p"
-    if "1080" in nm or (it["width"] or 0) >= 1700:
-        return "1080p"
-    if "720" in nm or (it["width"] or 0) >= 1200:
-        return "720p"
-    return "sd"
+    return QG.tier_canon(it.get("width"), it.get("height"))
 
 
 def main():

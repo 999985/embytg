@@ -59,6 +59,8 @@ def quality_class(label, mbps):
     lab = str(label or "").lower()
     if "2160" in lab or "4k" in lab:
         return "hq2160" if mbps >= FLOOR["2160p"] else "fake"
+    if "1440" in lab:
+        return "ok1440" if mbps >= FLOOR["1440p"] else "low"
     if "1080" in lab:
         return "ok1080" if mbps >= FLOOR["1080p"] else "low"
     if mbps >= FLOOR["1080p"]:
@@ -85,6 +87,8 @@ def tier_of(label):
     lab = str(label or "").lower()
     if "2160" in lab or "4k" in lab:
         return "2160p"
+    if "1440" in lab:
+        return "1440p"
     if "1080" in lab:
         return "1080p"
     if "720" in lab:
@@ -103,7 +107,7 @@ def rank_key(cand, ref_sec=REF_SEC):
     dur = float(cand.get("duration") or 0)
     mbps = float(cand.get("mbps") or 0) or estimate_mbps(size, dur, ref_sec)
     cls = quality_class(cand.get("quality") or cand.get("label"), mbps)
-    tier = {"hq2160": 3, "ok1080": 2, "low": 1}.get(cls, 0)
+    tier = {"hq2160": 4, "ok1440": 3, "ok1080": 2, "low": 1}.get(cls, 0)
     codec = CODEC_RANK.get(_norm_codec(cand.get("vcodec") or cand.get("codec")), 0)
     # E248：标准档优先 —— 达标的 1080p 胜过不达标的 2160p（同一集只有一份时，
     # 宁可要看得清的 1080p，也不要糊的「4K」）。

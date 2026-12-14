@@ -188,6 +188,8 @@ def blocked_slots(now=None):
     d, err = _parse_raw()
     if err is not None:
         raise LedgerCorrupt("账号台账读不出来（%s）：无法判断哪些号被隔离" % (err,))
+    if d is None:
+        return set()                    # 首次运行，无账本 = 无隔离
     if not isinstance(d, dict) or "accounts" not in d:
         raise LedgerCorrupt("账号台账结构不对（缺 accounts）：无法判断哪些号被隔离")
     out = set()

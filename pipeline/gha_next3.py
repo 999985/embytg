@@ -970,7 +970,21 @@ def _session_slots():
         import accounts as ACC
         _blocked = ACC.blocked_slots()
     except Exception as _e:                                # noqa: BLE001
-        log("ACCOUNTS_UNREADABLE %s：本轮不派活（账号隔离状态未知）" % str(_e)[:160])
+        print("ACCOUNTS_UNREADABLE %s：本轮不派活（账号隔离状态未知）" % str(_e)[:160],
+              file=sys.stderr, flush=True)
+        # 静默空转等于慢性停摆：必须让人看到（P1 去重按 code，6h 最多一条）
+        # 只对**生产账本**报警：EMBYTG_ACCOUNTS 被指到临时文件时是脚本/自检在跑，
+        # 否则一次 dry-run 就往告警流里塞一条假 P1（2026-12-14 22:10 实际发生过 3 条）。
+        try:
+            _al = os.path.join(HERE, "alert.py")
+            if os.path.exists(_al) and not os.environ.get("EMBYTG_ACCOUNTS"):
+                subprocess.run([sys.executable, _al, "--level", "P1",
+                                "--code", "accounts_ledger_unreadable",
+                                "--msg", "账号台账读不出来，全部槽暂停派活，先人工修 accounts.json：%s"
+                                         % str(_e)[:200]],
+                               capture_output=True, timeout=60)
+        except Exception:                                  # noqa: BLE001
+            pass
         return []
     return sorted(slots - reserved_slots() - remote_slots() - _blocked)
 
