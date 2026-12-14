@@ -150,8 +150,8 @@ def library(connection, params, now, section):
     if tab == 'media':
         records = [item for item in records if item['have']]
     if tab == 'watch':
-        watched = set(params.get('watch',[''])[0].split(','))
-        records = [item for item in records if str(item['tmdb']) in watched and item['kind']=='tv']
+        watched = set(read_watchlist()['ids'])
+        records = [item for item in records if item['tmdb'] in watched and item['kind']=='tv']
     if search:
         records = [item for item in records if search in (item['title'] or '').casefold() or
                    search in (item['orig_title'] or '').casefold() or search==str(item['tmdb'])]
@@ -325,42 +325,53 @@ def queue_page(params):
                 items=[{key:row.get(key) for key in fields} for row in matches[start:start+40]])
 
 
+def valid_ids(entries):
+    return isinstance(entries,list) and all(type(item) is int and 0 < item < 2**53 for item in entries)
+
+
 def read_watchlist():
     try:
-        entries = json.loads(WATCH_FILE.read_text(encoding='utf-8'))
-        return {'ids': sorted({int(item) for item in entries if str(item).isdigit()}),
-                'updated': WATCH_FILE.stat().st_mtime}
-    except (OSError, ValueError, TypeError):
-        return {'ids': [], 'updated': 0}
+        with WATCH_FILE.open(encoding='utf-8') as stream:
+            entries=json.load(stream)
+            modified=os.fstat(stream.fileno()).st_mtime
+    except FileNotFoundError:
+        return {'ids':[],'updated':0}
+    except (ValueError,RecursionError) as issue:
+        raise OSError('invalid watchlist') from issue
+    if not valid_ids(entries):
+        raise OSError('invalid watchlist')
+    return {'ids':sorted(set(entries)),'updated':modified}
 
 
 def watchlist(action):
-    ident = int(action.get('tmdb') or 0)
-    if ident < 1 or action.get('kind') != 'tv' or action.get('action') not in ('add', 'remove'):
+    if not isinstance(action,dict) or action.get('kind')!='tv' or action.get('action') not in ('add','remove','merge'):
         raise ValueError('invalid follow request')
-    WATCH_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with Path(str(WATCH_FILE) + '.lock').open('a') as lock:
-        os.chmod(lock.name, 0o600)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    entries=action.get('ids') if action['action']=='merge' else [action.get('tmdb')]
+    if not valid_ids(entries) or not entries:
+        raise ValueError('invalid follow request')
+    WATCH_FILE.parent.mkdir(parents=True,exist_ok=True)
+    with Path(str(WATCH_FILE)+'.lock').open('a') as lock:
+        os.chmod(lock.name,0o600)
+        fcntl.flock(lock,fcntl.LOCK_EX)
         try:
-            existing = read_watchlist()['ids']
-            updated = set(existing)
-            if action['action'] == 'add':
-                updated.add(ident)
+            existing=read_watchlist()['ids']
+            updated=set(existing)
+            if action['action']=='remove':
+                updated.discard(entries[0])
             else:
-                updated.discard(ident)
-            result = sorted(updated)
-            if result != existing:
-                temp = WATCH_FILE.with_name(WATCH_FILE.name + '.new')
-                with temp.open('w', encoding='utf-8') as stream:
-                    os.chmod(temp, 0o600)
-                    json.dump(result, stream)
+                updated.update(entries)
+            result=sorted(updated)
+            if result!=existing:
+                temp=WATCH_FILE.with_name(WATCH_FILE.name+'.new')
+                with temp.open('w',encoding='utf-8') as stream:
+                    os.chmod(temp,0o600)
+                    json.dump(result,stream)
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.replace(temp, WATCH_FILE)
-            return {'ok': True, 'on': ident in updated, 'ids': result}
+                os.replace(temp,WATCH_FILE)
+            return {'ok':True,'on':entries[0] in updated,'ids':result}
         finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            fcntl.flock(lock,fcntl.LOCK_UN)
 
 
 def personal(connection, params):

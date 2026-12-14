@@ -481,7 +481,7 @@ class H(http.server.SimpleHTTPRequestHandler):
                 except (ValueError, KeyError, OverflowError):
                     self.send_error(400)
                     return
-                except sqlite3.Error:
+                except (sqlite3.Error, OSError):
                     self.send_error(503)
                     return
                 self._json(payload)
@@ -597,6 +597,8 @@ class H(http.server.SimpleHTTPRequestHandler):
                 self._json(catalog_v2.watchlist(body))
             except (ValueError, TypeError, OverflowError):
                 self.send_error(400, "invalid watchlist request")
+            except OSError:
+                self.send_error(503)
         elif u.path == "/api/fav":
             self._json(api_toggle("fav", body))
         elif u.path == "/api/req":
