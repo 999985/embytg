@@ -51,6 +51,7 @@ Emby 对新入库文件的 Bitrate 有延迟：空值时**不要直接否决**�
 
 自检：python3 quality_gate.py --selfcheck
 """
+import fcntl
 import json
 import os
 import sys
@@ -401,6 +402,69 @@ def log_reject(kind, name, size, dur, qual, mbps_val, extra=""):
         pass
 
 
+def _fb_dedup_key(rec):
+    """兜底账的「同一条事实」键：同一集 + 同一车道 + 同档 + 同原因 = 一条。"""
+    return "|".join([
+        str(rec.get("where") or ""), str(rec.get("series") or ""),
+        str(rec.get("season") or 0), str(rec.get("ep") or 0),
+        str(rec.get("label") or ""), str(rec.get("reason") or ""),
+    ])
+
+
+def _fb_dedup_sec():
+    try:
+        return float(os.environ.get("QG_FALLBACK_DEDUP_SEC", "300"))
+    except (TypeError, ValueError):
+        return 300.0
+
+
+def _fb_recent(path, key, now):
+    """同一条兜底账在 QG_FALLBACK_DEDUP_SEC 窗口内只写一次。
+
+    2026-12-14：生产账 33066 行里 **27465 行是同一条**（这是恋爱 S01E05 fill
+    below_1080p），全部挤在 12-01 12 时那一小时里 —— 兜底记账写在「建 job 的
+    决定」上，一个重试循环把同一条事实写了两万七千遍。后果不是磁盘（5.6MB），
+    是**每一个读账的地方都要 parse 33k 行**：`load_fallback_index` 被
+    daily_ops / output_quality / audit_bitrate_backfill 调用，内存索引里那条 key
+    还挂着两万多个重复 mbps 值，O(N) 对账退化成 O(N×重复次数)。
+
+    判据放写入口（用户口径：脏数据在入口挡住，别事后捞）：索引是账本旁边一个
+    sidecar（`<账本>.idx.json`），flock 串行，7 天自动过期，与账本同目录因此
+    env 重定向到临时文件的用例自动隔离。窗口内命中 → 不写；任何异常 → **fail
+    open（照写）**，宁可多一行也不许丢账。
+    """
+    if _fb_dedup_sec() <= 0:
+        return False
+    ip = path + ".idx.json"
+    try:
+        with open(ip, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                fh.seek(0)
+                idx = json.load(fh) or {}
+                if not isinstance(idx, dict):
+                    idx = {}
+            except Exception:                                  # noqa: BLE001
+                idx = {}
+            try:
+                last = float(idx.get(key) or 0)
+            except (TypeError, ValueError):
+                last = 0.0
+            if now - last < _fb_dedup_sec():
+                fcntl.flock(fh, fcntl.LOCK_UN)
+                return True
+            idx[key] = now
+            cut = now - 7 * 86400
+            idx = {k: v for k, v in idx.items() if float(v or 0) >= cut}
+            fh.seek(0)
+            fh.truncate()
+            json.dump(idx, fh, ensure_ascii=False)
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+
+
 def log_fallback(where, detail):
     """无高画质源兜底入库的记账（不计入达标产出）。"""
     p = os.environ.get("QG_FALLBACK_LOG", "/opt/embytg/pipeline/logs/quality_fallback.jsonl")
@@ -416,6 +480,8 @@ def log_fallback(where, detail):
         rec = {"ts": int(time.time()), "where": where}
         if isinstance(detail, dict):
             rec.update(detail)
+        if _fb_recent(p, _fb_dedup_key(rec), rec["ts"]):
+            return
         with open(p, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:                                          # noqa: BLE001
@@ -491,10 +557,79 @@ def _selfcheck():
     return True
 
 
+def compact_fallback_log(path=None, dry_run=False):
+    """兜底账压缩：每个 (集,车道,档,原因) 只保留「每种 mbps 的第一条 + 该 key 的最后一条」。
+
+    语义不变：`load_fallback_index` 只关心每个 key 出现过哪些 mbps（容差匹配），
+    不看行数、不看 ts 顺序，所以去重前后索引里的 mbps 集合逐 key 相等。
+    这条工具只用来收拾 12-01 那个重试循环留下的 27k 行历史垃圾；
+    新账由 `_fb_recent()` 在写入口挡住，不会再长回来。
+    """
+    p = (path or os.environ.get("QG_FALLBACK_LOG")
+         or "/opt/embytg/pipeline/logs/quality_fallback.jsonl")
+    rows = []
+    bad = 0
+    try:
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                ln = ln.rstrip("\n")
+                if not ln.strip():
+                    continue
+                try:
+                    j = json.loads(ln)
+                except Exception:                              # noqa: BLE001
+                    bad += 1
+                    continue
+                rows.append((ln, j))
+    except OSError as e:
+        return {"ok": False, "err": str(e)}
+    keep = [False] * len(rows)
+    last_mbps = {}
+    for i, (_ln, j) in enumerate(rows):
+        k = _fb_dedup_key(j)
+        try:
+            m = round(float(j.get("mbps") or 0), 2)
+        except (TypeError, ValueError):
+            m = 0.0
+        if last_mbps.get(k) != m:
+            keep[i] = True
+            last_mbps[k] = m
+    last_idx = {}
+    for i, (_ln, j) in enumerate(rows):
+        last_idx[_fb_dedup_key(j)] = i
+    for i in last_idx.values():
+        keep[i] = True
+    out = [rows[i][0] for i in range(len(rows)) if keep[i]]
+    st = {"ok": True, "path": p, "lines_before": len(rows), "lines_after": len(out),
+          "keys": len(last_idx), "bad_lines": bad, "dry_run": bool(dry_run)}
+    if dry_run:
+        return st
+    try:
+        st["bytes_before"] = os.path.getsize(p)
+    except OSError:
+        st["bytes_before"] = 0
+    tmp = p + ".compact.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for ln in out:
+            fh.write(ln + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+    try:
+        st["bytes_after"] = os.path.getsize(p)
+    except OSError:
+        st["bytes_after"] = 0
+    return st
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args and args[0] in ("-h", "--help"):
         print(__doc__)
+        sys.exit(0)
+    if args and args[0] == "--compact-fallback":
+        print(json.dumps(compact_fallback_log(dry_run=("--dry-run" in args)),
+                         ensure_ascii=False))
         sys.exit(0)
     if args and args[0] == "--selfcheck":
         sys.exit(0 if _selfcheck() else 1)

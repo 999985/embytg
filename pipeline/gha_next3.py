@@ -3419,8 +3419,8 @@ def make_job(lane, item, season, ep, target, candidate, key, store_ch, store_cha
 
 
 def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
-                  slot, run_id):
-    """用本机 `_keep` 里**已下好的整集文件**造一个 job（代传，不需要源站）。
+                  slot, run_id, keep_files=None):
+    """用**提问方** `_keep` 里已下好的整集文件造一个 job（代传，不需要源站）。
 
     2026-12-13 用户口径：「下载了不能说白下吧，不是能重复利用吗，或者让其他号代传」。
 
@@ -3428,6 +3428,10 @@ def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
     以前这些字节再也没有被用过（队列游标继续往后走）。这里直接用文件名造 job：
     size 取真实文件大小 → run_one 的 KEEP_HIT(`EXPECT_SIZE == HAVE_SIZE`）命中，
     硬链接回工作目录，**跳过源站下载**，只走上传。换哪个号来跑都行。
+
+    2026-12-14（E612）：size 不再 `os.path.getsize(控制面 _keep)` 取 —— 字节在
+    **提问方那台机器**上（node2 各 lane 自己的 `_keep`），控制面看不见。清单由
+    run_one 用 `--keep-b64` 上报，这里只查清单；清单里没有这一份就返回 None。
     """
     root = A.MNT_ROOT
     lib = strip_lib(item["lib"])
@@ -3439,10 +3443,13 @@ def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
     # 结果是每次收尾都判越界、字节传了 7 遍没一集登记。
     rel = GS.ep_rel_prefix(lib, dirname, season) + fname
     path = os.path.join(root, rel.replace("/", os.sep))
-    try:
-        size = os.path.getsize(os.path.join(_keep_dir(), fname))
-    except OSError:
-        return None
+    files = keep_files if keep_files is not None else keep_files_for_call(slot)
+    size = int(files.get(fname) or 0)
+    if not size:
+        try:
+            size = os.path.getsize(os.path.join(_keep_dir(), fname))
+        except OSError:
+            return None
     m = re.search(r"-\s*(2160p|1080p|720p|576p|480p|sd)\b", fname, re.I)
     quality = (m.group(1).lower() if m else "")
     if not quality or not size:
@@ -3468,18 +3475,24 @@ def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
     }
 
 def keep_allowed(slot):
-    """「_keep 代传单」只能由**本机槽**领 —— 字节在控制面本地磁盘上。
+    """「_keep 代传单」只发得给**字节确实在它机器上**的槽位。
 
     2026-12-14 现场：外部 worker 在 main 里 slot=0（用它自己的 session），
     却照样领到 from_keep 单；那份字节在控制面 `/opt/embytg-runner/_keep`，
     远端节点本地没有 → run_one 的 KEEP_HIT 不命中 → `没有可下载的 job` →
     download rc=1，同一单 20 秒一轮无限重领（node2 slot3「茶煲世家 S01E16」
     窗口内 8 次，期望 675005777 字节 / 本地 0）。
+
+    2026-12-14（E612）：判据从「slot>0」改成「这个槽位的机器**上报了**可复用字节」
+    —— 上报清单来自 run_one 本机 `_keep`（`--keep-b64`），因此远端 lane 自己的
+    字节也能被发单（E587 ①），而没有字节的机器一条都拿不到。
     """
     try:
-        return int(slot or 0) > 0
+        if int(slot or 0) <= 0:
+            return False
     except (TypeError, ValueError):
         return False
+    return bool(keep_files_for_call(slot))
 
 
 def fill_make_job_first_ok(item, season, ep, target, candidate, key, cands,
@@ -3609,7 +3622,7 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
     # 根本没有这份字节 → run_one 的 KEEP_HIT 不命中 → download rc=1 空转。
     # 现场：node2 slot3 05:20 前连领 8 次「茶煲世家 S01E16」（本机 0 字节，期望 675005777），
     # 每次 20 秒失败 → 同一单无限重领。只有本机槽（slot>=1）能领代传单。
-    _keps = item_keep_eps(item) if keep_allowed(slot) else set()
+    _keps = item_keep_eps(item, slot=slot) if keep_allowed(slot) else set()
     if _keps:
         _first = [e for e in missing if e in _keps]
         missing = _first + [e for e in missing if e not in _keps]
@@ -3619,12 +3632,13 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
         # **代传**：本机已有整集文件 → 直接造 job，不碰源站。谁跑到这一条谁就传，
         # 慢号下好的字节由快号送上去（run_one 的 KEEP_HIT 会硬链接回来跳过下载）。
         for _e in _first:
-            _fn = keep_filename(item, _e)
+            _fn = keep_filename(item, _e, slot=slot)
             if not _fn:
                 continue
             _kj = make_keep_job("fill", item,
                                 int(item.get("season")), _e, _fn,
-                                store_ch, store_channels, slot, run_id)
+                                store_ch, store_channels, slot, run_id,
+                                keep_files=keep_files_for_call(slot))
             if not _kj:
                 continue
             _abs = os.path.join(A.MNT_ROOT, _kj["target_rel"].replace("/", os.sep))
@@ -4070,10 +4084,86 @@ def _keep_dir():
     return os.environ.get("KEEP_DIR") or "/opt/embytg-runner/_keep"
 
 
-_KEEP_IDX = {"ts": 0.0, "eps": set(), "files": {}}
+# 2026-12-14（E612，E587 ①）：`_keep` 索引必须来自**要跑这一单的那台机器**。
+#
+# 旧实现只 listdir 控制面的 `/opt/embytg-runner/_keep`，于是 node2 各 lane 自己的
+# `_keep` 里已下完的整集字节永远进不了队列：既不会被领，也就不会 KEEP_HIT。
+# 实测 12-14 12:1x：node2 slot5 `午夜规则 S01E07 - 1080p.mkv`（1.06GB，12-13 21:48）、
+# slot6 `只有神知道的世界 S01E08 - 2160p.mkv`（2.02GB，12-12 17:16），这两集在库里
+# 都缺、队列里也都有对应的剧 —— 下一轮补集会从源站重下一遍，3.08GB 白下。
+#
+# 为什么按「提问方上报」而不是按槽位猜节点：slot 号是**锁槽**不是机器编号
+# （NODES.md §2），PC 与 node2 都用 slot5；拿 slot→node 猜会把 A 机器的字节
+# 发给 B 机器，正是 E587 记录的那种 rc=1 空转。
+#
+# 因此 `gha_next3 --keep-b64 <b64>` 由 run_one 用**本机** `_keep` 清单带入；
+# 没带（老调用方/手工调试）才退回控制面本地目录的老行为。
+_ASKER_KEEP = None          # None = 没有上报；{} = 上报了但本机没有字节
+_LOCAL_KEEP_IDX = {"ts": 0.0, "files": {}}
+LOCAL_KEEP_TTL = float(os.environ.get("EMBYTG_KEEP_IDX_TTL") or 60)
 
 
-def keep_resident_eps(ttl=60.0):
+def parse_keep_listing(txt):
+    """`文件名<TAB>字节` 每行一条 → {文件名: 字节}。坏行忽略，0 字节忽略。"""
+    files = {}
+    for line in str(txt or "").splitlines():
+        if "\t" not in line:
+            continue
+        size, name = line.split("\t", 1)
+        name = name.strip()
+        try:
+            n = int(size)
+        except (TypeError, ValueError):
+            continue
+        if name and n > 0:
+            files[name] = max(n, files.get(name, 0))
+    return files
+
+
+def set_asker_keep_b64(b64):
+    """run_one 上报的本机 `_keep` 清单（base64 过 ssh 命令行，避免空格/汉字转义）。"""
+    global _ASKER_KEEP
+    import base64 as _b64
+    try:
+        raw = _b64.b64decode(str(b64 or ""), validate=False).decode("utf-8", "replace")
+    except Exception:                                        # noqa: BLE001
+        raw = ""
+    _ASKER_KEEP = parse_keep_listing(raw)
+    return _ASKER_KEEP
+
+
+def keep_files_for_call(slot=None):
+    """这一轮可以复用的 `_keep` 字节 {文件名: 字节}。
+
+    ① 提问方上报过 → 只认上报（那才是**要跑这单的机器**上的字节）；
+    ② 没上报 → 退回控制面本地目录（老行为，slot1/2 与手工调用走这条）。
+    """
+    if _ASKER_KEEP is not None:
+        return _ASKER_KEEP
+    now = time.time()
+    if _LOCAL_KEEP_IDX["files"] and now - _LOCAL_KEEP_IDX["ts"] < LOCAL_KEEP_TTL:
+        return _LOCAL_KEEP_IDX["files"]
+    files = {}
+    try:
+        for n in os.listdir(_keep_dir()):
+            p = os.path.join(_keep_dir(), n)
+            try:
+                sz = os.path.getsize(p)
+            except OSError:
+                continue
+            if sz > 0 and os.path.isfile(p):
+                files[n] = sz
+    except OSError:
+        files = {}
+    _LOCAL_KEEP_IDX["files"] = files
+    _LOCAL_KEEP_IDX["ts"] = now
+    return files
+
+
+_KEEP_IDX = {"ts": 0.0, "eps": set(), "files": {}, "src": None}
+
+
+def keep_resident_eps(ttl=60.0, slot=None):
     """本机 `_keep` 里已经下好、但还没上去的集（按 (剧名小写, 季, 集) 索引）。
 
     2026-12-13 用户口径：「下载了不能说白下吧，不是能重复利用吗，或者让其他号代传」。
@@ -4085,30 +4175,34 @@ def keep_resident_eps(ttl=60.0):
 
     修法：把 _keep 里的集做成索引，领片时优先领它们 → 换一个号（代传）或同一号
     下一轮直接 `KEEP_HIT`（跳来源站下载，只走上传）。
+
+    2026-12-14（E612）：索引来源 = `keep_files_for_call()`（提问方上报的本机清单），
+    不再固定读控制面目录 —— 否则 node2 的字节永远进不来（E587 ①）。
     """
+    files_map = keep_files_for_call(slot)
     now = time.time()
-    if _KEEP_IDX["eps"] and now - _KEEP_IDX["ts"] < ttl:
+    cache_ok = (_KEEP_IDX["eps"] and now - _KEEP_IDX["ts"] < ttl
+                and _KEEP_IDX.get("src") is files_map)
+    if cache_ok:
         return _KEEP_IDX["eps"]
     eps = set()
     files = {}
-    try:
-        for n in os.listdir(_keep_dir()):
-            m = re.match(r"^(.+?)\s+S(\d{1,2})E(\d{1,4})\b", n)
-            if m:
-                _k = (m.group(1).strip().lower(), int(m.group(2)), int(m.group(3)))
-                eps.add(_k)
-                files[_k] = n
-    except OSError:
-        pass
+    for n in files_map:
+        m = re.match(r"^(.+?)\s+S(\d{1,2})E(\d{1,4})\b", n)
+        if m:
+            _k = (m.group(1).strip().lower(), int(m.group(2)), int(m.group(3)))
+            eps.add(_k)
+            files[_k] = n
     _KEEP_IDX["eps"] = eps
     _KEEP_IDX["files"] = files
+    _KEEP_IDX["src"] = files_map
     _KEEP_IDX["ts"] = now
     return eps
 
 
-def keep_filename(item, ep):
-    """(剧, 季, 集) → 本机 `_keep` 里的文件名（没有就返回空）。"""
-    keep_resident_eps()
+def keep_filename(item, ep, slot=None):
+    """(剧, 季, 集) → 提问方 `_keep` 里的文件名（没有就返回空）。"""
+    keep_resident_eps(slot=slot)
     try:
         k = (str(item.get("series") or "").strip().lower(),
              int(item.get("season")), int(ep))
@@ -4117,9 +4211,9 @@ def keep_filename(item, ep):
     return _KEEP_IDX.get("files", {}).get(k) or ""
 
 
-def item_keep_eps(item, keep=None):
+def item_keep_eps(item, keep=None, slot=None):
     """这条队列项里，哪些集在本机 `_keep` 有现成字节。"""
-    keep = keep_resident_eps() if keep is None else keep
+    keep = keep_resident_eps(slot=slot) if keep is None else keep
     if not keep:
         return set()
     try:
@@ -4701,8 +4795,20 @@ def main():
     ap.add_argument("--lock-wait", type=int, default=900)
     ap.add_argument("--source-allow", default=os.getenv("GHA_SOURCE_ALLOW", ""),
                     help="逗号分隔的源标签白名单；为空表示不限制")
+    ap.add_argument("--keep-b64", default="",
+                    help="提问方本机 `_keep` 清单（base64：每行「文件名<TAB>字节」）。"
+                         "run_one 带入；控制面据此只给**字节确实在它机器上**的槽位发代传单（E612/E587）")
+    ap.add_argument("--keep-list", default="",
+                    help="同上，明文「文件名<TAB>字节」多行（手工调试用）")
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args()
+    # 2026-12-14（E612）：领片任何一步用 `_keep` 之前先把清单落定 —— 台账优先级、
+    # 停泊豁免、按集冷却豁免、make_keep_job 的 size 全部只认这一份。
+    if a.keep_b64:
+        set_asker_keep_b64(a.keep_b64)
+    elif a.keep_list:
+        set_asker_keep_b64(__import__("base64").b64encode(
+            a.keep_list.encode("utf-8")).decode("ascii"))
 
     # E211：裸 socket 读没有超时会把整条 lane 挂死（实测 3h20m）。
     # 只在缺省值上兜底，不覆盖各请求自己声明的 timeout。
@@ -5228,7 +5334,7 @@ def main():
         # 只缺一次上传；而它之所以被停泊，往往正是那次失败（no_source/无源冷却）。
         # 不做这个豁免，刚下好的字节永远轮不到被传。
         items = [x for x in items
-                 if (not item_parked(x, _hot)) or (keep_allowed(slot) and item_keep_eps(x))]
+                 if (not item_parked(x, _hot)) or (keep_allowed(slot) and item_keep_eps(x, slot=slot))]
         # 2026-12-13：fill 里「每一集都在按集冷却」的死条目直接跳过，
         # 否则同一批条目每轮重走，attempts 被吃光 → 全 lane 空转。
         if a.lane == "fill":
@@ -5237,12 +5343,13 @@ def main():
             # 大多已经被失败冷却了（正是失败才留下字节），但它们不需要源站，
             # 只需要一次上传。否则刚下好的 4GB 永远送不上去。
             items = [x for x in items
-                     if (not item_all_eps_cooled(x, _hot)) or (keep_allowed(slot) and item_keep_eps(x))]
-            # 本机 `_keep` 里已有整集字节的条目排到最前 —— 谁在跑就先把这堆字节送上去
+                     if (not item_all_eps_cooled(x, _hot)) or (keep_allowed(slot) and item_keep_eps(x, slot=slot))]
+            # `_keep` 里已有整集字节的条目排到最前 —— 谁在跑就先把这堆字节送上去
             # （跨号代传靠的就是这个顺序 + KEEP_HIT 的按文件名命中）。
-            # 外部 worker（qwen）不参与：它的 _keep 在它自己机器上，没有这些字节。
-            if not is_external_run(_rid):
-                _kall = keep_resident_eps()
+            # 2026-12-14（E612）：字节在**这台机器**上（远端 lane 也有自己的 `_keep`），
+            # 判据用提问方上报的清单；没有字节的机器一条都排不到前面。
+            if keep_allowed(slot):
+                _kall = keep_resident_eps(slot=slot)
                 if _kall:
                     _kfirst = [x for x in items if item_keep_eps(x, _kall)]
                     if _kfirst:
@@ -5312,7 +5419,10 @@ def main():
     # 2026-12-13：**`_keep` 里的集必须先过源闸门。** 它们根本不需要源站 ——
     # 字节已经在本地，只缺一次上传。而下面的循环对「source_label 不在本轮可用源」的
     # 条目直接 break，这些集（源还限着流）就永远排不到。提到最前并放行。
-    _kall = keep_resident_eps() if (a.lane == "fill" and not is_external_run(_rid)) else set()
+    # 2026-12-14（E612）：字节在**提问方那台机器**上（否侧远端 lane 的 `_keep` 永远
+    # 进不了优先队列，E587 ①）。清单由 run_one `--keep-b64` 上报，`keep_allowed`
+    # 已经是「这台机器上报了字节」，不再按 is_external_run 一刀切。
+    _kall = keep_resident_eps(slot=slot) if (a.lane == "fill" and keep_allowed(slot)) else set()
     if _kall:
         _kfirst = [x for x in items if item_keep_eps(x, _kall)]
         if _kfirst:

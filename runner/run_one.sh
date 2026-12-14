@@ -1128,6 +1128,17 @@ for L in $LANES_ORDER; do
   SOURCE_ARG=""
   BUDGET_ARG=""
   [ -n "$SOURCE_ALLOW" ] && SOURCE_ARG="--source-allow '$SOURCE_ALLOW'"
+  # 2026-12-14（E612）：把**本机** `_keep` 清单带给控制面（base64：空格/汉字不用转义）。
+  # 控制面据此只给「字节确实在这台机器上」的槽位发代传单 —— 远端 lane 自己下完却
+  # 没传上去的整集，从此能被重新领走（KEEP_HIT），不用再从源站下一遍。
+  # 实测依据：node2 slot5/6 各有一份 1.06GB / 2.02GB 的整集躺在 `_keep` 里，
+  # 那两集库里缺、队列里也有，旧代码永远发不到它们（E587 ①）。
+  # `EMBYTG_KEEP_REPORT=0` 可关（回滚开关）。
+  KEEP_ARG=""
+  if [ "${EMBYTG_KEEP_REPORT:-1}" != "0" ] && [ -d "$KEEP_DIR" ]; then
+    KEEP_B64=$(find "$KEEP_DIR" -maxdepth 1 -type f -printf '%s\t%f\n' 2>/dev/null | base64 -w0 2>/dev/null)
+    [ -n "$KEEP_B64" ] && KEEP_ARG="--keep-b64 $KEEP_B64"
+  fi
   # 2026-11-16（E148/E151）：**日字节预算 + 匀速闸门**。
   # 必须在领 claim 之前问：超速就等、预算见底就停 —— 不要「先领再挂着」，
   # 那会让 claim_reap 把正常节流误判成僵尸 claim（判据是「有 claim 无进程」）。
@@ -1161,7 +1172,7 @@ for L in $LANES_ORDER; do
   # gha_next3 落到默认值 "local" —— job_claim 里所有本机记录都是同一个
   # worker，worker_stat 的成功率/连续失败就分不清是哪条 lane，
   # 不健康剔除也就无从谈起（PC 之所以能看到 slot5，是因为它另外传了）。
-  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $SOURCE_ARG $SIZE_ARG $DISK_ARG $BUDGET_ARG" >"$JOB" 2>"$WORK/next.err"; then
+  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $SOURCE_ARG $SIZE_ARG $DISK_ARG $BUDGET_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
     log "CLAIM_TRANSPORT_FAILED lane=$L"
     sleep 2
     if ! ssh_o "pgrep -af 'gha_next3.py.*$RUN_KEY' >/dev/null 2>&1"; then
