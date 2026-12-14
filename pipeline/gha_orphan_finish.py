@@ -1050,7 +1050,7 @@ def _scan_one(p, run_id, source, min_age_min, now, runs, keys, rels, ps):
 ALREADY_DONE_REASONS = ("teldrive 已有该文件", "tg.db 已登记")
 
 
-def candidates(min_age_min, window_h=None, quiet=False, remote=True,
+def candidates(min_age_min, window_h=None, quiet=True, remote=True,
                ssh_run=None):
     """返回 (可收尾清单, 跳过清单)，每项含 run_id/path/manifest/reason。
 
@@ -1058,6 +1058,11 @@ def candidates(min_age_min, window_h=None, quiet=False, remote=True,
     + 远程节点清单镜像 `_gha_manifests.remote/<node>/…`（24h，E486-b）。
     同一 (key, target_rel) 只裁决一次，控制面清单优先（它是 scp 成功的那份）。
     remote=False 只看本机（排查/单测用）。
+
+    quiet 默认 True：这是库函数，命令行之外的调用方（巡检/agent）不该往生产
+    orphan_finish.log 写现场行 —— 2026-12-14 实测一次库调用就追加 4 行，
+    巡检每轮多点几次就把日志淹没（同一行同秒重复 384 行/天）。
+    CLI main() 显式传 quiet=a.json，非 json 定时器的现场行照旧。
     """
     runs, keys, rels = claim_guard()
     ps = process_guard()
