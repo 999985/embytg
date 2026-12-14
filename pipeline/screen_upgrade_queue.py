@@ -21,6 +21,7 @@ UPGRADE = os.path.join(HERE, ".gha_queue_upgrade.json")
 CACHE = os.path.join(HERE, ".src_search_cache.db")
 sys.path.insert(0, HERE)
 import source_pull as SP  # noqa: E402
+import quality_gate as QG  # noqa: E402  E605：档位下限的单一真源
 RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "sd": 0}
 # 只在这些主要活跃源里比对；死/无 token 源不算「没缓存」。
 ACTIVE = [
@@ -55,13 +56,29 @@ def load_cache():
     return series_max
 
 
-def classify(item, series_max):
+def classify(item, series_max, floor=None):
     """基于「同剧其他集已入库的更高画质」排序：更可能有源的先做。
 
     返回 candidate（同剧已有更高画质 → 大概率有更高源，先做）/ no_higher。
+
+    E605（2026-12-14）：**假 4K 永远等不到「更高档位」，它等的是同档位更高码率。**
+    旧判据只比 `series_max[tmdb] > cur_rank`，而假 4K 的 `current_quality` 已经是
+    2160p（rank=4），series_max 不可能 > 4 → 队列里 766 条假 4K 100% 判成
+    no_higher。`--apply` 一跑就给它们打 3 天冷却并踢到队尾，等于把**最便宜、缓存里
+    真有 16Mbps 候选的那批**先冻住（实测抽查 95 条：45 条缓存里已有 ≥2.0Mbps 候选）。
+    现在：标签已是 2160p 但码率低于档位下限（quality_gate.STOCK_MIN_MBPS 单一真源）
+    → 同档位内的更高码率就是它的候选，直接判 candidate。
     """
     cur_rank = RANK.get(str(item.get("current_quality") or "").lower(), -1)
     tmdb = int(item.get("tmdb") or 0)
+    _q = str(item.get("current_quality") or "").strip().lower()
+    try:
+        _mbps = float(item.get("mbps") or 0)
+    except (TypeError, ValueError):
+        _mbps = 0.0
+    _floor = floor if floor is not None else QG.STOCK_MIN_MBPS.get(_q, 0)
+    if _q == "2160p" and _mbps > 0 and _floor and _mbps < _floor:
+        return "candidate"
     if series_max.get(tmdb, 0) > cur_rank:
         return "candidate"
     return "no_higher"

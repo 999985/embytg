@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""账号台账 —— 账号的**唯一真源**（身份 + 授权状态）。
+
+为什么要有它（2026-12-14 用户：「要做长期打算，不要缝缝补补」）：
+  现在「账号」这个概念散在四处：runner.env 的 session 串、nodes.json 的槽归属、
+  池表(tg_pool)的吞吐/停泊、docs/NODES.md 的号 id。于是每次出问题都要在四处拼
+  真相，而且**账号级**的故障（AuthKeyDuplicated 会直接作废授权）没有地方记 ——
+  worker_health 只剔除「worker（机器/进程）」，同一个号换台机器还会被再试一次。
+
+职责切分（避免和池表重复）：
+  · 池表 tg_pool    = **性能与短期冷却**：吞吐样本、cooldown_until、park_until
+  · 本台账 accounts = **身份与授权**：user_id / 归属机器 / 授权状态 / 重登历史
+  冷却不进这里，账号状态不进池表。一个数字只有一个家。
+
+状态机：
+  active          正常可用
+  needs_relogin   授权作废（AuthKeyDuplicated 等），**只能人重新登录**
+  parked          人工停泊（带 until，到期自动回 active）
+  disabled        退役/永久停用（不自动恢复）
+
+CLI：
+    python3 accounts.py show
+    python3 accounts.py blocked                      # 输出被挡的槽号（空格分隔）
+    python3 accounts.py event --slot 3 --kind auth_dup
+    python3 accounts.py event --slot 3 --kind ok
+    python3 accounts.py event --slot 3 --kind relogin_ok
+    python3 accounts.py set --slot 3 --state parked --until 2026-12-15T08:00
+    python3 accounts.py set --slot 3 --state active
+"""
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PATH = os.getenv("EMBYTG_ACCOUNTS",
+                 os.path.join(HERE, "config", "accounts.json"))
+
+# 账号身份（与 docs/NODES.md 一致；session 串本身仍在 runner.env，不落盘到这里）
+DEFAULT = {
+    "1": {"user_id": 7582337469, "username": "Shadrach", "machine": "oracle"},
+    "2": {"user_id": 786508762, "username": "s", "machine": "oracle"},
+    "3": {"user_id": 9001644822, "username": "", "machine": "node2-qwen"},
+    "4": {"user_id": 6193191761, "username": "", "machine": "node2-qwen"},
+    "5": {"user_id": 9147143199, "username": "", "machine": "node2-qwen"},
+    "6": {"user_id": 9192499989, "username": "ccone", "machine": "node2-qwen"},
+    "7": {"user_id": 9260210101, "username": "April", "machine": "node2-qwen"},
+}
+
+# 连续多少次 AuthKeyDuplicated 判为「需要人重登」
+AUTH_DUP_LIMIT = int(os.getenv("EMBYTG_AUTH_DUP_LIMIT", "2"))
+
+
+def _blank(slot):
+    base = dict(DEFAULT.get(str(slot), {}))
+    base.update({"state": "active", "state_reason": "", "state_until": 0,
+                 "auth_dup": {"count": 0, "last_ts": 0}, "last_ok_at": 0,
+                 "updated": 0})
+    return base
+
+
+def _empty():
+    return {"version": 1,
+            "accounts": {k: _blank(k) for k in DEFAULT}}
+
+
+def load():
+    try:
+        d = json.load(open(PATH, encoding="utf-8"))
+    except (OSError, ValueError):
+        return _empty()
+    if not isinstance(d, dict) or "accounts" not in d:
+        return _empty()
+    for k in DEFAULT:
+        d["accounts"].setdefault(k, _blank(k))
+    return d
+
+
+def _save(d):
+    os.makedirs(os.path.dirname(PATH), exist_ok=True)
+    tmp = PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(d, fh, ensure_ascii=False, indent=1)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, PATH)
+
+
+def _with_lock(fn):
+    os.makedirs(os.path.dirname(PATH), exist_ok=True)
+    with open(PATH + ".lock", "a+") as lk:
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+        d = load()
+        out = fn(d)
+        _save(d)
+        return out
+
+
+def state_of(acc, now=None):
+    """当前**有效**状态（parked 到期自动回 active）。"""
+    now = time.time() if now is None else now
+    st = acc.get("state") or "active"
+    if st == "parked" and float(acc.get("state_until") or 0) <= now:
+        return "active"
+    return st
+
+
+def blocked_slots(now=None):
+    """被挡的槽号集合（needs_relogin / parked 未到期 / disabled）。"""
+    now = time.time() if now is None else now
+    out = set()
+    for slot, acc in load()["accounts"].items():
+        if state_of(acc, now) in ("needs_relogin", "parked", "disabled"):
+            out.add(int(slot))
+    return out
+
+
+def record_event(slot, kind, detail=""):
+    """记一次账号事件。返回 (旧状态, 新状态)。"""
+    slot = str(slot)
+
+    def _apply(d):
+        acc = d["accounts"].setdefault(slot, _blank(slot))
+        old = state_of(acc)
+        now = int(time.time())
+        if kind == "ok":
+            acc["last_ok_at"] = now
+            # 成功不解除 needs_relogin —— 授权作废必须人重登
+        elif kind == "auth_dup":
+            a = acc.setdefault("auth_dup", {"count": 0, "last_ts": 0})
+            a["count"] = int(a.get("count") or 0) + 1
+            a["last_ts"] = now
+            if a["count"] >= AUTH_DUP_LIMIT:
+                acc["state"] = "needs_relogin"
+                acc["state_reason"] = "AuthKeyDuplicated x%d" % a["count"]
+                acc["state_until"] = 0
+        elif kind == "relogin_ok":
+            acc["state"] = "active"
+            acc["state_reason"] = ""
+            acc["state_until"] = 0
+            acc["auth_dup"] = {"count": 0, "last_ts": 0}
+            acc["last_ok_at"] = now
+        elif kind == "fail":
+            pass
+        else:
+            raise ValueError("未知事件: %s" % kind)
+        acc["updated"] = now
+        return old, state_of(acc, now)
+
+    return _with_lock(_apply)
+
+
+def set_state(slot, state, until=None, reason=""):
+    slot = str(slot)
+
+    def _apply(d):
+        acc = d["accounts"].setdefault(slot, _blank(slot))
+        acc["state"] = state
+        acc["state_reason"] = reason
+        acc["state_until"] = int(until or 0)
+        acc["updated"] = int(time.time())
+        return state_of(acc)
+
+    return _with_lock(_apply)
+
+
+def _parse_until(s):
+    if not s:
+        return 0
+    for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return int(datetime.datetime.strptime(s, fmt).timestamp())
+        except ValueError:
+            continue
+    raise SystemExit("--until 格式要 2026-12-15T08:00 或 2026-12-15 08:00")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("show")
+    sub.add_parser("blocked")
+    ev = sub.add_parser("event")
+    ev.add_argument("--slot", required=True)
+    ev.add_argument("--kind", required=True,
+                    choices=("ok", "fail", "auth_dup", "relogin_ok"))
+    ev.add_argument("--detail", default="")
+    st = sub.add_parser("set")
+    st.add_argument("--slot", required=True)
+    st.add_argument("--state", required=True,
+                    choices=("active", "needs_relogin", "parked", "disabled"))
+    st.add_argument("--until", default="")
+    st.add_argument("--reason", default="")
+    a = ap.parse_args()
+
+    if a.cmd == "show":
+        now = time.time()
+        for slot, acc in sorted(load()["accounts"].items(), key=lambda x: int(x[0])):
+            s = state_of(acc, now)
+            extra = ""
+            if s == "parked" and acc.get("state_until"):
+                extra = "（剩 %.0f 分钟）" % ((float(acc["state_until"]) - now) / 60)
+            print("slot%-3s %-11s %-12s auth_dup=%s last_ok=%s %s"
+                  % (slot, str(acc.get("user_id") or "-")[:11], s,
+                     (acc.get("auth_dup") or {}).get("count", 0),
+                     time.strftime("%m-%d %H:%M", time.localtime(acc.get("last_ok_at") or 0))
+                     if acc.get("last_ok_at") else "-", extra))
+        return 0
+
+    if a.cmd == "blocked":
+        print(" ".join(str(x) for x in sorted(blocked_slots())))
+        return 0
+
+    if a.cmd == "event":
+        old, new = record_event(a.slot, a.kind, a.detail)
+        print("slot%s %s → %s" % (a.slot, old, new))
+        if a.kind == "auth_dup" and new == "needs_relogin":
+            try:
+                sys.path.insert(0, HERE)
+                import alert as A
+                A.alert("P1", "account_needs_relogin",
+                        "slot%s 连续 AuthKeyDuplicated，已隔离（需人重新登录）" % a.slot,
+                        {"slot": a.slot, "src": "accounts"})
+            except Exception:                               # noqa: BLE001
+                pass
+        return 0
+
+    if a.cmd == "set":
+        s = set_state(a.slot, a.state, _parse_until(a.until), a.reason)
+        print("slot%s → %s" % (a.slot, s))
+        return 0
+    raise SystemExit(2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

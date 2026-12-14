@@ -563,7 +563,15 @@ def main():
     # 2026-12-10：active 但没 enable 的 timer —— 重启后静默停摆（repair-lowq-movie 现场）。
     boot_unsafe = [] if paused else boot_unsafe_timers()
 
-    problems = (bool(new_fail) or bool(job_fail_new) or silent or lock_stuck
+    # 2026-12-14（用户「减少误报率，一直在误报」）：**零星整单失败不是异常。**
+    # 领到活、rc≠0 在正常运维里天天有（源站断流 / 慢号 ETA 放弃 / 假 4K 被拒），
+    # 旧判据 `bool(job_fail_new)` 让「失败 1 次」也发一条 warn —— 近 48h 30 条
+    # timer_audit 里绝大多数是这种。按号的真问题已有 upload_fail / upload_zero 兜底，
+    # 这里只报**成批**：新增失败 ≥3 且占当轮收尾的 ≥30%。
+    _attempts = int(run.get("job_done_new") or 0) + int(job_fail_new or 0)
+    job_fail_spike = (int(job_fail_new or 0) >= 3 and _attempts > 0
+                      and int(job_fail_new) / _attempts >= 0.3)
+    problems = (bool(new_fail) or job_fail_spike or silent or lock_stuck
                 or bool(lane_hold) or policy_spike or bool(script_edit)
                 or bool(boot_unsafe))
 
@@ -641,8 +649,8 @@ def main():
             import alert as A
             top = ", ".join("%s×%d" % (x["unit"].replace(".service", ""), x["fails"])
                             for x in svc[:4] if x["fails"])
-            if job_fail_new:
-                top = (top + "，" if top else "") + "整单失败×%d" % job_fail_new
+            if job_fail_spike:
+                top = (top + "，" if top else "") + "整单失败×%d/%d（成批）" % (job_fail_new, _attempts)
             if policy_spike:
                 top = (top + "，" if top else "") + \
                     "策略放弃×%d（质量闸门/会话让路，源池质量或会话能力异常）" % job_reject_new

@@ -18,6 +18,8 @@ import json, os, re, sys, time, subprocess, urllib.request, urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from embytg_conf import cfg  # 统一配置真源: /opt/embytg/config.json
+# 版本标记的唯一真源（C6/A7 同用这一份），本文件不另立一份清单
+from invariant_audit import COEX_SUFFIXES, COEX_LOW_SUFFIXES
 
 E = cfg("emby_url")
 T = cfg("emby_token")
@@ -63,6 +65,24 @@ def q_of(name):
     if "720" in (name or ""):
         return "720p"
     return "*"
+
+
+def _ver_of(name):
+    """版本档位：显式的并存/降级标记决定「这是不是同一版」。
+
+    标记清单的真源是 invariant_audit.COEX_SUFFIXES / COEX_LOW_SUFFIXES（C6/A7 同一份），
+    本函数只做**名字层**粗判。2026-12-14 根因：旧写法只把「画质」放进键，于是
+    `… 1080p-hq.mkv` 与 `… 1080p.mp4`、`… 2160p 低码.mp4` 与 `… 2160p.mp4` 每对
+    都被算成「同画质双份」——这 37 对全是设计内的多版本（用户红线：低画质不删、
+    新版 -HQ 并存），导致 auto_finalize 的 AUDIT 永久 FAIL、备份包 checks 永远有红项。
+    档位进键后，同一身份 + 同画质 + 同档位才算重复（与 daily_ops「同片同画质重复」同口径）。
+    """
+    stem = os.path.splitext(name or "")[0]
+    if any(stem.endswith(s) for s in COEX_SUFFIXES):
+        return "ver"
+    if any(stem.endswith(s) for s in COEX_LOW_SUFFIXES):
+        return "low"
+    return "base"
 
 
 def needs(x):
@@ -119,7 +139,7 @@ def db_dup_check():
         anchor = "id:" + mm.group(1) if mm else "n:" + re.split(r"\s*[（(]\d{4}|\s*[{[]tmdb|\s+S\d{2}E\d+", n)[0].strip()
         sem = re.search(r"S(\d{2})E(\d+)", n)
         tail = (int(sem.group(1)), int(sem.group(2))) if sem else ()
-        k = (anchor, tail, q_of(n))
+        k = (anchor, tail, q_of(n), _ver_of(n))
         if k in seen:
             dups.append((seen[k], n))
         else:

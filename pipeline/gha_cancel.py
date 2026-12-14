@@ -260,8 +260,11 @@ def main():
                          ensure_ascii=False))
         return 2
     try:
+        # 2026-12-14 周度体检：任务名旧为「韩国双槽上片」，那是 2026-11 已退役的链路名。
+        # 广播里带退役名会让读 `AgentCommunication.log` 的人以为韩国节点还在跑（用户明令
+        # 消除这类噪音），也让「当前数据面 = 甲骨文本机 + PC」这条口径自相矛盾。
         subprocess.run([sys.executable, os.path.join(HERE, "agent_log.py"), "abort",
-                        "--name", AGENT, "--task", "韩国双槽上片",
+                        "--name", AGENT, "--task", "释放卡单 claim",
                         "--result", "释放[%s] claim（%s）：%s%s" % (
                             job.get("lane"), a.reason, job.get("job_id", ""),
                             "；源站失败" if a.source_failed else "")],

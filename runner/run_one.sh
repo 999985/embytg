@@ -1455,8 +1455,18 @@ if [ "$UPLOAD_OK" = "1" ] && ub_available; then
 fi
 if [ "$UPLOAD_OK" != "1" ]; then
   log "UPLOAD failed after retry; see $WORK/upload.log"
-  UP_ERR=$(grep -a -E "ZERO_PROGRESS|ETA_TOO_SLOW|STALL_NO_PART|worker 超时|FloodWait|RPC 超时|QuotaRest|no manifest" "$WORK/upload.log" \
+  # 2026-12-14：AuthKeyDuplicated / AUTH_KEY_UNREGISTERED 是**账号级**故障
+  # （授权直接作废），必须能被分类出来并上报账号台账，否则只会在 worker 维度
+  # 被剔除一次、换个机器又去试同一个号。
+  UP_ERR=$(grep -a -E "ZERO_PROGRESS|ETA_TOO_SLOW|STALL_NO_PART|worker 超时|FloodWait|RPC 超时|QuotaRest|no manifest|AuthKeyDuplicated|AUTH_KEY_DUPLICATED|AUTH_KEY_UNREGISTERED" "$WORK/upload.log" \
             | tail -1 | tr -d '\r' | cut -c1-180)
+  case "$UP_ERR" in
+    *AuthKeyDuplicated*|*AUTH_KEY_DUPLICATED*|*AUTH_KEY_UNREGISTERED*)
+      ssh_o "cd /opt/embytg/pipeline && python3 accounts.py event --slot $SLOT --kind auth_dup" \
+        >>"$BASE/logs/account_event.log" 2>&1 || true
+      log "ACCOUNT_AUTH_DUP slot=$SLOT 已上报账号台账（连续 2 次将隔离并 P1）"
+      ;;
+  esac
   if ub_available; then
     ub_cli --record fail --rc "$UPLOAD_RC" --bytes "$UP_BYTES" \
       --claim "$RUN_KEY" --lane "${ACTIVE_LANE:-$MODE}" --slot "$SLOT" --err="$UP_ERR" \

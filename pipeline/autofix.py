@@ -1101,6 +1101,171 @@ def fix_keep_gc(apply):
     return out
 
 
+
+# ── 12. 全槽冻结 → 解冻一个只处于自动冷却的槽（2026-12-14 用户「不能因为 slot 停摆」）
+def _remote_pool():
+    """拉 qwen 的池表（失败返回空 dict，绝不影响主流程）。"""
+    import subprocess
+    for path in ("/opt/embytg-runner-6/config/tg_pool.json",
+                 "/opt/embytg-runner-7/config/tg_pool.json"):
+        try:
+            r = subprocess.run(["ssh", "-i", "/root/.ssh/nodes_ed25519", "-p", "2202",
+                                "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+                                "-o", "ConnectTimeout=8", "root@127.0.0.1", "cat " + path],
+                               capture_output=True, timeout=20)
+            if r.returncode == 0 and r.stdout:
+                d = json.loads(r.stdout.decode("utf-8", "replace"))
+                if d.get("nodes"):
+                    return d, path
+        except Exception:                                   # noqa: BLE001
+            continue
+    return {}, ""
+
+
+POOL_LOCAL = os.getenv("EMBYTG_TG_POOL", "/opt/embytg-runner/config/tg_pool.json")
+POOL_STATE = os.getenv("EMBYTG_LANE_STATE", "/opt/embytg-runner/lane_state.json")
+UPLOAD_HEALTH = os.getenv("EMBYTG_UPLOAD_HEALTH",
+                          "/opt/embytg/pipeline/logs/upload_health.jsonl")
+POOL_REMOTE = os.getenv("EMBYTG_POOL_REMOTE", "1") == "1"
+
+
+def fix_slot_freeze(apply):
+    """所有槽都不可用时，解冻**一个只处于自动冷却**的槽，避免整条链路 0 产出。
+
+    2026-12-14 用户口径：「之前因为 slot 停摆过一次……得做成不能因为这个停摆的」。
+
+    边界（重要）：
+      · 只动 `cooldown_until`（系统自动冷却），**绝不动 `park_until`**（人工/值守停泊）；
+      · 全槽都是人工停泊时只告警、不解冻 —— 人的决定优先；
+      · 解冻对象选「实测吞吐最高的那个」，不是随便挑；
+      · 解冻后清空本机 lane_state 的 backoff，让 lane 立刻重试。
+    """
+    out = {"name": "slot_freeze", "found": [], "fixed": [], "blocked": []}
+    now = time.time()
+
+    local = {}
+    try:
+        local = json.load(open(POOL_LOCAL, encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    remote, remote_path = _remote_pool() if POOL_REMOTE else ({}, "")
+
+    slots = {}
+    for src, is_local, path in ((local, True, POOL_LOCAL),
+                                (remote, False, remote_path)):
+        for k, v in (src.get("nodes") or {}).items():
+            if not isinstance(v, dict):
+                continue
+            if k in slots and not is_local:
+                continue          # 本机那份优先
+            slots[str(k)] = {"ent": v, "local": is_local, "path": path}
+
+    if not slots:
+        return out
+
+    usable = []
+    frozen = []
+    for k, x in slots.items():
+        e = x["ent"]
+        park = float(e.get("park_until") or 0)
+        cool = float(e.get("cooldown_until") or 0)
+        if park <= now and cool <= now:
+            usable.append(k)
+        else:
+            frozen.append({"slot": k, "mbps": round(float(e.get("mbps") or 0), 2),
+                           "park_min": round((park - now) / 60) if park > now else 0,
+                           "cool_min": round((cool - now) / 60) if cool > now else 0,
+                           "local": x["local"], "path": x["path"], "ent": e})
+
+    # 近 60 分钟有没有真产出
+    ok60 = 0
+    try:
+        for ln in open(UPLOAD_HEALTH, errors="replace"):
+            try:
+                d = json.loads(ln)
+            except ValueError:
+                continue
+            if float(d.get("ts") or 0) >= now - 3600 and d.get("result") == "ok":
+                ok60 += 1
+    except OSError:
+        pass
+
+    if usable or ok60 > 0:
+        return out          # 还有可用槽、或最近有产出 → 不是全停摆
+
+    out["found"] = frozen
+    if not apply:
+        return out
+
+    # 频率闸：解冻后 1 小时内不再解冻。没有这道闸，一个真被封的号会
+    # 每 10 分钟被解冻一次 → 领单 → 立刻失败 → 再冷却，白烧 claim 与源站下载。
+    _last_p = os.getenv("EMBYTG_SLOT_FREEZE_STAMP",
+                        "/opt/embytg/pipeline/logs/.slot_freeze_last")
+    try:
+        _last = float(open(_last_p).read().strip() or 0)
+    except (OSError, ValueError):
+        _last = 0.0
+    if now - _last < 3600:
+        out["blocked"] = ["1 小时内已解冻过一次（剩 %.0f 分钟），本轮不再解冻"
+                          % ((3600 - (now - _last)) / 60)]
+        return out
+
+    # 只解冻「纯自动冷却」的槽，取吞吐最高的一个
+    cand = [f for f in frozen if f["cool_min"] > 0 and f["park_min"] == 0]
+    if not cand:
+        out["blocked"] = ["全部槽都是人工停泊（park_until>now），按规则不解冻，只告警"]
+        return out
+    pick = max(cand, key=lambda f: f["mbps"])
+
+    def _unfreeze(ent):
+        ent["cooldown_until"] = 0.0
+        ent["updated"] = int(now)
+
+    if pick["local"]:
+        d = json.load(open(pick["path"], encoding="utf-8"))
+        _unfreeze(d["nodes"][pick["slot"]])
+        tmp = pick["path"] + ".tmp"
+        json.dump(d, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, pick["path"])
+        out["fixed"].append({"slot": pick["slot"], "why": "全槽冻结，解冻自动冷却（本机）"})
+    else:
+        import subprocess
+        script = (
+            "python3 - <<'PY2'\n"
+            "import json\n"
+            "p='%s'\n"
+            "d=json.load(open(p))\n"
+            "e=d['nodes'].get('%s')\n"
+            "e['cooldown_until']=0.0\n"
+            "json.dump(d,open(p,'w'),ensure_ascii=False,indent=1)\n"
+            "print('ok')\n"
+            "PY2\n" % (pick["path"], pick["slot"]))
+        r = subprocess.run(["ssh", "-i", "/root/.ssh/nodes_ed25519", "-p", "2202",
+                            "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+                            "root@127.0.0.1", script], capture_output=True, timeout=30)
+        (out["fixed"] if r.returncode == 0 else out["blocked"]).append(
+            {"slot": pick["slot"], "why": "全槽冻结，解冻自动冷却（qwen）"})
+
+    try:
+        with open(_last_p, "w") as fh:
+            fh.write(str(int(now)))
+    except OSError:
+        pass
+    # 清 lane backoff，让 lane 立刻重试
+    try:
+        st = json.load(open(POOL_STATE, encoding="utf-8"))
+        for lane in (st.get("lanes") or {}):
+            st["lanes"][lane]["backoff_until"] = 0
+        tmp = POOL_STATE + ".tmp"
+        json.dump(st, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        os.replace(tmp, POOL_STATE)
+        out["fixed"].append({"lane_backoff": "已清零"})
+    except (OSError, ValueError):
+        pass
+    return out
+
+
 CHECKS = {
     "stale_lock": fix_stale_lock,
     "code_fresh": fix_code_fresh,
@@ -1114,6 +1279,7 @@ CHECKS = {
     "code_drift": fix_code_drift,
     "statekey": fix_statekey,
     "probe_gap": fix_probe_gap,
+    "slot_freeze": fix_slot_freeze,
     "ghost_series": fix_ghost_series,
     "keep_gc": fix_keep_gc,
 }

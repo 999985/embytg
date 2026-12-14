@@ -87,7 +87,10 @@ ORACLE_FLAG = os.path.join(HERE, ".oracle_media_ingest.disabled")
 
 
 def enabled():
-    """入库总开关（上片只归韩国 runner，本机只做控制面，不再拉片）。
+    """入库总开关（**本机出口**；当前数据面 = 甲骨文本机 slot1/2 + 个人 PC 间歇）。
+
+    2026-12-14：旧注释写「上片只归韩国 runner，本机只做控制面」—— 韩国节点 2026-11 已退役，
+    本机 slot1/2 就是数据面。注释不改会让人把「本机不该上片」当规则，误停生产出口。
     两个来源任一关闭即停：`.oracle_media_ingest.disabled` 文件（autoingest 也读它）或配置 ingest_enabled=false。"""
     if os.path.exists(ORACLE_FLAG):
         return False

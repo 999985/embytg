@@ -62,6 +62,9 @@ LABEL = {
     "ghost_series": "空壳 Series 容器（剧改名残留）",
     "keep_gc": "_keep 里已入库副本回收（三层判据同时成立才删）",
     "mount": "挂载野进程/掉线（只走 unit 重启）",
+    # E606（2026-12-14）：984e966 给 autofix.CHECKS 加了 slot_freeze 却没加中文称呼，
+    # 报告里会露出裸键名，且 test_watch_covers_every_check 直接红。
+    "slot_freeze": "全槽冻结自愈（全冷却时解冻一个最高吞吐）",
 }
 
 

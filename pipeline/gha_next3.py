@@ -952,7 +952,15 @@ def _session_slots():
                     slots.add(int(suf[1:]))
     except OSError:
         return []
-    return sorted(slots - reserved_slots() - remote_slots())
+    # 2026-12-14：**账号级隔离**。`accounts.json` 里 needs_relogin/parked/disabled
+    # 的槽不参与候选 —— AuthKeyDuplicated 会作废整个授权，只靠 worker_health 剔除
+    # 「worker」挡不住同一个号换台机器再试一次。台账是账号的唯一真源。
+    try:
+        import accounts as ACC
+        _blocked = ACC.blocked_slots()
+    except Exception:                                      # noqa: BLE001
+        _blocked = set()
+    return sorted(slots - reserved_slots() - remote_slots() - _blocked)
 
 
 def strip_lib(lib):

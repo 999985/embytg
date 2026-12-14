@@ -116,6 +116,15 @@ def _dedupe_key(level, code, extra=None):
             parts.append("%s=%s" % (k, v))
     esc = ex.get("esc")
     if esc not in (None, ""):
+        # 2026-12-14（用户「减少误报率，一直在误报」）：**升级次数要分档，不能进精确值。**
+        # 旧键把 esc 原样拼进去 → 同一故障「连续 3 次 / 4 次 / 5 次 / 6 次…」每次都是
+        # 新 key，于是 watch_lanes 每 15 分钟报一条（实测 18 条/48h），
+        # upload_zero 的 2→3→4 也是同一形状。分三档后同一故障只报三次（低/中/高）。
+        try:
+            _n = int(esc)
+            esc = "1-2" if _n <= 2 else "3-5" if _n <= 5 else "6-10" if _n <= 10 else "10+"
+        except (TypeError, ValueError):
+            pass
         parts.append("esc=%s" % esc)
     return "|".join(str(p) for p in parts)
 
