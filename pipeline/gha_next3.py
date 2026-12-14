@@ -963,7 +963,7 @@ def _session_slots():
     # 的槽不参与候选 —— AuthKeyDuplicated 会作废整个授权，只靠 worker_health 剔除
     # 「worker」挡不住同一个号换台机器再试一次。台账是账号的唯一真源。
     #
-    # E624：台账**读不出来**时按「一个槽都别用」处理（宁可这一轮空转），
+    # E625：台账**读不出来**时按「一个槽都别用」处理（宁可这一轮空转），
     # 不许 `except: _blocked=set()` —— 那等于「没有任何号被隔离」，
     # 会让已判死的号再被派活（AuthKeyDuplicated 是永久废号，红线）。
     try:

@@ -154,6 +154,18 @@ MIGRATE_WINDOW_H = float(os.environ.get("RETRO_MIGRATE_WINDOW_H", "24"))
 # err），台账唯一真源是 upload_health.py —— 这里只读它，不另算一套。
 INGEST_WINDOW_H = float(os.environ.get("RETRO_INGEST_WINDOW_H", "24"))
 
+# 2026-12-15 00:45（复盘官，E627）：**失败率必须分清「还在发生」与「已修的历史」。**
+# 同一份 upload_health.jsonl 的 24h 窗口报 3.4%（14/410，ZERO_PROGRESS×7 居首），
+# 按改进顺序第①项「失败率高 → 修出现次数最多的那类失败」会把复盘官指向
+# ZERO_PROGRESS —— 而 14 条里 11 条集中在 slot2，根因（FORCE_GO 抹掉 slow_slot 的
+# cap）已在 12-14 17:42 由 E618/E620 修掉，此后 6.5h 零失败、slot2 已在传小片。
+# 单窗指标没有「当下」概念：修复后的整个回滚期都继续把死故障当成头号待修
+# （同 E515/E550/M43/M5：拿一页历史样本当全库现状）。
+# 判据：另一个短窗（默认 6h）从**同一份台账、同一个 stats()** 取数，
+# 报告显式给出 live_fail_rate 与 basis（live / historical），
+# 让「失败率高」这条规则只读还在发生的那一部分，不再追已消失的失败。
+INGEST_LIVE_WINDOW_H = float(os.environ.get("RETRO_INGEST_LIVE_WINDOW_H", "6"))
+
 # 2026-12-13（E560，自我改进）：**契约指标窗口化**。contract_health() 原来把
 # 200 行尾巴里的**每一次**采样都算进相等率 —— 包括 2026-12-09 12:06 那条
 # `td=25156 / led=25156 / emby=25357`（Emby 索引多出 201 条幽灵，同日 19:35
@@ -461,6 +473,22 @@ def ingest_health(window_h=None):
                 "error": str(e)[:200]}
     st["source"] = getattr(U, "LEDGER", None)
     st["window_h"] = win
+    # E627：第二个（短）窗口从同一份台账、同一个 stats() 取数，不另算一套。
+    # 失败率规则只读 live 那部分：24h 高但 6h 归零 = 已修的历史，不是当下故障。
+    live_h = INGEST_LIVE_WINDOW_H if float(INGEST_LIVE_WINDOW_H) > 0 else 0.0
+    if live_h > 0:
+        try:
+            lv = U.stats(window_sec=int(live_h * 3600))
+            st["live_window_h"] = live_h
+            st["live_attempts"] = lv["attempts"]
+            st["live_fail"] = lv["fail"]
+            st["live_fail_rate"] = lv["fail_rate"]      # 零分母 None，不是 0.0
+            st["live_top_reasons"] = lv["top_reasons"]
+            st["basis"] = ("live" if lv["fail"] else
+                           ("historical" if st.get("fail") else "clean"))
+        except Exception as e:                                  # noqa: BLE001
+            st["live_error"] = str(e)[:200]
+            st["basis"] = "unknown"
     return st
 
 
@@ -543,6 +571,19 @@ def main():
                      ig.get("window_h", 0), "；" + _rs if _rs else ""))
         else:
             print("  失败率    窗口 %gh 内没有上传样本（无数据 ≠ 0%%）" % ig.get("window_h", 0))
+        # E627：把「还在发生」的单列一行，别让 24h 的历史失败当现状指挥复盘。
+        if ig.get("live_window_h"):
+            if ig.get("live_error"):
+                print("  当下失败  近 %gh 读不到：%s" % (ig["live_window_h"], ig["live_error"]))
+            elif ig.get("live_attempts"):
+                _lr = " ".join("%s×%d" % (k[:24], v)
+                               for k, v in ig.get("live_top_reasons") or [])
+                print("  当下失败  近 %gh：%d 次 / 失败 %d = %s%%（%s；%s）"
+                      % (ig["live_window_h"], ig["live_attempts"], ig["live_fail"],
+                         ("%.1f" % ig["live_fail_rate"]) if ig["live_fail_rate"] is not None else "无样本",
+                         ig.get("basis", "?"), _lr or "无原因"))
+            else:
+                print("  当下失败  近 %gh 无上传样本（无数据 ≠ 0%%）" % ig["live_window_h"])
     if ct:
         detail = ""
         if ct.get("lag") is not None:
