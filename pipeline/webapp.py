@@ -27,6 +27,7 @@ import urllib.parse
 _PIPE = os.path.dirname(os.path.abspath(__file__))
 if _PIPE not in sys.path:
     sys.path.insert(0, _PIPE)
+import catalog_v2
 import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
 
 PORT = 8899
@@ -453,8 +454,11 @@ class H(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
-        if u.path in ("/", "/catalog") and not _cookie_auth(self.headers):
-            body = LOGIN_HTML.replace("__ERR__", "").encode()
+        if u.path in ("/", "/catalog", "/v2", "/v2/") and not _cookie_auth(self.headers):
+            login = LOGIN_HTML.replace("__ERR__", "")
+            if u.path.rstrip("/") == "/v2":
+                login = login.replace('action="/login"', 'action="/login?next=v2"')
+            body = login.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -470,7 +474,17 @@ class H(http.server.SimpleHTTPRequestHandler):
             self._poster(qs)
             return
         if path.startswith("/api/"):
-            if path == "/api/list":
+            if path.startswith("/api/v2/"):
+                try:
+                    payload = catalog_v2.query(DB, path[8:], qs)
+                except (ValueError, KeyError, OverflowError):
+                    self.send_error(400)
+                    return
+                except sqlite3.Error:
+                    self.send_error(503)
+                    return
+                self._json(payload)
+            elif path == "/api/list":
                 self._json(api_list(qs))
             elif path == "/api/meta":
                 self._json(api_meta())
@@ -513,7 +527,7 @@ class H(http.server.SimpleHTTPRequestHandler):
                 return
             self.send_error(404)
             return
-        fname = {"catalog": "app2.html", "idcheck": "idcheck.html"}.get(path.strip("/"))
+        fname = {"v2": "v2.html", "catalog": "app2.html", "idcheck": "idcheck.html"}.get(path.strip("/"))
         if fname:
             fp = os.path.join(ROOT, fname)
             if not os.path.exists(fp):
@@ -550,7 +564,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             given = (form.get("p") or [""])[0].strip()
             if given == PASS_CODE:
                 self.send_response(302)
-                self.send_header("Location", "/catalog")
+                self.send_header("Location", "/v2" if qs.get("next") == ["v2"] else "/catalog")
                 # 30 天滑动：每次登录/访问都续期，超过 30 天不活动才失效
                 self.send_header("Set-Cookie",
                                  "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
@@ -558,7 +572,10 @@ class H(http.server.SimpleHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            body = LOGIN_HTML.replace("__ERR__", '<div class="err">密码不对</div>').encode()
+            login = LOGIN_HTML.replace("__ERR__", '<div class="err">密码不对</div>')
+            if qs.get("next") == ["v2"]:
+                login = login.replace('action="/login"', 'action="/login?next=v2"')
+            body = login.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
