@@ -3419,7 +3419,7 @@ def make_job(lane, item, season, ep, target, candidate, key, store_ch, store_cha
 
 
 def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
-                  slot, run_id, keep_files=None):
+                  slot, run_id, keep_files=None, cap_bytes=None):
     """用**提问方** `_keep` 里已下好的整集文件造一个 job（代传，不需要源站）。
 
     2026-12-13 用户口径：「下载了不能说白下吧，不是能重复利用吗，或者让其他号代传」。
@@ -3432,6 +3432,15 @@ def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
     2026-12-14（E612）：size 不再 `os.path.getsize(控制面 _keep)` 取 —— 字节在
     **提问方那台机器**上（node2 各 lane 自己的 `_keep`），控制面看不见。清单由
     run_one 用 `--keep-b64` 上报，这里只查清单；清单里没有这一份就返回 None。
+
+    E617（2026-12-14 17:30）：**代传单也必须过本轮的实测体积闸（M80）。**
+    现场：slot2 实测 0.04MB/s → 本轮单集上限 0.70GB，`make_keep_job` 却照旧从
+    `_keep` 清单里造出 1.12GB 的单（cap_gb 还被写成 1.12 = 文件大小），
+    1.12GB ÷ 0.04MB/s = 28000s > 21300s 预算 → 必然 ETA_TOO_SLOW；
+    结果这条 lane 每小时只落地 16MB、六小时零登记，还把 1.12GB 出口额度烧成废字节。
+    源站路径早就有 M80，代传路径是唯一漏网的后门 —— 慢号因此反复领到
+    「自己的速度永远传不完」的活。cap_bytes 超了抛 TooBig（不记源/条目的罚），
+    由调用方跳过这一集，让够快的号来代传。
     """
     root = A.MNT_ROOT
     lib = strip_lib(item["lib"])
@@ -3454,6 +3463,14 @@ def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
     quality = (m.group(1).lower() if m else "")
     if not quality or not size:
         return None
+    # E617：代传单过 M80（本轮实测体积闸）。超了抛 TooBig，让调用方换号/等余量。
+    if cap_bytes:
+        _cap = int(float(cap_bytes or 0))
+        if _cap > 0 and int(size) > _cap:
+            raise TooBig("local_keep",
+                         "keep_oversize:actual=%.2fGB>cap=%.2fGB"
+                         % (int(size) / 1e9, _cap / 1e9),
+                         "", cap_gb=_cap / 1e9, actual_gb=int(size) / 1e9)
     key = A.state_key_for(int(item["tmdb"]), int(season), int(ep), fname)
     return {
         "job_id": "%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), os.urandom(3).hex()),
@@ -3465,7 +3482,8 @@ def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
         "store_channel_id": store_ch, "store_channels": store_channels,
         "source_label": "local_keep", "source_ua": "", "source_url": "",
         "source_headers": {}, "tg_session_slot": slot,
-        "cap_gb": round(int(size) / 1e9, 2), "from_keep": True,
+        "cap_gb": (round(float(cap_bytes) / 1e9, 2) if cap_bytes
+                   else round(int(size) / 1e9, 2)), "from_keep": True,
         # 2026-12-14（E598）：claim 必须自带 status/ts —— gha_finish.find_claim 只认
         # status=="running"，缺字段 → 收尾永远「找不到可恢复 claim」→ 这一集不记 done
         # → 每 5 分钟重领重传同一个 1.38GB（实测 8 次 11.09GB）。
@@ -3640,10 +3658,19 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
             _fn = keep_filename(item, _e, slot=_ks)
             if not _fn:
                 continue
-            _kj = make_keep_job("fill", item,
-                                int(item.get("season")), _e, _fn,
-                                store_ch, store_channels, slot, run_id,
-                                keep_files=keep_files_for_call(_ks))
+            try:
+                _kj = make_keep_job("fill", item,
+                                    int(item.get("season")), _e, _fn,
+                                    store_ch, store_channels, slot, run_id,
+                                    keep_files=keep_files_for_call(_ks),
+                                    cap_bytes=max_bytes)
+            except TooBig as _bs:
+                # E617：这一集的本机字节比本轮上限还大，本号按实测吞吐必然传不完。
+                # 只跳过它，别把整条 item 放弃 —— 够快的号下一轮照样能代传。
+                print("fill: _keep 代传跳过 %s S%sE%s（%.2fGB > 本轮上限 %.2fGB，E617）"
+                      % (str(item.get("series"))[:20], item.get("season"), _e,
+                         _bs.actual_gb, _bs.cap_gb), file=sys.stderr, flush=True)
+                continue
             if not _kj:
                 continue
             _abs = os.path.join(A.MNT_ROOT, _kj["target_rel"].replace("/", os.sep))
