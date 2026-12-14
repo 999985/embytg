@@ -927,6 +927,20 @@ def _lease_stall_watchdog():
             print("SESSION_LEASE_STALL slot=%s %.0fs 无区段落地（阈值 %ds）"
                   "→ 释放租约退出，lane 可立即重试"
                   % (st.get("slot"), time.time() - last, LEASE_STALL_SECS), flush=True)
+            # 2026-12-14（产能官 15:0x，slot2 现场）：**闸门自己必须向池子报告**。
+            # 池里 slot2 停在 2.856MB/s（13:18 一次 11.8MB/s 的成功把它抬上去），
+            # 实际已跌到 0.11MB/s（ss 实测 5 并发各 0.02）；分片按 2.856 算成
+            # 343MiB，要 57 分钟才落地 → 本闸门 900s 先开火退出，而 E350 那条
+            # 「零落地即速率上界」的 TP.report 在 upload 主流程里，永远走不到。
+            # 于是池子一直乐观、下一轮仍选 343MiB、再零落地：13:36/13:56/14:27
+            # 三次共 5.5GB 源站下载全废。零落地与 E350 同一判据，这里补报：
+            # mbps=None + stall_no_part → tg_pool 半衰该号速率并冷却 1800s
+            # （startswith 令 _trip=1），下一轮才可能选小分片/单并发。
+            try:
+                TP.report(int(st["slot"]), False, None,
+                          "stall_no_part lease_watchdog %ds" % LEASE_STALL_SECS)
+            except Exception as _pr_e:                     # noqa: BLE001
+                print("POOL_REPORT_FAIL stall_no_part: %s" % _pr_e, flush=True)
             _lease_release_final()
             sys.stdout.flush()
             sys.stderr.flush()

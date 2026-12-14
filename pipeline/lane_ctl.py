@@ -134,10 +134,21 @@ def marker_path_remote(node, slot):
     return out.splitlines()[-1].strip()
 
 
+def _slot_uid(slot):
+    """这个槽**现在**绑的号 id（台账是唯一真源）。取不到就 0 —— 不猜。"""
+    try:
+        import accounts
+        return int(accounts.load()["accounts"].get(str(slot), {}).get("user_id") or 0)
+    except Exception:                                                # noqa: BLE001
+        return 0
+
+
 def write_marker(node, slot, reason):
     path = marker_path_remote(node, slot)
-    payload = "%s (lane_ctl %s, node=%s, slot=%d)" % (
-        reason or "planned offline", time.strftime("%F %T"), node, slot)
+    # E603：标记必须带 uid。槽是锁槽、号是流动的（slot2-6 换过号），
+    # 只按 slot 记状态会让「上个号被冻结」的标记跟着新号一直活下去。
+    payload = "%s (lane_ctl %s, node=%s, slot=%d, uid=%d)" % (
+        reason or "planned offline", time.strftime("%F %T"), node, slot, _slot_uid(slot))
     rc, out, err = run(node, "printf '%%s\\n' %s > %s && cat %s"
                        % (shlex.quote(payload), shlex.quote(path), shlex.quote(path)))
     if rc != 0:

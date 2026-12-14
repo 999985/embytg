@@ -108,6 +108,32 @@ while IFS='|' read -r name host port user key lanes; do
         fail=1
         continue
     fi
+    # E602：远程槽的结果回写账号台账（不然 slot3-7 的 last_ok_at 永远是 0，
+    # 「这个号上次什么时候验过」在账上答不出来）。只认三频道全有发言权的成功；失败不影响判定。
+    json_line=$(printf '%s\n' "$out" | grep -a '^ACCPERM_JSON ' | tail -1 | cut -c13-)
+    if [ -n "${json_line:-}" ]; then
+        printf '%s' "$json_line" > /tmp/accperm_remote_${name}.json
+        ( cd "$(dirname "$0")" && "$PY" -c '
+import json, os, sys
+sys.path.insert(0, ".")
+import accounts
+rows = json.load(open(sys.argv[1], encoding="utf-8"))
+for r in rows:
+    ch = r.get("channels") or {}
+    if r.get("ok") and ch and all(ch.values()):
+        accounts.record_event(r["slot"], "ok")
+# 同一本账：远端结果并进 logs/acc_perm.json 的 slots_by_machine[<节点>]，
+# 不再多开一个文件让人两头看（E602）
+p = os.path.join("logs", "acc_perm.json")
+try:
+    d = json.load(open(p, encoding="utf-8"))
+except Exception:
+    d = {"ts": 0, "slots": [], "slots_by_machine": {}}
+d.setdefault("slots_by_machine", {})[sys.argv[2]] = rows
+json.dump(d, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+' /tmp/accperm_remote_${name}.json "$name" ) >/dev/null 2>&1 || true
+        rm -f /tmp/accperm_remote_${name}.json
+    fi
     remote_state=$("$PY" "$(dirname "$0")/acc_perm_remote.py" --rc "$rc" --out "$out" 2>/dev/null)
     [ -z "$remote_state" ] && remote_state="bad"
     echo "=== 远程分档：$name=$remote_state ==="

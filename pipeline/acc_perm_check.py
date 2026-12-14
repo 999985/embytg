@@ -19,19 +19,26 @@
 """
 import argparse
 import asyncio
+import glob
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "logs", "acc_perm.json")
+# 写入路径可覆盖：M98（证据面）的规矩 —— 测试会走到写账的模块，必须能显式指到临时目录，
+# 否则回归测试会把生产 logs/acc_perm.json / 账号台账写成夹具（同一个坑不许再踩）。
+OUT = os.getenv("EMBYTG_ACCPERM_OUT", os.path.join(HERE, "logs", "acc_perm.json"))
 ALERT = os.path.join(HERE, "alert.py")
 ENV = "/opt/embytg-runner/runner.env"
+ACCOUNTS = os.getenv("EMBYTG_ACCOUNTS", os.path.join(HERE, "config", "accounts.json"))
 CHANNELS = [4413117262, 4302394874, 4399400532]      # emby / emby-2 / emby-3
-SLOTS = [(1, "TG_SESSION_STRING"), (2, "TG_SESSION_STRING_2"), (3, "TG_SESSION_STRING_3"),
-         (4, "TG_SESSION_STRING_4"), (5, "TG_SESSION_STRING_5"), (6, "TG_SESSION_STRING_6")]
+# E602（2026-12-14）：槽清单不许写死。原来这里是 SLOTS=[(1..6)]，12-12 新加的 slot7
+# 从没被体检过（`--slots 3,4,5,6,7` 只是在写死清单里挑，认不出的 7 被静默丢掉），
+# 号被 AuthKeyDuplicated 作废时只会表现成「上传失败」。现在由 discover_slots() 现算。
+SLOTS = []
 
 # 2026-12-05 E367：计划内离线的号不算「异常」。
 # 事故：slot5 被 AuthKeyDuplicated 吊销、slot6 被冻结，lane_ctl 已在节点上写下
@@ -45,8 +52,8 @@ AUTH_BLOCK = ("AuthKeyDuplicated", "FrozenMethodInvalid", "UserDeactivated",
               "AuthKeyUnregistered", "无 session")
 
 
-def offline_reason(slot, env_path=None):
-    """lane_ctl stop 时写的标记文件内容；没有标记返回空串。"""
+def offline_marker(slot, env_path=None):
+    """返回 (标记路径, 内容)；没有标记返回 ("", "")。"""
     cands = []
     if env_path:
         d = os.path.dirname(env_path)
@@ -61,8 +68,26 @@ def offline_reason(slot, env_path=None):
                     txt = f.read().strip()
             except OSError:
                 txt = ""
-            return (txt or "planned offline (lane_ctl stop)")[:160]
-    return ""
+            return p, (txt or "planned offline (lane_ctl stop)")[:160]
+    return "", ""
+
+
+def offline_reason(slot, env_path=None):
+    """lane_ctl stop 时写的标记文件内容；没有标记返回空串。"""
+    return offline_marker(slot, env_path)[1]
+
+
+def marker_uid(text):
+    """标记里记的是**哪个号**的停机（E603）。
+
+    新格式带 `uid=NNN`；老格式只有正文里的号 id。解析不出唯一 id 时返回 0
+    （= 不知道），调用方不许拿「不知道」当「不是这个号」。
+    """
+    m = re.search(r"uid=(\d+)", text or "")
+    if m:
+        return int(m.group(1))
+    ids = {int(x) for x in re.findall(r"(?<!\d)(\d{8,11})(?!\d)", text or "")}
+    return ids.pop() if len(ids) == 1 else 0
 
 
 def classify(res):
@@ -123,6 +148,50 @@ def slot_env_path(slot, default):
     return p if os.path.exists(p) else default
 
 
+def slot_key(slot):
+    """槽号 → runner.env 里的 session 键名（1 号不带后缀，其余带 _N）。"""
+    return "TG_SESSION_STRING" if int(slot) == 1 else "TG_SESSION_STRING_%d" % int(slot)
+
+
+def _env_slots(env):
+    out = set()
+    for k, v in (env or {}).items():
+        if not str(v or "").strip():
+            continue
+        if k == "TG_SESSION_STRING":
+            out.add(1)
+            continue
+        m = re.fullmatch(r"TG_SESSION_STRING_(\d+)", k)
+        if m:
+            out.add(int(m.group(1)))
+    return out
+
+
+def discover_slots(base_env=ENV):
+    """本机该体检哪些槽 = 身份台账 ∪ BASE env ∪ 各独占 runner.env-N。
+
+    E602：加一个号只改 config/accounts.json / runner.env 就该自动进体检，
+    不许再回来改这个文件。三处都没有时退回 1 号（查不到 session 会打成 ✗，
+    响亮地失败，而不是像旧版那样静默少查几个号）。
+    """
+    slots = set()
+    try:
+        with open(ACCOUNTS, encoding="utf-8") as fh:
+            acc = (json.load(fh) or {}).get("accounts") or {}
+        slots |= {int(k) for k in acc if str(k).strip().isdigit()}
+    except (OSError, ValueError, AttributeError):
+        pass
+    slots |= _env_slots(load_env(base_env))
+    for p in glob.glob("/opt/embytg-runner-[0-9]*/runner.env"):
+        try:
+            slots.add(int(os.path.basename(os.path.dirname(p)).rsplit("-", 1)[1]))
+        except (IndexError, ValueError):
+            continue
+    if not slots:
+        slots.add(1)
+    return [(n, slot_key(n)) for n in sorted(slots)]
+
+
 def _pick_session(env, key, dedicated=False):
     """E407：共享 env 的 TG_SESSION_STRING 是 slot1 的号，别的槽不许回退。
 
@@ -165,6 +234,29 @@ async def check_slot(env, slot, key, dedicated=False):
     return rec
 
 
+def _record_ok(res):
+    """号现在真的能用 → 写进账号台账（accounts.json 只在控制面存在）。
+
+    E602：台账里 slots 3-7 的 last_ok_at 一直是 0，等于「从没验过」这种可回答问题
+    在账上答不出来。只记**三频道全有发言权**的成功，缺一个都不算 ok。
+    """
+    if not os.path.exists(ACCOUNTS):
+        return
+    sys.path.insert(0, HERE)
+    try:
+        import accounts as acc_mod
+    except Exception:                                                # noqa: BLE001
+        return
+    for r in res:
+        ch = r.get("channels") or {}
+        if not ch or any(not v for v in ch.values()):
+            continue
+        try:
+            acc_mod.record_event(r["slot"], "ok")
+        except Exception:                                            # noqa: BLE001
+            pass
+
+
 def alert(level, code, msg, extra=None):
     if not os.path.exists(ALERT):        # 客户端节点没有 alert.py，交给服务端汇总
         return
@@ -192,7 +284,21 @@ async def main_async(no_guard=False):
         env = load_env(env_path)
         dedicated = os.path.realpath(env_path) != os.path.realpath(ENV)
         rec = await check_slot(env, slot, key, dedicated=dedicated)
-        rec["offline"] = offline_reason(slot, env_path)
+        mpath, mtext = offline_marker(slot, env_path)
+        rec["offline"] = mtext
+        # E603：槽是锁槽、号是流动的。标记属于**上一个号**时（slot6 的
+        # `.lane_offline.6` 写着已被冻结的 9169138902，而槽现在是 ccone），
+        # 这条停机理由对新号不成立，留着只会每 6 小时喊一次「可 lane_ctl start」
+        # —— 那个动作会打断正在跑的 lane。
+        if mpath and rec.get("ok") and rec.get("id"):
+            mu = marker_uid(mtext)
+            if mu and mu != int(rec["id"]):
+                try:
+                    os.remove(mpath)
+                    rec["stale_marker"] = {"path": mpath, "uid": mu, "now": int(rec["id"])}
+                    rec["offline"] = ""
+                except OSError:
+                    pass
         out.append(rec)
     return out
 
@@ -209,8 +315,15 @@ def main():
 
     global SLOTS
     if a.slots:
-        want = {int(x) for x in a.slots.split(",") if x.strip()}
-        SLOTS = [x for x in SLOTS if x[0] in want]
+        # 点名要查的槽一律真查：不在 env 里就报「无 session」，不许静默跳过（E602）
+        want = sorted({int(x) for x in re.split(r"[,\s]+", a.slots.strip())
+                       if x.strip().isdigit()})
+        SLOTS = [(n, slot_key(n)) for n in want]
+    else:
+        SLOTS = discover_slots()
+    if not SLOTS:
+        print("  ✗ 没有可体检的槽（accounts.json / runner.env 都没有）")
+        return 2
     res = asyncio.run(main_async(a.no_guard))
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     if not os.path.isdir(os.path.dirname(OUT)):
@@ -247,6 +360,10 @@ def main():
             print("  slot%-2s ✗ %s" % (r["slot"], r.get("error", "")[:70]))
         if id(r) in rec_ids:
             print("           ↑ 离线标记仍在但 session 已有效，可 lane_ctl start %d" % r["slot"])
+        if r.get("stale_marker"):
+            sm = r["stale_marker"]
+            print("           ↑ 已清除过期停机标记（标记属 uid=%d，本槽现在是 uid=%d）：%s"
+                  % (sm["uid"], sm["now"], sm["path"]))
 
     if bad and not a.quiet:
         alert("P1", "acc_perm", "账号异常：" + "；".join(bad),
@@ -263,6 +380,14 @@ def main():
             len(expected), ",".join(str(r["slot"]) for r in expected)))
     else:
         print("  全部正常")
+    _record_ok(res)
+    # 机器可读结果（E602）：调用方用它把远端槽的 last_ok_at 写回台账，
+    # 不再靠人眼数「这一行是今天还是上周的」。
+    print("ACCPERM_JSON " + json.dumps(
+        [{"slot": r.get("slot"), "ok": bool(r.get("ok")),
+          "skipped": r.get("skipped", ""), "error": r.get("error", ""),
+          "channels": r.get("channels") or {}} for r in res],
+        ensure_ascii=False, separators=(",", ":")))
     return 0 if not bad else 1
 
 
