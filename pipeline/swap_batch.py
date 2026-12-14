@@ -82,27 +82,45 @@ def log(msg):
 
 
 def a2_episodes():
-    """A2_fake4k 里的剧集（含 E537 豁免口径），按码率升序 → [(mbps, rel), …]。
+    """**待修**的假 4K 剧集（含 E537 豁免口径），按码率升序 → [(mbps, rel), …]。
 
     不自己写判据：直接用 invariant_audit.collect() 的 bad 集合（norm_key 形式），
     再按 rel 归一后取交集 —— 已换过字节的 ` 低码` 副本因此不会出现在候选里。
+
+    E616（2026-12-14）：**只留「待修集」那一半。** 文件级集合 `A2_fake4k` 里有
+    「已经并存了 ≥2.0Mbps 2160p、旧低码副本按用户红线留着」的集 —— 拿它当候选源，
+    每轮都会把修好的集再探一次、白占一个「每剧 ≤1」的批次名额（实测 48h 内 15 集
+    已修仍在候选里），待修数也永远不降。判据真源 = `IA.A2_OPEN_KEYS`（collect() 填，
+    与 a2_open_split 同一把尺子）；它没被填过（None）说明根本没 collect 过，
+    这种情况按「没有真源」报错停手，不许静默退化成空候选或文件级老口径。
     """
     bad, _landed = IA.collect()
     keys = bad.get("A2_fake4k") or set()
+    open_ik = IA.A2_OPEN_KEYS
+    if open_ik is None:
+        raise RuntimeError("invariant_audit.collect() 未给出 A2_OPEN_KEYS —— "
+                           "待修集判据缺失，拒绝用文件级老口径喂车道（E616）")
     if not keys:
         return []
     con = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=30)
     try:
         rows = con.execute(
-            "select rel, coalesce(size,0), coalesce(dur_sec,0), coalesce(kind,'') "
-            "from resource_state where rel like 'TV/%'").fetchall()
+            "select rel, coalesce(size,0), coalesce(dur_sec,0), coalesce(kind,''), "
+            "coalesce(tmdb,0) from resource_state where rel like 'TV/%'").fetchall()
     finally:
         con.close()
     out = []
-    for rel, size, dur, kind in rows:
+    for rel, size, dur, kind, tmdb in rows:
         if kind != "episode" or not size or not dur:
             continue
         if IA.norm_key(rel) not in keys:
+            continue
+        # 身份键与 invariant_audit.a2_open_split 完全同形（kind 缺省 episode；
+        # 认不出 SxxExx/tmdb 时它也退回 ("rel", norm_key(rel))，这里跟着退）：
+        _ik = IA.identity_key(rel, kind or "episode", tmdb)
+        if _ik is None:
+            _ik = ("rel", IA.norm_key(rel))
+        if _ik not in open_ik:
             continue
         out.append((size * 8 / 1e6 / max(dur, 1), rel))
     out.sort()

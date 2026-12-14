@@ -366,6 +366,13 @@ A8_ALIVE = []   # 本轮被 read_verify 证明「真读过」的 A8 候选，不
 # 但它把「已经修好、只是按用户红线留着旧副本」的集也算在里面 —— 并存修好的集永远
 # 减不掉，BACKLOG 的「A2 七天内下降」这条验收就永远不成立。这里给出可推进的那一半。
 A2_SPLIT = {"open": 0, "open_files": 0, "legacy": 0, "files": 0}
+# E616（2026-12-14）：**待修集的身份键**（a2_open_split 的 open 那一半），供喂队列用。
+# 旧口径 `bad["A2_fake4k"]` 是文件级：按用户红线旧的低码率副本不删，于是「已经修好
+# （已有 ≥2.0Mbps 的 2160p 并存）」的集仍留在里面 —— swap_batch 拿它当候选源，每轮
+# 都会把已修好的集再探一次、并占掉一个「每剧 ≤1」的批次名额，待修数也永远不降。
+# 只由 collect() 填（同一把尺子，不另写第二份判据）；没 collect 过就是 None，
+# 调用方据此判断「没有真源」而不是当成「待修 0」。
+A2_OPEN_KEYS = None
 
 
 def _a8_split_verified(rows, verify):
@@ -580,6 +587,9 @@ def collect():
     A2_SPLIT.update({"open": len(_open_keys), "open_files": _open_files,
                      "legacy": _legacy,
                      "files": len(bad.get("A2_fake4k") or ())})
+    # E616：待修集的**身份键**顺带交出去（喂队列的车道只许用这一半）。
+    global A2_OPEN_KEYS
+    A2_OPEN_KEYS = set(_open_keys)
 
     return bad, landed_of
 
