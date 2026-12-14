@@ -179,7 +179,16 @@ def transfer(run, worker, claimed, now):
     runner = Path('/opt/embytg-runner')
     work = runner / 'work' / run
     try:
-        payload = json.loads((work / 'job.json').read_text())
+        remote = not (work / 'job.json').exists()
+        if remote:
+            pipeline = Path('/opt/embytg/pipeline')
+            claims = list((pipeline / '.gha_claims').glob(f'*.{run}.json'))
+            if len(claims) != 1:
+                return {}
+            payload = json.loads(claims[0].read_text())
+            runner = pipeline / '_gha_manifests.remote/node2-qwen/opt' / ('embytg-runner-'+worker[4:])
+        else:
+            payload = json.loads((work / 'job.json').read_text())
         name = Path(payload.get('job', payload)['name']).stem
         manifest = runner / ('_manifests.' + worker) / (name + '.json')
         updated = manifest.stat().st_mtime
@@ -191,9 +200,9 @@ def transfer(run, worker, claimed, now):
         total = record['total_size']
         if not 0 <= done <= total or not total:
             return {}
-        speeds = re.findall(r'累计 ([\d.]+) MB/s', tail(work / 'upload.log'))
+        speeds = [] if remote else re.findall(r'累计 ([\d.]+) MB/s', tail(work / 'upload.log'))
         speed = float(speeds[-1]) if speeds and now-updated < 300 and done < total else 0
-        return dict(done=done, total=total, updated=updated, speed=speed,
+        return dict(done=done, total=total, updated=updated, speed=speed, remote=remote,
                     eta=round((total-done)/1e6/speed) if speed else None)
     except (OSError, ValueError, TypeError, KeyError):
         return {}
@@ -250,6 +259,25 @@ def media(connection, params):
     return dict(files=files, episodes=sorted(episodes,key=lambda row:(row['season'],row['ep'])),attempts=attempts)
 
 
+def cron_status():
+    cron = Path('/root/.hermes/cron')
+    data = json.loads((cron / 'jobs.json').read_text())
+    jobs = data if isinstance(data, list) else data.get('jobs', [])
+    report = []
+    with contextlib.closing(sqlite3.connect(f'file:{cron}/executions.db?mode=ro',uri=True,timeout=1)) as database:
+        for job in jobs:
+            name = job.get('name') or ''
+            if not re.search(r'emby|上片|片库|补集|媒体库',name,re.I):
+                continue
+            latest = database.execute('''select status,started_at,finished_at from executions where job_id=?
+                    and (error is null or error not like '%claim ownership lost%') order by started_at desc limit 1''',
+                    (job['id'],)).fetchone()
+            status, started, finished = latest or ('pending',None,None)
+            report.append(dict(name=re.split('[：，。]',name)[0][:32],enabled=bool(job.get('enabled')),
+                               status=status,started=started,finished=finished))
+    return report
+
+
 def operations():
     audit = []
     try:
@@ -268,7 +296,11 @@ def operations():
                           disk=snapshot.get('disk_free_gb'),mount=snapshot.get('mount_ok'),dry=event.get('dry')))
         if len(audit) == 20:
             break
-    return dict(audit=audit)
+    try:
+        jobs = cron_status()
+    except (sqlite3.Error, OSError, ValueError, KeyError):
+        jobs = None
+    return dict(audit=audit,cron=jobs)
 
 
 def queue_data(lane):

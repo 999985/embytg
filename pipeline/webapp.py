@@ -27,6 +27,7 @@ import urllib.parse
 _PIPE = os.path.dirname(os.path.abspath(__file__))
 if _PIPE not in sys.path:
     sys.path.insert(0, _PIPE)
+from pathlib import Path
 import catalog_v2
 import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
 
@@ -44,7 +45,7 @@ AUTH_MAX_AGE = 30 * 86400          # 30 天滑动窗口：每次访问都续期
 
 def _secret():
     try:
-        return open(SECRET_FILE, encoding="utf-8").read().strip()
+        return Path(SECRET_FILE).read_text(encoding="utf-8").strip()
     except Exception:                                          # noqa: BLE001
         pass
     try:
@@ -90,7 +91,7 @@ _last_sync = [0.0]
 
 def token():
     try:
-        return open(TOKEN_FILE, encoding="utf-8").read().strip()
+        return Path(TOKEN_FILE).read_text(encoding="utf-8").strip()
     except OSError:
         return ""
 
@@ -517,7 +518,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             name = os.path.basename(path)
             fp = os.path.join(ROOT, "fonts", name)
             if name.endswith(".woff2") and os.path.exists(fp):
-                body = open(fp, "rb").read()
+                body = Path(fp).read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "font/woff2")
                 self.send_header("Content-Length", str(len(body)))
@@ -533,7 +534,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             if not os.path.exists(fp):
                 self.send_error(404, "not generated yet")
                 return
-            body = open(fp, "rb").read()
+            body = Path(fp).read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -639,7 +640,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_error(404, "no poster")
             return
         try:
-            body = open(fp, "rb").read()
+            body = Path(fp).read_bytes()
         except OSError:
             self.send_error(404, "poster missing on disk")
             return
