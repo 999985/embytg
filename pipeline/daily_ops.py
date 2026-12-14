@@ -604,6 +604,31 @@ def resume_verdict(dirs, window_h=24.0, now=None):
     return (not hits), detail
 
 
+try:                                              # E604：并存后缀只认一份真源（M68）
+    from invariant_audit import COEX_SUFFIXES as _COEX, COEX_LOW_SUFFIXES as _COEX_LOW
+except Exception:                                            # noqa: BLE001
+    _COEX, _COEX_LOW = (" HQ", "-HQ", "-hq"), (" 低码", " 旧")
+
+
+def movie_dup_key(path):
+    """同片同档重复检查的分组键：(片名主体, 画质档|coexist)。
+
+    E604（2026-12-14）：合法并存版本不能算重复。洗版车道按设计落 `… 1080p-HQ` /
+    `… 1080p-hq`，换字节车道的降级侧落 `… 1080p 低码`；旧判据去掉画质后与旧片
+    同键 → 每洗一版 daily_ops 必红（实测 超级倒霉日 (2026)：1080p 2.15Mbps 与
+    1080p-HQ 4.35Mbps 并存，是设计内多版本）。带并存后缀的另立一档；真重复
+    （两份都叫 `… - 1080p`、或两份都带同一后缀）仍同键 → 照样报红。
+    """
+    base = os.path.basename(path or "")
+    stem = os.path.splitext(base)[0]
+    key = re.sub(r"\s*-\s*(2160p|1080p|720p|SD).*$", "", stem).strip()
+    m = re.search(r"-\s*(2160p|1080p|720p|SD)", base)
+    ql = m.group(1) if m else "?"
+    if stem.endswith(_COEX) or stem.endswith(_COEX_LOW):
+        ql += "|coexist"
+    return key, ql
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
@@ -1002,25 +1027,10 @@ def main():
                             "Fields": "Path,ProductionYear", "Limit": "5000"})
         _d = json.loads(_ur.urlopen(_b + "/Items?" + _q + "&api_key=" + _t, timeout=40).read())
         _seen = {}
-        # E59x（2026-12-14）：合法并存版本被当「同档重复」误报。
-        # 洗版车道按设计落 `… 1080p-HQ` / `… 1080p-hq`（invariant_audit.COEX_SUFFIXES），
-        # 换字节车道的降级侧落 `… 1080p 低码`；去档后与旧片同键，上一版判据
-        # 每组必红（超级倒霉日 (2026) 1080p vs 1080p-HQ 实测）。判据跟
-        # invariant_audit 同一份常量走，不自己再编一套（M68）。
-        try:
-            from invariant_audit import COEX_SUFFIXES as _COEX, COEX_LOW_SUFFIXES as _COEX_LOW
-        except Exception:                                            # noqa: BLE001
-            _COEX, _COEX_LOW = (" HQ", "-HQ", "-hq"), (" 低码", " 旧")
         for _it in _d.get("Items") or []:
             _p = _it.get("Path") or ""
-            _base = os.path.basename(_p)
-            _stem = os.path.splitext(_base)[0]
-            _key = re.sub(r"\s*-\s*(2160p|1080p|720p|SD).*$", "", _stem)
-            _qm = re.search(r"-\s*(2160p|1080p|720p|SD)", _base)
-            _ql = _qm.group(1) if _qm else "?"
-            if _stem.endswith(_COEX) or _stem.endswith(_COEX_LOW):
-                _ql += "|coexist"   # 合法多版本：与旧片同档、不同版本，不算重复
-            _seen.setdefault((_key.strip(), _ql), []).append(_p)
+            # E604：分组键走 movie_dup_key（合法并存 -HQ/-hq/ 低码/ 旧 另立一档）
+            _seen.setdefault(movie_dup_key(_p), []).append(_p)
         _dups = {k: v for k, v in _seen.items() if len(v) > 1}
         if _dups:
             _s = "; ".join("%s(%s)×%d" % (k[0][:12], k[1], len(v))
