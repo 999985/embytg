@@ -86,6 +86,13 @@ def _save_client(lab, name):
         pass
 
 
+def _client_for(label):
+    """魔改 Emby 按 Client 名做白名单：用已知好用的那个，否则 Hills Windows。
+    （lite 只认 Hills Windows；带 embytg/probe 头会 401 → 旧 _get 让存档 token
+    被误判失效、每探一次就重登一次，正撞账号级登录限流。）"""
+    return _client_ok_map().get(label) or "Hills Windows"
+
+
 def _archived_token(label):
     """读 _archive/sources_probe.json 里已存的 token（生产链路写进去的）。"""
     try:
@@ -113,7 +120,8 @@ def _login(src):
     if _arch:
         _base = (src.get("urls") or [""])[0].rstrip("/")
         _proxy = _proxy_for(lab)
-        code, _ = _get(_base + "/Users/Me", _arch, proxy=_proxy)
+        code, _ = _get(_base + "/Users/Me", _arch, proxy=_proxy,
+                       client=_client_for(lab))
         if code == 200:
             _SESS[lab] = (_base, _arch)
             return _SESS[lab]
@@ -125,8 +133,8 @@ def _login(src):
     base = (src.get("urls") or [""])[0].rstrip("/")
     tok = src.get("token") or ""
     if not tok and src.get("user"):
-        known = _client_ok_map().get(lab)
-        order = ([known] if known else []) + [c for c in CLIENT_NAMES if c != known]
+        known = _client_ok_map().get(lab) or "Hills Windows"
+        order = [known] + [c for c in CLIENT_NAMES if c != known]
         proxy = _proxy_for(lab)
         for client in order:
             body = json.dumps({"Username": src["user"], "Pw": src["pw"]}).encode()
@@ -192,8 +200,8 @@ def _post(url, body, proxy="", client="Hills Windows"):
     import urllib.request
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json", "User-Agent": UA,
-        "X-Emby-Authorization": 'MediaBrowser Client="embytg", Device="probe", '
-                                'DeviceId="probe", Version="1.0"',
+        "X-Emby-Authorization": 'MediaBrowser Client="%s", Device="Windows", '
+                                'DeviceId="probe", Version="1.5.1"' % client,
     })
     if proxy or client != "Hills Windows":
         return _curl(url, body=body, proxy=proxy, client=client)
@@ -213,15 +221,15 @@ def _policy_items_path(label):
         return ""
 
 
-def _get(url, token, proxy=""):
+def _get(url, token, proxy="", client="Hills Windows"):
     import urllib.request
     req = urllib.request.Request(url, headers={
         "User-Agent": UA, "X-Emby-Token": token,
-        "X-Emby-Authorization": 'MediaBrowser Client="embytg", Device="probe", '
-                                'DeviceId="probe", Version="1.0", Token="%s"' % token,
+        "X-Emby-Authorization": 'MediaBrowser Client="%s", Device="Windows", '
+                                'DeviceId="probe", Version="1.5.1", Token="%s"' % (client, token),
     })
     if proxy:
-        return _curl(url, token=token, proxy=proxy)
+        return _curl(url, token=token, proxy=proxy, client=client)
     try:
         with urllib.request.urlopen(req, timeout=40) as r:
             return r.status, r.read().decode("utf-8", "ignore")
@@ -249,7 +257,8 @@ def search_movie(src, title, year):
     _ip = _policy_items_path(lb)
     if _ip:
         _uid = ""
-        c2, r2 = _get(base + "/Users/Me", tok, proxy=_proxy_for(lb))
+        c2, r2 = _get(base + "/Users/Me", tok, proxy=_proxy_for(lb),
+                      client=_client_for(lb))
         if c2 == 200:
             try:
                 _uid = str(json.loads(r2).get("Id") or "")
@@ -258,7 +267,8 @@ def search_movie(src, title, year):
         _path_prefix = _ip.replace("{uid}", _uid) if _uid else ""
     else:
         _path_prefix = ""
-    code, raw = _get(base + (_path_prefix or "/Items") + "?" + q, tok, proxy=_proxy_for(lb))
+    code, raw = _get(base + (_path_prefix or "/Items") + "?" + q, tok, proxy=_proxy_for(lb),
+                     client=_client_for(lb))
     if code != 200:
         SRC_STATUS[lb] = "搜索 HTTP %s" % code
         return []
@@ -307,7 +317,8 @@ def detail_of(src, item_id):
         return {}
     base, tok = s
     q = urllib.parse.urlencode({"Fields": "Width,Height,MediaSources,Path,Container"})
-    code, raw = _get("%s/Items/%s?%s" % (base, item_id, q), tok)
+    code, raw = _get("%s/Items/%s?%s" % (base, item_id, q), tok,
+                     client=_client_for(src.get("label")))
     if code != 200:
         return {}
     try:

@@ -350,6 +350,8 @@ def record_stage(stage, job):
     try:
         import ingest_events
         ingest_events.lifecycle(stage, job, LANDING_LOG_DIR)
+        if stage in ('manifest_verified', 'finish_failed', 'quality_rejected'):
+            ingest_events.runner_timeline(job, LANDING_LOG_DIR)
     except Exception as error:
         print('finish event unavailable', stage, error, file=sys.stderr)
 

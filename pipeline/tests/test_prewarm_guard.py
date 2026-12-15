@@ -6,6 +6,17 @@ import prewarm
 
 
 class WarmGuard(unittest.TestCase):
+    @patch('prewarm.api_token', return_value='test')
+    @patch('prewarm.disk_ready', side_effect=[True, False])
+    @patch('prewarm.ur.urlopen')
+    def test_disk_recheck_after_unaligned_read(self, request, disk, token):
+        response = request.return_value.__enter__.return_value
+        response.status = 206
+        response.headers = {'Content-Range': 'bytes 0-8388607/9000000'}
+        response.read.side_effect = [b'x'] + [bytes(1 << 20)] * 4
+        self.assertEqual(prewarm.warm('test', 8), (False, 'disk guard'))
+        disk.assert_called_with((4 << 20) - 1)
+
     def test_lock(self):
         with tempfile.NamedTemporaryFile() as path:
             with prewarm.background_io(path.name) as first, prewarm.background_io(path.name) as second:

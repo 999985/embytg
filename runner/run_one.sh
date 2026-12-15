@@ -55,6 +55,7 @@ set +a
 # 不显式带上的话，node2 的落地永远按代码默认（shadow）—— 同一个策略两台机器两种行为。
 # 取值 off|shadow|block|block_fake4k；空 = 不覆盖（默认 shadow）。
 QF_ENV="QG_FLOOR_ENDCHECK='${QG_FLOOR_ENDCHECK:-}'"
+RUN_TIMES=''
 
 # 2026-12-10（E465）：runner.env 里残留的 RUNNER_SLOT 会覆盖上面算好的槽号。
 # node2 的 -3/-4/-5 三份 runner.env 都写着 RUNNER_SLOT=4，于是 slot3/slot5 的
@@ -580,7 +581,7 @@ cancel_claim() {
   # 让 claim_reap / 巡检能查到。
   local _try
   for _try in 1 2 3; do
-    if ssh_o "cd /opt/embytg/pipeline && python3 gha_cancel.py --run-id '$RUN_KEY' --reason '$reason' $*" >>"$BASE/logs/cancel.log" 2>&1; then
+    if ssh_o "cd /opt/embytg/pipeline && EMBYTG_RUN_TIMES='$RUN_TIMES' python3 gha_cancel.py --run-id '$RUN_KEY' --reason '$reason' $*" >>"$BASE/logs/cancel.log" 2>&1; then
       return 0
     fi
     log "CANCEL_RETRY $_try/3 failed (reason=$reason)"
@@ -1390,8 +1391,12 @@ if [ -n "${SLOT:-}" ] && [ "${SLOT:-0}" != "0" ]; then
   fi
 fi
 ROUND_STAGE=download
+LOCAL_MEDIA=0
+if [ -n "${MEDIA_NAME:-}" ] && [ -s "$MEDIA_DIR/$MEDIA_NAME" ]; then LOCAL_MEDIA=1; fi
+RUN_TIMES="$LOCAL_MEDIA,$(date +%s)"
 timeout "$TG_DOWNLOAD_TIMEOUT" "$VENV" "$BASE/gha_download.py" --job "$JOB" --out-dir "$MEDIA_DIR" $RESUME_ARGS --chunk-mib 128 >"$WORK/download.log" 2>&1
 DOWNLOAD_RC=$?
+RUN_TIMES+=",$(date +%s),$DOWNLOAD_RC"
 if [ "$DOWNLOAD_RC" -ne 0 ]; then
   if [ "$DOWNLOAD_RC" -eq 3 ] || [ "$DOWNLOAD_RC" -eq 124 ]; then
     log "DOWNLOAD too slow; see $WORK/download.log"
@@ -1428,8 +1433,10 @@ if [ -n "${MEDIA_NAME:-}" ] && [ -f "$MEDIA_DIR/$MEDIA_NAME" ]; then
 fi
 for attempt in 1 2; do
   printf '\n=== upload attempt %s ===\n' "$attempt" >>"$WORK/upload.log"
+  RUN_TIMES+=",$(date +%s)"
   timeout "$UPLOAD_OUTER_TIMEOUT" "$VENV" "$BASE/gha_upload.py" --job "$JOB" --media-dir "$MEDIA_DIR" --manifest-out "$WORK/manifest.path" >>"$WORK/upload.log" 2>&1
   UPLOAD_RC=$?
+  RUN_TIMES+=",$(date +%s),$UPLOAD_RC"
   UPLOAD_ATTEMPTS=$attempt
   if [ "$UPLOAD_RC" -eq 0 ]; then
     UPLOAD_OK=1
@@ -1575,7 +1582,7 @@ FINISH_OK=0
 FINISH_RC=0
 for attempt in 1 2; do
   printf '\n=== finish attempt %s ===\n' "$attempt" >>"$WORK/finish.log"
-  ssh_o "cd /opt/embytg/pipeline && $QF_ENV timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest /opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >>"$WORK/finish.log" 2>&1
+  ssh_o "cd /opt/embytg/pipeline && EMBYTG_RUN_TIMES='$RUN_TIMES' $QF_ENV timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest /opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >>"$WORK/finish.log" 2>&1
   FINISH_RC=$?
   if [ "$FINISH_RC" -eq 0 ]; then
     FINISH_OK=1

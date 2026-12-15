@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -43,6 +44,41 @@ def append(database, stage, record):
 def record_event(stage, record, folder=ROOT):
     with closing(open_ledger(folder)) as database, database:
         return append(database, stage, record)
+
+
+def runner_timeline(job, folder=ROOT):
+    raw = os.getenv('EMBYTG_RUN_TIMES', '')
+    if not raw or len(raw) > 150:
+        return 0
+    try:
+        local, *values = map(int, raw.split(','))
+        if local not in (0, 1) or len(values) not in (3, 6, 9):
+            return 0
+        previous = int(job.get('ts') or 0) - 60
+        now = int(time.time())
+        rows = []
+        identity = {key: job.get(key) for key in ('run_id', 'worker', 'lane', 'tmdb', 'season', 'ep', 'source_label')}
+        for index in range(0, len(values), 3):
+            start, end, code = values[index:index + 3]
+            if not (0 < start <= end <= now + 60 and previous <= start and 0 <= code <= 255):
+                return 0
+            attempt = index // 3
+            if attempt == 0:
+                stage = 'local_check' if local else 'downloading'
+                result = 'media_ready' if not code else 'download_stage_failed'
+            else:
+                stage = f'uploading_{attempt}'
+                result = 'uploaded' if not code else f'upload_attempt_{attempt}_failed'
+            rows.append((stage, dict(identity, ts=start)))
+            rows.append((result, dict(identity, ts=end, seconds=end-start, rc=code, local_media=bool(local))))
+            if index + 3 < len(values) and bool(code) != bool(attempt):
+                return 0
+            previous = end
+        with closing(open_ledger(folder)) as database, database:
+            return sum(append(database, stage, row) for stage, row in rows)
+    except (OSError, ValueError, TypeError, sqlite3.Error) as error:
+        print('runner timeline unavailable', error, file=sys.stderr)
+        return 0
 
 
 def lifecycle(stage, job, folder=ROOT):

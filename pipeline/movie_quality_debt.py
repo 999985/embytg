@@ -40,7 +40,7 @@ SHORT_SEC = 55 * 60
 
 
 def _std_of(tier):
-    return BP.STD.get("sd" if tier == "SD" else tier.lower(), 1e9)
+    return BP.STD.get(tier.lower(), _floor_of(tier))
 
 
 def _floor_of(tier):

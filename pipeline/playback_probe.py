@@ -110,7 +110,35 @@ def summarize(samples):
                 speed_median_mbps=round(statistics.median(row['speed'] for row in good) * 8 / 1e6, 1) if good else None)
 
 
-def record(samples, path):
+def client_groups(sessions):
+    counts = {}
+    for session in sessions:
+        state = session.get('PlayState') or {}
+        if not session.get('NowPlayingItem') or state.get('IsPaused'):
+            continue
+        client = str(session.get('Client') or '').lower()
+        family = next((name for name in ('android tv', 'apple tv', 'roku', 'android', 'ios', 'web', 'theater')
+                       if name in client), 'other')
+        method = state.get('PlayMethod')
+        if method not in ('DirectPlay', 'DirectStream', 'Transcode'):
+            method = 'unknown'
+        counts[family, method] = counts.get((family, method), 0) + 1
+    return counts
+
+
+def active_clients(base, tok):
+    try:
+        request = urllib.request.Request(base + '/Sessions', headers={'X-Emby-Token': tok})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            sessions = json.load(response)
+        if isinstance(sessions, list):
+            return client_groups(sessions)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def record(samples, path, clients=None):
     db = sqlite3.connect(path, timeout=3)
     try:
         now = int(time.time())
@@ -121,8 +149,29 @@ def record(samples, path):
                 (now, kind, tier, codec, (row or {}).get('code', 0), (row or {}).get('ttfb'), (row or {}).get('speed'))
                 for kind, tier, codec, row in samples])
             db.execute('DELETE FROM probe WHERE ts < ?', (now - 90 * 86400,))
+            db.execute('CREATE TABLE IF NOT EXISTS client_sample(ts INTEGER, family TEXT, method TEXT, active INTEGER)')
+            if clients is not None:
+                db.executemany('INSERT INTO client_sample VALUES(?,?,?,?)',
+                               [(now, family, method, count) for (family, method), count in clients.items()]
+                               or [(now, 'idle', 'none', 0)])
+            db.execute('DELETE FROM client_sample WHERE ts < ?', (now - 90 * 86400,))
     finally:
         db.close()
+
+
+def history(path, hours):
+    from pathlib import Path
+    from contextlib import closing
+    start = int(time.time()) - hours * 3600
+    with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute('SELECT code,ttfb,speed FROM probe WHERE ts>=?', (start,)).fetchall()
+        result = dict(hours=hours, server=summarize(rows), client_polls=0, client_observations=[])
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='client_sample'").fetchone():
+            result['client_polls'] = db.execute('SELECT count(DISTINCT ts) FROM client_sample WHERE ts>=?', (start,)).fetchone()[0]
+            result['client_observations'] = [dict(row) for row in db.execute('''SELECT family,method,sum(active) observations
+                FROM client_sample WHERE ts>=? AND active>0 GROUP BY family,method ORDER BY observations DESC''', (start,))]
+        return result
 
 
 def main():
@@ -131,7 +180,11 @@ def main():
     ap.add_argument("--kind", default="")
     ap.add_argument("--json", action="store_true")
     ap.add_argument('--record', action='store_true')
+    ap.add_argument('--history-hours', type=int, choices=range(1, 2161), metavar='1..2160')
     a = ap.parse_args()
+    if a.history_hours:
+        print(json.dumps(history(os.path.join(HERE, 'logs', 'playback.sqlite'), a.history_hours)))
+        return 0
     if a.n <= 0:
         ap.error('n must be positive')
     from prewarm import background_io, disk_ready
@@ -161,7 +214,9 @@ def run(a):
             res.append(x)
     out = summarize([sample[-1] for sample in samples])
     if a.record:
-        record(samples, os.path.join(HERE, 'logs', 'playback.sqlite'))
+        clients = active_clients(base, tok)
+        record(samples, os.path.join(HERE, 'logs', 'playback.sqlite'), clients)
+        out['active_clients'] = sum(clients.values()) if clients is not None else None
     if not res:
         print(json.dumps(out) if a.json else '没有成功样本')
         return 1

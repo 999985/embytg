@@ -109,9 +109,12 @@ def warm(fid, mb=HEAD_MB):
             remaining = range_length(r.headers, remaining) if r.status == 206 else 0
             if not remaining:
                 return False, 'invalid range response'
+            next_check = 4 << 20
             while n < remaining:
-                if n and n % (4 << 20) == 0 and not disk_ready(remaining - n):
-                    return False, 'disk guard'
+                if n >= next_check:
+                    if not disk_ready(remaining - n):
+                        return False, 'disk guard'
+                    next_check += 4 << 20
                 b = r.read(min(1 << 20, remaining - n))
                 if not b:
                     break

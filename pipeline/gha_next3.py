@@ -633,15 +633,27 @@ def fill_batches(items, limit, hot, resident):
             yield dict(item, missing=batch, _partial_season=len(batch) < len(episodes))
 
 
-def sweep_pending(items, path):
+def sweep_pending(items, path, max_bytes=0):
     try:
         with open(path, encoding='utf-8') as stream:
             seen = set(json.load(stream))
     except (OSError, ValueError, TypeError):
         seen = set()
     keys = {id(item): sweep_key(item) for item in items}
-    seen.intersection_update(keys.values())
-    return [item for item in items if keys[id(item)] not in seen], keys, seen
+    current = set(keys.values())
+    retained = set()
+    scanned = set()
+    for token in seen:
+        if not isinstance(token, str):
+            continue
+        key, separator, threshold = token.partition(':')
+        if key not in current:
+            continue
+        if separator and (not threshold.isdecimal() or len(threshold) > 20 or max_bytes >= int(threshold)):
+            continue
+        retained.add(token)
+        scanned.add(key)
+    return [item for item in items if keys[id(item)] not in scanned], keys, retained
 
 
 def save_sweep(path, seen):
@@ -1625,6 +1637,9 @@ def valid_candidates(cands, min_bytes, max_bytes, item=None, ctx=None):
             continue
         why = invalid_candidate(c["episode"], c["size"], min_bytes, max_bytes)
         if why:
+            if why.startswith('too_big=') and item is not None and '_retry_size' in item:
+                size = int(c['size'])
+                item['_retry_size'] = min(item['_retry_size'] or size, size)
             reasons.append("%s:%s" % (c["st"].label, why))
             continue
         try:
@@ -5559,7 +5574,7 @@ def main():
         else:
             items = [item for item in items if upgrade_cool_key(item) not in _hot]
         sweep_path = priority_path(a.lane, _rid)
-        items, sweep_keys, seen = sweep_pending(items, sweep_path)
+        items, sweep_keys, seen = sweep_pending(items, sweep_path, max_bytes)
     attempts = 0
     # 2026-11-14：no_job 只告诉我们“试了 N 条都跳过”，不告诉为什么。
     # 排查时只能猜（cooldown？series_active？no_source？）。
@@ -5591,7 +5606,7 @@ def main():
             partial = bool(sweep_path)
             break
         if sweep_path:
-            seen.add(sweep_keys[id(item)])
+            item['_retry_size'] = None
         # 2026-11-14（E088）：预算/租约类跳过不消耗尝试次数。
         # 原来 `attempts += 1` 打在 try_* 之前，实测一轮 10 次机会里 9 次被
         # hint_fetch_failed / hint_source_busy 吃掉（6h 内 81 条），
@@ -5621,6 +5636,9 @@ def main():
                     print("new: %s %s" % (item.get("series", "")[:30], why),
                           file=sys.stderr)
         except TooBig as e:
+            if sweep_path and e.actual_gb > 0:
+                size = round(e.actual_gb * 1e9)
+                item['_retry_size'] = min(item['_retry_size'] or size, size)
             # M80：实测超上限不是源坏，也不是这一集坏 —— 只换号/等余量。
             # 不调 record_source_failure（会冻好源）、不调 record_preflight_failure
             # （会冻这一集 1~30 天）。skip_charge 保持 False：预检请求确实花掉了。
@@ -5678,6 +5696,10 @@ def main():
                 a.lane, item.get("series", "")[:30], str(e)[:160]), file=sys.stderr)
             continue
         finally:
+            if sweep_path:
+                threshold = item.pop('_retry_size', None)
+                key = sweep_keys[id(item)]
+                seen.add(f'{key}:{threshold}' if threshold and threshold > max_bytes else key)
             # 被 try_new 在**未发请求阶段**提前返回的（cooldown / series_active /
             # no_missing / hint_source_busy / hint_fetch_failed）不计入
             # --max-attempts（默认 10）：实测 6h 内 81 条这类空跳把整轮名额吃光，
