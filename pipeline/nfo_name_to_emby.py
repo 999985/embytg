@@ -36,6 +36,14 @@ B = c.get("emby_url", "http://127.0.0.1:8096").rstrip("/")
 HOST = "/opt/embytg/mnt/embytg"
 CTR = "/mnt/embytg"
 TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
+# 2026-12-15（E645）：定向模式每 10 分钟跑一次，2601 集里 99.9% 是 same，
+# 但每轮都要把 2601 个 NFO 从 rclone 挂载读一遍（实测 200 个 0.96s → 12s/轮；
+# 20 万集时更离谱）。NFO 在 rclone 上 stat 只要 0.05ms（读的 1/100），
+# 所以缓存「(集 Id → Emby Name, NFO mtime_ns, NFO size)」：三者都没变
+# 就直接判 same，不读文件；Name 变了 / NFO 改了 / 新集 → 照常读盘判定。
+SEEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "cache", "name_repair_seen.json")
+_SEEN = {}
 PLOT_RE = re.compile(r"<plot>(.*?)</plot>", re.S)
 
 
@@ -77,6 +85,48 @@ def episodes(lib_id):
         start += len(it)
 
 
+def episodes_of_series(series_id):
+    """一部剧的全部集（`/Shows/{id}/Episodes` 一次拿完，不翻全库）。"""
+    q = urllib.parse.urlencode({"Fields": "Name,Path"})
+    _, d = api("/Shows/%s/Episodes?%s" % (series_id, q))
+    return (d.get("Items") or []) if isinstance(d, dict) else []
+
+
+def series_with_path(lib_id):
+    """一个剧库里的全部 Series（带 Path），翻页取全。"""
+    out, start = [], 0
+    while True:
+        q = urllib.parse.urlencode({"ParentId": lib_id, "Recursive": "true",
+                                    "IncludeItemTypes": "Series", "Fields": "Path",
+                                    "Limit": 500, "StartIndex": start})
+        _, d = api("/Items?" + q)
+        it = (d.get("Items") or []) if isinstance(d, dict) else []
+        out += it
+        if len(out) >= (d.get("TotalRecordCount") or 0) or not it:
+            return out
+        start += len(it)
+
+
+def episodes_in_dirs(lib_id, filters):
+    """定向模式：只查落在 filters 剧目录下的剧的集。
+
+    2026-12-15（E645）：原来不管有没有 filters 都把整个剧库的集翻页拉一遍
+    （24h 定向集 2601，全库 24338 集 / 49 页 / 9.5s，每 10 分钟跑一次）。
+    改法：先按 Path 匹配出目标剧（Series 数远小于集数），再按剧取集
+    （`/Shows/{id}/Episodes` 一次一部）。耗时只与「近 N 小时落盘的剧数」相关，
+    与库容无关（20 万集时仍是 ~123 次小查询）。
+    """
+    fl = [f.rstrip("/") for f in filters]
+    out = []
+    for s in series_with_path(lib_id):
+        sp = (s.get("Path") or "").rstrip("/")
+        if not sp:
+            continue
+        if any(sp == f or sp.startswith(f + "/") for f in fl):
+            out += episodes_of_series(s["Id"])
+    return out
+
+
 def nfo_title(path):
     host = path.replace(CTR, HOST)
     nfo = os.path.splitext(host)[0] + ".nfo"
@@ -112,11 +162,27 @@ def nfo_plot(path):
     return _html.unescape(m.group(1)).strip()
 
 
+def _nfo_stat(path):
+    nfo = os.path.splitext(path.replace(CTR, HOST))[0] + ".nfo"
+    try:
+        st = os.stat(nfo)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
 def fix_one(uid, e, apply, with_overview=False):
+    cur = (e.get("Name") or "").strip()
+    sig = _nfo_stat(e.get("Path") or "")
+    if sig and not with_overview:
+        hit = _SEEN.get(e.get("Id") or "")
+        if hit and hit[0] == cur and hit[1] == sig[0] and hit[2] == sig[1]:
+            return "same"
     want, why = nfo_title(e.get("Path") or "")
+    if want and sig and not with_overview:
+        _SEEN[e.get("Id") or ""] = [cur, sig[0], sig[1]]
     if not want:
         return why
-    cur = (e.get("Name") or "").strip()
     plot = nfo_plot(e.get("Path") or "") if with_overview else ""
     if cur == want and not plot:
         return "same"
@@ -140,13 +206,25 @@ def fix_one(uid, e, apply, with_overview=False):
     st2, _ = api("/Items/%s" % e["Id"], "POST", full, timeout=180)
     if st2 not in (200, 204):
         return "post_fail:%s" % st2
+    sig2 = _nfo_stat(e.get("Path") or "")
+    if sig2 and not with_overview:
+        _SEEN[e.get("Id") or ""] = [want, sig2[0], sig2[1]]
     return "ok"
 
 
 def run(apply=False, lib=None, workers=8, series_dirs=None, with_overview=False):
+    global _SEEN
+    try:
+        with open(SEEN_FILE, encoding="utf-8") as fh:
+            _SEEN = json.load(fh)
+        if not isinstance(_SEEN, dict):
+            _SEEN = {}
+    except Exception:                                        # noqa: BLE001
+        _SEEN = {}
     uid = admin_uid()
     print("admin uid=%s" % uid, flush=True)
     stats, lock = {}, threading.Lock()
+    _SEEN_IDS = set()
     t0 = time.time()
     filters = [x.rstrip("/") for x in (series_dirs or []) if x]
     # 宿主路径（/opt/embytg/mnt/embytg/...）与容器路径（/mnt/embytg/...）都收：
@@ -158,21 +236,32 @@ def run(apply=False, lib=None, workers=8, series_dirs=None, with_overview=False)
         name = L.get("Name")
         if lib and name != lib:
             continue
-        eps = episodes(L["Id"])
         if filters:
-            eps = [e for e in eps
-                   if any(d in (e.get("Path") or "") for d in filters)]
+            eps = episodes_in_dirs(L["Id"], filters)
             _matched += len(eps)
             print("== %-8s 定向集=%d（过滤 %d 剧目录）" % (
                 name, len(eps), len(filters)), flush=True)
+        else:
+            eps = episodes(L["Id"])
         if not eps:
             continue
         with ThreadPoolExecutor(max_workers=workers) as ex:
             res = list(ex.map(lambda e: fix_one(uid, e, apply, with_overview), eps))
+        _SEEN_IDS.update(e.get("Id") or "" for e in eps)
         with lock:
             for r in res:
                 stats[r] = stats.get(r, 0) + 1
         print("== %-8s 集=%-5d 累计=%s  %.0fs" % (name, len(eps), stats, time.time() - t0), flush=True)
+    if _SEEN:
+        try:
+            keep = {k: v for k, v in _SEEN.items() if k in _SEEN_IDS}
+            os.makedirs(os.path.dirname(SEEN_FILE), exist_ok=True)
+            tmp = "%s.tmp.%d" % (SEEN_FILE, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(keep, fh)
+            os.replace(tmp, SEEN_FILE)
+        except Exception:                                    # noqa: BLE001
+            pass
     if filters and _matched == 0:
         print("! 过滤目录一条都没匹配上（Emby Item.Path 是容器路径 %s/...）：%s"
               % (CTR, filters), file=sys.stderr)
