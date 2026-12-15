@@ -246,15 +246,16 @@ def automatic_once(database):
         used = journal.execute("""select coalesce(sum(json_extract(result,'$.changed')),0) from actions
             where area='repairs' and actor='system' and status=200 and ts>unixepoch()-86400""").fetchone()[0]
     eligible = [item for item in candidates(database).values()
-                if item['operation'] in ('fill','rescan','verify') and not item['block'] and item['target'] not in recent]
+                if item['operation'] in ('fill','upgrade','rescan','verify') and not item['block'] and item['target'] not in recent]
     fills = [item['target'] for item in eligible if item['operation']=='fill']
+    upgrades = [item['target'] for item in eligible if item['operation']=='upgrade']
     if fills:
         targets = fills[:10]
-        automatic_once.last_fill_count = len(targets)
+    elif upgrades:
+        targets = upgrades[:10]
     else:
         budget = max(0,int(os.environ.get('EMBYTG_AUTO_REPAIR_LIMIT','6')))-used
         targets = [item['target'] for item in eligible if item['operation'] in ('rescan','verify')][:min(3,budget)]
-        automatic_once.last_fill_count = 0
     if targets:
         catalog_admin.execute(database,'system','repairs',dict(action='repair',ids=targets,retries=0),launch)
 
