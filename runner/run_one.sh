@@ -528,7 +528,7 @@ run_summary() {
       # 2026-12-03：**idle 不等于 fail。** 之前一轮没领到活也记 result=fail，
       # 日检把 no_job 当失败统计，误报「AWS 窗口内失败 5 次」，掩盖真正的上传失败。
       case "$reason" in
-      no_job|idle|lease_busy|capacity_full|quota_rest) res="idle" ;;
+      no_job|idle|lease_busy|capacity_full|quota_rest|source_budget) res="idle" ;;
       # E500：**主动让路/按闸门等待也是 idle。** E483 的口径是「result 表达这轮
       # 干了什么」，可 slow_slot_skip（慢号让路）、disk_wait（装不下不领）、
       # budget_pause/paused（额度/暂停）仍被写成 result=fail：slot2 实测每 180s
@@ -1232,6 +1232,9 @@ for L in $LANES_ORDER; do
     no_job)
       SKIPS=$($VENV -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]).get("skip_reasons") or {},separators=(",",":"),sort_keys=True))' "$JOB_JSON" 2>/dev/null || echo unknown)
       log "NOJOB lane=$L reason=$REASON skip_reasons=$SKIPS"
+      ;;
+    source_budget)
+      log "NOJOB lane=$L reason=$REASON"
       ;;
     no_session)
       # 2026-12-05：号池只有 slot1/2 两个号，远端 lane（3-6）必须租到其中一个；

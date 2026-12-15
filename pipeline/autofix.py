@@ -762,9 +762,22 @@ def fix_probe_gap(apply):
             if ((ES._req("/Items?" + sq) or {}).get("Items") or []):
                 ok = True
                 break
+        # E634：哨兵只从 gap 日志的"年轻条目"里取。若账本里恰好一条年轻的都没有
+        # （例：只剩一条 E630 回滚删掉的错 id 206286，且已过期），sent 为空 → 上面
+        # 循环一次都不走 → ok 永远 False → 这条永远 blocked、每 30min 白报一次。
+        # "没有哨兵可用" 不等于 "索引坏了"。补一次**独立于 gap 日志**的健康探针：
+        # 任取一条 Emby 条目能答 → 索引活着 → 主查询 0 条就是这批真被删了，允许出账。
+        # 探针本身也返回 0（E446 的 25207→0 那种索引空/半死）→ 才保留账本，防误删。
         if not ok:
-            out["blocked"].append("Emby 回 0 条且哨兵也查不到（索引空/不可用），"
-                                  "账本原样保留 %d 条" % len(rows))
+            try:
+                hq = _up.urlencode({"Limit": 1, "Fields": "Id"})
+                if ((ES._req("/Items?" + hq) or {}).get("Items") or []):
+                    ok = True
+            except Exception:                                  # noqa: BLE001
+                pass
+        if not ok:
+            out["blocked"].append("Emby 回 0 条，哨兵与独立健康探针都查不到"
+                                  "（索引空/不可用），账本原样保留 %d 条" % len(rows))
             return out
     by = {str(x.get("Id")): x for x in items}
     keep = [(i, ts) for i, ts in rows if now - ts < GAP_GRACE_SEC]

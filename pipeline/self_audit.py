@@ -247,6 +247,31 @@ def src_latency_ordering_present(src=None):
     return ("lat_ms" in src) and ("slow" in src)
 
 
+def failure_reasons_line(e):
+    """失败原因正文行：今日窗 + 累计窗同源并排，历史窗不许冒充当日判断（E633）。
+
+    2026-12-15：正文原来只渲染 `by_reason`（全表 463 条累计，
+    source_download_failed ×168 / source_too_slow ×90 / upload_failed ×89...），
+    而下方改进清单用 `by_reason_today`（今日 38 条，
+    source_too_slow ×12 / download_throttled ×9 / source_preflight_not_video ×7）。
+    同一事实两把尺子（M57，E627/E560 同族）：照正文会把「换源」当今日主病，
+    真病其实是慢号/限流。两窗都给出并标明口径与分母，读者自己看差异。
+    缺今日字段时只出累计（兼容旧账本），两窗都空返回 None（正文不打印）。
+    """
+    parts = []
+    _today = e.get("by_reason_today") or []
+    if _today:
+        parts.append("今日 %s 条：%s" % (
+            e.get("today", 0),
+            "；".join("%s ×%d" % (r, n) for r, n in _today)))
+    _cum = e.get("by_reason") or []
+    if _cum:
+        parts.append("累计 %s 条：%s" % (
+            e.get("total", 0),
+            "；".join("%s ×%d" % (r, n) for r, n in _cum)))
+    return "- 失败原因：" + " | ".join(parts) if parts else None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--window-days", type=int, default=7)
@@ -548,8 +573,9 @@ def main():
         lines.append("- 长期缺片点名（>=%.0f 天退避）：%s"
                      % (e.get("long_days") or 3,
                         "、".join(ep_id_human(k) for k in e["long_items"])))
-    if e["by_reason"]:
-        lines.append("- 失败原因：" + "；".join("%s ×%d" % (r, n) for r, n in e["by_reason"]))
+    _reason_line = failure_reasons_line(e)
+    if _reason_line:
+        lines.append(_reason_line)
     pk = rep.get("parked") or {}
     if pk.get("parked") is not None:
         lines.append("- 队列 %s 条，停泊 %s 条；主因：%s"
