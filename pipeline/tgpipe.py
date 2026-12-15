@@ -1462,6 +1462,11 @@ def dedupe(items, state, idx=None):
         idx = existing_index()
     mv_idx, ep_idx = idx
     sizes = existing_sizes()          # 「存在就比画质」用的体积索引（进程内缓存一次）
+    # 画质标签在判重前先按真实分辨率订正（w/h 来自 DocumentAttributeVideo）：
+    # 频道常把 1080p 标成 2160p；不订正的话键是 `…|2160p`，既查不到库里同档旧件，
+    # 又在 file_name() 里被改成 1080p 落地 → 同集同档重复 + state_key 写错档位。
+    for _it in items:
+        _real_qual(_it)
     # state 里已登记条目的锚点集合：即使库内文件被删/改名也不会重复上片
     st_mv, st_ep = set(), set()
     for v in state["keys"].values():
@@ -1583,6 +1588,10 @@ def dedupe(items, state, idx=None):
     return kept
 
 
+REAL_QUAL_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "logs", "tgpipe_quality.jsonl")
+
+
 def _real_qual(it):
     """按真实分辨率复算画质，别信频道自称。
 
@@ -1604,9 +1613,7 @@ def _real_qual(it):
                   file=sys.stderr, flush=True)
             try:
                 # 留痕给巡检看：频道自称 vs 实际分辨率，谁在虚标一目了然
-                with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                       "logs", "tgpipe_quality.jsonl"), "a",
-                          encoding="utf-8") as _f:
+                with open(REAL_QUAL_LOG, "a", encoding="utf-8") as _f:
                     _f.write(json.dumps({"ts": int(time.time()), "ch": it.get("ch"),
                                          "msg": it.get("msg"), "label": it.get("qual"),
                                          "real": real, "w": w, "h": h},
@@ -1799,6 +1806,22 @@ def _log_upgrade_blocked(it, folder, why):
         pass
 
 
+def library_dup(fname):
+    """库里是否已有同名、或同 stem 任意扩展名的 active 文件（转发前查，零成本）。
+
+    E-plain（2026-12-16 02:0x 碰撞搜查线 S01E10）：库里已有 1080p.mkv，
+    源站又来一条标 2160p 实为 1080p 的 mp4，判重键写错档没拦住，落地时
+    文件名订正成 1080p.mp4 —— 旧检查只比完整 fname（扩展名不同）→ 白转存
+    1.56GB，Emby/台账同集两份、契约 C6 FAIL。同 stem 的 `-HQ` / 不同档文件名
+    stem 不同，不受这条影响（合法并存照常走）。
+    """
+    stem = os.path.splitext(fname)[0] + "."
+    n = len(stem)
+    return sql("select name from teldrive.files where kind='file' and status='active' "
+               f"and user_id={USER_ID} and (name={qq(fname)} "
+               f"or (length(name)>{n} and substr(name,1,{n})={qq(stem)})) limit 1")
+
+
 async def apply(items, state, dry=False, c=None, dst=None):
     from telethon import TelegramClient
     from telethon.sessions import StringSession
@@ -1920,11 +1943,9 @@ async def apply(items, state, dry=False, c=None, dst=None):
             # 而且以后任何按名字的检查都会看到两份。先查再发，零成本（一次 select）。
             # 判据用**全库同名**而不是「同目录同名」：源条目的剧集目录会因年份/元数据
             # 差异建成第二个目录（实测 0000），同目录比不出来，照样多一份字节。
-            _dup = sql(f"select id from teldrive.files where kind='file' "
-                       f"and name={qq(fname)} and user_id={USER_ID} "
-                       f"and status='active' limit 1")
+            _dup = library_dup(fname)
             if _dup:
-                it["err"] = "已在库(同名)，跳过转存避免重复字节"
+                it["err"] = "已在库(同名/同stem)，跳过转存避免重复字节"
                 print(f'  - 已在库跳过 {fname}（避免重复字节）', flush=True)
                 continue
             if it["ch"] not in ents:

@@ -147,7 +147,33 @@ class PrioritySweep(unittest.TestCase):
             requested.return_value = []
             self.assertEqual(self.scan(folder, [], probe, done=True)['reason'], 'lane_done')
 
-    def scan(self, folder, items, probe, lane='fill', attempts=1, cap=1, done=False):
+    def test_source_budget_does_not_skip_resident_fill(self):
+        row = dict(tmdb=123, series='Example', dir='Example', season=1, missing=[2, 3], source_label='local')
+        other = dict(row, tmdb=456, series='Other', dir='Other')
+        filename = 'Example - S01E03 - 1080p.mp4'
+        kept_job = dict(row, ep=3, from_keep=True, size=500000000, target_rel=filename)
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(scheduler, 'keep_resident_eps', return_value={('example', 1, 3)}), \
+                patch.object(scheduler, 'keep_filename', return_value=filename), \
+                patch.object(scheduler, 'keep_files_for_call', return_value={filename: kept_job['size']}), \
+                patch.object(scheduler, 'make_keep_job', return_value=kept_job) as make_job, \
+                patch.object(scheduler, 'episode_anywhere') as duplicate_probe:
+            probe = Mock(wraps=scheduler.try_fill)
+            self.assertEqual(self.scan(folder, [other, row], probe)['reason'], 'source_budget')
+            probe.assert_not_called()
+            result = self.scan(folder, [other, row], probe, keep=True)
+            self.assertTrue(result.get('ok'), result)
+            self.assertTrue(result['job']['from_keep'])
+            self.assertEqual(probe.call_args.args[0]['tmdb'], 123)
+            self.assertEqual(probe.call_args.args[0]['missing'], [3])
+            self.assertEqual(probe.call_args.args[1], [])
+            make_job.return_value = None
+            probe.reset_mock()
+            self.assertEqual(self.scan(folder, [other, row], probe, keep=True)['reason'], 'source_budget')
+            probe.assert_called_once()
+            duplicate_probe.assert_not_called()
+
+    def scan(self, folder, items, probe, lane='fill', attempts=1, cap=1, done=False, keep=False):
         path = Path(folder) / 'queue.json'
         path.write_text(json.dumps({'items': items}))
         emitted = []
@@ -158,6 +184,7 @@ class PrioritySweep(unittest.TestCase):
         state.episode_blocked_canonical.return_value = False
         state.source_success_rate.return_value = {}
         state.cooled_sources.return_value = set()
+        state.eligible_sources.return_value = []
         guard = Mock()
         guard.Guard.return_value.states = ['local']
         args = ['next', '--run-id', 'test-slot3', '--lane', lane, '--max-attempts', str(attempts),
@@ -171,7 +198,7 @@ class PrioritySweep(unittest.TestCase):
                     _lane_scan_gated=Mock(return_value=False), read_claims=list, _session_count=lambda: 2,
                     reserved_slots=set, remote_slots=set, ingest_busy=lambda: False,
                     is_external_run=lambda run: True, choose_store_channel=lambda: (1, [1]),
-                    load_cursor=lambda name: 1, new_done_hot_set=set, keep_allowed=lambda slot: False,
+                    load_cursor=lambda name: 1, new_done_hot_set=set, keep_allowed=lambda slot: keep,
                     set_asker_local=Mock(), hold_lease=Mock(), clear_held_lease=Mock(),
                     try_fill=probe, try_upgrade=probe, tmdb_id_valid=Mock(return_value=True),
                     broadcast=Mock(), write_claim=Mock()):

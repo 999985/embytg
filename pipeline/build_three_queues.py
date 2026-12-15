@@ -147,19 +147,16 @@ def quality_of(width, height, rel):
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
     import quality_gate as QG
+    from fix_quality_labels import tagged_quality
 
     w, h = int(width or 0), int(height or 0)
     if w or h:
         t = QG.tier_canon(w, h)
         return t, QG.RANK[t]
     low = (rel or "").lower()
-    if "2160p" in low or "4k" in low:
-        return "2160p", 4
-    if "1080p" in low:
-        return "1080p", 2
-    if "720p" in low:
-        return "720p", 1
-    return "sd", 0
+    label = "2160p" if "4k" in low else tagged_quality(low)
+    tier = label if label in QG.RANK else "sd"
+    return tier, QG.RANK[tier]
 
 
 def classify_new_lib(countrys, languages):

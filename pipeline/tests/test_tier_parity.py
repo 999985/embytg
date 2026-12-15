@@ -13,6 +13,16 @@ import tgpipe
 
 
 class TierParity(unittest.TestCase):
+    def test_upgrade_queue_filename_fallback(self):
+        from build_three_queues import quality_of
+        for label in ('2160p', '1440p', '1080p', '720p', 'sd'):
+            with self.subTest(label=label):
+                self.assertEqual(quality_of(0, 0, f'Sample - {label.upper()}.mp4'),
+                                 (label, quality_gate.RANK[label]))
+        self.assertEqual(quality_of(None, None, 'Sample - 4K.mkv'), ('2160p', 4))
+        self.assertEqual(quality_of(0, 0, 'Sample - 480p.mp4'), ('sd', 0))
+        self.assertEqual(quality_of(1920, 1080, 'Sample - 1440p.mp4'), ('1080p', 2))
+
     def test_cover_cannot_hide_fake_4k(self):
         import gha_finish
         picture = dict(Type='Video', IsAttachedPic=True, Width=1920, Height=1080)

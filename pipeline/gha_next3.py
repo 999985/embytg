@@ -3812,6 +3812,8 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                   % (str(item.get("series"))[:20], item.get("season"), _e, _fn,
                      _kj["size"] / 1e9), file=sys.stderr, flush=True)
             return _kj
+    if not available_labels:
+        return None
     # 2026-11-15（E128）：**跳过已经确认「在库」的集。**
     # 原来只记 duplicate 不落冷却，队列里的陈旧 missing 每轮都会重扫一遍源站。
     _hot = new_done_hot_set()
@@ -5488,6 +5490,7 @@ def main():
                 _rate[_l] = max(float(_rate.get(_l) or 0.0), _fl)
         items = sorted(items, key=lambda x: -_rate.get(str(x.get("source_label")), 0.5))
 
+    _kall = keep_resident_eps(slot=_kslot) if a.lane == "fill" and keep_allowed(_kslot) else set()
     if _hot:
         # E488：过滤之前先撤销「前提已失效」的停泊（no_tmdb 但条目已有 tmdb），
         # 让队列口径与日报口径一起回到真实值；仍然成立的停泊一条不动。
@@ -5500,7 +5503,7 @@ def main():
         # 只缺一次上传；而它之所以被停泊，往往正是那次失败（no_source/无源冷却）。
         # 不做这个豁免，刚下好的字节永远轮不到被传。
         items = [x for x in items
-                 if (not item_parked(x, _hot)) or (keep_allowed(_kslot) and item_keep_eps(x, slot=_kslot))]
+                 if not item_parked(x, _hot) or item_keep_eps(x, _kall)]
         # 2026-12-13：fill 里「每一集都在按集冷却」的死条目直接跳过，
         # 否则同一批条目每轮重走，attempts 被吃光 → 全 lane 空转。
         if a.lane == "fill":
@@ -5509,17 +5512,7 @@ def main():
             # 大多已经被失败冷却了（正是失败才留下字节），但它们不需要源站，
             # 只需要一次上传。否则刚下好的 4GB 永远送不上去。
             items = [x for x in items
-                     if (not item_all_eps_cooled(x, _hot)) or (keep_allowed(_kslot) and item_keep_eps(x, slot=_kslot))]
-            # `_keep` 里已有整集字节的条目排到最前 —— 谁在跑就先把这堆字节送上去
-            # （跨号代传靠的就是这个顺序 + KEEP_HIT 的按文件名命中）。
-            # 2026-12-14（E612）：字节在**这台机器**上（远端 lane 也有自己的 `_keep`），
-            # 判据用提问方上报的清单；没有字节的机器一条都排不到前面。
-            if keep_allowed(_kslot):
-                _kall = keep_resident_eps(slot=_kslot)
-                if _kall:
-                    _kfirst = [x for x in items if item_keep_eps(x, _kall)]
-                    if _kfirst:
-                        items = _kfirst + [x for x in items if x not in _kfirst]
+                     if not item_all_eps_cooled(x, _hot) or item_keep_eps(x, _kall)]
             if len(items) < _before:
                 print("fill: 跳过 %d 条全集冷却的条目（剩 %d 条可尝试）"
                       % (_before - len(items), len(items)), file=sys.stderr, flush=True)
@@ -5561,10 +5554,19 @@ def main():
             items = _unsharded
             print("  本分片源全部不可用，跨分片兜底到 %s"
                   % ",".join(_allowed_now), file=sys.stderr, flush=True)
-    if _qsrc and not _allowed_now:
-        emit({"ok": False, "reason": "source_budget", "lane": a.lane,
-              "detail": "queue_sources_throttled:%d" % len(_qsrc)})
-        return 0
+    sources_throttled = bool(_qsrc and not _allowed_now)
+    if sources_throttled:
+        resident_items = []
+        for item in items:
+            episodes = item_keep_eps(item, _kall)
+            if episodes:
+                resident_items.append(dict(item, missing=sorted(episodes)))
+        items = resident_items
+        if not items:
+            emit({"ok": False, "reason": "source_budget", "lane": a.lane,
+                  "detail": "queue_sources_throttled:%d" % len(_qsrc)})
+            return 0
+        available_labels = []
     _aset = set(_allowed_now)
     _skip_labels = set()          # 本轮升级为源级失败的源（预检连败），后续条目直接跳过
     # 本轮每源预检「不是视频」的连败计数；封顶逻辑与理由见 _note_preflight_run_skip。
@@ -5589,7 +5591,6 @@ def main():
     # 2026-12-14（E612）：字节在**提问方那台机器**上（否侧远端 lane 的 `_keep` 永远
     # 进不了优先队列，E587 ①）。清单由 run_one `--keep-b64` 上报，`keep_allowed`
     # 已经是「这台机器上报了字节」，不再按 is_external_run 一刀切。
-    _kall = keep_resident_eps(slot=_kslot) if (a.lane == "fill" and keep_allowed(_kslot)) else set()
     if _kall:
         _kfirst = [x for x in items if item_keep_eps(x, _kall)]
         if _kfirst:
@@ -5830,7 +5831,8 @@ def main():
         save_sweep(sweep_path, seen if partial else set())
     elif items:
         save_cursor(a.lane, (start + attempts) % len(items))
-    emit({"ok": False, "reason": "scan_pending" if partial else "no_job", "lane": a.lane,
+    reason = "scan_pending" if partial else "source_budget" if sources_throttled else "no_job"
+    emit({"ok": False, "reason": reason, "lane": a.lane,
           "attempts": attempts, "skip_reasons": skip_reasons})
     return 0
 
