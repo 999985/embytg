@@ -34,11 +34,20 @@ import re
 import sqlite3
 import sys
 import time
+import lane_queue
 import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "tg.db")
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            return json.load(stream)
+    except (OSError, ValueError, TypeError):
+        return default
 LEGACY = os.path.join(HERE, ".tmdb_season_cache.json")
 CACHE = os.path.join(HERE, ".fill_seasons.json")
 OUT = os.path.join(HERE, ".autoingest_queue.json")
@@ -260,10 +269,17 @@ def main():
         shutil.copyfile(OUT, OUT + '.bak.%s' % time.strftime('%H%M'))
     meta = {"ts": int(time.time()), "source": "build_fill_targets.py",
             "series": len(items), "episodes": total_eps, "review": review}
-    tmp = OUT + ".tmp"
-    json.dump({**meta, "items": items}, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
-    os.replace(tmp, OUT)
-    print("  已写 %s（系列 %d / 缺集 %d）" % (OUT, len(items), total_eps))
+    with lane_queue.queue_lock():
+        current = load_json(OUT, {})
+        generated_keys = {(str(item.get("tmdb") or ""), int(item.get("season") or 0))
+                          for item in items}
+        concurrent = [item for item in current.get("items") or []
+                      if (str(item.get("tmdb") or ""), int(item.get("season") or 0))
+                      not in generated_keys]
+        published = items + concurrent
+        lane_queue.write_queue(OUT, {**meta, "items": published})
+    print("  已写 %s（系列 %d / 缺集 %d）" % (OUT, len(published),
+                                               sum(len(x.get("missing") or []) for x in published)))
     return 0
 
 

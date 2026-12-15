@@ -18,11 +18,34 @@ import os
 import re
 import sqlite3
 import sys
+import lane_queue
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUEUE = os.path.join(HERE, ".gha_queue_fill.json")
 COUNTS = os.path.join(HERE, ".tmdb_season_counts.json")
 DB = os.path.join(HERE, "tg.db")
+
+
+def merge_seed_items(seeds):
+    with lane_queue.queue_lock():
+        try:
+            q = json.load(open(QUEUE, encoding="utf-8"))
+        except Exception:                                        # noqa: BLE001
+            q = {"items": []}
+        existing = q.get("items") or []
+        have = {(item.get("dir") or item.get("series"), item.get("season"))
+                for item in existing}
+        added = 0
+        for item in seeds:
+            key = (item.get("dir") or item.get("series"), item.get("season"))
+            if key in have:
+                continue
+            existing.append(item)
+            have.add(key)
+            added += 1
+        q["items"] = existing
+        lane_queue.write_queue(QUEUE, q)
+        return added, len(existing)
 
 
 def main():
@@ -51,15 +74,10 @@ def main():
         cnts = json.load(open(COUNTS, encoding="utf-8"))
     except Exception:                                        # noqa: BLE001
         cnts = {}
-    try:
-        q = json.load(open(QUEUE, encoding="utf-8"))
-    except Exception:                                        # noqa: BLE001
-        q = {"items": []}
-    items = q.get("items") or []
-    have = {(i.get("dir") or i.get("series"), i.get("season")) for i in items}
+    items = []
     added = skipped_c = skipped_no_tmdb = 0
     for (name, sn), v in sorted(seas.items()):
-        if sn == 0 or not v["tmdb"] or (name, sn) in have:
+        if sn == 0 or not v["tmdb"]:
             continue
         n = cnts.get("%s:S%s" % (v["tmdb"], sn), 0)
         if not n:
@@ -83,9 +101,8 @@ def main():
     if a.dry_run:
         print("  （dry-run，未写盘）")
         return 0
-    q["items"] = items
-    json.dump(q, open(QUEUE, "w", encoding="utf-8"), ensure_ascii=False)
-    print("  已写入 %s" % QUEUE)
+    added, total = merge_seed_items(items)
+    print("  已写入 %s，新增 %d 季，现有 %d 季" % (QUEUE, added, total))
     return 0
 
 

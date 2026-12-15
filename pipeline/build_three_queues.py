@@ -18,6 +18,7 @@ import re
 import sqlite3
 import sys
 import time
+import lane_queue
 
 HERE = "/opt/embytg/pipeline"
 DB = os.path.join(HERE, "tg.db")
@@ -93,32 +94,26 @@ def write_json(path, obj):
     """写队列文件。**空写保护**（2026-12-13）：无 env 直接跑 `--lane upgrade`
     会把 2000 条队列写成 0 条（实测），下一个 tick 就一行不干。
     旧文件非空、新内容为空、且没有显式声明「就是要清空」时，拒绝覆盖。"""
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
-    os.chmod(tmp, 0o600)
-    try:
+    with lane_queue.queue_lock():
+        if path == OUT_FILL:
+            latest_input = load_json(FILL_IN, {})
+            fresh = load_fill(latest_input)
+            current = load_json(OUT_FILL, {})
+            fresh_keys = {(str(item.get("tmdb") or ""),
+                          int(item.get("season") or 0)) for item in fresh}
+            concurrent = [item for item in current.get("items") or []
+                          if (str(item.get("tmdb") or ""),
+                              int(item.get("season") or 0)) not in fresh_keys]
+            obj = {**obj, "items": (fresh + concurrent)[:400]}
         items = (obj or {}).get("items") if isinstance(obj, dict) else None
         if isinstance(items, list) and not items and os.path.exists(path):
-            try:
-                old = json.load(open(path, encoding="utf-8")).get("items") or []
-            except Exception:                              # noqa: BLE001
-                old = []
+            old = load_json(path, {}).get("items") or []
             if old and os.environ.get("QUEUE_ALLOW_EMPTY_WRITE") != "1":
                 print("  ! %s 本轮生成 0 条，旧文件有 %d 条 → 拒绝覆盖"
                       "（要清空置 QUEUE_ALLOW_EMPTY_WRITE=1）"
                       % (os.path.basename(path), len(old)), file=sys.stderr, flush=True)
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
                 return len(old)
-    except Exception:                                      # noqa: BLE001
-        pass
-    os.replace(tmp, path)
-    try:
-        return len((json.load(open(path, encoding="utf-8")) or {}).get("items") or [])
-    except Exception:                                      # noqa: BLE001
+        lane_queue.write_queue(path, obj)
         return len(items or [])
 
 
@@ -171,8 +166,9 @@ def classify_new_lib(countrys, languages):
     return "国产剧"
 
 
-def load_fill():
-    data = load_json(FILL_IN, {})
+def load_fill(data=None):
+    if data is None:
+        data = load_json(FILL_IN, {})
     items = []
     for x in data.get("items") or []:
         item = dict(x)

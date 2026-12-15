@@ -11,7 +11,7 @@ Hills UA 登录是被允许的。本工具把这件事做成**有闸门的一次
 1. UA 恒为 `Hills Windows/1.5.1`，并带 Emby 客户端头 `X-Emby-Authorization`（Client=Hills）
 2. 只调 `/Users/AuthenticateByName`，每个源最多 2 次尝试（间隔 5s）
 3. 拿到 token 写回 `_archive/sources_probe.json`，并把该源从 `src_guard.TOKEN_STALE` 移除
-4. 全程审计到 `logs/source_requests.log`（kind=login）
+4. 全程审计到 `logs/source_requests.log`（kind=login；可用 `EMBYTG_SRC_REQUESTS_LOG` 覆盖）
 5. **不打印密码**，token 只显示前 8 位
 
 用法
@@ -106,8 +106,29 @@ def login(host, user, pw, dry=False, pw_field="Pw"):
     return None
 
 
+AUDIT_LOG = os.path.join(HERE, "logs", "source_requests.log")
+AUDIT_LOG_ENV = "EMBYTG_SRC_REQUESTS_LOG"
+
+
+def audit_log_path():
+    """审计日志出口：默认生产 `logs/source_requests.log`，env 可覆盖。
+
+    2026-12-16（E655）：这个出口原来写死生产路径、又没有测试守卫 ——
+    `tests/test_src_login_pw_field.py` 的 2 个用例每跑一遍就往生产日志追加 2 行
+    `label=https://example.invalid status=200`（12-15 17:03 起 21 轮 = 42 行），
+    而「源健康只认这份日志」→ 分布里多出一个 100% 命中的幽灵源（2.8% 的行）。
+    """
+    return os.environ.get(AUDIT_LOG_ENV) or AUDIT_LOG
+
+
 def _audit(host, status, dur, ok):
-    p = os.path.join(HERE, "logs", "source_requests.log")
+    p = audit_log_path()
+    if not os.environ.get(AUDIT_LOG_ENV):
+        import quality_gate as QG                    # 测试上下文判据唯一实现（M86）
+        if QG.in_test_process():
+            sys.stderr.write("src_login: 测试进程拒绝写生产审计日志 %s（请把 %s 指到临时文件）\n"
+                             % (p, AUDIT_LOG_ENV))
+            return
     os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p, "a", encoding="utf-8") as f:
         f.write(json.dumps({"ts": time.strftime("%F %T"), "session_ua": UA[:24], "host": host,

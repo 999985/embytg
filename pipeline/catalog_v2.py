@@ -722,7 +722,7 @@ def identity_key(item):
 
 
 def identity_action(database, body):
-    if not isinstance(body,dict) or body.get('action') not in ('link','undo'):
+    if not isinstance(body,dict) or body.get('action') not in ('link','no_tmdb','undo'):
         raise ValueError
     if body['action']=='link':
         if not valid_ids([body.get('tmdb')]) or not isinstance(body.get('target'),str):
@@ -748,19 +748,35 @@ def identity_action(database, body):
             if not mapping:
                 raise LookupError
             changed = connection.execute('''update resource_state set tmdb=:original,
-                note=case when note is null and :note='identity_unknown' then :note else note end
-                where path=:path and size=:size and landed_at is :landed_at and kind=:kind and tmdb=:tmdb''',dict(mapping))
+                note=case when :outcome='no_tmdb' then 'identity_unknown'
+                          when note is null and :note='identity_unknown' then :note else note end
+                where path=:path and size=:size and landed_at is :landed_at and kind=:kind and tmdb is :tmdb''',dict(mapping))
             if changed.rowcount!=1:
                 raise LookupError
             connection.execute("update cat_identity set ended=?,outcome='undo' where id=?",(now,mapping['id']))
-        else:
+        elif body['action']=='link':
             item = find_identity_candidate(connection,body)
             if item['title']!=candidate['title']:
                 raise LookupError
+            connection.execute("update cat_identity set ended=?,outcome='reclassified' where path=? and ended is null and outcome='no_tmdb'",
+                               (now,item['path']))
             connection.execute('''insert into cat_identity(path,kind,size,landed_at,title,tmdb,original,note,ts)
                 values(?,?,?,?,?,?,?,?,?)''',(item['path'],item['kind'],item['size'],item['landed_at'],item['title'],body['tmdb'],item['tmdb'],item['note'],now))
             connection.execute('''update resource_state set tmdb=?,note=case when note='identity_unknown' then null else note end
                 where path=?''',(body['tmdb'],item['path']))
+        else:
+            if not isinstance(body.get('target'),str):
+                raise ValueError
+            item = next((row for row in connection.execute("select * from resource_state where kind in ('movie','episode') and coalesce(tmdb,0)<=0")
+                         if identity_key(row)==body['target']),None)
+            if not item or not item['path'] or not item['size']:
+                raise LookupError
+            connection.execute("update cat_identity set ended=?,outcome='reclassified' where path=? and ended is null and outcome='no_tmdb'",
+                               (now,item['path']))
+            connection.execute('''insert into cat_identity(path,kind,size,landed_at,title,tmdb,original,note,ts,outcome)
+                values(?,?,?,?,?,NULL,NULL,?,?, 'no_tmdb')''',
+                (item['path'],item['kind'],item['size'],item['landed_at'],item['title'],item['note'],now))
+            connection.execute("update resource_state set note='identity_no_tmdb' where path=?",(item['path'],))
         return dict(changed=1)
 
 
@@ -820,9 +836,12 @@ def identity_lookup(database,params):
 
 
 def missing_resources(connection,kind):
-    records = rows(connection, '''select title,kind,lib,rel,landed_at,size,width,height,dur_sec
-        from resource_state where kind in ('movie','episode') and coalesce(tmdb,0)<=0 and (?='all' or kind=?)
-        order by landed_at desc,rel''', (kind,kind))
+    identity_table = connection.execute("select 1 from sqlite_master where type='table' and name='cat_identity'").fetchone()
+    exclusion = '''and not exists (select 1 from cat_identity i where i.path=r.path and i.size=r.size
+        and i.landed_at is r.landed_at and i.kind=r.kind and i.ended is null and i.outcome='no_tmdb')''' if identity_table else ''
+    records = rows(connection,f'''select r.title,r.kind,r.lib,r.rel,r.landed_at,r.size,r.width,r.height,r.dur_sec
+        from resource_state r where r.kind in ('movie','episode') and coalesce(r.tmdb,0)<=0 and (?='all' or r.kind=?)
+        {exclusion} order by r.landed_at desc,r.rel''',(kind,kind))
     for item in records:
         item['target'] = identity_key(item)
         item['name'] = Path(item.pop('rel') or '').name
@@ -873,8 +892,7 @@ def sync_report(connection):
 
 def review(connection, params, now):
     missing = "kind in ('movie','episode') and coalesce(tmdb,0)<=0"
-    counts = {row['kind']: row['amount'] for row in rows(connection,
-        f'select kind,count(*) amount from resource_state where {missing} group by kind')}
+    counts = Counter(item['kind'] for item in missing_resources(connection,'all'))
     report = dict(timestamp=now, movies=counts.get('movie',0), episodes=counts.get('episode',0))
     if params.get('summary') == ['1']:
         return report
@@ -899,6 +917,8 @@ def review(connection, params, now):
             where ended is null or id in (select id from cat_identity order by id desc limit 20) order by id desc''')
         for mapping in mappings:
             mapping['name'] = Path(mapping.pop('path')).name
+            if mapping['outcome']=='no_tmdb' and not mapping['ended']:
+                mapping['can_undo']=True
     return dict(report, total=len(records), items=page,mappings=mappings)
 
 

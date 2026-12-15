@@ -23,6 +23,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import lane_queue
 
 HERE = "/opt/embytg/pipeline"
 BK = os.path.join(HERE, "logs", "dead_requeue_backup")
@@ -308,6 +309,11 @@ def requeue_into_fill(rel, name):
         return 0
     tmdb, season, num = int(m.group(1)), int(ep.group(1)), int(ep.group(2))
     parts = rel.split("/")
+    with lane_queue.queue_lock():
+        return _requeue_into_fill_locked(tmdb, season, num, parts, name)
+
+
+def _requeue_into_fill_locked(tmdb, season, num, parts, name):
     n = 0
     for p in (FILL_QUEUE, AUTO_QUEUE):
         try:
@@ -345,10 +351,7 @@ def requeue_into_fill(rel, name):
                     f.write("0")
             except Exception:                                   # noqa: BLE001
                 pass
-        tmp = p + ".tmp"
-        json.dump(q, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
-        os.chmod(tmp, mode)
-        os.replace(tmp, p)
+        lane_queue.write_queue(p, q, mode)
         n += 1
     return n
 

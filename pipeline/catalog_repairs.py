@@ -93,7 +93,7 @@ def candidates(database):
             add(name,'读回失败' if item['state']==2 else '尚未读回','verify',key,'#health')
         elif item['difference']==3:
             add(name,'仅 Emby 存在','manual',key,'#health?tab=extra','请核对路径')
-        elif not item['tmdb']:
+        elif not item['tmdb'] and item.get('note')!='identity_no_tmdb':
             with closing(health.reader(database)) as source:
                 row = source.execute('select kind,lib,rel,size,landed_at from resource_state where rel=?',(item['rel'],)).fetchone()
             state = review_states.get(catalog_v2.identity_key(row),{}) if row else {}

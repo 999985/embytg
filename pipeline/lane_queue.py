@@ -22,6 +22,7 @@ DONE_FILES = {
     for lane in QUEUE_FILES
 }
 LOCK = os.path.join(HERE, ".gha_lane_queue.lock")
+FILL_INPUT = os.path.join(HERE, ".autoingest_queue.json")
 
 
 def _queue_lane(lane):
@@ -34,7 +35,7 @@ def _queue_lane(lane):
 
 
 @contextlib.contextmanager
-def _lock():
+def queue_lock():
     fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -74,11 +75,11 @@ def mark_done(lane, reason, run_id=""):
     return True
 
 
-def _write_queue(path, data):
+def write_queue(path, data, mode=0o600):
     tmp = path + ".tmp.%d" % os.getpid()
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=1)
-    os.chmod(tmp, 0o600)
+    os.chmod(tmp, mode)
     os.replace(tmp, path)
 
 
@@ -97,7 +98,7 @@ def prune_job(job):
     if not ep:
         return None
 
-    with _lock():
+    with queue_lock():
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         items = data.get("items") or []
@@ -128,8 +129,30 @@ def prune_job(job):
         if changed or remaining != before:
             data["items"] = kept
             data["pruned_at"] = time.strftime("%F %T")
-            _write_queue(path, data)
+            write_queue(path, data)
+            if lane == "fill":
+                _prune_input(ep, season, tmdb)
         if remaining == 0:
             mark_done(lane, "queue_empty_after_finish",
                       str(job.get("run_id") or ""))
         return {"lane": lane, "before": before, "remaining": remaining}
+
+
+def _prune_input(ep, season, tmdb):
+    try:
+        with open(FILL_INPUT, encoding="utf-8") as stream:
+            data = json.load(stream)
+        mode = os.stat(FILL_INPUT).st_mode & 0o777
+    except (OSError, ValueError):
+        return
+    kept = []
+    for item in data.get("items") or []:
+        if str(item.get("tmdb") or "") != tmdb or int(item.get("season") or 0) != season:
+            kept.append(item)
+            continue
+        missing = [int(number) for number in item.get("missing") or [] if int(number) != ep]
+        if missing:
+            kept.append({**item, "missing": missing,
+                         "total_missing": min(int(item.get("total_missing") or len(missing)), len(missing))})
+    data["items"] = kept
+    write_queue(FILL_INPUT, data, mode)
