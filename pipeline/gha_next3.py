@@ -452,7 +452,9 @@ def read_claims():
     return GS.read_claims()
 
 
-def write_claim(lane, job, discovered_at=None):
+def write_claim(lane, job, discovered_at=None, *, worker=None):
+    if worker:
+        job['worker'] = worker
     GS.write_claim(lane, job)
     try:
         import ingest_events
@@ -5132,7 +5134,8 @@ def main():
                   "active": len(active)})
             return 0
 
-    if LQ.is_done(a.lane) and not a.force:
+    lane_done = not a.force and LQ.is_done(a.lane)
+    if lane_done and a.lane != 'fill':
         save_sweep(priority_path(a.lane, a.run_id), set())
         emit({"ok": False, "reason": "lane_done", "lane": a.lane})
         return 0
@@ -5163,6 +5166,10 @@ def main():
     if _qkind == "fill":
         requested = catalog_controls.requested_fills(controls)
         items = A.dedupe_items(items + [GS.norm_job(item) for item in requested])
+        if lane_done and not items:
+            save_sweep(priority_path(a.lane, a.run_id), set())
+            emit({'ok': False, 'reason': 'lane_done', 'lane': a.lane})
+            return 0
     items = catalog_controls.candidates(items, controls)
     if _qkind == "new":
         if os.path.exists(os.path.join(HERE, ".gha_new5_enabled")):
@@ -5794,7 +5801,7 @@ def main():
         job.setdefault("cap_gb", round(float(a.max_size_gb), 3))
         if sweep_path:
             save_sweep(sweep_path, set())
-        write_claim(a.lane, job, discovered_at)
+        write_claim(a.lane, job, discovered_at, worker=_worker)
         mode = "洗版" if job.get("upgrade") else ("补缺" if a.lane == "fill" else "新增")
         broadcast("三线领取[%s/%s]：%s S%02dE%02d，画质=%s，源=%s，频道=%s，会话=%s；"
                   "已查 Emby有效季集/state_key/resource/teldrive（任意画质）。" % (

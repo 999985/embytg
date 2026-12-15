@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tgpipe as TP                                             # noqa: E402  画质分档唯一真源
@@ -172,9 +173,32 @@ def bitrate_floor(w, h):
     """
     # E592：判档走唯一尺子 tier_canon（旧 `w>=1700` 是 E444 废弃的线：1728x720 / 1280x1024
     # 被当 1080p → 拿 0.8 地板误报「入库不达标」；真库 11 行受影响、2 行判决翻正）。
-    _ft = QG.tier_canon(w or 0, h or 0)
-    return QG.STOCK_MIN_MBPS.get("1080p" if _ft == "1440p" else _ft,
+    return stock_floor(QG.tier_canon(w or 0, h or 0))
+
+
+def stock_floor(tier):
+    return QG.STOCK_MIN_MBPS.get("1080p" if tier == "1440p" else tier,
                                  QG.STOCK_MIN_MBPS["720p"])
+
+
+def recent_media_floor(source, name):
+    for stream in source.get('MediaStreams') or []:
+        if stream.get('Type') != 'Video' or stream.get('IsAttachedPic'):
+            continue
+        width, height = stream.get('Width'), stream.get('Height')
+        if width and height:
+            return bitrate_floor(width, height)
+    return stock_floor(tagged_quality(name.lower()))
+
+
+def created_within_six_hours(stamp, now):
+    try:
+        created = datetime.fromisoformat(stamp)
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        return 0 <= now - created.timestamp() <= 6 * 3600
+    except (TypeError, ValueError, OSError, OverflowError):
+        return False
 
 
 def episode_key_of(rel):
@@ -1038,7 +1062,7 @@ def main():
         _since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 86400))
         _q2 = _up2.urlencode({"Recursive": "true", "IncludeItemTypes": "Episode,Movie",
                               "MinDateCreated": _since,
-                              "Fields": "Path,MediaSources,RunTimeTicks", "Limit": "3000"})
+                              "Fields": "Path,MediaSources,RunTimeTicks,DateCreated", "Limit": "3000"})
         _d2 = json.loads(urllib.request.urlopen(
             EMBY + "/Items?" + _q2 + "&api_key=" + TOKEN, timeout=60).read())
         _low, _fresh = [], []
@@ -1050,16 +1074,11 @@ def main():
                 continue
             _m = _sz * 8 / _dur / 1e6
             _nm = (_it.get("Path") or "").split("/")[-1]
-            _floor = 2.0 if "2160p" in _nm else 0.8 if "1080p" in _nm else 0.4
+            _floor = recent_media_floor(_ms, _nm)
             if _m < _floor:
                 _low.append("%s(%.1fMbps/%.0fMB)" % (_nm[:24], _m, _sz / 1e6))
                 # 闸门上线后仍进来的才算回归；历史存量只报数不算失败
-                _ticks = _it.get("DateCreated") or ""
-                try:
-                    _age_h = (time.time() - time.mktime(time.strptime(_ticks[:19], "%Y-%m-%dT%H:%M:%S"))) / 3600
-                except Exception:                                # noqa: BLE001
-                    _age_h = 999
-                if _age_h <= 6:
+                if created_within_six_hours(_it.get('DateCreated'), time.time()):
                     _fresh.append("%s(%.1fMbps)" % (_nm[:24], _m))
         line(not _fresh, "低码率假高清",
              "近6h 新增 %d 条：%s｜近24h 共 %d 条（含历史）"
