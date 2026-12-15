@@ -55,6 +55,35 @@ def lifecycle(stage, job, folder=ROOT):
         print('event write failed', stage, row['run_id'], error, file=sys.stderr)
 
 
+def reconcile_index(resources, paths, folder=ROOT):
+    from quality_gate import tier_canon
+    if not (Path(folder) / 'events.sqlite3').is_file():
+        return 0
+    inserted = 0
+    with closing(open_ledger(folder)) as database, database:
+        candidates = database.execute('''
+            SELECT verified.payload FROM events pending
+            JOIN events verified ON verified.run_id=pending.run_id AND verified.stage='verified'
+            JOIN events closed ON closed.run_id=pending.run_id AND closed.stage='closed'
+            WHERE pending.stage='index_pending' AND NOT EXISTS (
+                SELECT 1 FROM events done WHERE done.run_id=pending.run_id AND done.stage='indexed')
+        ''').fetchall()
+        for payload, in candidates:
+            job = json.loads(payload)
+            rel = job.get('rel')
+            if not rel or not job.get('file_id') or paths.get(job['file_id']) != rel:
+                continue
+            row = resources.execute('''SELECT emby_item,width,height FROM resource_state
+                WHERE rel=? AND size=? AND tmdb=? AND stage='emby' AND probed_at>0''',
+                (rel, job.get('size'), job.get('tmdb'))).fetchone()
+            if not row or not all(row) or tier_canon(row[1], row[2]) != job.get('quality'):
+                continue
+            inserted += append(database, 'indexed', dict(run_id=job['run_id'], ts=int(time.time()),
+                target_rel=rel, file_id=job['file_id'], emby_item=row[0], width=row[1], height=row[2],
+                quality=job['quality'], lane=job.get('lane'), tmdb=job['tmdb']))
+    return inserted
+
+
 def reconcile(folder=ROOT):
     inserted = 0
     scanned = 0

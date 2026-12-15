@@ -23,9 +23,18 @@ jobs:
           fail=0
           while IFS= read -r f; do bash -n "$f" || fail=1; done < <(git ls-files 'pipeline/*.sh' 'runner/*.sh')
           exit $fail
-      - name: 画质、隔离、预热和补集关键回归
+      - name: 安装调度测试依赖
+        run: python -m pip install 'requests>=2.32.3,<3'
+      - name: 画质、隔离、预热、优先调度和账本关键回归
         working-directory: pipeline
-        run: PYTHONPATH=tests python -m unittest test_safe_pair test_e513_dedupe_respects_coexist test_e579_dedupe_skips_unprobed test_dedupe_canonical_labels test_best_pick test_prewarm_guard test_fill_refresh
+        run: |
+          sudo mkdir /opt/embytg
+          trap 'sudo rm -f /opt/embytg/config.json && sudo rmdir /opt/embytg' EXIT
+          echo '{"tmdb_api":null,"tmdb_api_key":null,"emby_token":null}' | sudo tee /opt/embytg/config.json >/dev/null
+          PYTHONPATH=tests python3 -m unittest test_safe_pair test_e513_dedupe_respects_coexist \
+            test_e579_dedupe_skips_unprobed test_dedupe_canonical_labels test_best_pick \
+            test_prewarm_guard test_fill_refresh test_priority_sweep test_runner_events \
+            test_tier_parity test_playback_metrics test_lane_refresh test_upload_attribution
       # 说明：pipeline/tests 里不少用例依赖生产环境的路径与状态文件，
       # 在 runner 上必然失败；所以只做「能不能跑起来」的信号，不卡红。
       - name: 回归测试（不阻断）

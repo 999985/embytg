@@ -41,6 +41,8 @@ LOG = os.path.join(HERE, "logs", "autofix.jsonl")
 SLOT_DIR = os.path.join(HERE, ".gha_slots")
 HB_DIR = "/opt/embytg-runner/run"
 RUNNER_ENV = "/opt/embytg-runner/runner.env"
+# E629：runner 代码目录抽成常量，测试可指到临时目录；生产值逐字节同原来的字面量。
+RUNNER_CODES_DIR = "/opt/embytg-runner"
 
 
 def _log(rec):
@@ -567,6 +569,56 @@ def fix_contract(apply):
 
 
 # ── 7. runner 代码漂移 → 原子部署控制面这份（只报不推 = 下次还漂）───
+def _code_source_stable(path, gap=None, _stat=None, _sleep=None, _read=None):
+    """控制面 runner 源文件是否「完整且此刻没在写」，可以推节点（E629）。
+
+    返回 (ok, detail)。替代旧的 age>120s 启发式：控制面 gha_download.py
+    等高改频文件数分钟内被反复重写，120s 稳定窗口永远撞不上 → autofix 只
+    block 不推 → 节点长期旧版 → 同一 P2 runner_code_drift 随每轮复发。
+
+    新判据两条（内容完整性优先，与文件多老无关）：
+      ① 语法完整：.py 用内存 compile()（不落 .pyc）；其它扩展名交给
+         runner_deploy.sh 的语法校验（E385）；
+      ② 内容稳定：间隔 gap 秒两次采样 (size, mtime_ns) 必须一致。
+    任一不满足 → block，理由写进 detail。gap 由
+    EMBYTG_CODE_STABILITY_GAP_SEC 覆盖（默认 1.5s），测试可注入 _stat/_sleep/_read。
+    """
+    if gap is None:
+        try:
+            gap = float(os.environ.get("EMBYTG_CODE_STABILITY_GAP_SEC", "1.5"))
+        except (TypeError, ValueError):
+            gap = 1.5
+    gap = max(0.0, gap)
+    stat = _stat or os.stat
+    sleep = _sleep or time.sleep
+
+    def default_read(p):
+        with open(p, "rb") as fh:
+            return fh.read()
+
+    read = _read or default_read
+    if path.endswith(".py"):
+        try:
+            compile(read(path), path, "exec")
+        except Exception as e:                                  # noqa: BLE001
+            return False, "语法校验失败：%s" % str(e)[:80]
+
+    def snap():
+        st = stat(path)
+        return (st.st_size, st.st_mtime_ns)
+
+    try:
+        a = snap()
+        if gap:
+            sleep(gap)
+        b = snap()
+    except Exception as e:                                      # noqa: BLE001
+        return False, "稳定性采样失败：%s" % str(e)[:80]
+    if a != b:
+        return False, "内容采样不一致 %s→%s（写入中）" % (a, b)
+    return True, "语法完整+两次采样一致(size=%d)" % b[0]
+
+
 def fix_code_drift(apply):
     """节点上的 runner 代码与控制面不同 → 用 runner_deploy.sh 推过去。
 
@@ -578,7 +630,10 @@ def fix_code_drift(apply):
       · 只报不修，同一个 P2 会随每次改 runner 复发。所以把它做成处置动作。
 
     安全边界：
-      · 只推「控制面存在且比告警早 120s」的文件（避免推到半保存的文件）；
+      · 只推「控制面语法完整且两次采样内容稳定」的文件（E629）：
+        替代旧的 age>120s 启发式——控制面 gha_download.py 数分钟内被反复改写时，
+        120s 稳定窗口永远撞不上，autofix 只 block 不推、节点长期停在旧版、
+        同一 P2 runner_code_drift 随每轮改写复发；
       · 推之前 runner_deploy.sh 会按扩展名做语法校验，落 /tmp 再 mv（E385）；
       · 推之后重跑 runner_parity.compare() 复核，还是漂移就写 blocker，不算修好；
       · 只补 missing/stale，不删节点上的额外文件（那些是节点本地工具）。
@@ -599,7 +654,7 @@ def fix_code_drift(apply):
         return out
 
     base = RP.local_codes()
-    deploy = "/opt/embytg-runner/runner_deploy.sh"
+    deploy = os.path.join(RUNNER_CODES_DIR, "runner_deploy.sh")
     targets = {n: (c.split()[-1] if c else None) for n, c in RP.NODES}
     # E408：节点地址/端口/密钥的唯一真源是 config/nodes.json。
     # 旧代码只截 ssh 命令最后一段当拷贝目标，2202 的 node2 会走 22 端口
@@ -619,13 +674,15 @@ def fix_code_drift(apply):
             out["blocked"].append("%s: 没有 ssh 目标，不能自动推" % node)
             continue
         for f in files:
-            p = os.path.join("/opt/embytg-runner", f)
+            p = os.path.join(RUNNER_CODES_DIR, f)
             if f not in base or not os.path.isfile(p):
                 out["blocked"].append("%s: 控制面没有 %s" % (node, f))
                 continue
-            age = time.time() - os.path.getmtime(p)
-            if age < 120:
-                out["blocked"].append("%s: %s 刚改 %ds，等改动稳定" % (node, f, age))
+            # E629：内容完整性判据替代 age>120s。语法不完整或两次采样还在变
+            # （写入中）才 block；文件新但内容稳定照样推，避免 P2 随高频改写复发。
+            stable, why = _code_source_stable(p)
+            if not stable:
+                out["blocked"].append("%s: %s %s" % (node, f, why))
                 continue
             env = dict(os.environ)
             _m = _meta.get(node) or {}

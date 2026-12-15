@@ -290,7 +290,7 @@ LANES = tuple(LANE_MODE.keys())
 CURSOR_FILES = {ln: os.path.join(HERE, ".gha_cursor_%s" % ln) for ln in LANES}
 _QF = os.path.join(HERE, ".gha_queue_%s.json")
 QUEUE_FILES = {ln: (_QF % LANE_MODE[ln]) for ln in LANES}
-Q_RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "sd": 0}
+Q_RANK = QG.RANK
 SE_RE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,4})")
 VIDEO_MAGIC = (b"\x1aE\xdf\xa3", b"RIFF", b"\xff\xd8")
 _EMBY_EP_CACHE = {}
@@ -3551,7 +3551,7 @@ def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
             size = os.path.getsize(os.path.join(_keep_dir(), fname))
         except OSError:
             return None
-    m = re.search(r"-\s*(2160p|1080p|720p|576p|480p|sd)\b", fname, re.I)
+    m = re.search(r"-\s*(%s|576p|480p)\b" % '|'.join(Q_RANK), fname, re.I)
     quality = (m.group(1).lower() if m else "")
     if not quality or not size:
         return None

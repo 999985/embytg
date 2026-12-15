@@ -261,6 +261,7 @@ def followup(connection, now):
     failures = recent_failures(connection,now)
     states, changes = catalog_controls.snapshot('failure')
     fills = catalog_controls.snapshot('fill')[0]
+    upgrades = catalog_controls.snapshot('upgrade')[0]
     for item in failures:
         key = f"{item['tmdb']}:{item['season']}:{item['ep']}"
         pattern = re.compile(rf"S0*{int(item['season'] or 0)}E0*{int(item['ep'])}(?!\d)",re.I)
@@ -268,14 +269,40 @@ def followup(connection, now):
             "select rel,emby_at from resource_state where tmdb=? and kind='episode'",(item['tmdb'],))
             if pattern.search(Path(rel or '').name)]
         item.update(copies=len(copies),synced=sum(bool(sync) for sync in copies),state=states.get(item['target']))
-        if not copies and item['queue']!='upgrade' and catalog_controls.fill_item(connection,key):
+        if item['queue']=='upgrade' and re.fullmatch(r'[1-9]\d*:[1-9]\d*:[1-9]\d*',key):
+            item.update(upgradeKey=key,upgrade=upgrades.get(key),paused=upgrades.get(str(item['tmdb']),{}).get('action')=='pause')
+        elif not copies and item['queue']!='upgrade' and catalog_controls.fill_item(connection,key):
             item.update(fillKey=key,fill=fills.get(key),paused=fills.get(str(item['tmdb']),{}).get('action')=='pause')
     return failures, changes
 
 
+LEDGER = Path('/opt/embytg/pipeline/.landings/events.sqlite3')
+STAGES = {'claimed':'已领取','manifest_verified':'分片已核验','registered':'已登记','index_pending':'等待索引',
+          'verified':'已核验','closed':'已收尾','cancelled':'已取消','source_download_failed':'来源下载失败'}
+
+
+def job_stages(entries):
+    runs = {entry['run_id'] for entry in entries if entry['run_id']}
+    result = defaultdict(list)
+    if not runs:
+        return result
+    try:
+        with contextlib.closing(sqlite3.connect(LEDGER.as_uri()+'?mode=ro',uri=True,timeout=0.2)) as ledger:
+            placeholders = ','.join('?' for run in runs)
+            for run,stage,stamp in ledger.execute(f'select run_id,stage,ts from events where run_id in ({placeholders}) order by ts,rowid',tuple(runs)):
+                if stage in STAGES:
+                    result[run].append(dict(label=STAGES[stage],ts=stamp))
+    except sqlite3.Error:
+        result.clear()
+    return result
+
+
 def tasks(connection, now):
     jobs = []
-    for entry in rows(connection, 'select key,worker,ts,run_id from job_claim where ts+ttl>? order by ts desc', (now,)):
+    entries = rows(connection, 'select key,worker,ts,run_id from job_claim where ts+ttl>? order by ts desc', (now,))
+    stages = job_stages(entries)
+    for entry in entries:
+        entry['stages'] = stages[entry['run_id']]
         entry.update(transfer(entry.pop('run_id'), entry['worker'], entry['ts'], now))
         key = entry.pop('key')
         match = re.search(r'id:(\d+)', key)
@@ -385,6 +412,21 @@ def control_action(database, body):
             title = catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
         else:
             raise ValueError
+    elif lane=='upgrade' and ':' in target:
+        if action=='reset':
+            title = catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
+        elif action=='priority' and re.fullmatch(r'[1-9]\d*:[1-9]\d*:[1-9]\d*',target):
+            tmdb,season,episode = target.split(':')
+            if body.get('failure'):
+                with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
+                    connection.row_factory = sqlite3.Row
+                    name = next((row['title'] or tmdb for row in recent_failures(connection,int(time.time()))
+                                 if row['target']==body['failure'] and row['queue']=='upgrade' and episode_key(row)==target),None)
+            else:
+                name = next((row.get('series') or tmdb for row in queue_data(lane)['items'] if episode_key(row)==target),None)
+            title = f'{name} S{season}E{episode}' if name else None
+        else:
+            raise ValueError
     elif lane == 'failure':
         if action not in ('working','checked','reset'):
             raise ValueError
@@ -435,6 +477,10 @@ def control_action(database, body):
     return catalog_controls.record(lane,target,title,action,note.strip(),revision)
 
 
+def episode_key(row):
+    return f"{row.get('tmdb')}:{row.get('season')}:{row.get('ep')}"
+
+
 def queue_page(params):
     lane = params.get('lane', ['new'])[0]
     data = queue_data(lane)
@@ -451,7 +497,8 @@ def queue_page(params):
                     matches.insert(0,item)
     return dict(total=len(matches), generated=data['generated_at'],history=history,
                 active=[state for state in states.values() if state['action']!='reset'],
-                items=[dict({key:row.get(key) for key in fields},state=states.get(str(row.get('tmdb')))) for row in matches[start:start+40]])
+                items=[dict({key:row.get(key) for key in fields},state=states.get(str(row.get('tmdb'))),
+                            upgrade=states.get(episode_key(row))) for row in matches[start:start+40]])
 
 
 def valid_ids(entries):

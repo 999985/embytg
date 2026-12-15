@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 """调用本项目已有的 pc_upload.py；GitHub runner 只换 Telegram 会话来源。"""
 import argparse
+from contextlib import ExitStack
 import hashlib
 import shutil
 import tempfile
@@ -205,16 +206,21 @@ def main():
     except Exception as _e:                                    # noqa: BLE001
         print("  （画质纠正跳过：%s）" % str(_e)[:60], flush=True)
     check_paths_consistent(job)
+    return upload_with_layout(a, job, src)
+
+
+def upload_with_layout(args, job, src):
     if src.lower().endswith('.mp4') and mp4_layout(src) == 'tail_moov':
-        with tempfile.TemporaryDirectory(dir=a.media_dir) as folder:
+        with ExitStack() as stack:
             try:
+                folder = stack.enter_context(tempfile.TemporaryDirectory(dir=args.media_dir))
                 optimized = prepare_faststart(src, folder)
             except (OSError, ValueError, ImportError, subprocess.SubprocessError) as error:
                 print('faststart skipped:', error, file=sys.stderr)
             else:
                 if optimized != src:
-                    return upload_media(a, job, optimized)
-    return upload_media(a, job, src)
+                    return upload_media(args, job, optimized)
+    return upload_media(args, job, src)
 
 
 def upload_media(a, job, src):

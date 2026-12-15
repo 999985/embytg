@@ -110,7 +110,10 @@ def prioritize(items, states, eligible):
         return items
     specific, preferred, others = [], [], []
     for item in items:
-        if requested and any(f"{item.get('tmdb')}:{item.get('season')}:{number}" in requested for number in item.get('missing') or []) and eligible(item):
+        episode = f"{item.get('tmdb')}:{item.get('season')}:{item.get('ep')}"
+        if episode in targets and eligible(item):
+            specific.append(item)
+        elif requested and any(f"{item.get('tmdb')}:{item.get('season')}:{number}" in requested for number in item.get('missing') or []) and eligible(item):
             specific.append(item)
         elif str(item.get('tmdb')) in targets and eligible(item):
             preferred.append(item)

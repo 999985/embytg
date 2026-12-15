@@ -218,7 +218,10 @@ def main():
                                ensure_ascii=False) + "\n")
 
     bad = [r for r in results if r["verdict"] != "PASS"]
-    if a.feed and bad:
+    # E635：--feed 必须在「全过」时也调用 feed_backlog。它内部对 PASS 项 cur.pop()，
+    # 否则一个已自愈的假红（如 E631 检查误抢生产锁超时）会作为 P1 永久钉在
+    # .self_backlog.json 里、每天 self_audit 反复报「回归」，告警疲劳。
+    if a.feed:
         feed_backlog(results)
     if a.json:
         print(json.dumps({"ts": time.strftime("%F %T"), "total": len(results),

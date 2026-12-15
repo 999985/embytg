@@ -52,6 +52,18 @@ def _conn(write=False):
     return con
 
 
+def claim_elapsed(job):
+    now = time.time()
+    for field in ('claimed_at', 'ts'):
+        try:
+            start = float(job.get(field))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if 0 < start < now:
+            return now - start
+    return None
+
+
 def record(src, lane, tmdb=0, season=0, ep=0, result="ok", reason="",
            mbps=None, size=0, secs=None):
     """写一行。任何异常都不许影响主流程（这是记账，不是闸门）。"""
@@ -91,7 +103,7 @@ def report(days=14):
             a["reasons"][reason or "unknown"] = a["reasons"].get(reason or "unknown", 0) + 1
         if mbps:
             a["mbps"].append(float(mbps))
-        if secs:
+        if result == 'ok' and secs is not None and secs > 0:
             a["secs"].append(float(secs))
     if not agg:
         return {"days": days, "sources": {}, "note": "还没有样本"}
@@ -105,6 +117,7 @@ def report(days=14):
             "success_rate": round(rate, 3),
             "median_mbps": round(med, 2),
             "median_secs": round(statistics.median(a["secs"]), 1) if a["secs"] else None,
+            "claim_to_finish_samples": len(a["secs"]),
             "top_reasons": dict(sorted(a["reasons"].items(), key=lambda kv: -kv[1])[:3]),
             # 权重：成功率 70% + 码率相对值 30%，烂源自然沉底
             "weight": round(0.7 * rate + 0.3 * (med / top_mbps if top_mbps else 0), 3),
@@ -112,18 +125,19 @@ def report(days=14):
     return {"days": days, "sources": out}
 
 
-_W = {"t": 0.0, "m": {}}
+_W = {"t": 0.0, "m": {}, "days": None}
 
 
 def weights(days=14, ttl=600):
     """带缓存的全源权重表（调度热路径每秒可能问很多次）。"""
-    if time.time() - _W["t"] > ttl:
+    if _W['days'] != days or time.time() - _W["t"] > ttl:
         try:
             r = report(days)
             _W["m"] = {k: float(v["weight"]) for k, v in (r.get("sources") or {}).items()}
         except Exception:                                      # noqa: BLE001
             _W["m"] = {}
         _W["t"] = time.time()
+        _W['days'] = days
     return _W["m"]
 
 

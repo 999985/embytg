@@ -7,7 +7,11 @@ MI=/var/lib/docker/volumes/embytg_embydata/_data/mediainfo
 echo "=== P0-3 状态 $(date '+%F %T') ==="
 echo "shim 头行 : $(docker exec $C sh -c 'head -1 /bin/ffprobe' 2>/dev/null)"
 echo "真身备份 : $([ -s $MI/ffprobe.real.bak ] && echo OK || echo MISSING)"
-echo "缓存文件 : $(ls $MI/cache/*.json 2>/dev/null | wc -l) 个 (1 个 = 1 次成功探测; 目标约 18515)"
+if count=$(set -o pipefail; find "$MI/cache" -maxdepth 1 -type f -name '*.json' -printf . | wc -c); then
+    echo "缓存文件 : $count 个"
+else
+    echo "缓存文件 : 读取失败"
+fi
 echo "缓存体积 : $(du -sh $MI/cache 2>/dev/null | awk '{print $1}')"
 echo "ffprobe 进程: $(ps -eo args | grep -c '[f]fprobe -i')"
 echo "超时累计行 : $(grep -c 'Timeout while running Ffprobe' $LOG || true)"

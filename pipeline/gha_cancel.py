@@ -101,6 +101,18 @@ def live_external_claim(job, caller=None, hb=None):
                   "确认要停请加 --force" % (slot or "?", ext_ip or "?", ip or "本机"))
 
 
+def record_cancel(job, reason):
+    try:
+        import ingest_events
+        stage = 'cancelled'
+        if reason in ('source_download_failed', 'download_failed_ours', 'upload_failed',
+                      'quality_rejected', 'source_too_slow', 'resume_scan_failed'):
+            ingest_events.lifecycle(reason, job, os.path.join(HERE, '.landings'))
+        ingest_events.lifecycle(stage, job, os.path.join(HERE, '.landings'))
+    except Exception as error:
+        print('cancel event unavailable', error, file=sys.stderr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-id", required=True)
@@ -154,6 +166,7 @@ def main():
                 except Exception:                       # noqa: BLE001
                     pass
                 if _freed:
+                    record_cancel({'run_id': a.run_id}, a.reason)
                     print(json.dumps({"ok": True, "reason": "released_by_run_id",
                                       "run_id": a.run_id, "keys": _freed,
                                       "detail": "claim 文件不在，按 job_claim.run_id 归还"},
@@ -290,7 +303,8 @@ def main():
                               reason=_j.get("reason") or a.reason)
         except Exception:                                     # noqa: BLE001
             pass
-        GS.release_claim(path)
+        if GS.release_claim(path):
+            record_cancel(job, a.reason)
         try:
             _wk = GS.item_key(job)
             GS.release_item(_wk)

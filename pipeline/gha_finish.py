@@ -47,7 +47,7 @@ AGENT_LOG_ERR = os.environ.get("EMBYTG_AGENTLOG_ERR") or os.path.join(
 # 它让协作日志看起来「一直有个 Codex 在干活」，实际是这三条脚本的机械写入。
 # 用户已确认现在只有 hermes-ops 在维护，改成中性名以免误导排查。
 AGENT = "embytg-pipeline"
-Q_RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "sd": 0}
+from quality_gate import RANK as Q_RANK
 
 
 class QualityReject(RuntimeError):
@@ -758,7 +758,8 @@ def align_claim_with_manifest(job, manifest, claim_path):
             save_claim(claim_path, job)
     if _relabel:
         label = "SD" if actual == "sd" else actual
-        new_name = re.sub(r"-\s*(2160p|1080p|720p|SD)(?=\.)", "- %s" % label, name, count=1)
+        new_name = re.sub(r"-\s*(%s)(?=\.[^.]+$)" % '|'.join(Q_RANK),
+                          "- %s" % label, name, count=1, flags=re.I)
         if new_name == name:
             raise RuntimeError("清单画质与实测不符，且文件名里没有画质段可改：%s != %s"
                                % (declared or "-", actual))
@@ -1354,7 +1355,7 @@ def main():
                 _mb = (_sz * 8.0 / _rt / 1e6) if _rt > 0 else None
                 _SS.record(job.get("source_label"), job.get("lane"), job.get("tmdb"),
                            job.get("season"), job.get("ep"), "ok", "", _mb, _sz,
-                           time.time() - float(job.get("claimed_at") or time.time()))
+                           _SS.claim_elapsed(job))
             except Exception:
                 pass
             return 0
@@ -1394,7 +1395,7 @@ def main():
             import source_stats as _SS2
             _SS2.record(job.get("source_label"), job.get("lane"), job.get("tmdb"),
                         job.get("season"), job.get("ep"), "fail", str(e)[:120],
-                        None, 0, time.time() - float(job.get("claimed_at") or time.time()))
+                        None, 0, _SS2.claim_elapsed(job))
         except Exception:
             pass
         log_agent("abort", "失败：%s%s" % (

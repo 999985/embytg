@@ -590,10 +590,6 @@ cancel_claim() {
   printf '%s %s %s\n' "$(date '+%F %T')" "$RUN_KEY" "$reason" >>"$BASE/logs/cancel_failed.log" 2>/dev/null || true
   return 1
 }
-release_failed_claim() {
-  local run="$1"
-  ssh_o "cd /opt/embytg/pipeline && python3 -c \"import glob,json,os;[os.remove(p) for p in glob.glob('.gha_claims/*.json') if json.load(open(p)).get('run_id')=='$run']\"" >/dev/null 2>&1 || true
-}
 policy() {
   "$VENV" "$POLICY" "$@" >/dev/null 2>&1 || true
 }
@@ -767,17 +763,7 @@ if [ "$SLOT" = "1" ]; then
       rm -rf -- "$MEDIA_DIR"
       exit 0
     fi
-    if [ "${TG_FINISH_EMBY_PENDING_OK:-0}" = "1" ] \
-       && grep -q '"tgdb": "ok"' "$BASE/work/$CLAIM_RUN/resume.log" 2>/dev/null \
-       && grep -q 'emby_missing' "$BASE/work/$CLAIM_RUN/resume.log" 2>/dev/null; then
-      log "RESUME_FINISH_PARTIAL_EMBY_PENDING $CLAIM_RUN (registered+NFO ok; released)"
-      ROUND_RESULT=ok
-      ROUND_REASON=partial_emby_pending
-      release_failed_claim "$CLAIM_RUN"
-      CLAIM_ACTIVE=0
-      rm -rf -- "$MEDIA_DIR"
-      exit 0
-    fi
+    KEEP_CLAIM=1
     log "RESUME_FINISH failed; claim kept for safe recovery"
     exit 1
   fi
@@ -1610,19 +1596,6 @@ if [ "$FINISH_OK" != "1" ] && [ "$FINISH_RC" -eq 43 ]; then
   exit 0
 fi
 if [ "$FINISH_OK" != "1" ]; then
-  # 登记与 NFO 已完成，只差 Emby 扫描把新文件枚举出来时，不能一直占着
-  # claim（全库扫描可能几十分钟到几小时，会把整条 lane 卡死）。释放
-  # claim 继续上片，由后置扫描补可见性；台账里已有 key，不会重复领取。
-  if [ "${TG_FINISH_EMBY_PENDING_OK:-0}" = "1" ] \
-     && grep -q '"tgdb": "ok"' "$WORK/finish.log" 2>/dev/null \
-     && grep -q 'emby_missing' "$WORK/finish.log" 2>/dev/null; then
-    log "FINISH_PARTIAL_EMBY_PENDING $RUN_KEY (registered+NFO ok; scan will catch up)"
-    ROUND_RESULT=ok
-    ROUND_REASON=partial_emby_pending
-    CLAIM_ACTIVE=0
-    rm -rf -- "$MEDIA_DIR"
-    exit 0
-  fi
   log "FINISH failed; claim kept for safe recovery"
   KEEP_CLAIM=1
   exit 1

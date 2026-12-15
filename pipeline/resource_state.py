@@ -25,6 +25,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -578,6 +579,12 @@ def scan(c):
         cnt += len(rows)
         rows.clear()
     _stage_swap(c)
+    if emby_ok:
+        try:
+            import ingest_events
+            ingest_events.reconcile_index(c, paths)
+        except Exception as error:
+            print('index events unavailable', error, file=sys.stderr)
     print("DONE 落库 %d 条并原子换表 %.1fs" % (cnt, time.time() - t0))
 
 
