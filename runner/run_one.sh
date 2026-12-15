@@ -184,6 +184,9 @@ export TG_MANIFEST_DIR="${TG_MANIFEST_DIR_SLOT:-$BASE/_manifests.slot$SLOT}"
 MEDIA_DIR="$BASE/media.slot$SLOT"
 # 2026-11-16（E157）：上传失败后的源文件缓存（硬链接复用，见下方 KEEP_HIT/KEEP_SAVE）
 KEEP_DIR="$BASE/_keep"
+KEEP_HIT_NAME=""
+KEEP_HIT_SIZE=0
+KEEP_HIT_ID=""
 RUN_KEY=""
 # 2026-11-23：**只租不放会让号被锁死。** gha_state 的 slot 租约原本只有
 # TTL（3h）或孤儿判定才回收 —— 3 次上传之后三个号全占满，之后每次领单都报
@@ -471,6 +474,26 @@ if [ -z "${KEEP_MAX_GB:-}" ]; then
   unset _keep_disk_gb
 fi
 KEEP_TTL_MIN="${KEEP_TTL_MIN:-2880}"
+consume_keep_after_finish() {
+  local keep_path size identity marker
+  marker="${WORK:-$BASE/work/$RUN_KEY}/.keep_hit"
+  if [ -z "$KEEP_HIT_NAME" ] && [ -f "$marker" ]; then
+    KEEP_HIT_NAME=$(sed -n '1p' "$marker")
+    KEEP_HIT_SIZE=$(sed -n '2p' "$marker")
+    KEEP_HIT_ID=$(sed -n '3p' "$marker")
+  fi
+  [ -n "$KEEP_HIT_NAME" ] && [ -n "$KEEP_HIT_ID" ] || return 0
+  keep_path="$KEEP_DIR/$KEEP_HIT_NAME"
+  [ -f "$keep_path" ] || return 0
+  size=$(stat -c %s "$keep_path" 2>/dev/null || echo 0)
+  identity=$(stat -c '%d:%i' "$keep_path" 2>/dev/null || echo "")
+  if [ "$size" = "$KEEP_HIT_SIZE" ] && [ "$identity" = "$KEEP_HIT_ID" ] && [ "$KEEP_HIT_SIZE" != "0" ]; then
+    rm -f -- "$keep_path" && log "KEEP_CONSUMED name=$KEEP_HIT_NAME bytes=$size"
+    rm -f -- "$marker"
+  else
+    log "KEEP_CONSUME_SKIP name=$KEEP_HIT_NAME keep=$size expected=$KEEP_HIT_SIZE identity=$identity"
+  fi
+}
 prune_keep() {
   local protect="${1:-}" f sz total max_bytes oldest
   [ -d "$KEEP_DIR" ] || return 0
@@ -801,6 +824,7 @@ if [ "$SLOT" = "1" ]; then
       exit 0
     fi
     if [ "$FINISH_OK" = "1" ]; then
+      consume_keep_after_finish
       policy note --lane "$(policy_lane "$CLAIM_LANE")" --result done
       log "RESUME_FINISH DONE $CLAIM_RUN"
       ROUND_RESULT=ok
@@ -1395,6 +1419,15 @@ if [ -n "$MEDIA_NAME" ] && [ -f "$KEEP_DIR/$MEDIA_NAME" ]; then
   HAVE_SIZE=$(stat -c %s "$KEEP_DIR/$MEDIA_NAME" 2>/dev/null || echo 0)
   if [ "${EXPECT_SIZE:-0}" != "0" ] && [ "$HAVE_SIZE" = "$EXPECT_SIZE" ]; then
     ln -f "$KEEP_DIR/$MEDIA_NAME" "$MEDIA_DIR/$MEDIA_NAME" 2>/dev/null || cp -f "$KEEP_DIR/$MEDIA_NAME" "$MEDIA_DIR/$MEDIA_NAME"
+    KEEP_HIT_NAME="$MEDIA_NAME"
+    KEEP_HIT_SIZE="$HAVE_SIZE"
+    KEEP_HIT_ID=$(stat -c '%d:%i' "$KEEP_DIR/$MEDIA_NAME" 2>/dev/null || echo "")
+    if [ -n "$KEEP_HIT_ID" ]; then
+      printf '%s\n%s\n%s\n' "$KEEP_HIT_NAME" "$KEEP_HIT_SIZE" "$KEEP_HIT_ID" >"$WORK/.keep_hit"
+      chmod 600 "$WORK/.keep_hit" 2>/dev/null || true
+    else
+      log "KEEP_HIT_ID_UNAVAILABLE name=$MEDIA_NAME"
+    fi
     log "KEEP_HIT name=$MEDIA_NAME bytes=$HAVE_SIZE (skip source download)"
   else
     log "KEEP_SIZE_MISMATCH name=$MEDIA_NAME keep=$HAVE_SIZE expect=${EXPECT_SIZE:-0}"
@@ -1659,6 +1692,7 @@ if [ "$FINISH_OK" != "1" ]; then
 fi
 
 CLAIM_ACTIVE=0
+consume_keep_after_finish
 if [ "$ACTIVE_LANE" != "upgrade2" ]; then
   policy note --lane "$(policy_lane "$ACTIVE_LANE")" --result done
   case "$ACTIVE_LANE" in
