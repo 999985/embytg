@@ -1,0 +1,214 @@
+import hashlib
+import json
+import re
+import sqlite3
+import threading
+import time
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+import catalog_admin
+import catalog_health as health
+import catalog_tasks as tasks
+import catalog_v2
+import gha_state
+
+
+@contextmanager
+def store(database):
+    with catalog_admin.journal(database) as journal:
+        journal.execute('''create table if not exists repairs(
+            id integer primary key, target text, title text, operation text, evidence text,
+            started integer, updated integer, attempts integer default 0, result text)''')
+        journal.execute('create index if not exists repair_target on repairs(target,updated)')
+        yield journal
+
+
+def identity(key):
+    short = re.fullmatch(r'tv\|id:(\d+)\|S(\d+)E(\d+)',key or '',re.I)
+    return tuple(map(int,short.groups())) if short else gha_state.parse_ep_identity(key)
+
+
+def candidates(database):
+    items = {}
+
+    def add(title, cause, operation, details, link, block=''):
+        raw = json.dumps([operation,details],sort_keys=True)
+        target = hashlib.sha256(raw.encode()).hexdigest()
+        items[target] = dict(target=target,title=title,cause=cause,operation=operation,
+                             details=details,link=link,block=block)
+
+    with closing(health.reader(database)) as source:
+        failures = catalog_v2.followup(source,int(time.time()))[0]
+        claimed = {identity(row[0]) for row in source.execute(
+            'select key from job_claim where ts+ttl>unixepoch()')}
+    delays = gha_state.episode_blocked_index()
+    for item in failures:
+        if (item['state'] or {}).get('action')=='checked':
+            continue
+        ident,season,episode = (item[key] for key in ('tmdb','season','ep'))
+        title = f"{item['title'] or ident} S{season}E{episode}"
+        lane = 'upgrade' if item.get('upgradeKey') else 'fill'
+        key = item.get(lane+'Key')
+        rule = item.get(lane) or {}
+        block = ''
+        if not key:
+            block = '已有资源，请核对版本' if item['copies'] else '需人工确认来源或播出日期'
+        elif lane=='upgrade' and item['copies']!=1:
+            block = '已有多个版本，请核对画质' if item['copies'] else '缺少升级前的版本'
+        elif lane=='upgrade' and (not item['synced'] or item['category']=='媒体库同步'):
+            block = '请先核对索引，避免重复上传'
+        elif item.get('paused'):
+            block = '整剧已暂停'
+        elif rule.get('action') in ('priority','fill'):
+            block = '调度规则已生效'
+        elif (ident,season,episode) in claimed:
+            block = '执行器已领取'
+        elif episode in delays.get((ident,season),{}):
+            block = '本集仍在冷却'
+        elif (item['state'] or {}).get('action')=='working':
+            block = '正在人工处理'
+        add(title,item['category'],lane if key else 'manual',dict(key=key,failure=item['target'],
+            revision=rule.get('revision',0)), '#upload?result=fail',block)
+    for entry in tasks.unresolved(database):
+        run = entry['run']
+        target = tasks.pending(database,run,tasks.events(run))
+        if target:
+            with closing(health.reader(database)) as source:
+                version = source.execute('select token(rel,size,landed_at) from resource_state where rel=?',(target[0],)).fetchone()
+            if version:
+                add(entry['name'],'登记后缺索引','rescan',dict(run=run,revision=target[1],rel=target[0],token=version[0]),'#upload')
+    report = health.report(database,{})
+    for item in report['items']:
+        name = Path(item['rel']).name
+        key = dict(token=item['target'],rel=item['rel'])
+        if item['state'] in (1,2):
+            add(name,'读回失败' if item['state']==2 else '尚未读回','verify',key,'#health')
+        elif item['difference']==3:
+            add(name,'仅 Emby 存在','manual',key,'#health?tab=extra','请核对路径')
+        elif not item['tmdb']:
+            add(name,'缺少 TMDB 编号','manual',key,'#review','请人工认片')
+        elif not item['synced'] or item['difference'] or item['incomplete']:
+            add(name,'索引或媒体信息异常','manual',key,'#health','请核对资源健康记录')
+    return items
+
+
+def check(source,row):
+    details = json.loads(row['evidence'])
+    if row['operation']=='rescan':
+        found = source.execute('select emby_at from resource_state where rel=? and token(rel,size,landed_at)=?',
+                               (details['rel'],details['token'])).fetchone()
+        if not found:
+            return '文件版本已变化，请核对'
+        return '已同步' if found[0] else '待同步'
+    ident,season,episode = map(int,details['key'].split(':'))
+    synced = source.execute('''select rel from resource_state where tmdb=? and kind='episode'
+        and emby_at>0 and landed_at>?''',(ident,row['started']))
+    if any(health.episode_key(rel)==f'S{season}E{episode}' for rel, in synced):
+        return '已有新版本同步'
+    return '调度已提交，待复核' if time.time()-row['started']<86400 else '未确认入库，请检查调度'
+
+
+def report(database,params):
+    items = candidates(database)
+    with store(database) as journal:
+        last = journal.execute('select * from repairs order by id desc limit 30').fetchall()
+        for row in journal.execute('select distinct target from repairs where updated>unixepoch()-300'):
+            if row['target'] in items and not items[row['target']]['block']:
+                items[row['target']]['block']='刚执行过，5 分钟内不重复提交'
+    history = []
+    with closing(health.reader(database)) as source:
+        for row in last:
+            record = dict(row)
+            if row['result']=='submitted':
+                record['result'] = check(source,row)
+            elif row['result'] in ('排队中','执行中','等待重试') and database not in health.ACTIVE:
+                record['result'] = '服务中断，请复核后重试'
+            record.pop('evidence')
+            history.append(record)
+    return dict(items=[{key:value for key,value in item.items() if key!='details'} for item in items.values()],
+                history=history,busy=database in health.ACTIVE)
+
+
+def apply_one(database,item):
+    operation,details = item['operation'],item['details']
+    if operation=='verify':
+        key = details['token']
+        files = health.resolve(database,[key])
+        passed = health.probe(files[0][1])
+        health.resolve(database,[key])
+        with catalog_admin.journal(database) as journal:
+            journal.execute('insert or replace into probes values(?,unixepoch(),?)',(key,int(passed)))
+        return '读回通过' if passed else '读回失败，请检查文件'
+    if operation=='rescan':
+        result = tasks.rescan(database,details['run'],details['revision'])
+        return 'submitted' if result['ok'] else '补扫未命中或处于去重窗口'
+    if operation not in ('fill','upgrade'):
+        raise ValueError
+    catalog_v2.control_action(database,dict(lane=operation,target=details['key'],revision=details['revision'],
+        action='fill' if operation=='fill' else 'priority',failure=details['failure'],note='修复中心提交'))
+    return 'submitted'
+
+
+def update(database,number,result,attempts):
+    with store(database) as journal:
+        journal.execute('update repairs set updated=unixepoch(),result=?,attempts=? where id=?',(result,attempts,number))
+
+
+def run(database,batch,retries):
+    try:
+        for number,target in batch:
+            for attempt in range(1,retries+2):
+                update(database,number,'执行中',attempt)
+                try:
+                    item = candidates(database).get(target)
+                    if not item or item['block']:
+                        result = '条件变化，已跳过'
+                    else:
+                        result = apply_one(database,item)
+                except (BlockingIOError,sqlite3.OperationalError):
+                    if attempt<=retries:
+                        update(database,number,'等待重试',attempt)
+                        time.sleep(5*attempt)
+                        continue
+                    result = '资源繁忙，已达重试上限'
+                except (ValueError,LookupError):
+                    result = '记录已变化，已跳过'
+                except Exception:
+                    result = '执行异常，请复核'
+                update(database,number,result,attempt)
+                break
+    finally:
+        with health.LOCK:
+            health.ACTIVE.discard(database)
+
+
+def launch(database,body):
+    targets,retries = body.get('ids'),body.get('retries',1)
+    if (body.get('action')!='repair' or type(retries)!=int or not 0<=retries<=2
+            or not isinstance(targets,list) or not 1<=len(targets)<=10
+            or not all(isinstance(key,str) for key in targets) or len(set(targets))!=len(targets)):
+        raise ValueError
+    with health.LOCK:
+        if database in health.ACTIVE:
+            raise LookupError
+        items = candidates(database)
+        batch = []
+        with store(database) as journal:
+            journal.execute('begin immediate')
+            for target in targets:
+                item = items.get(target)
+                if not item or item['block'] or journal.execute(
+                        'select 1 from repairs where target=? and updated>unixepoch()-300',(target,)).fetchone():
+                    raise LookupError
+                number = journal.execute('''insert into repairs(target,title,operation,evidence,started,updated,result)
+                    values(?,?,?,?,unixepoch(),unixepoch(),'排队中')''',
+                    (target,item['title'],item['operation'],json.dumps(item['details']))).lastrowid
+                batch.append((number,target))
+        health.ACTIVE.add(database)
+        try:
+            threading.Thread(target=run,args=(database,batch,retries),daemon=True).start()
+        except RuntimeError:
+            health.ACTIVE.discard(database)
+            raise
+    return dict(changed=len(batch),submitted=True)

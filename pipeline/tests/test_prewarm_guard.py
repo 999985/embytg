@@ -6,6 +6,40 @@ import prewarm
 
 
 class WarmGuard(unittest.TestCase):
+    def test_detached_landing(self):
+        import gha_finish
+        with patch.object(gha_finish.subprocess, 'run') as launch:
+            gha_finish.warm_landing('id', 'dir/$movie name')
+            command = launch.call_args.args[0]
+            self.assertEqual(command[-3:], ['--landing', 'id', 'dir/$movie name'])
+            for option in ('--no-block', '--expand-environment=no', 'Nice=15', 'IOSchedulingClass=idle', 'RuntimeMaxSec=180'):
+                self.assertIn(option, command)
+            launch.side_effect = OSError()
+            gha_finish.warm_landing('id', 'movie')
+
+    @patch('prewarm.warm', return_value=(True, 'ok'))
+    @patch('prewarm.file_id_of', return_value=('id', '4'))
+    @patch('prewarm.subprocess.run', return_value=SimpleNamespace(returncode=3))
+    @patch('prewarm.disk_ready', return_value=True)
+    def test_landing_freshness(self, disk, service, lookup, warm):
+        import sqlite3
+        from contextlib import closing
+        with tempfile.TemporaryDirectory() as root, patch.object(prewarm, 'PIPE', root), \
+                patch.object(prewarm, 'WARM_STATE', root + '/state.json'):
+            with closing(sqlite3.connect(root + '/tg.db')) as database:
+                database.execute("CREATE TABLE resource_state AS SELECT 'dir/name' rel, 123 size, 1 landed_at")
+            args = SimpleNamespace(hours=1, limit=1, mb=1, dry=False, landing=['old', 'dir/name'])
+            prewarm.run(args)
+            warm.assert_not_called()
+            args.landing[0] = 'id'
+            disk.return_value = False
+            prewarm.run(args)
+            warm.assert_not_called()
+            disk.return_value = True
+            prewarm.run(args)
+            prewarm.run(args)
+            warm.assert_called_once_with('id', 1)
+
     def test_standalone_read_guard(self):
         import read_verify
         from contextlib import nullcontext

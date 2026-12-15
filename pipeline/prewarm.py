@@ -156,6 +156,7 @@ def main():
     ap.add_argument("--limit", type=int, default=40)
     ap.add_argument("--mb", type=int, default=HEAD_MB)
     ap.add_argument("--dry", action="store_true")
+    ap.add_argument('--landing', nargs=2, metavar=('FILE_ID', 'REL'))
     a = ap.parse_args()
     if min(a.mb, a.limit, a.hours) <= 0:
         ap.error('hours, limit and mb must be positive')
@@ -170,7 +171,13 @@ def main():
 
 def run(a):
 
-    rows = recent_items(a.hours, a.limit)
+    landing = getattr(a, 'landing', None)
+    if landing:
+        from contextlib import closing
+        with closing(sqlite3.connect('file:%s?mode=ro' % os.path.join(PIPE, 'tg.db'), uri=True, timeout=2)) as db:
+            rows = db.execute('SELECT rel,size,landed_at FROM resource_state WHERE rel=?', (landing[1],)).fetchall()
+    else:
+        rows = recent_items(a.hours, a.limit)
     print("  最近 %dh 入库 %d 条，开始预热头部 %dMB" % (a.hours, len(rows), a.mb))
     ok = fail = skip = recent = 0
     state = load_warm_state()
@@ -186,7 +193,7 @@ def run(a):
         if not name:
             continue
         identity = file_id_of(name, size) if size else None
-        if not identity:
+        if not identity or (landing and identity[0] != landing[0]):
             skip += 1
             continue
         fid, generation = identity
@@ -202,7 +209,8 @@ def run(a):
             ok += 1
             state[key] = (int(time.time()), a.mb)
             try:
-                save_warm_state(state)
+                if disk_ready(1 << 20):
+                    save_warm_state(state)
             except OSError as error:
                 print('预热记录写入失败', error, file=sys.stderr)
             print("   ✔ %-46s %s" % (name[:46], detail))

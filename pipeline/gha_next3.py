@@ -644,6 +644,11 @@ def fill_batches(items, limit, hot, resident):
             yield dict(item, missing=batch, _partial_season=len(batch) < len(episodes))
 
 
+def remember_retry_size(item, size):
+    if item is not None and '_retry_size' in item and size > 0:
+        item['_retry_size'] = min(item['_retry_size'] or size, size)
+
+
 def sweep_pending(items, path, max_bytes=0):
     try:
         with open(path, encoding='utf-8') as stream:
@@ -1650,7 +1655,7 @@ def valid_candidates(cands, min_bytes, max_bytes, item=None, ctx=None):
         if why:
             if why.startswith('too_big=') and item is not None and '_retry_size' in item:
                 size = int(c['size'])
-                item['_retry_size'] = min(item['_retry_size'] or size, size)
+                remember_retry_size(item, size)
             reasons.append("%s:%s" % (c["st"].label, why))
             continue
         try:
@@ -3783,6 +3788,7 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                                     keep_files=keep_files_for_call(_ks),
                                     cap_bytes=max_bytes)
             except TooBig as _bs:
+                remember_retry_size(item, round(_bs.actual_gb * 1e9))
                 # E619：这一集的本机字节比本轮上限还大，本号按实测吞吐必然传不完。
                 # 只跳过它，别把整条 item 放弃 —— 够快的号下一轮照样能代传。
                 print("fill: _keep 代传跳过 %s S%sE%s（%.2fGB > 本轮上限 %.2fGB，E619）"
@@ -5655,7 +5661,7 @@ def main():
         except TooBig as e:
             if sweep_path and e.actual_gb > 0:
                 size = round(e.actual_gb * 1e9)
-                item['_retry_size'] = min(item['_retry_size'] or size, size)
+                remember_retry_size(item, size)
             # M80：实测超上限不是源坏，也不是这一集坏 —— 只换号/等余量。
             # 不调 record_source_failure（会冻好源）、不调 record_preflight_failure
             # （会冻这一集 1~30 天）。skip_charge 保持 False：预检请求确实花掉了。

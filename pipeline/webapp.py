@@ -31,6 +31,7 @@ from pathlib import Path
 import catalog_v2
 import catalog_admin
 import catalog_tasks
+import catalog_repairs
 import catalog_health
 import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
 
@@ -493,6 +494,7 @@ class H(http.server.SimpleHTTPRequestHandler):
                     if section == 'events':
                         return catalog_admin.stream(self, DB)
                     readers = {'task-center': lambda params: catalog_tasks.report(DB,params),
+                               'repairs': lambda params: catalog_repairs.report(DB,params),
                                'title': api_title, 'meta': lambda params: api_meta(), 'coverage': api_coverage,
                                'health': lambda params: catalog_health.report(DB, params),
                                'audit': lambda params: catalog_admin.audit(DB, params)}
@@ -611,6 +613,7 @@ class H(http.server.SimpleHTTPRequestHandler):
         except Exception:                                      # noqa: BLE001
             body = None
         handlers = {'task-center':catalog_tasks.command,'health':catalog_health.launch,'requests':catalog_v2.edit_requests, 'controls':catalog_v2.control_action,
+                    'repairs':catalog_repairs.launch,
                     'identity':catalog_v2.identity_action, 'maintenance':catalog_v2.catalog_maintenance.launch,
                     'watchlist':lambda database, data: catalog_v2.watchlist(data),
                     'fav':lambda database, data: api_toggle('fav', data),

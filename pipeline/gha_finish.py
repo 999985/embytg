@@ -373,14 +373,14 @@ def finish_metrics(job, fid, total):
     return size, done
 
 
-def warm_landing(fid):
-    import prewarm
+def warm_landing(fid, rel):
     try:
-        with prewarm.background_io() as acquired:
-            if acquired:
-                prewarm.warm(fid)
-    except OSError:
-        return
+        subprocess.run(['systemd-run', '--quiet', '--collect', '--no-block', '--expand-environment=no',
+                        '-p', 'Nice=15', '-p', 'IOSchedulingClass=idle', '-p', 'RuntimeMaxSec=180',
+                        sys.executable, os.path.join(HERE, 'prewarm.py'), '--landing', str(fid), rel],
+                       timeout=3, check=True, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        print('landing warm deferred', type(error).__name__, file=sys.stderr)
 
 
 def uploaded_bytes(manifest, run_id):
@@ -1314,13 +1314,7 @@ def main():
             log_landing(dict(job, landed_file_id=fid,
                              uploaded_bytes=uploaded_bytes(manifest, job.get('run_id')),
                              mp4_layout=manifest.get("mp4_layout", "unknown")))
-            # 2026-11-24：落库后立刻把这集头部读进 teldrive 缓存（后台线程，不拖慢收尾）。
-            # 用户口径「起播要非常舒服」：冷读首字节 1.7~9s，缓存命中 0.009s。
-            try:
-                import threading as _th
-                _th.Thread(target=warm_landing, args=(fid,), daemon=True).start()
-            except Exception:                              # noqa: BLE001
-                pass
+            warm_landing(fid, rel)
             try:
                 GS.record_source_success(job.get("source_label"))
             except Exception as error:
