@@ -454,8 +454,11 @@ def read_claims():
 
 def write_claim(lane, job):
     GS.write_claim(lane, job)
-    import ingest_events
-    ingest_events.lifecycle('claimed', job, os.path.join(HERE, '.landings'))
+    try:
+        import ingest_events
+        ingest_events.lifecycle('claimed', job, os.path.join(HERE, '.landings'))
+    except Exception as error:
+        print('claim event unavailable', job.get('run_id'), error, file=sys.stderr)
 
 
 def refresh_new_queue(limit=500, cooldown=3600):
@@ -4952,6 +4955,14 @@ def main():
     except Exception:                                    # noqa: BLE001
         pass
     stage("argparse")
+    import catalog_controls
+    worker_name = os.environ.get('EMBYTG_WORKER')
+    if worker_name:
+        if os.environ.get('EMBYTG_HOST'):
+            worker_name = os.environ['EMBYTG_HOST'] + ':' + worker_name
+        if catalog_controls.worker_paused(worker_name):
+            emit({'ok': False, 'reason': 'worker_paused', 'worker': worker_name})
+            return 0
 
     # 2026-11-20：**锁按 lane 分，不再全进程独占。**
     # 原来是单文件 .gha_next.lock，谁抢到谁独占整个「选片+扫描」过程——
@@ -5124,7 +5135,6 @@ def main():
         if os.path.exists(qpath):
             data = json.load(open(qpath, encoding="utf-8"))
             items = [GS.norm_job(x) for x in (data.get("items") or [])]
-    import catalog_controls
     controls, _control_history = catalog_controls.snapshot(LANE_MODE[a.lane])
     if _qkind == "fill":
         requested = catalog_controls.requested_fills(controls)
@@ -5740,6 +5750,9 @@ def main():
         # worker 身份：优先环境变量，其次从 run_id 里的 slotN 推断。
         # PC 的远程调用不会传 EMBYTG_WORKER，但它的 run_id 一定含 slot5，
         # 这样不依赖对方改脚本也能正确归属（用户 2026-11-20 反馈）。
+        if catalog_controls.worker_paused(_worker):
+            emit({'ok': False, 'reason': 'worker_paused', 'worker': _worker})
+            return 0
         if not GS.claim_item(_wkey, _worker,
                              run_id=job.get("run_id") or a.run_id):
             skip_reasons["claim_taken"] = skip_reasons.get("claim_taken", 0) + 1

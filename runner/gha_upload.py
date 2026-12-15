@@ -2,6 +2,9 @@
 # -*- coding: utf-8 -*-
 """调用本项目已有的 pc_upload.py；GitHub runner 只换 Telegram 会话来源。"""
 import argparse
+import hashlib
+import shutil
+import tempfile
 import json
 import os
 import subprocess
@@ -141,6 +144,43 @@ def mp4_layout(path):
     return 'unknown'
 
 
+def prepare_faststart(src, folder):
+    import fcntl
+    base = os.path.splitext(os.path.basename(src))[0]
+    manifest = os.path.join(_mani_dir(), base + '.json')
+    if os.path.exists(manifest):
+        with open(manifest, encoding='utf-8') as stream:
+            previous = json.load(stream)
+        if not isinstance(previous, dict) or previous.get('parts') or previous.get('resume_sparse'):
+            return src
+    size = os.stat(src).st_size
+    reserve = max(8, int(os.getenv('DISK_HEADROOM_GB', '15'))) << 30
+    with open('/run/lock/embytg-faststart.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if shutil.disk_usage(folder).free < size + reserve:
+            return src
+        output = os.path.join(folder, 'candidate.mp4')
+        def execute(*args):
+            return subprocess.run(['ionice', '-c3', 'nice', '-n', '15', *args],
+                                  check=True, capture_output=True, timeout=120).stdout
+        execute('qt-faststart', src, output)
+        if os.stat(output).st_size != size or mp4_layout(output) != 'faststart':
+            return src
+        def streams(path):
+            return execute('ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-i', path,
+                           '-map', '0', '-c', 'copy', '-f', 'streamhash', '-hash', 'sha256', '-')
+        original = streams(src)
+        if not original or original != streams(output) or shutil.disk_usage(folder).free < reserve:
+            return src
+        digest = hashlib.sha256(os.fsencode(base) + b'\0')
+        with open(output, 'rb') as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b''):
+                digest.update(chunk)
+        optimized = os.path.join(folder, 'faststart-' + digest.hexdigest() + '.mp4')
+        os.replace(output, optimized)
+        return optimized
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--job", required=True)
@@ -165,6 +205,19 @@ def main():
     except Exception as _e:                                    # noqa: BLE001
         print("  （画质纠正跳过：%s）" % str(_e)[:60], flush=True)
     check_paths_consistent(job)
+    if src.lower().endswith('.mp4') and mp4_layout(src) == 'tail_moov':
+        with tempfile.TemporaryDirectory(dir=a.media_dir) as folder:
+            try:
+                optimized = prepare_faststart(src, folder)
+            except (OSError, ValueError, ImportError, subprocess.SubprocessError) as error:
+                print('faststart skipped:', error, file=sys.stderr)
+            else:
+                if optimized != src:
+                    return upload_media(a, job, optimized)
+    return upload_media(a, job, src)
+
+
+def upload_media(a, job, src):
     cmd = [sys.executable, os.path.join(HERE, "pc_upload.py"), src,
            "--name", job["name"],
            "--chunk-mib", os.getenv("TG_CHUNK_MIB", "512"),

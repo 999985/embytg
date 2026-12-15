@@ -588,6 +588,13 @@ class H(http.server.SimpleHTTPRequestHandler):
         if not (_cookie_auth(self.headers) or self._tok_ok(qs, self.headers)):
             self.send_error(403)
             return
+        if u.path.startswith('/api/v2/'):
+            if self.headers.get('Sec-Fetch-Site') in ('cross-site','same-site'):
+                self.send_error(403)
+                return
+            if self.headers.get_content_type() != 'application/json':
+                self.send_error(415)
+                return
         ln = int(self.headers.get("Content-Length") or 0)
         try:
             body = json.loads(self.rfile.read(ln).decode() or "{}")
@@ -597,9 +604,6 @@ class H(http.server.SimpleHTTPRequestHandler):
                     '/api/v2/identity':catalog_v2.identity_action,
                     '/api/v2/maintenance':catalog_v2.catalog_maintenance.launch}
         if u.path in handlers:
-            if self.headers.get_content_type() != 'application/json':
-                self.send_error(415)
-                return
             try:
                 self._json(handlers[u.path](DB,body))
             except LookupError:

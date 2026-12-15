@@ -347,8 +347,25 @@ LANDING_LOG_DIR = os.path.join(HERE, ".landings")
 
 
 def record_stage(stage, job):
-    import ingest_events
-    ingest_events.lifecycle(stage, job, LANDING_LOG_DIR)
+    try:
+        import ingest_events
+        ingest_events.lifecycle(stage, job, LANDING_LOG_DIR)
+    except Exception as error:
+        print('finish event unavailable', stage, error, file=sys.stderr)
+
+
+def finish_metrics(job, fid, total):
+    try:
+        size = sum(part['plain_size'] for part in td_parts(fid))
+    except Exception as error:
+        print('using manifest size', error, file=sys.stderr)
+        size = total
+    try:
+        done = LQ.is_done(job.get('lane'))
+    except Exception as error:
+        print('lane status unavailable', error, file=sys.stderr)
+        done = None
+    return size, done
 
 
 def warm_landing(fid):
@@ -1082,6 +1099,7 @@ def main():
             job["resumed_at"] = int(time.time())
             job["resume_count"] = int(job.get("resume_count") or 0) + 1
             save_claim(claim_path, job)
+            record_stage('resumed', job)
         manifest = json.load(open(a.manifest, encoding="utf-8"))
         job = align_claim_with_manifest(job, manifest, claim_path)
         total = sum(int(p["plain_size"]) for p in (manifest.get("parts") or []))
@@ -1167,10 +1185,11 @@ def main():
             elif r.returncode != 0:
                 print("  洗版首轮 post_ingest rc=%d；NFO 已生成，旧版改名后再复核"
                       % r.returncode, file=sys.stderr)
-            verify_actual_emby(
+            indexed_episode = verify_actual_emby(
                 job, int(manifest["actual_width"]),
                 int(manifest["actual_height"]), timeout=180,
                 allow_missing=emby_pending)
+            record_stage('indexed' if indexed_episode is not None else 'index_pending', job)
 
             dup_rel = (old_rel + ".dup") if (job.get("pre_dup") and not _coexist()) else ""
             if job.get("upgrade"):
@@ -1276,7 +1295,10 @@ def main():
                 _th.Thread(target=warm_landing, args=(fid,), daemon=True).start()
             except Exception:                              # noqa: BLE001
                 pass
-            GS.record_source_success(job.get("source_label"))
+            try:
+                GS.record_source_success(job.get("source_label"))
+            except Exception as error:
+                print('source metrics unavailable', error, file=sys.stderr)
             queue_state = None
             try:
                 queue_state = LQ.prune_job(job)
@@ -1301,6 +1323,7 @@ def main():
                 GS.record_outcome(job.get("run_id"), ok=True)
             except Exception:                                 # noqa: BLE001
                 pass
+            landed_size, lane_done = finish_metrics(job, fid, total)
             GS.release_claim(claim_path)
             record_stage('closed', job)
             try:
@@ -1320,13 +1343,13 @@ def main():
                 "nfo": nfo, "dup_rel": dup_rel,
                 "emby_pending": bool(emby_pending),
                 "queue_remaining": (queue_state or {}).get("remaining"),
-                "lane_done": LQ.is_done(job.get("lane")),
-                "size": sum(p["plain_size"] for p in td_parts(fid)),
+                "lane_done": lane_done,
+                "size": landed_size,
             }, ensure_ascii=False))
             # 2026-12-08：源站效能账 —— 谁产出的、多大、多快，落 source_stat
             try:
                 import source_stats as _SS
-                _sz = sum(p["plain_size"] for p in td_parts(fid))
+                _sz = landed_size
                 _rt = float(job.get("runtime") or 0) / 1e7      # RunTimeTicks(100ns) → 秒
                 _mb = (_sz * 8.0 / _rt / 1e6) if _rt > 0 else None
                 _SS.record(job.get("source_label"), job.get("lane"), job.get("tmdb"),
@@ -1336,6 +1359,7 @@ def main():
                 pass
             return 0
     except QualityReject as e:                             # 确定性拒绝，rc=43
+        record_stage('quality_rejected', job)
         return reject_quality(job, e, claim_path)
     except Exception as e:                                 # noqa: BLE001
         rollback = ""
@@ -1347,11 +1371,14 @@ def main():
             if not target_landed:
                 try:
                     rollback = restore_dup(job)
+                    if rollback.startswith('restored:'):
+                        record_stage('rolled_back', job)
                     write_journal(job, "rolled_back", {
                         "rollback": rollback, "error": str(e)[:500]})
                 except Exception as re:                    # noqa: BLE001
                     rollback = "rollback_failed:%s" % str(re)[:200]
         if claim_path:
+            record_stage('finish_failed', job)
             try:
                 d = json.load(open(claim_path, encoding="utf-8"))
                 d["status"] = "failed"

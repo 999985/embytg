@@ -31,6 +31,10 @@ def snapshot(lane):
         return latest, history
 
 
+def worker_paused(worker):
+    return snapshot('worker')[0].get(worker, {}).get('action') == 'pause'
+
+
 def record(lane, target, title, action, note, revision):
     now = int(time.time())
     expires = now + 86400 if action in ('pause','priority','fill') else 0

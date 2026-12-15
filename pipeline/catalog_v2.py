@@ -232,8 +232,8 @@ def history():
 
 
 def recent_failures(connection, now):
-    attempts = rows(connection, '''select ts,tmdb,season,ep,lane,result,reason from source_stat
-        where ts>=? order by ts desc limit 5000''',(now-7*86400,))
+    attempts = rows(connection, '''select rowid attempt_id,ts,tmdb,season,ep,lane,result,reason from source_stat
+        where ts>=? order by ts desc,rowid desc limit 5000''',(now-7*86400,))
     latest = set()
     failures = []
     categories = [('画质|分辨率','画质检查'),('刷新|Emby','媒体库同步'),('登记|register|post_ingest','入库登记'),
@@ -249,11 +249,28 @@ def recent_failures(connection, now):
         reason = attempt.pop('reason') or ''
         attempt['category'] = next((label for pattern,label in categories if re.search(pattern,reason,re.I)),'其他失败')
         title = connection.execute("select title from catalog where kind='tv' and tmdb_id=?",(attempt['tmdb'],)).fetchone()
-        attempt.update(queue=lane,title=title[0] if title else None)
+        target = hashlib.sha256(json.dumps([*key,attempt['ts'],attempt.pop('attempt_id')]).encode()).hexdigest()
+        attempt.update(queue=lane,title=title[0] if title else None,target=target)
         failures.append(attempt)
         if len(failures)==20:
             break
     return failures
+
+
+def followup(connection, now):
+    failures = recent_failures(connection,now)
+    states, changes = catalog_controls.snapshot('failure')
+    fills = catalog_controls.snapshot('fill')[0]
+    for item in failures:
+        key = f"{item['tmdb']}:{item['season']}:{item['ep']}"
+        pattern = re.compile(rf"S0*{int(item['season'] or 0)}E0*{int(item['ep'])}(?!\d)",re.I)
+        copies = [sync for rel,sync in connection.execute(
+            "select rel,emby_at from resource_state where tmdb=? and kind='episode'",(item['tmdb'],))
+            if pattern.search(Path(rel or '').name)]
+        item.update(copies=len(copies),synced=sum(bool(sync) for sync in copies),state=states.get(item['target']))
+        if not copies and item['queue']!='upgrade' and catalog_controls.fill_item(connection,key):
+            item.update(fillKey=key,fill=fills.get(key),paused=fills.get(str(item['tmdb']),{}).get('action')=='pause')
+    return failures, changes
 
 
 def tasks(connection, now):
@@ -270,7 +287,14 @@ def tasks(connection, now):
                          episode=episode[0] if episode else '', tmdb=ident, kind=kind))
     workers = rows(connection, '''select worker,ok,fail_worker,fail_source,fail_auth,last_ts,consec_fail
         from worker_stat order by last_ts desc''')
-    return dict(jobs=jobs, workers=workers, timestamp=now, history=history(),failures=recent_failures(connection,now))
+    states, changes = catalog_controls.snapshot('worker')
+    names = {row['worker'] for row in workers}
+    active = {job['worker'] for job in jobs}
+    paused = {key for key,state in states.items() if state['action']=='pause'}
+    channels = [dict(name=name,state=states.get(name),busy=name in active,paused=name in paused)
+                for name in sorted((names | active | paused) - {None,''}, key=lambda name:(name not in paused,name not in active,name))]
+    failures, resolutions = followup(connection, now)
+    return dict(jobs=jobs, workers=workers, channels=channels, changes=changes, timestamp=now, history=history(),failures=failures,resolutions=resolutions)
 
 
 def media(connection, params):
@@ -361,6 +385,31 @@ def control_action(database, body):
             title = catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
         else:
             raise ValueError
+    elif lane == 'failure':
+        if action not in ('working','checked','reset'):
+            raise ValueError
+        with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            entry = next((item for item in recent_failures(connection,int(time.time())) if item['target']==target),None)
+            if not entry:
+                raise LookupError
+            title = f"{entry['title'] or entry['tmdb']} S{entry['season']}E{entry['ep']} · {entry['lane']}"
+    elif lane == 'worker':
+        if action not in ('pause','reset') or not target:
+            raise ValueError
+        if action=='pause':
+            with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
+                if not connection.execute('''select 1 from worker_stat where worker=? union all
+                    select 1 from job_claim where worker=? and ts+ttl>? limit 1''',(target,target,int(time.time()))).fetchone():
+                    raise ValueError
+        elif not catalog_controls.worker_paused(target):
+            raise LookupError
+        title = target
+    elif lane == 'runtime':
+        if action not in ('working','ignore','reset','checked'):
+            raise ValueError
+        with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
+            title = next((item['name'] for item in runtime_report(connection)['items'] if item['target']==target),None)
     elif lane == 'review':
         if action not in ('working','ignore','reset'):
             raise ValueError
@@ -372,6 +421,13 @@ def control_action(database, body):
             raise ValueError
         if action=='reset':
             title = catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
+        elif lane=='new' and action=='priority' and 'requestRevision' in body:
+            if type(body['requestRevision']) is not int:
+                raise ValueError
+            requests = query(database,'personal',{'kind':['req']})['items']
+            title = next((item['title'] for item in requests if item['kind']=='tv' and str(item['tmdb'])==target
+                          and item['revision']==body['requestRevision'] and item['ts']==body.get('created')
+                          and item['stage'] in ('pending','working')),None)
         else:
             title = next((item.get('series') or target for item in queue_data(lane)['items'] if str(item.get('tmdb'))==target),None)
     if not title:
@@ -504,7 +560,16 @@ def personal(connection, params):
         for event in rows(connection,'''select h.* from cat_req_history h join cat_req p
                 on h.tmdb_id=p.tmdb_id and h.kind=p.kind and h.created=p.ts order by revision desc'''):
             history[event['tmdb_id'],event['kind']].append(event)
-    pending = {str(row.get('tmdb')) for row in queue_data('new')['items']} if records else set()
+    lanes = ('new','fill','upgrade') if action=='req' else ('new',)
+    candidates, rules = {}, {}
+    if records:
+        for lane in lanes:
+            rules[lane] = catalog_controls.snapshot(lane)[0]
+            try:
+                candidates[lane] = Counter(str(row.get('tmdb')) for row in queue_data(lane)['items'])
+            except (OSError,ValueError,KeyError):
+                candidates[lane] = None
+    pending = candidates.get('new') or {}
     active = {row[0] for row in connection.execute('select key from job_claim where ts+ttl>unixepoch()')}
     for item in records:
         ident = item['tmdb']
@@ -513,6 +578,14 @@ def personal(connection, params):
             latest = events[0] if events else {}
             item.update(history=events[:20],revision=latest.get('revision',0),stage=latest.get('stage','pending'),
                         priority=latest.get('priority','normal'),note=latest.get('note',''))
+            item['dispatch'] = []
+            if item['kind']=='tv':
+                for lane in lanes:
+                    state = rules[lane].get(str(ident))
+                    count = candidates[lane][str(ident)] if candidates[lane] is not None else None
+                    enabled = state and state['action']!='reset'
+                    if enabled or (item['stage'] in ('pending','working') and (count or lane=='new')):
+                        item['dispatch'].append(dict(lane=lane,count=count,state=state,enabled=bool(enabled)))
         item['missing'] = not item['title']
         if item['missing']:
             fallback = connection.execute('select title from todb_video where tmdb_id=? and video_type=? limit 1',
@@ -584,6 +657,48 @@ def missing_resources(connection,kind):
     return records
 
 
+REPORTS = Path('/opt/embytg/pipeline/logs')
+
+
+def runtime_report(connection):
+    states, history = catalog_controls.snapshot('runtime')
+    try:
+        data = json.loads((REPORTS/'identity_audit.json').read_text())
+    except (OSError,ValueError):
+        return dict(generated=0,items=[],history=history)
+    items = []
+    for group in ('wrong','cut','unknown'):
+        for entry in data.get(group,[]):
+            current = connection.execute("select dur_sec,size,landed_at from resource_state where kind='movie' and rel=? and tmdb=?",
+                                         (entry['rel'],entry['tmdb'])).fetchone()
+            if not current or round((current[0] or 0)/60,1)!=entry['local_min']:
+                continue
+            target = hashlib.sha256(json.dumps([entry['rel'],entry['tmdb'],current[0],current[1],current[2],entry.get('tmdb_min')]).encode()).hexdigest()
+            items.append(dict(group=group,name=Path(entry['rel']).name,tmdb=entry['tmdb'],title=entry.get('tmdb_title'),
+                              local=entry['local_min'],expected=entry.get('tmdb_min'),target=target,state=states.get(target)))
+    return dict(generated=data.get('generated'),items=items,history=history)
+
+
+def sync_report(connection):
+    recent = []
+    try:
+        lines = tail(REPORTS/'emby_gap_fix.jsonl',65536).splitlines()
+    except OSError:
+        lines = []
+    for line in reversed(lines):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not event.get('rel') or 'in_emby' not in event:
+            continue
+        recent.append(dict(name=Path(event['rel']).name,ts=event.get('ts'),ok=event['in_emby']))
+        if len(recent)==10:
+            break
+    missing = connection.execute("select count(*) from resource_state where kind in ('movie','episode') and coalesce(emby_at,0)=0").fetchone()[0]
+    return dict(missing=missing,recent=recent)
+
+
 def review(connection, params, now):
     missing = "kind in ('movie','episode') and coalesce(tmdb,0)<=0"
     counts = {row['kind']: row['amount'] for row in rows(connection,
@@ -617,7 +732,8 @@ def review(connection, params, now):
 
 def query(database, section, params):
     if section == 'maintenance':
-        return catalog_maintenance.dashboard()
+        with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
+            return dict(catalog_maintenance.dashboard(),sync=sync_report(connection))
     if section == 'watchlist':
         return read_watchlist()
     with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=3)) as connection:
@@ -625,7 +741,10 @@ def query(database, section, params):
         connection.create_function('quality',2,quality,deterministic=True)
         now = int(time.time())
         if section == 'review':
-            return review(connection,params,now)
+            report = review(connection,params,now)
+            if params.get('summary')!=['1']:
+                report['runtime'] = runtime_report(connection)
+            return report
         if section in ('calendar','library'):
             return library(connection,params,now,section)
         if section == 'ops':
