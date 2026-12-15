@@ -6,6 +6,30 @@ import prewarm
 
 
 class WarmGuard(unittest.TestCase):
+    def test_scan_obeys_media_and_agent_gates(self):
+        import prewarm_daemon as daemon
+        args = SimpleNamespace(scan=True, full=False, concurrency=1, timeout=45, max=40)
+        with patch.object(daemon, 'cfg', return_value={'emby_token': 'token'}), \
+                patch.object(daemon, 'emby_scan_state', return_value='Running'), \
+                patch.object(daemon, 'cold_files') as walk:
+            daemon.run(args)
+            walk.assert_not_called()
+        with patch.object(daemon, 'cfg', return_value={'emby_token': 'token'}), \
+                patch.object(daemon, 'emby_scan_state', return_value='Idle'), \
+                patch.object(daemon, 'busy_agents', return_value=1), \
+                patch.object(daemon, 'cold_files') as walk:
+            daemon.run(args)
+            walk.assert_not_called()
+
+    @patch('builtins.open')
+    @patch('glob.glob', return_value=['/proc/1/cmdline'])
+    @patch('os.getpid', return_value=99)
+    def test_runner_upload_workers_count_as_busy(self, getpid, paths, open_file):
+        import prewarm_daemon as daemon
+        open_file.return_value.read.return_value = \
+            b'/opt/embytg-runner/venv/bin/python\0/opt/embytg-runner/pc_worker.py\0'
+        self.assertEqual(daemon.busy_agents(), 1)
+
     def test_detached_landing(self):
         import gha_finish
         with patch.object(gha_finish.subprocess, 'run') as launch:

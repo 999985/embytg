@@ -117,3 +117,42 @@ class TierParity(unittest.TestCase):
                 database.execute('insert into resource_state values (?,100000000,?,1440,1)', (candidate, width))
                 database.commit()
                 self.assertEqual(drop_old._bigger_exists(rel)[0], expected)
+
+
+class VideoStreamSelectionGuard(unittest.TestCase):
+    """源码守卫：任何地方挑「视频流」都必须走 quality_gate.first_video_stream。
+
+    2026-12-16 事故族：内嵌封面（Type=Video + IsAttachedPic）排在前面时，
+    各消费者各自手写 `Type == 'Video'` 取首个 → 档位/码率被判成封面那张图。
+    判据只有一份（quality_gate.first_video_stream），新消费者不许再手抄。
+    """
+    PATTERNS = (
+        r"""get\(\s*['"]Type['"]\s*\)\s*==\s*['"]Video['"]""",
+        r"""get\(\s*['"]Type['"]\s*\)\s*==\s*['"]video['"]""",
+        r"""get\(\s*['"]Type['"]\s*\)\s*\.lower\(\)\s*==\s*['"]video['"]""",
+        r"""\[\s*['"]Type['"]\s*\]\s*==\s*['"]Video['"]""",
+    )
+
+    def test_no_handwritten_video_stream_pick(self):
+        import re
+        here = Path(__file__).resolve().parent
+        root = here.parent
+        offenders = []
+        for path in sorted(root.glob('*.py')):
+            if path.name == 'quality_gate.py':
+                continue
+            text = path.read_text(encoding='utf-8', errors='ignore')
+            for pattern in self.PATTERNS:
+                for m in re.finditer(pattern, text):
+                    line = text[:m.start()].count('\n') + 1
+                    offenders.append('%s:%d' % (path.name, line))
+        self.assertEqual(offenders, [], '改走 quality_gate.first_video_stream：%s' % offenders)
+
+    def test_consumers_route_through_single_ruler(self):
+        here = Path(__file__).resolve().parent
+        root = here.parent
+        users = [p.name for p in root.glob('*.py')
+                 if 'first_video_stream' in p.read_text(encoding='utf-8', errors='ignore')]
+        for name in ('quality_gate.py', 'tgpipe.py', 'source_pull.py', 'gha_finish.py',
+                     'gha_next3.py', 'daily_ops.py', 'emos_import.py', 'chapanda_pick.py'):
+            self.assertIn(name, users)

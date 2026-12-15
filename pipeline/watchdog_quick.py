@@ -66,22 +66,35 @@ UNITS = {
 }
 
 
-def _busy_slots():
-    """正在跑 run_one.sh 的 slot 号（读 /proc/<pid>/environ 的 SLOT=）。
+# run_one 的 argv 两种形状：老版直接跑 run_one.sh；E468 起每轮跑快照
+# `.run_one.snap.<loop_pid>.sh`（远端还有 `.run_one.snap.slotN.<pid>.sh`）。
+# 只认字面 "run_one.sh" 会把在飞的快照全部漏掉 —— 12-15 23:5x 实测
+# slot2 有 4 个 .run_one.snap.* 进程在跑，_busy_slots() 却返回空集，
+# 看门狗报「slot2 日志和临时文件都静默 211 分钟」假告警（watch_lanes E450 同型）。
+RUN_ONE_ARGV_MARKS = ("run_one.sh", ".run_one.snap.")
+
+
+def _busy_slots(proc="/proc"):
+    """正在跑 run_one 的 slot 号（读 /proc/<pid>/environ 的 RUNNER_SLOT=）。
 
     长上传期间 lane 一行日志都不打，media.slotN 也不再变化（文件是下载阶段写的），
     只按「日志+文件静默」判死会误报——12-04 就误报过 slot1 静默 72 分钟，
     实际它正在传一个 29 分钟的大文件。有活进程就不该报死。
+
+    argv 判据同时认 run_one.sh 与 E468 快照名（见 RUN_ONE_ARGV_MARKS）；
+    slot 仍以 environ 里的 RUNNER_SLOT 为准（shell -c 里只是字面量、没这个变量的不算）。
     """
     busy = set()
-    for pid in os.listdir("/proc"):
+    for pid in os.listdir(proc):
         if not pid.isdigit():
             continue
         try:
-            cmd = open("/proc/%s/cmdline" % pid, "rb").read().decode("utf-8", "replace")
-            if "run_one.sh" not in cmd:
+            with open(os.path.join(proc, pid, "cmdline"), "rb") as fh:
+                cmd = fh.read().decode("utf-8", "replace")
+            if not any(k in cmd for k in RUN_ONE_ARGV_MARKS):
                 continue
-            env = open("/proc/%s/environ" % pid, "rb").read().decode("utf-8", "replace")
+            with open(os.path.join(proc, pid, "environ"), "rb") as fh:
+                env = fh.read().decode("utf-8", "replace")
         except Exception:                                    # noqa: BLE001
             continue
         # run_one.sh 用的是 RUNNER_SLOT（已导出）；SLOT 只是 shell 变量，不在 environ 里。

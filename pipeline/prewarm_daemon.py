@@ -90,7 +90,7 @@ def busy_agents():
     cmdline 里含 `prewarm_daemon.py --once` 字面量，被旧版算成「另一个 prewarm」→ G2 自锁。
     """
     keys = ("tgpipe.py apply", "auto_finalize.py --force-pack", "pg_dump",
-            "prewarm_ffprobe.sh")
+            "prewarm_ffprobe.sh", "pc_upload.py", "pc_worker.py")
     n = 0
     mypid = os.getpid()
     for p in glob.glob("/proc/[0-9]*/cmdline"):
@@ -334,14 +334,6 @@ def run(a):
     c = cfg()
     tok = c["emby_token"]
 
-    if a.scan:
-        files = cold_files(10 ** 9)
-        log("SCAN: 冷文件(缓存未命中)=%d，缓存现有=%d" %
-            (len(files), len(glob.glob(os.path.join(CACHE, "*.json")))))
-        for h, _ in files[:10]:
-            log("  " + os.path.relpath(h, MNT))
-        return
-
     # G1/G2
     st = emby_scan_state(tok)
     if st in ('Running', '?'):
@@ -352,6 +344,14 @@ def run(a):
         log("G2 FAIL: 有 %d 个 apply/force-pack/prewarm 在跑，本轮跳过" % busy)
         return
     log("G1/G2 PASS: scan=%s busy=%d" % (st, busy))
+
+    if a.scan:
+        files = cold_files(10 ** 9)
+        log("SCAN: 冷文件(缓存未命中)=%d，缓存现有=%d" %
+            (len(files), len(glob.glob(os.path.join(CACHE, "*.json")))))
+        for h, _ in files[:10]:
+            log("  " + os.path.relpath(h, MNT))
+        return
 
     state = load_state()
     cj = cache_json_count()
