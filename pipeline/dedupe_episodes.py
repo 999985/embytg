@@ -41,6 +41,75 @@ import invariant_audit as IA                                  # noqa: E402  C6 �
 import quality_gate as QG                                     # noqa: E402
 
 
+# 「合法多版本保留」清单每 30 分钟全量重印一遍（实测 781 轮 / 16,640 行，占
+# dedupe_episodes.log 97%；20 万集时合法并存的组线性增长，每轮打印 O(N) 行）。
+# 2026-12-16 E657：按「与上轮相比新出现的合法组」打印一次，状态落
+# cache/dedupe_legal_seen.json（原子替换、按本轮结果剪枝，组不再合法就被移出）；
+# 汇总行与「处理 N 组」行照旧每轮打印。DEDUPE_PRINT_ALL=1 回旧行为。
+LEGAL_SEEN = os.path.join(HERE, "cache", "dedupe_legal_seen.json")
+LEGAL_SEEN_ENV = "EMBYTG_DEDUPE_LEGAL_SEEN"
+_LEGAL_FALSE = ("", "0", "false", "False", "no", "off")
+
+
+def legal_seen_path():
+    """状态文件出口：默认 cache/dedupe_legal_seen.json，env 可覆盖。
+
+    E655 同族守卫（实测 06:27 一个只关假 DB 的用例跑 main() 就把生产状态写成
+    {"episode": []}）：测试进程不设 env 时 save 拒绝写，只走 stderr 一行。
+    """
+    return os.environ.get(LEGAL_SEEN_ENV) or LEGAL_SEEN
+
+
+def print_all_legal():
+    return os.environ.get("DEDUPE_PRINT_ALL", "") not in _LEGAL_FALSE
+
+
+def _legal_id(kind, key):
+    return json.dumps([kind, key], ensure_ascii=False, sort_keys=True, default=str)
+
+
+def load_legal_seen():
+    try:
+        with open(legal_seen_path(), encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:                                          # noqa: BLE001
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def save_legal_seen(seen):
+    p = legal_seen_path()
+    if not os.environ.get(LEGAL_SEEN_ENV) and QG.in_test_process():
+        sys.stderr.write("dedupe_episodes: 测试进程拒绝写生产状态 %s（请把 %s 指到临时文件）\n"
+                         % (p, LEGAL_SEEN_ENV))
+        return
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(seen, f, ensure_ascii=False, sort_keys=True)
+    os.replace(tmp, p)
+
+
+def new_legal_keys(kind, legal, seen, all_legal=None):
+    """返回 (new_keys, cur_ids, suppressed)。
+
+    new_keys  = 上轮清单里没有的合法组（按 key 排好序）；首跑/状态缺失 = 全部。
+    cur_ids   = 本轮仍合法的 id 列表（写回状态时按它剪枝，消失的组不留）。
+    suppressed= 与上轮相同、本轮不重复打印的组数。
+    """
+    if all_legal is None:
+        all_legal = print_all_legal()
+    prev = set()
+    if not all_legal:
+        prev = set(seen.get(kind) or [])
+    cur = {}
+    for k in legal:
+        cur[_legal_id(kind, k)] = k
+    new_keys = [k for kid, k in cur.items() if kid not in prev]
+    new_keys.sort()
+    return new_keys, sorted(cur), len(cur) - len(new_keys)
+
+
 def load():
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=25)
     rows = con.execute("select rel, size, dur_sec, width, height, vcodec, landed_at from resource_state "
@@ -156,10 +225,18 @@ def main():
     dups = {k: v for k, v in multi.items() if k not in legal}
     print("  同集多文件 %d 组（合法多版本 %d 组保留），旧口径可删 %d 个真重复，仅待复核"
           % (len(multi), len(legal), sum(len(items) - 1 for items in dups.values())))
-    for key in sorted(legal):
+    seen = load_legal_seen()
+    new_keys, cur_ids, suppressed = new_legal_keys("episode", legal, seen)
+    if a.apply:
+        seen["episode"] = cur_ids
+        save_legal_seen(seen)
+    for key in new_keys:
         print("  保留 %-28s E%-3d：合法多版本 %d 份（C6 同判据，不删）%s"
               % (key[0].split("/")[-1][:28], key[2], len(legal[key]),
                  "".join(" [%s]" % os.path.basename(i["rel"])[-14:] for i in legal[key][:2])))
+    if suppressed:
+        print("  其余 %d 组合法多版本与上轮相同，不重复打印（DEDUPE_PRINT_ALL=1 可全列）"
+              % suppressed)
 
     busy = active_keys()
     cutoff = time.time() - max(0, a.min_age_min) * 60

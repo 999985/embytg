@@ -188,6 +188,43 @@ def _rotate(seq, limit, span=7200):
     return rot[:limit]
 
 
+def merge_fill_rebuild(items, before_items, latest_items, limit, current_fill_items=()):
+    def identity(item):
+        return str(item.get("tmdb") or ""), int(item.get("season") or 0)
+
+    built = {identity(item): dict(item) for item in items}
+    before = {identity(item): item for item in before_items}
+    latest = {identity(item): item for item in latest_items}
+    current_fill = {identity(item): item for item in current_fill_items}
+    concurrent_additions = []
+    for item_key, old in before.items():
+        current = latest.get(item_key)
+        if current is None:
+            built.pop(item_key, None)
+            continue
+        valid_missing = set(map(int, (rebuilt_item := built.get(item_key, {})).get("missing") or []))
+        completed = set(map(int, old.get("missing") or [])) - set(map(int, current.get("missing") or []))
+        added = set(map(int, current.get("missing") or [])) - set(map(int, old.get("missing") or []))
+        if item_key in built:
+            missing = valid_missing
+            built[item_key]["missing"] = sorted((missing - completed) | added)
+            if not built[item_key]["missing"]:
+                built.pop(item_key)
+    for item_key, current in latest.items():
+        if item_key in before:
+            continue
+        if item_key in current_fill:
+            authoritative = current_fill[item_key]
+            addition = dict(current)
+            addition["missing"] = sorted(set(map(int, authoritative.get("missing") or [])))
+            if addition["missing"]:
+                concurrent_additions.append(addition)
+            continue
+        if item_key not in built:
+            concurrent_additions.append(dict(current))
+    return (concurrent_additions + list(built.values()))[:limit]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit-series", type=int, default=400)
@@ -201,6 +238,7 @@ def main():
 
     _API_LEFT[0] = a.api_budget
     _DEADLINE[0] = time.time() + a.time_budget
+    output_snapshot = load_json(OUT, {})
     have = load_have()
     items = []
     review = []
@@ -271,12 +309,9 @@ def main():
             "series": len(items), "episodes": total_eps, "review": review}
     with lane_queue.queue_lock():
         current = load_json(OUT, {})
-        generated_keys = {(str(item.get("tmdb") or ""), int(item.get("season") or 0))
-                          for item in items}
-        concurrent = [item for item in current.get("items") or []
-                      if (str(item.get("tmdb") or ""), int(item.get("season") or 0))
-                      not in generated_keys]
-        published = items + concurrent
+        published = merge_fill_rebuild(items, output_snapshot.get("items") or [],
+                                       current.get("items") or [], a.limit_series,
+                                       load_json(os.path.join(HERE, ".gha_queue_fill.json"), {}).get("items") or [])
         lane_queue.write_queue(OUT, {**meta, "items": published})
     print("  已写 %s（系列 %d / 缺集 %d）" % (OUT, len(published),
                                                sum(len(x.get("missing") or []) for x in published)))

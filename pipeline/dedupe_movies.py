@@ -24,7 +24,7 @@
     python3 dedupe_movies.py --apply
 """
 import argparse
-from dedupe_episodes import quarantine, label_of, safe_pair
+from dedupe_episodes import (quarantine, label_of, safe_pair, load_legal_seen, save_legal_seen, new_legal_keys)
 import collections
 import os
 import re
@@ -96,9 +96,17 @@ def main():
     dups = {k: v for k, v in multi.items() if k not in legal}
     print("  同片多版本 %d 组（合法多版本 %d 组保留），可删 %d 个真重复"
           % (len(multi), len(legal), sum(len(v) - 1 for v in dups.values())))
-    for key in sorted(legal):
+    seen = load_legal_seen()
+    new_keys, cur_ids, suppressed = new_legal_keys("movie", legal, seen)
+    if a.apply:
+        seen["movie"] = cur_ids
+        save_legal_seen(seen)
+    for key in new_keys:
         print("  保留 %-34s：合法多版本 %d 份（C6 同判据，不删）"
               % (os.path.basename(legal[key][0]["rel"])[:34], len(legal[key])))
+    if suppressed:
+        print("  其余 %d 组合法多版本与上轮相同，不重复打印（DEDUPE_PRINT_ALL=1 可全列）"
+              % suppressed)
     done = 0
     for key in sorted(dups, key=lambda k: -len(dups[k])):
         if a.limit and done >= a.limit:
