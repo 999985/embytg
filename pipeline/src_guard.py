@@ -196,6 +196,12 @@ HOST_BAD_TTL = int(os.getenv("EMBYTG_SRC_HOSTBAD_TTL", str(6 * 3600)))
 HOST_BAD_BASE_TTL = int(os.getenv("EMBYTG_SRC_HOSTBAD_BASE_TTL", "120"))
 HOST_BAD_TIMEOUT_TTL = int(os.getenv("EMBYTG_SRC_HOSTBAD_TTL_TIMEOUT", str(2 * 3600)))
 HOST_BAD_REFRESH = float(os.getenv("EMBYTG_SRC_HOSTBAD_REFRESH", "20"))
+# 2026-12-15（自省）：**过期 ≠ 忘掉失败次数。** `_host_bad_load()` 按 TTL 过滤「现在是否在退避」，
+# 但写侧 `_host_bad_mark()` 原来也按 TTL 剪掉过期行 → 只要中间有任意一次别的镜像失败
+# （一轮 5 个镜像挨个 mark），过期行的 n 就被剪掉，下次失败又从 n=1 开始。
+# 实测 aaa.yusen6.ccwu.cc 5 个死镜像 12-15 当天 85 次超时（≈680s 纯等待），n 恒为 1，
+# 2min 退避永远长不到 2h。修法：行保留 KEEP 秒（只用于续 n），是否在退避仍由 TTL 决定。
+HOST_BAD_KEEP_SEC = float(os.getenv("EMBYTG_SRC_HOSTBAD_KEEP_SEC", str(24 * 3600)))
 # 401 = 我们存的 token 被拒，重试一万次也不会成功（只有人能换 token）。
 # 按「待换 token」长冷却，别再每 10 分钟重撞一次。
 TOKEN_STALE_TTL = int(os.getenv("EMBYTG_SRC_TOKEN_STALE_TTL", str(12 * 3600)))
@@ -587,7 +593,9 @@ def _host_bad_mark(label, host, why="non_json", bump=False):
     """记一个坏镜像（跨进程）；``bump=True`` 时同一条记录累加失败次数（用于退避）。
 
     ``n`` 必须从**未过滤**的表里取：``_host_bad_load()`` 会把过期记录滤掉，
-    若从它取 n，退避永远停在第一档（10min），指数增长形同虚设。
+    若从它取 n，退避永远停在第一档（2min），指数增长形同虚设。
+    同理写侧也不能按 TTL 剪行：过期行要留到 ``HOST_BAD_KEEP_SEC``，否则中间一次
+    别的镜像 mark 就会把它剪掉，n 照样归 1（2026-12-15 实测 aaa 5 镜像 n 恒 1）。
     2026-12-08 E415：读-改-写必须整段在锁内，否则并发 mark 会丢 n（同 _health_rmw）。
     """
     key = _host_bad_key(label, host)
@@ -597,7 +605,8 @@ def _host_bad_mark(label, host, why="non_json", bump=False):
             now = time.time()
             raw = _host_bad_read_raw()
             d = {k: v for k, v in raw.items()
-                 if isinstance(v, dict) and now - float(v.get("ts") or 0) <= _host_bad_ttl(v)}
+                 if isinstance(v, dict)
+                 and now - float(v.get("ts") or 0) <= max(_host_bad_ttl(v), HOST_BAD_KEEP_SEC)}
             if bump:
                 n = int((raw.get(key) or {}).get("n") or 0) + 1
             else:
