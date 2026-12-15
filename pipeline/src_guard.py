@@ -194,14 +194,28 @@ HOST_BAD_TTL = int(os.getenv("EMBYTG_SRC_HOSTBAD_TTL", str(6 * 3600)))
 #   「200 非 JSON」记成坏镜像，超时只记在源级健康表上（惩罚整个 label，
 #   5 个镜像里 1 个坏会连坐 4 个好的，同时下一次搜索又把 5 个全撞一遍）。
 HOST_BAD_BASE_TTL = int(os.getenv("EMBYTG_SRC_HOSTBAD_BASE_TTL", "120"))
-HOST_BAD_TIMEOUT_TTL = int(os.getenv("EMBYTG_SRC_HOSTBAD_TTL_TIMEOUT", str(2 * 3600)))
+# 2026-12-15 18:45（复盘官）：**封顶必须长于「同一源的调用节奏」，否则退避在封顶后等于不存在。**
+#   实测 aaa.yusen6.ccwu.cc（5 镜像，4 个 0 成功 / 1 个 59% 成功）：
+#   12-15 全天 113 次请求 / 85 次超时（8.0s 一次 ≈ 680s），请求总耗时 714s
+#   = 当天全部源请求耗时 2136s 的 **33%**，而当天落地 0 集（近 7 天 61 集）。
+#   该源被调用的节奏是「约每 2 小时一波 × 5 个镜像」，而封顶恰好也是 2h
+#   → 每波开始时退避都已到期，4 个死镜像被原样重撞一遍（22 波/天 × 4 ≈ 88 次/天）。
+#   用同一份审计日志回放（E641 之后 n 能累计的口径）：
+#     cap=2h  → 12-15 83 次尝试 / 56 次超时；全 6 天 251 次超时
+#     cap=24h → 12-15 51 次尝试 / 25 次超时（-55%）；全 6 天 199 次超时
+#   封顶抬到 24h 后「反复失败的镜像」一天只重探一次；有成功的镜像照旧被
+#   `_host_bad_clear` 一次成功即摘牌（E223 的恢复路径不变）。
+HOST_BAD_TIMEOUT_TTL = int(os.getenv("EMBYTG_SRC_HOSTBAD_TTL_TIMEOUT", str(24 * 3600)))
 HOST_BAD_REFRESH = float(os.getenv("EMBYTG_SRC_HOSTBAD_REFRESH", "20"))
 # 2026-12-15（自省）：**过期 ≠ 忘掉失败次数。** `_host_bad_load()` 按 TTL 过滤「现在是否在退避」，
 # 但写侧 `_host_bad_mark()` 原来也按 TTL 剪掉过期行 → 只要中间有任意一次别的镜像失败
 # （一轮 5 个镜像挨个 mark），过期行的 n 就被剪掉，下次失败又从 n=1 开始。
 # 实测 aaa.yusen6.ccwu.cc 5 个死镜像 12-15 当天 85 次超时（≈680s 纯等待），n 恒为 1，
 # 2min 退避永远长不到 2h。修法：行保留 KEEP 秒（只用于续 n），是否在退避仍由 TTL 决定。
-HOST_BAD_KEEP_SEC = float(os.getenv("EMBYTG_SRC_HOSTBAD_KEEP_SEC", str(24 * 3600)))
+# 2026-12-15 18:45：保留期必须**长于**退避封顶，否则行会在「退避刚好到期」那一刻被剪掉，
+# n 归 1、退避又回到 2min（封顶抬到 24h 后 KEEP=24h 正好撞上）。取 max(24h, 2×封顶)。
+HOST_BAD_KEEP_SEC = float(os.getenv("EMBYTG_SRC_HOSTBAD_KEEP_SEC",
+                                    str(max(24 * 3600, 2 * HOST_BAD_TIMEOUT_TTL))))
 # 401 = 我们存的 token 被拒，重试一万次也不会成功（只有人能换 token）。
 # 按「待换 token」长冷却，别再每 10 分钟重撞一次。
 TOKEN_STALE_TTL = int(os.getenv("EMBYTG_SRC_TOKEN_STALE_TTL", str(12 * 3600)))
@@ -531,8 +545,9 @@ def _host_bad_ttl(rec):
     """这条坏镜像记录该记多久。
 
     · ``non_json``（200 + 登录页）= 6h：这个 url 走错了，短时间不会自己好；
-    · ``timeout``（status=0：连接被拒/超时/TLS）= 指数退避 2min → 2h：
-      可恢复，但不能每次搜索都拿 25s 去撞一遍。
+    · ``timeout``（status=0：连接被拒/超时/TLS）= 指数退避 2min → 24h（2026-12-15 18:45）：
+      可恢复，但不能每次搜索都拿 25s 去撞一遍。指数上限从 8（8.5h 就撞顶、封顶值永不生效）
+      放到 16，让 `HOST_BAD_TIMEOUT_TTL` 真正成为封顶（n≈11 到 24h，一个死镜像一天只重探一次）。
     """
     why = str((rec or {}).get("why") or "")
     if why in ("timeout", "conn"):
@@ -540,7 +555,7 @@ def _host_bad_ttl(rec):
             n = max(1, int((rec or {}).get("n") or 1))
         except (TypeError, ValueError):
             n = 1
-        return min(HOST_BAD_TIMEOUT_TTL, HOST_BAD_BASE_TTL * (2 ** min(n - 1, 8)))
+        return min(HOST_BAD_TIMEOUT_TTL, HOST_BAD_BASE_TTL * (2 ** min(n - 1, 16)))
     return HOST_BAD_TTL
 
 
