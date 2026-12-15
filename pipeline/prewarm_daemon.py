@@ -195,9 +195,11 @@ def ledger_new(since_wm, limit=500):
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=10)
     try:
         return con.execute(
-            "select rel, size, coalesce(landed_at,0) from resource_state "
-            "where coalesce(landed_at,0) > ? order by landed_at asc limit ?",
-            (int(since_wm), int(limit))).fetchall()
+            "with batch as (select landed_at from resource_state where landed_at > ? "
+            "order by landed_at limit ?) select rel, size, landed_at from resource_state "
+            "where landed_at > ? and landed_at <= (select max(landed_at) from batch) "
+            "order by landed_at, rel",
+            (int(since_wm), int(limit), int(since_wm))).fetchall()
     finally:
         con.close()
 
@@ -217,13 +219,16 @@ def ledger_cold(since_wm, limit, stats=None, now=None):
     if stats is not None:
         stats.setdefault("incr_rows", 0)
     out, new_wm = [], int(since_wm)
-    for rel, size, la in ledger_new(since_wm, max(limit * 40, 400)):
+    rows = ledger_new(since_wm, max(limit * 40, 400))
+    for index, (rel, size, la) in enumerate(rows):
+        group_end = index + 1 == len(rows) or rows[index + 1][2] != la
         if stats is not None:
             stats["incr_rows"] += 1
         host = os.path.join(MNT, rel.replace("/", os.sep))
         if not os.path.isfile(host):
             if la and la < now - 7200:      # 台账有、盘上没有：别让它卡住水位
-                new_wm = max(new_wm, int(la))
+                if group_end:
+                    new_wm = int(la)
                 continue
             break                           # 还刷不出来的年轻行：停在这里，下一轮再看
         # 以盘上实测 size 为准（台账 size 是上传时的值，换字节/重封装后会对不上 key）
@@ -236,7 +241,8 @@ def ledger_cold(since_wm, limit, stats=None, now=None):
         key = cache_key("/mnt/embytg/" + rel, sz)
         hit = (key in warm) if warm is not None else \
             os.path.isfile(os.path.join(CACHE, key + ".json"))
-        new_wm = max(new_wm, int(la or 0))
+        if group_end:
+            new_wm = int(la)
         if hit:
             continue
         out.append((host, "/mnt/embytg/" + rel))
@@ -425,8 +431,7 @@ def run(a):
         if not os.path.isfile(os.path.join(CACHE, cache_key(cp, os.stat(h).st_size) + ".json")):
             if rel not in state["skip"]:
                 state["skip"].append(rel)
-    with open(STATE, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=1)
+    save_state(state)
     log("DONE: 成功=%d 超时/失败=%d 缓存 %d→%d (+%d)，skip 清单累计 %d 条"
         % (ok, timeout_list, before, after, after - before, len(state["skip"])))
 

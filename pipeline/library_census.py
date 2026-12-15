@@ -121,6 +121,36 @@ def check_lowq(path=LOWQ):
     return 0 if ok else 1
 
 
+def fake4k_floor():
+    """假 4K 码率线（Mbps）：只认 quality_gate.STOCK_MIN_MBPS（E639）。
+
+    以前这里字面写 2.0，值刚好等于表里的 2160p 线，所以看着没错；但表一动
+    （E248 抬到 3.0 那次）本文件就会静默漂移 —— 同一个文件两把尺子（M57）。
+    """
+    return float(QG.STOCK_MIN_MBPS["2160p"])
+
+
+def summarize(rows):
+    """按台账行汇总（纯函数，供 main 与回归共用）：tiers, below, fake4k, nodur。"""
+    tiers, below, fake4k = {}, [], []
+    nodur = 0
+    for rel, kind, size, w, h, dur, vc in rows:
+        t = tier_of(w, h)
+        tiers[t] = tiers.get(t, 0) + 1
+        if not dur:
+            nodur += 1
+            continue
+        mbps = size * 8 / dur / 1e6
+        floor = QG.STOCK_MIN_MBPS.get(t) or 0
+        if mbps < floor:
+            item = (rel, t, round(mbps, 2), floor, size / 1e9)
+            below.append(item)
+            # 标 2160p 但低于 2160p 兜底线 —— 典型插值/假 4K
+            if t == "2160p" and mbps < fake4k_floor():
+                fake4k.append(item)
+    return tiers, below, fake4k, nodur
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--list", type=int, default=0)
@@ -139,31 +169,14 @@ def main():
 
     rows = _rows()
     n = len(rows)
-    tiers = {}
-    below = []
-    fake4k = []
-    nodur = 0
-    for rel, kind, size, w, h, dur, vc in rows:
-        t = tier_of(w, h)
-        tiers[t] = tiers.get(t, 0) + 1
-        if not dur:
-            nodur += 1
-            continue
-        mbps = size * 8 / dur / 1e6
-        floor = QG.STOCK_MIN_MBPS.get(t) or 0
-        if mbps < floor:
-            item = (rel, t, round(mbps, 2), floor, size / 1e9)
-            below.append(item)
-            # 标 2160p 但 <2.0Mbps —— 典型插值/假 4K
-            if t == "2160p" and mbps < 2.0:
-                fake4k.append(item)
+    tiers, below, fake4k, nodur = summarize(rows)
 
     print("  库内视频 %d 条（缺片长数据 %d 条，不参与画质判定）" % (n, nodur))
     print("  画质分布: " + " / ".join("%s %d (%.1f%%)" %
                                 (k, v, 100.0 * v / max(1, n - nodur))
                                 for k, v in sorted(tiers.items(), key=lambda x: -x[1])))
-    print("  低于兜底线: %d 条（%d 条为标 2160p 但 <2.0Mbps）"
-          % (len(below), len(fake4k)))
+    print("  低于兜底线: %d 条（%d 条为标 2160p 但 <%.1fMbps）"
+          % (len(below), len(fake4k), fake4k_floor()))
     if below:
         below.sort(key=lambda x: x[2])
         print("  最差 5 条: ")

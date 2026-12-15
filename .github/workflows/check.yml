@@ -35,6 +35,9 @@ jobs:
             test_e579_dedupe_skips_unprobed test_dedupe_canonical_labels test_best_pick \
             test_prewarm_guard test_fill_refresh test_priority_sweep test_runner_events \
             test_source_order test_e401_empty_catalog test_e614_claim_row_run_id \
+            test_e252_movie_debt test_e538_prewarm_skip test_quality_gate_units \
+            test_e592_ruler_floor_single_source test_e562_entry_floor_single_source \
+            test_e422_quality_math test_e505_4k_crop_floor \
             test_tier_parity test_playback_metrics test_lane_refresh test_upload_attribution
       # 说明：pipeline/tests 里不少用例依赖生产环境的路径与状态文件，
       # 在 runner 上必然失败；所以只做「能不能跑起来」的信号，不卡红。

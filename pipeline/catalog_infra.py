@@ -1,0 +1,134 @@
+import json
+from collections import Counter
+import sqlite3
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import threading
+import time
+
+import catalog_tasks
+
+
+UNITS = {
+    'hermes-gateway.service':'Hermes 网关', 'embytg-web.service':'管理后台',
+    'embytg-runner.service':'上传执行器 1', 'embytg-runner@2.service':'上传执行器 2',
+    'embytg-mount.service':'媒体挂载', 'embytg-finalize.service':'入库收尾',
+    'embytg-autoops.service':'自动运维', 'embytg-catalog-sync.timer':'目录同步',
+    'embytg-identityaudit.timer':'认片巡检', 'embytg-prewarm.timer':'缓存预热',
+}
+LOCK = threading.Lock()
+GATEWAY = 'hermes-gateway.service'
+METRIC_LOCK = threading.Lock()
+METRICS = {}
+
+
+def media_metrics():
+    with METRIC_LOCK:
+        if time.monotonic() < METRICS.get('expires', 0):
+            return METRICS['result']
+        result = dict(ts=int(time.time()), playback=None, movies=None)
+        try:
+            import playback_probe
+            result['playback'] = playback_probe.history(Path(playback_probe.HERE)/'logs/playback.sqlite', 24)
+        except (OSError, sqlite3.Error, ValueError, TypeError, ImportError):
+            pass
+        try:
+            import movie_quality_debt
+            counts = Counter(row['state'] for row in movie_quality_debt.scan())
+            result['movies'] = dict(total=sum(counts.values()), below=counts['floor_bad'],
+                                    upgrade=counts['substandard'], unknown=counts['unknown'])
+        except (OSError, sqlite3.Error, ValueError, TypeError, ImportError):
+            pass
+        METRICS.update(expires=time.monotonic()+300, result=result)
+        return result
+
+
+def execute(*args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, errors='replace',
+                              check=True, timeout=6).stdout
+    except (subprocess.CalledProcessError,subprocess.TimeoutExpired) as error:
+        raise OSError('systemd unavailable') from error
+
+
+def services():
+    fields = 'Id,LoadState,ActiveState,SubState,StateChangeTimestampMonotonic,MemoryCurrent,NRestarts'
+    raw = execute('systemctl','show','--property='+fields,*UNITS)
+    result = {}
+    for block in raw.strip().split('\n\n'):
+        props = dict(line.split('=',1) for line in block.splitlines() if '=' in line)
+        name = props.get('Id')
+        if name not in UNITS:
+            continue
+        state = props.get('ActiveState') if props.get('LoadState')=='loaded' else 'unknown'
+        revision = props.get('StateChangeTimestampMonotonic','')
+        action = ''
+        if (name.endswith('.timer') or name==GATEWAY) and revision:
+            if state=='active' and props.get('SubState') in ('waiting','running'):
+                action = 'stop'
+            elif state in ('inactive','failed'):
+                action = 'start'
+        memory = props.get('MemoryCurrent','')
+        result[name] = dict(name=name,title=UNITS[name],state=state,revision=revision,action=action,
+                            memory=int(memory)//1048576 if memory.isdigit() else None,
+                            restarts=props.get('NRestarts'))
+    return result
+
+
+def change(database,body):
+    name,action = body.get('name'),body.get('action')
+    if name not in UNITS or not (name.endswith('.timer') or name==GATEWAY) or action not in ('start','stop'):
+        raise ValueError
+    if name==GATEWAY and action=='stop' and body.get('confirm')!='Hermes':
+        raise ValueError
+    with LOCK:
+        current = services().get(name)
+        if not current or current['action']!=action or current['revision']!=body.get('revision'):
+            raise LookupError
+        execute('systemctl',action,name)
+        expected = 'active' if action=='start' else 'inactive'
+        if services().get(name,{}).get('state')!=expected:
+            raise OSError('state not confirmed')
+        return dict(changed=1,state=expected)
+
+
+def logs(name):
+    if name not in UNITS:
+        raise ValueError
+    units = ['-u',name]
+    if name.endswith('.timer'):
+        units.extend(['-u',name.replace('.timer','.service')])
+    raw = execute('journalctl','--no-pager','-n','30','-o','json',
+                  '--output-fields=PRIORITY,MESSAGE,JOB_TYPE,JOB_RESULT',*units)
+    entries = []
+    for line in raw.splitlines():
+        row = json.loads(line)
+        message = str(row.get('MESSAGE','')).lower()
+        label = next((title for pattern,title in [('timed out','超时'),('timeout','超时'),
+            ('failed','执行失败'),('error','错误'),('warning','警告'),('stopped','已停止'),
+            ('starting','正在启动'),('started','已启动'),('finished','执行结束'),
+            ('deactivated successfully','正常退出'),('heartbeat','心跳'),('upload','上传事件'),
+            ('scan','扫描事件')] if pattern in message),'运行记录')
+        entries.append(dict(ts=int(row['__REALTIME_TIMESTAMP'])//1000000,
+                            level=int(row.get('PRIORITY',6)),label=label))
+    return entries[::-1]
+
+
+def report(database,params):
+    name = params.get('unit',['hermes-gateway.service'])[0]
+    if name not in UNITS:
+        raise ValueError
+    memory = {line.split(':')[0]:int(line.split()[1]) for line in Path('/proc/meminfo').read_text().splitlines()}
+    disk = shutil.disk_usage('/')
+    mounted = any(line.split()[1:3]==['/opt/embytg/mnt/embytg','fuse.rclone']
+                  for line in Path('/proc/mounts').read_text().splitlines())
+    try:
+        entries = logs(name)
+    except (OSError,ValueError,KeyError):
+        entries = None
+    return dict(ts=int(time.time()),unit=name,logs=entries,services=list(services().values()),
+                nodes=catalog_tasks.report(database,{})['nodes'],load=os.getloadavg(),cores=os.cpu_count(),
+                disk=[disk.free,disk.total],memory=[memory['MemAvailable']*1024,memory['MemTotal']*1024],
+                mounted=mounted,media=media_metrics())

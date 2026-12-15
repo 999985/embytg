@@ -137,6 +137,45 @@ def report(days=14):
 _W = {"t": 0.0, "m": {}, "days": None}
 
 
+def acquisition_report(days=1, folder=None):
+    from ingest_events import ROOT
+    from pathlib import Path
+    ledger = Path(folder or ROOT) / 'events.sqlite3'
+    now = int(time.time())
+    query = '''
+        SELECT claim.payload, ready.payload, failure.run_id, timing.run_id
+        FROM events claim
+        LEFT JOIN events ready ON ready.run_id=claim.run_id AND ready.stage='media_ready' AND ready.ts<=?
+        LEFT JOIN events failure ON failure.run_id=claim.run_id AND failure.stage='source_download_failed' AND failure.ts<=?
+        LEFT JOIN events timing ON timing.run_id=claim.run_id AND timing.stage='downloading' AND timing.ts<=?
+        WHERE claim.stage='claimed' AND claim.ts BETWEEN ? AND ?
+          AND (ready.run_id IS NOT NULL OR failure.run_id IS NOT NULL)
+    '''
+    groups = {}
+    with closing(sqlite3.connect(ledger.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as database:
+        for payload, ready, failure, timing in database.execute(query, (now, now, now, now-days*86400, now)):
+            claim = json.loads(payload)
+            result = json.loads(ready) if ready else {}
+            if result.get('local_media') or not claim.get('source_label'):
+                continue
+            owner = claim.get('sweep_owner') or 'legacy:' + str(claim.get('worker') or 'unknown')
+            key = (claim['source_label'], owner)
+            group = groups.setdefault(key, dict(source=key[0], owner=owner, media_ready=0,
+                                                reported_failures=0, failures_without_timing=0, durations=[]))
+            if ready:
+                group['media_ready'] += 1
+                seconds = result.get('seconds')
+                if type(seconds) is int and seconds >= 0:
+                    group['durations'].append(seconds)
+            elif failure:
+                group['reported_failures'] += 1
+                group['failures_without_timing'] += int(not timing)
+    for group in groups.values():
+        durations = group.pop('durations')
+        group['median_acquisition_seconds'] = statistics.median(durations) if durations else None
+    return [groups[key] for key in sorted(groups)]
+
+
 def weights(days=14, ttl=600):
     """带缓存的全源权重表（调度热路径每秒可能问很多次）。"""
     now = time.monotonic()
@@ -168,7 +207,11 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=14)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument('--acquisition', action='store_true', help='按来源和执行端统计媒体就绪及下载失败报告，含扫描和探测耗时')
     a = ap.parse_args()
+    if a.acquisition:
+        print(json.dumps(acquisition_report(a.days), ensure_ascii=False, indent=1))
+        raise SystemExit(0)
     r = report(a.days)
     if a.json:
         print(json.dumps(r, ensure_ascii=False, indent=1))

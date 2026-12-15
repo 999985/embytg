@@ -32,6 +32,7 @@ import catalog_v2
 import catalog_admin
 import catalog_tasks
 import catalog_repairs
+import catalog_infra
 import catalog_health
 import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
 
@@ -491,10 +492,13 @@ class H(http.server.SimpleHTTPRequestHandler):
             if path.startswith(("/api/v2/", "/api/v3/")):
                 try:
                     section = path[8:]
+                    if section=='infra' and not _cookie_auth(self.headers):
+                        return self.send_error(403)
                     if section == 'events':
                         return catalog_admin.stream(self, DB)
                     readers = {'task-center': lambda params: catalog_tasks.report(DB,params),
                                'repairs': lambda params: catalog_repairs.report(DB,params),
+                               'infra': lambda params: catalog_infra.report(DB,params),
                                'title': api_title, 'meta': lambda params: api_meta(), 'coverage': api_coverage,
                                'health': lambda params: catalog_health.report(DB, params),
                                'audit': lambda params: catalog_admin.audit(DB, params)}
@@ -614,12 +618,15 @@ class H(http.server.SimpleHTTPRequestHandler):
             body = None
         handlers = {'task-center':catalog_tasks.command,'health':catalog_health.launch,'requests':catalog_v2.edit_requests, 'controls':catalog_v2.control_action,
                     'repairs':catalog_repairs.launch,
+                    'infra':catalog_infra.change,
                     'identity':catalog_v2.identity_action, 'maintenance':catalog_v2.catalog_maintenance.launch,
                     'watchlist':lambda database, data: catalog_v2.watchlist(data),
                     'fav':lambda database, data: api_toggle('fav', data),
                     'req':lambda database, data: api_toggle('req', data)}
         area = u.path[8:] if u.path.startswith(('/api/v2/','/api/v3/')) else u.path[5:] if u.path in ('/api/fav','/api/req') else ''
         if area in handlers:
+            if area=='infra' and not _cookie_auth(self.headers):
+                return self.send_error(403)
             try:
                 actor = 'admin' if _cookie_auth(self.headers) else 'api'
                 status, payload = catalog_admin.execute(DB, actor, area, body, handlers[area])

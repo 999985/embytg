@@ -1963,6 +1963,14 @@ TIER_JUMP_MIN_RATIO_SLOW = 1.8
 _BETTER_CODEC = {"hevc", "h265", "h.265", "av1"}
 
 
+def _upscale_need_ratio(new_codec, cur_codec):
+    """跨档候选要越过的最低码率倍数（同一份判据给过滤与日志文案用）。"""
+    _new_codec = str(new_codec or "").strip().lower()
+    _cur_ok = str(cur_codec or "").strip().lower() in _BETTER_CODEC
+    return (TIER_JUMP_MIN_RATIO if _new_codec in _BETTER_CODEC and not _cur_ok
+            else TIER_JUMP_MIN_RATIO_SLOW)
+
+
 def _filter_upscale_risk(cands, cur_mbps, cur_codec="", ratio=None):
     """剔除「档位更高但码率不足以支撑该档位」的候选（疑似插值/劣化 4K）。
 
@@ -1972,7 +1980,6 @@ def _filter_upscale_risk(cands, cur_mbps, cur_codec="", ratio=None):
     if cur_mbps <= 0:
         return list(cands), []
     import best_pick as _BP
-    _cur_ok = str(cur_codec or "").strip().lower() in _BETTER_CODEC
     keep, drop = [], []
     for c in cands or []:
         mbps = _BP.estimate_mbps(int(c.get("size") or 0),
@@ -1982,8 +1989,7 @@ def _filter_upscale_risk(cands, cur_mbps, cur_codec="", ratio=None):
             continue
         _new_codec = str((c.get("episode") or {}).get("vcodec")
                          or (c.get("quality") or {}).get("vcodec") or "").strip().lower()
-        _need = (TIER_JUMP_MIN_RATIO if _new_codec in _BETTER_CODEC and not _cur_ok
-                 else TIER_JUMP_MIN_RATIO_SLOW)
+        _need = _upscale_need_ratio(_new_codec, cur_codec)
         if ratio:
             _need = float(ratio)
         if mbps < _need * cur_mbps:
@@ -2061,7 +2067,8 @@ def upgrade_target(item, cands, min_bytes, max_bytes):
     # 实测：恋爱小行星 S01E10 旧 1080p 635MB/1421s = 3.57Mbps，
     # 新 2160p 427MB = 2.40Mbps —— 单位像素信息量只有旧的 1/5，
     # 大概率是 1080p 插值上去的「高分低码」，换过去反而更糊。
-    # 规则：档位更高但码率不足旧版 60% 的候选一律不接（判 upscale_risk），
+    # 规则：档位更高但码率不足「旧版 × 插值风险线」的候选一律不接（判 upscale_risk），
+    # 线由 `_upscale_need_ratio` 给出（换到更好的编码 1.3×，同编码 1.8×），
     # 让这一集留在原版本；真正该升的（原生 4K）码率不会比 1080p 低这么多。
     # 同档位的 low_bitrate 候选已由上面按 1.3× 旧码率筛过，不再吃这条 1.8× 闸。
     if _cur_mbps > 0:
@@ -2070,8 +2077,10 @@ def upgrade_target(item, cands, min_bytes, max_bytes):
         _cross, _dropped = _filter_upscale_risk(_cross, _cur_mbps, _cur_codec)
         good = _cross + [c for c in good if id(c) in _same_ids]
         for _c, _mbps in _dropped[:3]:
-            print("upgrade: 跳过疑似插值版 %s E%s（%.2fMbps < 旧版 %.2fMbps 的 60%%）"
-                  % (str(item.get("series"))[:18], item.get("ep"), _mbps, _cur_mbps),
+            _need = _upscale_need_ratio((_c.get("episode") or {}).get("vcodec")
+                                        or (_c.get("quality") or {}).get("vcodec"), _cur_codec)
+            print("upgrade: 跳过疑似插值版 %s E%s（%.2fMbps < 旧版 %.2fMbps × %.1f）"
+                  % (str(item.get("series"))[:18], item.get("ep"), _mbps, _cur_mbps, _need),
                   file=sys.stderr, flush=True)
     good, reasons = valid_candidates(good, min_bytes, max_bytes, item=item,
                                      ctx="%s (tmdb=%s) S%sE%s" % (
