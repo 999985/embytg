@@ -317,6 +317,12 @@ def hermes_cron_jobs():
 HERMES_CRON_DB = "/root/.hermes/cron/executions.db"
 
 
+def _cron_bookkeeping_err(err):
+    """调度层簿记造成的 failed（抢占竞态 / 网关 SIGTERM 关停）——不是任务本身出错。"""
+    t = str(err or "")
+    return ("claim ownership lost" in t) or ("ownership was lost" in t)
+
+
 def hermes_cron_last_exec(job_id):
     """从 Hermes executions.db 取该 job 最近一次执行（只读）；读不到返回 {}。
     jobs.json 只保存调度计划（last_status/last_run_at 恒为 None），
@@ -327,15 +333,22 @@ def hermes_cron_last_exec(job_id):
     而同一时刻另一条同 job execution 是 completed。若直接取 started_at 最新一条，
     这条**调度器内部竞态**会被当成「任务一直报错」→ 误报 P1 cron_stale
     （实测 09:49 因人工 `hermes cron run` 与定时触发重叠而误报）。
-    故查询时排除该竞态签名，只认真正的执行结果。"""
-    RACE_ERR = "%claim ownership lost%"
+    故查询时排除该竞态签名，只认真正的执行结果。
+
+    2026-12-16：签名还有第二种 —— 网关关停（SIGTERM）时在跑的任务被写成
+    `RuntimeError: Cron job 'X' was stopped: cron fire ownership was lost`。
+    它和上面那条是同一类调度层簿记，不是任务逻辑失败；旧过滤只认
+    `%claim ownership lost%`，12-14 22:18 网关 SIGTERM 于 22:18:45 把
+    五路生产巡检/事件唤醒 两条写成 failed → 23:18 误报 P1 cron_stale。
+    两个签名一起用 `_cron_bookkeeping_err` 排掉。"""
     try:
         con = sqlite3.connect("file:%s?mode=ro" % HERMES_CRON_DB, uri=True, timeout=3)
         try:
             row = con.execute(
                 "select status, started_at, finished_at, error from executions "
-                "where job_id = ? and (error is null or error not like ?) "
-                "order by started_at desc limit 1", (job_id, RACE_ERR)).fetchone()
+                "where job_id = ? and (error is null or (error not like ? and error not like ?)) "
+                "order by started_at desc limit 1",
+                (job_id, "%claim ownership lost%", "%ownership was lost%")).fetchone()
         finally:
             con.close()
     except Exception as e:                                   # noqa: BLE001
@@ -618,6 +631,11 @@ def sense_cron():
     last = _parse_ts(st.get("last_run_at"))
     nxt = _parse_ts(st.get("next_run_at"))
     status, err = st.get("last_status"), st.get("last_error")
+    # 2026-12-16：jobs.json 会把「网关关停时被杀」的 last_status=error 一直留着
+    # （要等下一次真跑完才被覆盖），只过滤 db 不够；bookkeeping 签名一律清掉，
+    # 改认 executions.db 里最近一次真结果。任务真没跑起来由 last_run_age 死线兜。
+    if _cron_bookkeeping_err(err):
+        status, err = None, None
     # 2026-11-13：jobs.json 不写执行结果，改从 executions.db 补 last_status / 最后执行时间。
     ex = hermes_cron_last_exec(CRON_JOB)
     running = False

@@ -374,6 +374,13 @@ def snapshot():
             # `pc_upload._adapt_speed_plan` 用它判断「这条通道近期真的快过吗」——
             # 没有它，试探轮永远只能靠 PC_FORCE_PROBE 手工开，等于死代码。
             "last_mbps": round(float(e.get("last_mbps") or 0), 2),
+            # E650（2026-12-16）：把「整集平均吞吐」和它的样本时刻暴露出来。
+            # pc_upload 的领片后节奏（分片/并发/僵死闸门）要取「EWMA 与整集实测
+            # 的较小者」（与 slow_slot.py 同一条 E374/E500 规则）；以前 snapshot
+            # 不给这两个字段，于是三个节奏判据只看单区段 EWMA —— 快号爆一把后
+            # EWMA 7.4 而真实 0.8，仍按 512MiB×8 派活，15 分钟零落地。
+            "job_mbps": round(float(e.get("job_mbps") or 0), 4),
+            "job_ts": int(float(e.get("job_ts") or 0)),
             "ok": int(e.get("ok") or 0),
             "fails": int(e.get("fails") or 0),
             "cooling": cd > now,

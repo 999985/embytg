@@ -260,6 +260,50 @@ def stall_window_measured(chunk_bytes, mbps, ceiling, safety=1.5, floor=600,
     return int(w)
 
 
+def sustained_rate_mbps(mbps, job_mbps=None, job_ts=0, now=None,
+                        fresh_sec=6 * 3600):
+    """E650（2026-12-16）：节奏判据用「持续吞吐」而不是单区段 EWMA。
+
+    现场（12-15 22:15 CST slot7）：上一整集 964MB/4362s = 0.229MB/s 刚成功，
+    池表单区段 EWMA 仍是 0.59 —— 于是分片/并发/僵死闸门三个节奏动作都按 0.59：
+    分片 70MiB、并发 2、僵死闸门 600s；实际聚合速率 0.21，第一个区段要 ~700s
+    才落地 → 600s 判僵死 → ZERO_PROGRESS（近 7 天 27/69 失败，39%，首位）。
+    更早（12-13/14）EWMA 因一次快爆发到 4.7-8.5MB/s，上一整集只有 0.8-6.2，
+    于是 512MiB×8 并发，闸门 759-1373s，同样零落地。
+
+    同一条规则 slow_slot.py 早就写死（E374/E500）：新鲜整集实测比 EWMA 更
+    保守时取 min(EWMA, job_mbps)；6h 后的整集样本过期就不用。这里把它做成
+    纯函数，供分片/并发/僵死闸门三处节奏判据共用，且与 slow_slot 同口径。
+    """
+    try:
+        mb = float(mbps or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if mb <= 0:
+        return 0.0
+    try:
+        jb = float(job_mbps or 0)
+        jt = float(job_ts or 0)
+    except (TypeError, ValueError):
+        return mb
+    t = time.time() if now is None else float(now)
+    if jb > 0 and jt > 0 and (t - jt) <= float(fresh_sec):
+        return min(mb, jb)
+    return mb
+
+
+def pacing_rate_by_slot():
+    """{slot: 持续吞吐} —— 文件写入/并发/闸门三处节奏判据的唯一入口（E650）。"""
+    out = {}
+    for r in TP.snapshot():
+        try:
+            out[int(r.get("slot") or 0)] = sustained_rate_mbps(
+                r.get("mbps"), r.get("job_mbps"), r.get("job_ts"))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def watchdog_stall_secs(base, plan_gate=0, floor=600):
     """租约看门狗（兜底判据）的凝滞阈值 —— **必须晚于主判据的僵死闸门**。
 
@@ -1672,10 +1716,10 @@ def main():
         try:
             _slot_no = session_slot_no(SESSIONS, active_sessions, a.session_slot)
             _mbps = 0.0
-            for _r in TP.snapshot():
-                if int(_r.get("slot") or 0) == _slot_no:
-                    _mbps = float(_r.get("mbps") or 0)
-                    break
+            try:
+                _mbps = pacing_rate_by_slot().get(int(_slot_no or 0), 0.0)
+            except Exception:                                # noqa: BLE001
+                _mbps = 0.0
             if _mbps > 0:
                 # 2026-11-28（E230）：实测四个号今天只有 0.04-0.7MB/s。
                 # 32MiB 下限在 0.04MB/s 上要 800s，直接撞 600s 僵死闸门 →
@@ -1698,10 +1742,7 @@ def main():
         _jr_slot = session_slot_no(SESSIONS, active_sessions, a.session_slot)
         _jr_rate = 0.0
         if _jr_slot:
-            for _r in TP.snapshot():
-                if int(_r.get("slot") or 0) == int(_jr_slot):
-                    _jr_rate = float(_r.get("mbps") or 0)
-                    break
+            _jr_rate = pacing_rate_by_slot().get(int(_jr_slot or 0), 0.0)
         _jr = jobs_for_rate(_jr_rate, a.jobs)
         if _jr != a.jobs:
             print("  并发按实测收窄：slot%s %.2fMB/s → jobs %d→%d"
@@ -1928,8 +1969,7 @@ def main():
     fu_t0 = {}
     _mbps_by_slot = {}
     try:
-        for _r in TP.snapshot():
-            _mbps_by_slot[int(_r.get("slot") or 0)] = float(_r.get("mbps") or 0)
+        _mbps_by_slot = pacing_rate_by_slot()
     except Exception:                                      # noqa: BLE001
         _mbps_by_slot = {}
     _wt_seen = {}
