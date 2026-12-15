@@ -48,6 +48,15 @@ PART_RE = re.compile(r"\.part(\d+)$")
 NAME_QUALITY_RE = re.compile(
     r"(?i)(\s+-\s+)(2160p|1440p|1080p|720p|480p|sd)(?:-hq)?(\.[^.]+)$")
 Q_RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "480p": 0, "sd": 0}
+# 与服务器 pipeline/best_pick.py 的新入库兜底线保持一致。
+# 低于该线的文件不上传，避免 PC 先收进库后又被服务器判为待升级。
+QUALITY_FLOOR_MBPS = {
+    "2160p": 3.0,
+    "1440p": 2.0,
+    "1080p": 1.5,
+    "720p": 0.6,
+    "sd": 0.15,
+}
 PARTIAL_DIR = os.getenv(
     "TG_PARTIAL_DIR",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "_partials"),
@@ -284,8 +293,8 @@ def quality_from_dims(width, height):
     return _q(width, height)
 
 
-def probe_media(path):
-    """Measure the downloaded bytes; source Emby metadata is not trusted."""
+def probe_media(path, fallback_runtime=0):
+    """Measure downloaded bytes; source metadata is not trusted."""
     exe = shutil.which("ffprobe")
     if not exe:
         raise RuntimeError("ffprobe 未安装，拒绝用源站元数据猜画质")
@@ -334,7 +343,22 @@ def probe_media(path):
         "subs": subs_n,
         "subs_langs": subs_langs,
         "quality": quality_from_dims(width, height),
+        "duration": dur,
+        "size": int(os.path.getsize(path)),
+        "bitrate_mbps": (int(os.path.getsize(path)) * 8 / dur / 1e6) if dur > 0 else 0.0,
     }
+
+
+def quality_floor_verdict(probe):
+    """Return (ok, reason) using the same per-tier floor as the server."""
+    quality = str(probe.get("quality") or "sd").lower()
+    mbps = float(probe.get("bitrate_mbps") or 0)
+    floor = QUALITY_FLOOR_MBPS.get(quality)
+    if floor is None:
+        return True, "no_floor"
+    if mbps < floor:
+        return False, "%s %.2fMbps < %.2fMbps" % (quality, mbps, floor)
+    return True, "ok"
 
 
 def corrected_name(name, quality):

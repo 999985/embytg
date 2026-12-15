@@ -384,6 +384,42 @@ def throughput_verdict(done_3h, rate_24h_per_h, bb, blocked=None, supply=None):
     return True
 
 
+def runner_events(start, end):
+    day = datetime.date.fromtimestamp(start)
+    events = {}
+    while day <= datetime.date.fromtimestamp(end):
+        path = os.path.join(HERE, '.landings', day.isoformat() + '.jsonl')
+        try:
+            with open(path, encoding='utf-8') as stream:
+                for line in stream:
+                    row = json.loads(line)
+                    run = row['run_id']
+                    stamp = row['ts']
+                    if not isinstance(run, str) or not run or type(stamp) is not int:
+                        return None
+                    if start <= stamp <= end:
+                        events.setdefault(run, row)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        day += datetime.timedelta(days=1)
+    return sorted(events.values(), key=lambda row: row['ts'])
+
+
+def upload_totals(events):
+    totals = dict(uploaded_bytes=0, unknown=0, zero_bytes=0, measured=0, lanes={})
+    for row in events:
+        lane = str(row.get('lane') or 'unknown')
+        totals['lanes'][lane] = totals['lanes'].get(lane, 0) + 1
+        amount = row.get('uploaded_bytes')
+        if type(amount) is not int or amount < 0:
+            totals['unknown'] += 1
+        else:
+            totals['uploaded_bytes'] += amount
+            totals['measured'] += 1
+            totals['zero_bytes'] += int(amount == 0)
+    return totals
+
+
 def _req_per_ep_recent(now=None, window_h=24):
     """近 24h 实测「每集消耗多少次源站请求」。
 
@@ -392,15 +428,7 @@ def _req_per_ep_recent(now=None, window_h=24):
     用固定常数会把「其实还有额度」判成见底，或者反过来。
     """
     now = now or time.time()
-    eps = 0
-    try:
-        _c = sqlite3.connect("file:%s?mode=ro" % os.path.join(HERE, "tg.db"),
-                             uri=True, timeout=20)
-        eps = int(_c.execute("select count(*) from resource_state where landed_at>=?",
-                             (now - window_h * 3600,)).fetchone()[0] or 0)
-        _c.close()
-    except Exception:                                          # noqa: BLE001
-        pass
+    eps = len(runner_events(now - window_h * 3600, now) or [])
     req = 0
     try:
         for ln in open(os.path.join(HERE, "logs", "source_requests.log"),
@@ -417,7 +445,7 @@ def _req_per_ep_recent(now=None, window_h=24):
                     t = time.mktime(time.strptime(str(t), "%Y-%m-%d %H:%M:%S"))
             except Exception:                                  # noqa: BLE001
                 continue
-            if t >= now - window_h * 3600:
+            if now - window_h * 3600 <= t <= now:
                 req += 1
     except Exception:                                          # noqa: BLE001
         return REQ_PER_EP
@@ -692,14 +720,19 @@ def main():
             1 for t in ep_list
             if datetime.datetime.fromtimestamp(t).date() == today)
     else:
-        rep["done_total"] = len(ts_list)
-        rep["done_today"] = rep["series_done_today"]
-    # 2026-11-15 修（量纲）：done_3h / rate_* 原来数的是 `.gha_new_done.json` 的**剧级**
-    # 记录（每部剧一轮一条），而 done_today/done_total 已是 **集级** landed_at。
-    # 两个量纲混在一起 → 产能「塌陷」误报（实测近 3h 落盘 25 集，它报 1 条）。
-    # 产能判据只认集级台账：ep_list（= resource_state.landed_at），剧级量只作参考存 series_done_*。
-    _rate_src = ep_list if _ep_ts else ts_list
-    rep["done_3h"] = sum(1 for t in _rate_src if time.time() - t < NO_FINISH_HOURS * 3600)
+        rep["done_total"] = 0
+        rep["done_today"] = 0
+    now = time.time()
+    events = runner_events(now - 86400, now)
+    rep['completion_source'] = 'landings' if events is not None else 'ledger_estimate'
+    rep['uploads_today'] = None
+    _rate_src = [stamp for stamp in ep_list if now - 86400 <= stamp <= now]
+    if events is not None:
+        _rate_src = [row['ts'] for row in events]
+        daily = [row for row in events if datetime.date.fromtimestamp(row['ts']) == today]
+        rep['done_today'] = len(daily)
+        rep['uploads_today'] = upload_totals(daily)
+    rep["done_3h"] = sum(1 for t in _rate_src if 0 <= now - t < NO_FINISH_HOURS * 3600)
     rep["last_finish"] = (datetime.datetime.fromtimestamp(_rate_src[-1]).strftime("%F %T") if _rate_src else None)
 
     # 1.1) 产能趋势：近 3h 完成数 vs 过去 24h（剔除近 3h）每小时均值
@@ -707,7 +740,6 @@ def main():
     # 12-12 14:00 那一小时有 841 集批量重登记，把 24h 均值抬到 65.9 集/h
     # （=1581 集/日，物理上不可能），于是每天 04:3x 都判「产能塌陷 19%」。
     # 均值对单点爆炸没有免疫力；中位数 + 物理上限才是「可持续产能」的尺子。
-    now = time.time()
     base = [t for t in _rate_src if 3 * 3600 <= now - t < 24 * 3600]
     _bb = byte_budget()
     _cap_h = None
@@ -995,8 +1027,12 @@ def main():
         return 0 if rep["verdict"] == "PASS" else (1 if rep["verdict"] == "WARN" else 2)
 
     print("== 远程上片日报（五路 runner）（%s）—— %s ==" % (rep["ts"], rep["verdict"]))
-    print("  完成：今日 %d 条 / 近 3h %d 条 / 累计 %d 条（最近一次 %s）"
-          % (rep["done_today"], rep["done_3h"], rep["done_total"], rep["last_finish"] or "无"))
+    print("  完成（%s）今日 %d 条 / 近 3h %d 条 / 近 24h 最后一次 %s"
+          % (rep['completion_source'], rep["done_today"], rep["done_3h"], rep["last_finish"] or "无"))
+    uploads = rep['uploads_today']
+    if uploads is not None:
+        print('  今日已计量上传 %.2f GiB（已测 %d 条，其中零字节 %d 条，另有 %d 条未知）'
+              % (uploads['uploaded_bytes'] / 2**30, uploads['measured'], uploads['zero_bytes'], uploads['unknown']))
     print("  队列：new %d / fill %d / upgrade %d" % (q["new"], q["fill"], q["upgrade"]))
     print("  产能：近 %dh %.1f 条/h，过去 24h %.1f 条/h；duplicate 近3h %d / 今日累计 %d%s"
           % (NO_FINISH_HOURS, rep["rate_3h_per_h"], rep["rate_24h_per_h"], dup_3h, dup_n,
