@@ -456,7 +456,8 @@ def write_claim(lane, job):
     GS.write_claim(lane, job)
     try:
         import ingest_events
-        ingest_events.lifecycle('claimed', job, os.path.join(HERE, '.landings'))
+        owner = sweep_owner(str(job.get('run_id') or ''))
+        ingest_events.lifecycle('claimed', dict(job, sweep_owner=owner), os.path.join(HERE, '.landings'))
     except Exception as error:
         print('claim event unavailable', job.get('run_id'), error, file=sys.stderr)
 
@@ -597,9 +598,16 @@ def save_cursor(lane, value):
     os.replace(tmp, path)
 
 
-def priority_path(lane, run_id):
+def sweep_owner(run_id):
     owner = 'gha' if run_id.startswith('gha-auto-slot') else str(rate_slot_of(0, run_id))
-    return os.path.join(HERE, 'logs', '.priority-%s-%s.json' % (lane, owner))
+    node = os.environ.get('EMBYTG_SWEEP_OWNER', '').strip()
+    if node and owner != 'gha':
+        owner += '-' + hashlib.sha256(node.encode()).hexdigest()[:16]
+    return owner
+
+
+def priority_path(lane, run_id):
+    return os.path.join(HERE, 'logs', '.priority-%s-%s.json' % (lane, sweep_owner(run_id)))
 
 
 def pending_higher_lane(lane, run_id):

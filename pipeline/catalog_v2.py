@@ -359,7 +359,17 @@ def media(connection, params):
         where tmdb=? and (coalesce(season,0)>0)=? order by ts desc limit 30''',(ident,kind=='episode'))
     states = catalog_controls.snapshot('fill')[0] if kind=='episode' else {}
     fills = {key:state for key,state in states.items() if key.startswith(f'{ident}:')}
-    return dict(files=files, episodes=sorted(episodes,key=lambda row:(row['season'],row['ep'])),attempts=attempts,fills=fills)
+    upgrades = {}
+    if kind=='episode':
+        try:
+            rules = catalog_controls.snapshot('upgrade')[0]
+            for candidate in queue_data('upgrade')['items']:
+                if str(candidate.get('tmdb')) == str(ident):
+                    key = episode_key(candidate)
+                    upgrades[key] = dict(upgrade=rules.get(key),quality=candidate.get('target_quality'))
+        except (OSError,ValueError,KeyError):
+            upgrades = None
+    return dict(files=files, episodes=sorted(episodes,key=lambda row:(row['season'],row['ep'])),attempts=attempts,fills=fills,upgrades=upgrades)
 
 
 def cron_status():

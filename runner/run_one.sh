@@ -56,6 +56,19 @@ set +a
 # 取值 off|shadow|block|block_fake4k；空 = 不覆盖（默认 shadow）。
 QF_ENV="QG_FLOOR_ENDCHECK='${QG_FLOOR_ENDCHECK:-}'"
 RUN_TIMES=''
+save_run_times() {
+  local temporary="$WORK/.run_times.$$"
+  printf '%s\n' "$RUN_TIMES" > "$temporary" && mv -f "$temporary" "$WORK/.run_times" || return 0
+}
+
+restore_run_times() {
+  local timing_file="$1/.run_times" saved=''
+  RUN_TIMES=''
+  if [[ -f "$timing_file" ]] && IFS= read -r -n 151 saved < "$timing_file" &&
+      [[ ${#saved} -le 150 && $saved =~ ^[01](,[0-9]+,[0-9]+,[0-9]+){1,3}$ ]]; then
+    RUN_TIMES="$saved"
+  fi
+}
 
 # 2026-12-10（E465）：runner.env 里残留的 RUNNER_SLOT 会覆盖上面算好的槽号。
 # node2 的 -3/-4/-5 三份 runner.env 都写着 RUNNER_SLOT=4，于是 slot3/slot5 的
@@ -689,6 +702,7 @@ if [ "$SLOT" = "1" ]; then
     ROUND_STAGE=finish
     FINISH_OK=0
     mkdir -p "$BASE/work/$CLAIM_RUN"
+    restore_run_times "$BASE/work/$CLAIM_RUN"
     # 2026-11-15：**收尾重试必须有上限。**
     # 原来失败就 exit 1 + 保留 claim，靠 systemd/timer 再拉起来重跑 —— 于是
     # 一个「永远收不掉」的 claim 能无限重跑。实测 slot1 的
@@ -720,7 +734,7 @@ if [ "$SLOT" = "1" ]; then
     FINISH_RC=0
     for attempt in 1 2; do
       printf '\n=== resume finish attempt %s ===\n' "$attempt" >>"$BASE/work/$CLAIM_RUN/resume.log"
-      ssh_o "cd /opt/embytg/pipeline && $QF_ENV timeout 3600 python3 gha_finish.py --run-id '$CLAIM_RUN' --manifest '$MANIFEST'" >>"$BASE/work/$CLAIM_RUN/resume.log" 2>&1
+      ssh_o "cd /opt/embytg/pipeline && EMBYTG_RUN_TIMES='$RUN_TIMES' $QF_ENV timeout 3600 python3 gha_finish.py --run-id '$CLAIM_RUN' --manifest '$MANIFEST'" >>"$BASE/work/$CLAIM_RUN/resume.log" 2>&1
       FINISH_RC=$?
       if [ "$FINISH_RC" -eq 0 ]; then
         FINISH_OK=1
@@ -1146,7 +1160,8 @@ for L in $LANES_ORDER; do
   # gha_next3 落到默认值 "local" —— job_claim 里所有本机记录都是同一个
   # worker，worker_stat 的成功率/连续失败就分不清是哪条 lane，
   # 不健康剔除也就无从谈起（PC 之所以能看到 slot5，是因为它另外传了）。
-  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $SOURCE_ARG $SIZE_ARG $DISK_ARG $BUDGET_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
+  sweep_owner=$(printf '%s' "${EMBYTG_SWEEP_OWNER:-$HOSTNAME}" | sha256sum | cut -c1-16)
+  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_SWEEP_OWNER=$sweep_owner EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $SOURCE_ARG $SIZE_ARG $DISK_ARG $BUDGET_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
     log "CLAIM_TRANSPORT_FAILED lane=$L"
     sleep 2
     if ! ssh_o "pgrep -af 'gha_next3.py.*$RUN_KEY' >/dev/null 2>&1"; then
@@ -1397,6 +1412,7 @@ RUN_TIMES="$LOCAL_MEDIA,$(date +%s)"
 timeout "$TG_DOWNLOAD_TIMEOUT" "$VENV" "$BASE/gha_download.py" --job "$JOB" --out-dir "$MEDIA_DIR" $RESUME_ARGS --chunk-mib 128 >"$WORK/download.log" 2>&1
 DOWNLOAD_RC=$?
 RUN_TIMES+=",$(date +%s),$DOWNLOAD_RC"
+save_run_times
 if [ "$DOWNLOAD_RC" -ne 0 ]; then
   if [ "$DOWNLOAD_RC" -eq 3 ] || [ "$DOWNLOAD_RC" -eq 124 ]; then
     log "DOWNLOAD too slow; see $WORK/download.log"
@@ -1437,6 +1453,7 @@ for attempt in 1 2; do
   timeout "$UPLOAD_OUTER_TIMEOUT" "$VENV" "$BASE/gha_upload.py" --job "$JOB" --media-dir "$MEDIA_DIR" --manifest-out "$WORK/manifest.path" >>"$WORK/upload.log" 2>&1
   UPLOAD_RC=$?
   RUN_TIMES+=",$(date +%s),$UPLOAD_RC"
+  save_run_times
   UPLOAD_ATTEMPTS=$attempt
   if [ "$UPLOAD_RC" -eq 0 ]; then
     UPLOAD_OK=1

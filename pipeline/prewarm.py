@@ -13,11 +13,11 @@
     python3 prewarm.py --limit 5 --dry                # 只看会预热哪些
 """
 import argparse
+import json
 from contextlib import contextmanager
 import fcntl
 import re
 import shutil
-import json
 import os
 import sqlite3
 import subprocess
@@ -31,6 +31,8 @@ PIPE = HERE
 HEAD_MB = 32
 API = "http://127.0.0.1:8080"
 RESERVE = 8 * 1024 ** 3
+WARM_COOLDOWN = 90 * 60
+WARM_STATE = os.path.join(PIPE, 'logs', 'prewarm_state.json')
 
 
 @contextmanager
@@ -71,13 +73,35 @@ def recent_items(hours, limit):
     return rows
 
 
-def file_id_of(name):
+def file_id_of(name, size):
     r = subprocess.run(["docker", "exec", "teldrive-postgres", "psql", "-U", "teldrive",
                         "-d", "teldrive", "-t", "-A", "-c",
-                        "select id from files where kind='file' and name=%s limit 1;"
-                        % ("'" + name.replace("'", "''") + "'")],
+                        "select id,generation from files where kind='file' and status='active' "
+                        "and deleted_at is null and size=%d and name='%s' limit 2;"
+                        % (int(size), name.replace("'", "''"))],
                        capture_output=True, text=True, timeout=20)
-    return (r.stdout or "").strip()
+    rows = r.stdout.splitlines()
+    if not r.returncode and len(rows) == 1 and rows[0].count('|') == 1:
+        return rows[0].split('|')
+
+
+def load_warm_state(now=None):
+    now = int(now or time.time())
+    try:
+        with open(WARM_STATE, encoding='utf-8') as stream:
+            values = json.load(stream)
+        return {key: (int(ts), int(mb)) for key, (ts, mb) in values.items()
+                if 0 <= now - int(ts) < WARM_COOLDOWN}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def save_warm_state(values):
+    os.makedirs(os.path.dirname(WARM_STATE), exist_ok=True)
+    temporary = WARM_STATE + '.tmp'
+    with open(temporary, 'w', encoding='utf-8') as stream:
+        json.dump(values, stream, sort_keys=True)
+    os.replace(temporary, WARM_STATE)
 
 
 def range_length(headers, limit):
@@ -148,7 +172,8 @@ def run(a):
 
     rows = recent_items(a.hours, a.limit)
     print("  最近 %dh 入库 %d 条，开始预热头部 %dMB" % (a.hours, len(rows), a.mb))
-    ok = fail = skip = 0
+    ok = fail = skip = recent = 0
+    state = load_warm_state()
     for rel, size, ts in rows:
         if not a.dry:
             if not disk_ready(a.mb * 1024 ** 2):
@@ -160,9 +185,14 @@ def run(a):
         name = os.path.basename(str(rel or ""))
         if not name:
             continue
-        fid = file_id_of(name)
-        if not fid:
+        identity = file_id_of(name, size) if size else None
+        if not identity:
             skip += 1
+            continue
+        fid, generation = identity
+        key = f'{fid}:{generation}:{size}:{ts}'
+        if state.get(key, (0, 0))[1] >= a.mb:
+            recent += 1
             continue
         if a.dry:
             print("   [dry] %s" % name[:60])
@@ -170,11 +200,16 @@ def run(a):
         good, detail = warm(fid, a.mb)
         if good:
             ok += 1
+            state[key] = (int(time.time()), a.mb)
+            try:
+                save_warm_state(state)
+            except OSError as error:
+                print('预热记录写入失败', error, file=sys.stderr)
             print("   ✔ %-46s %s" % (name[:46], detail))
         else:
             fail += 1
             print("   ✘ %-46s %s" % (name[:46], detail))
-    print("  预热完成：成功 %d / 失败 %d / 未匹配 %d" % (ok, fail, skip))
+    print("  预热完成：成功 %d / 失败 %d / 未匹配 %d / 近期已读 %d" % (ok, fail, skip, recent))
     return 0
 
 

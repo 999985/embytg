@@ -6,6 +6,37 @@ import prewarm
 
 
 class WarmGuard(unittest.TestCase):
+    def test_file_id_cooldown_skips_repeat_reads(self):
+        args = SimpleNamespace(hours=1, limit=2, mb=1, dry=False)
+        with tempfile.TemporaryDirectory() as folder, patch.object(prewarm, 'WARM_STATE', folder + '/state.json'), \
+                patch.object(prewarm, 'recent_items', return_value=[('/a/movie.mkv', 1, 0)]), \
+                patch.object(prewarm, 'file_id_of', return_value=('fid-1', '1')) as identity, \
+                patch.object(prewarm, 'warm', return_value=(True, 'ok')) as read, \
+                patch.object(prewarm, 'disk_ready', return_value=True), \
+                patch.object(prewarm.subprocess, 'run') as service:
+            service.return_value.returncode = 1
+            prewarm.run(args)
+            prewarm.run(args)
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(service.call_count, 2)
+            args.mb = 2
+            prewarm.run(args)
+            identity.return_value = ('fid-1', '2')
+            read.return_value = (False, 'short')
+            prewarm.run(args)
+            read.return_value = (True, 'ok')
+            prewarm.run(args)
+            self.assertEqual(read.call_count, 4)
+            self.assertFalse(prewarm.load_warm_state(int(prewarm.time.time()) + prewarm.WARM_COOLDOWN))
+
+    @patch('prewarm.subprocess.run')
+    def test_ambiguous_identity_is_skipped(self, query):
+        query.return_value.returncode = 0
+        query.return_value.stdout = 'first|2\nsecond|1\n'
+        self.assertIsNone(prewarm.file_id_of('movie', 2))
+        query.return_value.stdout = 'first|2\n'
+        self.assertEqual(prewarm.file_id_of('movie', 2), ['first', '2'])
+
     @patch('prewarm.api_token', return_value='test')
     @patch('prewarm.disk_ready', side_effect=[True, False])
     @patch('prewarm.ur.urlopen')

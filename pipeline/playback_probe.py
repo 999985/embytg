@@ -189,8 +189,17 @@ def main():
         ap.error('n must be positive')
     from prewarm import background_io, disk_ready
     with background_io() as acquired:
-        if not acquired or not disk_ready(64 << 20):
-            print('后台读任务繁忙或磁盘余量不足，推迟采样')
+        if not disk_ready(64 << 20):
+            print('磁盘余量不足，推迟采样')
+            return 0
+        if not acquired:
+            out = {'deferred': 'background_io'}
+            if a.record:
+                clients = active_clients(*emby())
+                out['active_clients'] = sum(clients.values()) if clients is not None else None
+                if clients is not None and disk_ready(64 << 20):
+                    record([], os.path.join(HERE, 'logs', 'playback.sqlite'), clients)
+            print(json.dumps(out) if a.json else '后台读任务繁忙，推迟媒体探测')
             return 0
         return run(a)
 

@@ -105,11 +105,14 @@ def record_cancel(job, reason):
     try:
         import ingest_events
         stage = 'cancelled'
+        try:
+            ingest_events.runner_timeline(job, os.path.join(HERE, '.landings'))
+        except Exception as error:
+            print('cancel timeline unavailable', error, file=sys.stderr)
         if reason in ('source_download_failed', 'download_failed_ours', 'upload_failed',
                       'quality_rejected', 'source_too_slow', 'resume_scan_failed', 'download_throttled'):
             ingest_events.lifecycle(reason, job, os.path.join(HERE, '.landings'))
         ingest_events.lifecycle(stage, job, os.path.join(HERE, '.landings'))
-        ingest_events.runner_timeline(job, os.path.join(HERE, '.landings'))
     except Exception as error:
         print('cancel event unavailable', error, file=sys.stderr)
 
