@@ -22,7 +22,7 @@ docker ps --format '  {{.Names}}\t{{.Status}}' 2>&1 | head -10
 
 echo "[服务]"
 printf '  Emby /System/Info    : '; curl -s -o /dev/null -w '%{http_code}\n' --max-time 5 http://127.0.0.1:8096/System/Info -H "X-Emby-Token: $T" 2>&1
-printf '  teldrive /health     : '; curl -s -o /dev/null -w '%{http_code}\n' --max-time 5 http://127.0.0.1:8080/health 2>&1
+printf '  teldrive /health/ready: '; curl -s -o /dev/null -w '%{http_code}\n' --max-time 5 http://127.0.0.1:8080/health/ready 2>&1
 printf '  Emby 全库(不带UserId): '; for TY in Movie Series Episode; do
   printf '%s=' "$TY"
   curl -s --max-time 15 "http://127.0.0.1:8096/Items?Recursive=true&IncludeItemTypes=$TY&Limit=1" -H "X-Emby-Token: $T" \
