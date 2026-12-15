@@ -315,6 +315,37 @@ def no_runner_process(claim, proc="/proc"):
     return True                             # 活着的只是别的槽 → 这份 claim 的进程确实没了
 
 
+def claim_run_live(run_id, proc="/proc"):
+    """run_id 的活进程证据 —— 与 no_runner_process 同源、方向相反（E653）。
+
+    2026-12-16：`runner_report.claim_live` 还在按进程命令行的脚本字面量匹配，
+    E468 快照 `.run_one.snap.<pid>.sh` 在飞时命不中；纯 bash 阶段
+    （下载/上传衔接、ffprobe、收尾）没有 python 子进程带 run_id → 活 claim 被判
+    「卡单/待核对」（同批文件 claim_reap 与 runner_report 结论相反，E569 同型）。
+    统一从 live_runner_procs 判：
+      ① 任一活 runner/上传进程 argv 带 run_id            → 活
+      ② 非本机槽（slot 不在 _LOCAL_SLOTS）               → 本机看不见，只有 ① 算
+      ③ 读不到 environ 的 runner（unlabeled）            → 保守当活
+      ④ run_id 的槽有活 run_one（快照本体/子进程）        → 活（每槽同时只跑一份）
+    """
+    rid = str(run_id or "")
+    if not rid:
+        return False
+    try:
+        slots, cmds, unlabeled = live_runner_procs(proc)
+    except Exception:                                      # noqa: BLE001
+        return False
+    if any(rid in c for c in cmds):
+        return True
+    m = re.search(r"-slot(\d+)-", rid)
+    slot = m.group(1) if m else ""
+    if slot and _LOCAL_SLOTS and slot not in _LOCAL_SLOTS:
+        return False
+    if unlabeled:
+        return True
+    return (slot or "1") in slots
+
+
 def no_work_dir(claim):
     """本机上它的 work 目录根本不存在 → 从未真正开跑，可安全回收。
 

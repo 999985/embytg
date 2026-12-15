@@ -144,25 +144,23 @@ def load(p, default):
         return default
 
 
-def claim_live(run_id):
-    """这个 claim 在本机还有活的下载/上传进程吗？
+def claim_live(run_id, proc="/proc"):
+    """这个 claim 在本机还有活的 runner/上传进程吗？
 
     2026-11-15：**年龄不是卡单证据，活进程才是「没卡」的证据。**
     实测 辐射 E2 在 TG 限速 0.3 MB/s 下单集要传 1 小时+，claim 年龄 160 分钟，
     报表把它报成「卡单 1」，而 gha_upload 正在传第 190/214 段 —— 照着这条去
-    gha_cancel 会把两个小时的上传直接砍掉。同一天 claim_reap 也因为
-    pgrep 漏了 gha_upload 差点砍掉它，两处判据必须同口径。
+    gha_cancel 会把两个小时的上传直接砍掉。
+
+    E653（2026-12-16）：判据统一走 `claim_reap.claim_run_live`（扫 /proc 认
+    `.run_one.snap.*.sh` 快照本体 + 按槽判活）。旧的进程名字面量查找
+    在快照纯 bash 阶段命中不到 → 活 claim 被报「待核对/卡单」，与 claim_reap 结论相反。
     """
-    rid = str(run_id or "")
-    if not rid:
-        return False
     try:
-        out = subprocess.run(
-            ["pgrep", "-af", "run_one.sh|gha_download|gha_upload|pc_upload"],
-            capture_output=True, text=True, timeout=15).stdout
+        import claim_reap as _CR
+        return _CR.claim_run_live(run_id, proc=proc)
     except Exception:                                      # noqa: BLE001
         return False
-    return rid in out
 
 
 def claim_meta(path):
