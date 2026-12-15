@@ -1986,6 +1986,7 @@ def main():
     # E221：零进展僵死窗。_stall<=0 表示关闭；未设 = 自动按「一段在最慢可活速率
     # 上传完的时间」推算（见 stall_window）。
     _stall_env = os.getenv("EMBYTG_UPLOAD_STALL_SEC")
+    planned_jobs = max(1, min(a.jobs, len(futs)))
     if _stall_env is None:
         _wt_ceil = a.worker_timeout if (a.worker_timeout and a.worker_timeout > 0) \
             else (max(_wt_seen.values()) if _wt_seen else 1800)
@@ -2002,9 +2003,9 @@ def main():
             _stall_rate = 0.0
         if _stall_rate > 0:
             _stall = stall_window_measured(chunk, _stall_rate, _wt_ceil,
-                                           jobs=a.jobs)
+                                           jobs=planned_jobs)
             print("  僵死闸门口径：实测 slot%s %.2fMB/s × %d 并发 × 1.5 → %ds"
-                  % (a.session_slot or "-", _stall_rate, a.jobs, _stall), flush=True)
+                  % (a.session_slot or "-", _stall_rate, planned_jobs, _stall), flush=True)
         else:
             # 2026-12-03：没有实测吞吐时**不能**用 stall_window 的 0.05MB/s 地板
             # 反推出 671s —— 同一份日志里「区段超时=auto」此时取的是 1800s 预算，
@@ -2028,7 +2029,7 @@ def main():
             # ①主判据的闸门（不得比它更早判死）；②一段的字节数（真兜底时用
             # chunk/idle 交上界）。只在这一刻发布，**不含**MD5/RPC 的前置耗时。
             _LEASE.update({"stall_gate": int(_stall), "chunk_bytes": int(chunk),
-                           "jobs": int(a.jobs)})
+                           "jobs": planned_jobs})
     try:
         for fu in _iter_completed(futs, _stall):
             idx, length, session_no = futs[fu]
@@ -2123,7 +2124,8 @@ def main():
         # 于是只能等每个 worker 撞满 1800s 墙钟，一条 lane 白占 30 分钟、产出 0。
         # 实测 2026-11-27 全天 12 次 ZERO_PROGRESS，单次实测 1803s，全部是这条路径。
         _el3 = time.time() - t0
-        _pend = sum(1 for _f in futs if not _f.done())
+        running = sum(future.running() for future in futs)
+        queued = sum(not future.done() and not future.running() for future in futs)
         try:
             save()
         except Exception:                                  # noqa: BLE001
@@ -2138,11 +2140,8 @@ def main():
         # 又撞 600s 闸门。slot2 20:01–20:12 连撞三次，每次白烧 10 分钟 +
         # 一次源站下载。上界直接压到 min(旧值, chunk/T)，下一轮才可能选
         # 16MiB/1 并发，在闸门内真正落地。
-        _bound = 0.0
-        try:
-            _bound = (float(chunk) / max(1.0, float(_el3))) / 1e6
-        except Exception:                                  # noqa: BLE001
-            _bound = 0.0
+        _stall_secs = getattr(_st, "secs", 0) or _el3
+        _bound = stall_rate_bound(chunk, _stall_secs)
         _reported = set()
         try:
             for _fu3, (_i3, _l3, _s3) in futs.items():
@@ -2156,19 +2155,18 @@ def main():
                 _reported.add(_sl3)
                 TP.report(_sl3, False, _bound,
                           "stall_no_part chunk=%dMiB/%ds bound=%.3fMB/s"
-                          % (a.chunk_mib, int(_el3), _bound), cap=True)
+                          % (a.chunk_mib, int(_stall_secs), _bound), cap=True)
         except Exception:                                  # noqa: BLE001
             pass
         if _eta_parts <= 0:
-            print("ZERO_PROGRESS 本轮 %.0fs 内 0 个区段落地（%d 个 worker 在传）"
-                  " —— 判僵死，交回 claim 换号复领" % (_el3, _pend), flush=True)
+            print("ZERO_PROGRESS 本轮 %.0fs 内 0 个区段落地（%d 个 worker 在传，%d 个区段排队）"
+                  " —— 判僵死，交回 claim 换号复领" % (_el3, running, queued), flush=True)
             _rc = 6
         else:
             # 报**停滞时长**，不是整轮时长（见 UploadStalled.secs 注释）
-            _stall_secs = getattr(_st, "secs", _el3)
             print("STALL_NO_PART 连续 %.0fs 无新区段落地（整轮 %.0fs，已落地 %d 段，"
-                  "%d 个 worker 仍挂着）—— 尾巴僵死，manifest 保留交回 claim 续传"
-                  % (_stall_secs, _el3, _eta_parts, _pend), flush=True)
+                  "%d 个 worker 仍挂着，%d 个区段排队）—— 尾巴僵死，manifest 保留交回 claim 续传"
+                  % (_stall_secs, _el3, _eta_parts, running, queued), flush=True)
             _rc = 7
         _STOP["deliberate"] = True
         _kill_workers()

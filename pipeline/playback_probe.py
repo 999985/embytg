@@ -150,6 +150,7 @@ def record(samples, path, clients=None, *, poll_failed=False):
                 for kind, tier, codec, row in samples])
             db.execute('DELETE FROM probe WHERE ts < ?', (now - 90 * 86400,))
             db.execute('CREATE TABLE IF NOT EXISTS client_sample(ts INTEGER, family TEXT, method TEXT, active INTEGER)')
+            db.execute('CREATE INDEX IF NOT EXISTS client_sample_ts ON client_sample(ts)')
             if poll_failed:
                 db.execute('INSERT INTO client_sample VALUES(?,?,?,?)', (now, 'error', 'none', 0))
             elif clients is not None:
@@ -197,6 +198,7 @@ def main():
     ap.add_argument("--kind", default="")
     ap.add_argument("--json", action="store_true")
     ap.add_argument('--record', action='store_true')
+    ap.add_argument('--clients-only', action='store_true', help='Record anonymous playback counts without reading media')
     ap.add_argument('--history-hours', type=int, choices=range(1, 2161), metavar='1..2160')
     a = ap.parse_args()
     if a.history_hours:
@@ -205,6 +207,14 @@ def main():
     if a.n <= 0:
         ap.error('n must be positive')
     from prewarm import background_io, disk_ready
+    if a.clients_only:
+        out = {}
+        if disk_ready(64 << 20):
+            record_poll(*emby(), [], out)
+        else:
+            out['deferred'] = 'disk'
+        print(json.dumps(out))
+        return 0
     with background_io() as acquired:
         if not disk_ready(64 << 20):
             print(json.dumps({'deferred': 'disk'}) if a.json else '磁盘余量不足，推迟采样')

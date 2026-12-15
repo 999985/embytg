@@ -44,10 +44,15 @@ def overview(connection, now):
     codecs = rows(connection, '''select coalesce(nullif(upper(vcodec),''),'未知') label,count(*) amount
         from resource_state group by label order by amount desc''')
     recent = rows(connection, '''with latest as (select tmdb, case kind when 'episode' then 'tv' else 'movie' end kind,
-        max(landed_at) landed,count(*) have from resource_state where tmdb>0 group by tmdb,kind)
+        max(landed_at) landed,count(*) have,sum(size) bytes,count(case when emby_at>0 then 1 end) synced,
+        quality(width,height) resolution,size latest_size from resource_state where tmdb>0 group by tmdb,kind)
         select latest.*, catalog.title, catalog.date, catalog.poster from latest join catalog
         on catalog.tmdb_id=latest.tmdb and catalog.kind=latest.kind order by landed desc limit 12''')
     for item in recent:
+        matches = connection.execute('''select distinct src from source_stat where tmdb=? and size=?
+            and result='ok' and ts between ? and ? limit 2''',
+            (item['tmdb'],item.pop('latest_size'),item['landed']-600,item['landed']+600)).fetchall()
+        item['source'] = matches[0][0] if len(matches)==1 else None
         item['local'] = (item['poster'] or '').startswith('local:')
         if item['local']:
             item['poster'] = ''

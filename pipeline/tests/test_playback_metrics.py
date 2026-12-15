@@ -7,6 +7,18 @@ import playback_probe as probe
 
 
 class PlaybackMetrics(unittest.TestCase):
+    def test_clients_only_never_reads_media(self):
+        for checks in ([True, True], [True, False], [False]):
+            with patch('sys.argv', ['probe', '--clients-only']), \
+                    patch('prewarm.background_io') as lock, patch('prewarm.disk_ready', side_effect=checks), \
+                    patch.object(probe, 'run') as media, patch.object(probe, 'emby', return_value=('base', 'tok')), \
+                    patch.object(probe, 'active_clients', return_value={}) as poll, patch.object(probe, 'record') as write:
+                self.assertEqual(probe.main(), 0)
+                lock.assert_not_called()
+                media.assert_not_called()
+                self.assertEqual(poll.call_count, int(checks[0]))
+                self.assertEqual(write.call_count, int(all(checks)))
+
     def test_busy_io_only_records_sessions_with_disk_headroom(self):
         for checks, clients, expected in [([True, True], {}, 1), ([True, True], None, 1),
                                           ([True, False], {}, 0), ([False], {}, 0)]:

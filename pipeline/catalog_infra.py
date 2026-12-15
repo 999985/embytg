@@ -1,4 +1,6 @@
 import json
+import re
+from contextlib import closing
 from collections import Counter
 import sqlite3
 import os
@@ -116,6 +118,27 @@ def logs(name):
     return entries[::-1]
 
 
+def hermes_usage():
+    try:
+        with closing(sqlite3.connect('file:/root/.hermes/state.db?mode=ro',uri=True,timeout=1)) as source:
+            sessions,calls,tokens = source.execute('''select count(*),sum(api_call_count),sum(input_tokens+output_tokens)
+                from sessions where started_at>=unixepoch()-86400''').fetchone()
+            latest = source.execute('''select model,last_activity_at from sessions where output_tokens>0
+                order by last_activity_at desc limit 1''').fetchone()
+            model = latest[0] if latest and re.fullmatch(r'[a-zA-Z0-9_./-]{1,100}',latest[0] or '') else None
+            return dict(sessions=sessions,calls=calls or 0,tokens=tokens or 0,model=model,last=latest and latest[1])
+    except sqlite3.Error:
+        return None
+
+
+def sample():
+    cpu = list(map(int,Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
+    interfaces = [line.split(':',1)[1].split() for line in Path('/proc/net/dev').read_text().splitlines()[2:]
+                  if line.strip().split(':')[0]!='lo']
+    return dict(total=sum(cpu),idle=cpu[3]+cpu[4],rx=sum(int(row[0]) for row in interfaces),
+                tx=sum(int(row[8]) for row in interfaces),clock=time.monotonic())
+
+
 def report(database,params):
     name = params.get('unit',['hermes-gateway.service'])[0]
     if name not in UNITS:
@@ -124,6 +147,8 @@ def report(database,params):
     disk = shutil.disk_usage('/')
     mounted = any(line.split()[1:3]==['/opt/embytg/mnt/embytg','fuse.rclone']
                   for line in Path('/proc/mounts').read_text().splitlines())
+    if params.get('summary')==['1']:
+        return dict(services=list(services().values()),mounted=mounted,disk=[disk.free,disk.total])
     try:
         entries = logs(name)
     except (OSError,ValueError,KeyError):
@@ -131,4 +156,4 @@ def report(database,params):
     return dict(ts=int(time.time()),unit=name,logs=entries,services=list(services().values()),
                 nodes=catalog_tasks.report(database,{})['nodes'],load=os.getloadavg(),cores=os.cpu_count(),
                 disk=[disk.free,disk.total],memory=[memory['MemAvailable']*1024,memory['MemTotal']*1024],
-                mounted=mounted,media=media_metrics())
+                mounted=mounted,media=media_metrics(),sample=sample(),hermes=hermes_usage() if params.get('panel')==['hermes'] else None)
