@@ -220,10 +220,12 @@ lease_release() {
     log "LEASE_RELEASED slot=$SLOT"
 }
 lease_renew_loop() {
+    [ "$LEASE_SLOT_HELD" = "1" ] || return 0
     ( exec 9>&- 8>&-; while kill -0 $$ 2>/dev/null; do
         sleep 300
+        kill -0 $$ 2>/dev/null || break
         lease_cli renew --slot "$SLOT" --owner "$LEASE_OWNER" --ttl 1800 >/dev/null 2>&1 || true
-      done ) &
+      done ) >/dev/null 2>&1 &
     LEASE_RENEW_PID=$!
 }
 
@@ -1073,7 +1075,7 @@ for L in $LANES_ORDER; do
       date +%s >"$BASE/run/$RUN_KEY.hb" 2>/dev/null || break
       sleep 30
     done
-    rm -f "$BASE/run/$RUN_KEY.hb" 2>/dev/null ) &
+    rm -f "$BASE/run/$RUN_KEY.hb" 2>/dev/null ) >/dev/null 2>&1 &
   RUN_HB_PID=$!
   # 2026-11-30：**外部执行方（个人 PC / 将来的云盒）必须把心跳写到控制面。**
   # 控制面只认 /opt/embytg-runner/run/<run_id>.hb；外部机器的本地心跳控制面看不见，
@@ -1082,7 +1084,7 @@ for L in $LANES_ORDER; do
   # 实测 2026-11-30 slot5（个人 PC）领走国色芳华 S02E14 后掉线，控制面无任何存活证据。
   # 口径统一成「谁跑谁往控制面写」：本机控制面直写（上面那个循环），外部走 ssh_o。
   if [ "${EMBYTG_LOCAL_CONTROL:-0}" != "1" ]; then
-    ( exec 7>&-
+    ( exec 9>&- 8>&- 7>&-
       exec 6>"$ALIVE" 2>/dev/null || exit 0
       while :; do
         if flock -n 6 2>/dev/null; then        # 父进程没了就停
@@ -1091,7 +1093,7 @@ for L in $LANES_ORDER; do
         fi
         ssh_o "mkdir -p /opt/embytg-runner/run && date +%s > /opt/embytg-runner/run/$RUN_KEY.hb" >/dev/null 2>&1
         sleep 60
-      done ) &
+      done ) >/dev/null 2>&1 &
     RUN_HB_REMOTE_PID=$!
   fi
   RUN_HB_PIDS+=("$RUN_HB_PID")
