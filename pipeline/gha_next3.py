@@ -5032,22 +5032,7 @@ def main():
         emit({"ok": False, "reason": "lane_done", "lane": a.lane})
         return 0
 
-    # 2026-11-14（E097）：**队列池化 —— 自己的队列空了就去抢别人的活。**
-    #
-    # 用户原话：「上片应该是随时能上就上，你不上换另一个也一样」。
-    # 原来 lane 和队列是硬绑的：new2 只能领 new、fill 只能领 fill。
-    # 于是 new 队列空了、fill 还有 12 条时，new2 的号只能空转
-    # （今晚实测 NOJOB reason=no_job 出现多次，而 fill/upgrade 都有货）。
-    #
-    # 改成：按优先级依次尝试本 lane 队列 → 其他队列。
-    #   · 优先级：new > fill > upgrade（新剧优先，升级任务不能挤掉新剧）
-    #   · 并发安全不靠分片，靠 claim（同剧有活跃 claim 就跳过）
-    #     + state_key 去重（同一集任何画质已入库就不下）——本来就有
-    #   · 全空才真的 idle
-    _PRIORITY = ("new", "fill", "upgrade")
-    _my = ("new" if a.lane in ("new", "new2", "new3", "new4", "new5")
-           else a.lane)
-    _try = [_my] + [x for x in _PRIORITY if x != _my]
+    _qkind = "new" if a.lane in ("new", "new2", "new3", "new4", "new5") else a.lane
 
     qpath = QUEUE_FILES[a.lane]
     if not os.path.exists(qpath) and a.lane != "new":
@@ -5059,27 +5044,6 @@ def main():
         data = json.load(open(qpath, encoding="utf-8"))
         items = [GS.norm_job(x) for x in (data.get("items") or [])]
 
-    # 本队列空 → 依次尝试其他队列（池化取活）
-    if not items:
-        for _alt in _try[1:]:
-            _ap = QUEUE_FILES.get(_alt)
-            if not _ap or not os.path.exists(_ap):
-                continue
-            try:
-                _d = json.load(open(_ap, encoding="utf-8"))
-                _it = _d.get("items") or []
-            except Exception:                              # noqa: BLE001
-                continue
-            if _it:
-                emit({"ok": True, "pooled_from": _alt, "lane": a.lane})
-                data, items = _d, [GS.norm_job(x) for x in _it]
-                # 不改进程内的 a.lane：后面 claim 写入、日志标签都依赖原 lane，
-                # 改它会让 claim 归属错乱。只借用它的数据。
-                _pooled_from = _alt
-                break
-    # 实际消费的队列类型（可能是池化借来的）
-    _qkind = locals().get("_pooled_from") or (
-        "new" if a.lane in ("new", "new2", "new3", "new4", "new5") else a.lane)
     if _qkind == "new" and not items:
         built = refresh_new_queue()
         if not built.get("ok") and built.get("reason") != "new_builder_cooldown":
@@ -5091,11 +5055,7 @@ def main():
             items = [GS.norm_job(x) for x in (data.get("items") or [])]
     if _qkind == "fill":
         items = A.dedupe_items(items)
-    # 池化借来的活不做分片：分片是按"这条 lane 该看队列的哪一份"设计的，
-    # 借来的活本来就不属于本 lane，硬筛会 KeyError（a.lane 不在映射表里），
-    # 也可能把它筛掉、等于没借到。
-    _pooled = bool(locals().get("_pooled_from"))
-    if _qkind == "new" and not _pooled:
+    if _qkind == "new":
         if os.path.exists(os.path.join(HERE, ".gha_new5_enabled")):
             shards = 5
             shard = {"new": 0, "new2": 1, "new3": 2,
@@ -5567,6 +5527,7 @@ def main():
                      e.actual_gb, e.cap_gb), file=sys.stderr, flush=True)
             continue
         except BadSource as e:
+            skip_reasons["preflight_failed"] = skip_reasons.get("preflight_failed", 0) + 1
             print("source preflight rejected %s: %s" % (
                 e.label[:80], e.reason), file=sys.stderr)
             _escalated = True
@@ -5607,6 +5568,7 @@ def main():
                 _skip_labels.add(e.label)
             continue
         except Exception as e:                             # noqa: BLE001
+            skip_reasons["parse_error"] = skip_reasons.get("parse_error", 0) + 1
             print("lane=%s 解析失败 %s: %s" % (
                 a.lane, item.get("series", "")[:30], str(e)[:160]), file=sys.stderr)
             continue
@@ -5618,8 +5580,11 @@ def main():
             if not skip_charge:
                 attempts += 1
         if not job:
+            if a.lane in ("fill", "upgrade", "upgrade2"):
+                skip_reasons["no_candidate"] = skip_reasons.get("no_candidate", 0) + 1
             continue
         if active_job_duplicate(job, active):
+            skip_reasons["active_duplicate"] = skip_reasons.get("active_duplicate", 0) + 1
             print("active duplicate skipped %s S%02dE%02d" % (
                 job.get("series", "")[:30], int(job.get("season", 0)),
                 int(job.get("ep", 0))), file=sys.stderr)
@@ -5633,7 +5598,6 @@ def main():
         # 永远匹配不到，同一集照样被领走。先按原文精确判，再按 (tmdb,s,e) 归一判。
         if _jk in GS.episode_blocked_set() or GS.episode_blocked_canonical(_jk):
             skip_reasons["ep_backoff"] = skip_reasons.get("ep_backoff", 0) + 1
-            attempts += 1
             continue
         # 2026-11-15：**落 claim 前最后一道闸 —— TMDB 锚点必须真实存在。**
         # 坏锚点是「死循环级」故障：NFO 永远补不出来 → 收尾永远 FAIL →
@@ -5651,7 +5615,6 @@ def main():
                               days=7, reason="tmdb_404")
             except Exception:                              # noqa: BLE001
                 pass
-            attempts += 1
             continue
         # 条目级 claim：同一集只能被一个节点领走，不同节点领不同集。
         # 没有这一层，多节点只是排队（claim 文件按 lane 分，同 lane 只能一个）。
@@ -5660,9 +5623,15 @@ def main():
         # 每次都先下完整个文件再传失败，白白消耗源站配额。
         # 规则：判为不健康的 worker，距上次尝试 ≥10 分钟才允许再试一次（探活），
         # 连续成功会自然恢复（consec_fail 归零）。
+        import re as _re_w
+        _slot_m = _re_w.search(r"slot(\d+)", str(job.get("run_id") or a.run_id or ""))
+        _worker = os.environ.get("EMBYTG_WORKER") or (
+            "slot%s" % _slot_m.group(1) if _slot_m else "local")
+        if os.environ.get("EMBYTG_HOST"):
+            _worker = "%s:%s" % (os.environ["EMBYTG_HOST"], _worker)
         try:
             if os.environ.get("EMBYTG_IGNORE_HEALTH") != "1":
-                _h = GS.worker_health().get(_worker) or {}
+                _h = _health.get(_worker) or {}
                 if _h and not _h.get("healthy", True):
                     if time.time() - int(_h.get("last_ts") or 0) < 600:
                         emit({"ok": False, "reason": "worker_probation",
@@ -5676,16 +5645,9 @@ def main():
         # worker 身份：优先环境变量，其次从 run_id 里的 slotN 推断。
         # PC 的远程调用不会传 EMBYTG_WORKER，但它的 run_id 一定含 slot5，
         # 这样不依赖对方改脚本也能正确归属（用户 2026-11-20 反馈）。
-        import re as _re_w
-        _slot_m = _re_w.search(r"slot(\d+)", str(job.get("run_id") or a.run_id or ""))
-        _worker = os.environ.get("EMBYTG_WORKER") or (
-            "slot%s" % _slot_m.group(1) if _slot_m else "local")
-        if os.environ.get("EMBYTG_HOST"):
-            _worker = "%s:%s" % (os.environ["EMBYTG_HOST"], _worker)
         if not GS.claim_item(_wkey, _worker,
                              run_id=job.get("run_id") or a.run_id):
             skip_reasons["claim_taken"] = skip_reasons.get("claim_taken", 0) + 1
-            attempts += 1
             continue
         # M80：把本轮生效的单集上限落进 claim。下次不必再靠车道日志反推
         # 「1.20GB 上限为什么会建出 5.78GB 的单」——claim 上就写着 cap_gb。

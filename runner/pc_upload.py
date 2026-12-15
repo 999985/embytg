@@ -2041,6 +2041,8 @@ def main():
             parts[idx] = {"part_no": idx, "message_id": msg,
                           "channel_id": store_ch,
                           "plain_size": length, "stored_size": length}
+            if os.environ.get('EMBYTG_UPLOAD_RUN'):
+                parts[idx]['upload_run'] = os.environ['EMBYTG_UPLOAD_RUN']
             done_bytes[0] += length
             if _LEASE:
                 _LEASE["last_part"] = time.time()
@@ -2213,6 +2215,7 @@ def main():
 
     got = sum(p["plain_size"] for p in parts.values())
     mani["done"] = (len(parts) == nreg and got == total)
+    mani['measured_run'] = os.environ.get('EMBYTG_UPLOAD_RUN')
     save()
     el = time.time() - t0
     print("\n== 完成 %d/%d 段 合计 %s / 源 %s  %s  用时 %.1fs ==" % (

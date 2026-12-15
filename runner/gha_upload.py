@@ -108,6 +108,39 @@ def zero_progress(src):
     return not (mani.get("parts") or [])
 
 
+def mp4_layout(path):
+    if os.path.splitext(path)[1].lower() not in ('.mp4', '.mov', '.m4v'):
+        return 'other'
+    try:
+        with open(path, 'rb', buffering=0) as stream:
+            end = os.fstat(stream.fileno()).st_size
+            offset = 0
+            first = None
+            for _ in range(128):
+                stream.seek(offset)
+                header = stream.read(16)
+                if len(header) < 8:
+                    break
+                size = int.from_bytes(header[:4], 'big')
+                kind = header[4:8]
+                minimum = 8
+                if size == 1:
+                    minimum = 16
+                    size = int.from_bytes(header[8:16], 'big')
+                elif size == 0:
+                    size = end - offset
+                if size < minimum or size > end - offset:
+                    break
+                if kind in (b'mdat', b'moov') and size > minimum:
+                    if first and first != kind:
+                        return 'faststart' if first == b'moov' else 'tail_moov'
+                    first = kind
+                offset += size
+    except OSError:
+        pass
+    return 'unknown'
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--job", required=True)
@@ -159,8 +192,10 @@ def main():
     session_slot = upload_session_slot(job)
     if session_slot:
         cmd.extend(["--session-slot", str(session_slot)])
+    layout = mp4_layout(src)
     try:
-        r = subprocess.run(cmd, cwd=HERE, timeout=int(os.getenv("TG_UPLOAD_TIMEOUT", "3600")))
+        r = subprocess.run(cmd, cwd=HERE, timeout=int(os.getenv("TG_UPLOAD_TIMEOUT", "3600")),
+                           env=dict(os.environ, EMBYTG_UPLOAD_RUN=str(job.get('run_id') or '')))
     except subprocess.TimeoutExpired:
         raise SystemExit("pc_upload 超时，保留已完成分片供下次续传")
     if r.returncode != 0:
@@ -203,6 +238,7 @@ def main():
     if mani.get("name") != job["name"]:
         raise SystemExit("manifest.name 与修正后的 job.name 不一致")
     mani.update({
+        "mp4_layout": layout,
         "actual_width": int(job["actual_width"]),
         "actual_height": int(job["actual_height"]),
         "actual_quality": job["actual_quality"],

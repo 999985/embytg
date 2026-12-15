@@ -48,7 +48,14 @@ def _lock():
 
 def is_done(lane):
     lane = _queue_lane(lane)
-    return lane in DONE_FILES and os.path.exists(DONE_FILES[lane])
+    if lane not in DONE_FILES or not os.path.exists(DONE_FILES[lane]):
+        return False
+    try:
+        with open(QUEUE_FILES[lane], encoding="utf-8") as stream:
+            data = json.load(stream)
+        return isinstance(data, dict) and data.get("items") == []
+    except (OSError, ValueError):
+        return False
 
 
 def mark_done(lane, reason, run_id=""):

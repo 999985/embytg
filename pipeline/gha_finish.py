@@ -346,6 +346,31 @@ def journal_path(run_id):
 LANDING_LOG_DIR = os.path.join(HERE, ".landings")
 
 
+def warm_landing(fid):
+    import prewarm
+    try:
+        with prewarm.background_io() as acquired:
+            if acquired:
+                prewarm.warm(fid)
+    except OSError:
+        return
+
+
+def uploaded_bytes(manifest, run_id):
+    if not run_id or manifest.get('measured_run') != run_id or not manifest.get('done'):
+        return None
+    parts = manifest.get('parts') or []
+    if not parts:
+        return None
+    try:
+        sizes = [int(part['plain_size']) for part in parts]
+        if min(sizes) <= 0 or sum(sizes) != int(manifest['total_size']):
+            return None
+        return sum(size for part, size in zip(parts, sizes) if part.get('upload_run') == run_id)
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
 def log_landing(job):
     """入库归因：谁（worker）在什么时间落了哪一集（2026-11-23）。
 
@@ -369,6 +394,12 @@ def log_landing(job):
             "quality": job.get("quality"),
             "size": job.get("size"),
             "rel": job.get("target_rel") or job.get("rel"),
+            "mp4_layout": job.get("mp4_layout", "unknown"),
+            "file_id": job.get("landed_file_id"),
+            "tmdb": job.get("tmdb"),
+            "event": "upgrade_verified" if job.get("upgrade") else "registration_verified",
+            "uploaded_bytes": job.get("uploaded_bytes"),
+            "registration": job.get("registration"),
         }
         with open(os.path.join(LANDING_LOG_DIR, "%s.jsonl" % day), "a",
                   encoding="utf-8") as fh:
@@ -930,6 +961,7 @@ def register_from_manifest(job, manifest):
         if not fid:
             raise RuntimeError("登记后仍找不到 teldrive 文件：%s" % rel)
         verify_td(fid, manifest)
+    job['registration'] = 'existing' if existing else 'created'
     return fid
 
 
@@ -1220,13 +1252,14 @@ def main():
             if job.get("upgrade"):
                 write_journal(job, "complete", {
                     "new_file_id": fid, "dup_rel": dup_rel})
-            log_landing(job)          # 归因：哪个 worker 落了哪一集
+            log_landing(dict(job, landed_file_id=fid,
+                             uploaded_bytes=uploaded_bytes(manifest, job.get('run_id')),
+                             mp4_layout=manifest.get("mp4_layout", "unknown")))
             # 2026-11-24：落库后立刻把这集头部读进 teldrive 缓存（后台线程，不拖慢收尾）。
             # 用户口径「起播要非常舒服」：冷读首字节 1.7~9s，缓存命中 0.009s。
             try:
                 import threading as _th
-                import prewarm as _pw
-                _th.Thread(target=_pw.warm, args=(fid,), daemon=True).start()
+                _th.Thread(target=warm_landing, args=(fid,), daemon=True).start()
             except Exception:                              # noqa: BLE001
                 pass
             GS.record_source_success(job.get("source_label"))

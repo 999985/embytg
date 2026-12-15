@@ -14,9 +14,7 @@ throttled 区间空转（单段 134MB 传不完 → worker 900s 超时 → UPLOA
 ------
 不写死速率，按「剩余预算 ÷ 剩余小时」算出此刻该走多快：
     pace = (daily_gb - used_today) / hours_left
-四个 lane 共用同一个 pace（用最近 60 分钟的实际落地字节比，而不是各算各的，
-否则 4 个 lane 各自放行 → 实际 4 倍速）。预算紧张时只放行 new（净增集数），
-fill/upgrade（洗版）让路：洗版不许抢新增集的配额。
+所有车道共用同一个 pace 和滑动窗口，领取顺序由 runner 决定。
 
 判据是「已经落地多少」，不是「已经领了多少」：landed_at 只在文件落进 teldrive
 后才有，所以下载中的文件还没进账 —— 这是已知偏差，用 slack(1.25) 吸收。
@@ -38,8 +36,7 @@ TG_BUDGET_CFG               .ingest_budget.json 路径
 TG_BUDGET_DAILY_GB          日上限（默认取 cfg）
 TG_BUDGET_SLACK             允许超 pace 的倍数（默认 1.25）
 TG_BUDGET_MIN_STOP_GB       剩余低于此值直接停（默认 1.0）
-TG_BUDGET_MIN_RATE_GB_H     new lane 的速率下限（默认 2.0 GB/h）
-TG_BUDGET_NEW_RESERVE_FRAC  剩余预算低于日上限的这个比例时，非 new lane 停（默认 0.35）
+TG_BUDGET_MIN_RATE_GB_H     共享速率下限（默认 2.0 GB/h）
 TG_BUDGET_WINDOW_SEC        滑动窗口（默认 3600）
 TG_BUDGET_COUNT_INFLIGHT    1/0：在飞 claim 是否从余量里扣（默认 1；0 = 旧行为）
 TG_BUDGET_COMMITTED_WAIT    余量被在飞吃光后的重查间隔秒（默认 600）
@@ -62,7 +59,6 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 PIPE = "/opt/embytg/pipeline"
 DEFAULT_CFG = {"daily_gb": 300.0, "monthly_gb": 10000.0, "safety_gb": 9000.0,
                "month_start": "2026-11-10"}
-NEW_LANES = {"new", "new2", "new3", "new4", "new5"}
 COUNTED_KINDS = ("episode", "movie")
 # _local_slots() 在 evaluate() 里被问三次（今日/窗口/本月），推导结果按进程缓存；
 # 测试改 env 后把 BG._LOCAL_SLOTS_CACHE 置 None 即可重算。
@@ -515,7 +511,6 @@ def evaluate(lane, now=None):
     min_stop = env_f("TG_BUDGET_MIN_STOP_GB", 1.0)
     slack = env_f("TG_BUDGET_SLACK", 1.25)
     min_rate = env_f("TG_BUDGET_MIN_RATE_GB_H", 2.0)
-    reserve_frac = env_f("TG_BUDGET_NEW_RESERVE_FRAC", 0.35)
     window = env_f("TG_BUDGET_WINDOW_SEC", 3600)
 
     day0 = datetime.datetime.combine(datetime.date.fromtimestamp(now),
@@ -616,7 +611,6 @@ def evaluate(lane, now=None):
     claim_cap = max(0.0, remaining_eff)
 
     pace = max(0.0, remaining_eff) / hours_left
-    is_new = lane in NEW_LANES
 
     # 2026-11-16（用户口径）：**不要小时节流，只看日/月总额度。**
     # 原来的 allow = max(pace*slack, min_rate) 把出站压到 ~2GB/h，
@@ -629,15 +623,7 @@ def evaluate(lane, now=None):
     if not _pacing:
         allow = max(remaining_eff, 0.0)
     else:
-        allow = max(pace * slack, 0.0)
-        if is_new:
-            allow = max(allow, min_rate)
-        else:
-            # 洗版让路：预算进入尾部（剩余不足日上限 reserve_frac）时停止非 new lane
-            if remaining_eff < daily * reserve_frac:
-                allow = 0.0
-            else:
-                allow = max(allow * 0.5, 0.5)
+        allow = max(pace * slack, min_rate, 0.0)
 
     out.update({
         "used_today_gb": round(used_today, 2),
@@ -686,9 +672,6 @@ def evaluate(lane, now=None):
                     "wait_sec": cap_wait_to_reset(
                         env_f("TG_BUDGET_MONTH_WAIT", 3600),
                         secs_to_month_reset(now))})
-    elif allow <= 0.0:
-        out.update({"rc": 75, "ok": False, "reason": "reserve_new",
-                    "wait_sec": 900 + random.randint(0, 120)})
     elif _pacing and used_eff >= allow:
         # 2026-12-09（E435）：这条「超速」判据只在开启 pacing 时成立。
         # pacing 关掉时 allow = 日剩余额度（GB/天），而 used_eff 是**滑动窗口落盘量**
