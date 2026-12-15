@@ -114,12 +114,14 @@ def exc_rc(exc):
     status = int(getattr(exc, "status", 0) or 0)
     if status:
         return DL_RC_SRC if status in (404, 410) else DL_RC_THROTTLED
+    if isinstance(exc, (ConnectionError, TimeoutError)) or (isinstance(exc, OSError) and exc.errno is not None):
+        return DL_RC_OURS
     msg = str(exc)
     m = re.search(r"HTTP\s*(\d{3})", msg) or re.search(r"\b(4\d\d|5\d\d)\b", msg)
     if m:
         code = int(m.group(1))
         return DL_RC_SRC if code in (404, 410) else DL_RC_THROTTLED
-    if isinstance(exc, (ConnectionError, TimeoutError)) or _TX_RE.search(msg):
+    if _TX_RE.search(msg):
         return DL_RC_OURS
     # 原因不明 → 保守，与 gha_state.ep_fail_class 的「未知按 src」同一把尺子
     return DL_RC_SRC

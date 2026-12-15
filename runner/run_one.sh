@@ -531,7 +531,11 @@ run_summary() {
       upload)   case "${UPLOAD_RC:-?}" in
                   3)   reason="quota_rest" ;;
                   6)   reason="zero_progress" ;;
-                  7)   reason="eta_too_slow" ;;
+                  7)   case "${UP_ERR:-}" in
+                         *STALL_NO_PART*) reason="stall_no_part" ;;
+                         *ETA_TOO_SLOW*) reason="eta_too_slow" ;;
+                         *) reason="upload_rc_7" ;;
+                       esac ;;
                   8)   reason="no_admin_channel" ;;
                   9)   reason="lease_busy" ;;
                   124) reason="upload_timeout" ;;
@@ -1455,7 +1459,7 @@ if [ "$DOWNLOAD_RC" -ne 0 ]; then
     # 罚源退避（它确实没给），但**不许**把这一集当「缺片」冻 1~30 天。
     log "DOWNLOAD throttled/refused by source (transient); see $WORK/download.log"
     cancel_claim download_throttled --source-failed
-  elif [ "$DOWNLOAD_RC" -eq 8 ]; then
+  elif [ "$DOWNLOAD_RC" -eq 8 ] || [ "$DOWNLOAD_RC" -ge 125 ]; then
     # E581：连接/本地异常（超时/断连/磁盘）—— 我方问题，连源都不罚
     log "DOWNLOAD transport/local failure (ours); see $WORK/download.log"
     cancel_claim download_failed_ours
