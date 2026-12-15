@@ -536,7 +536,7 @@ run_summary() {
       # 混进失败率里。它们都是 exit 0 的正常状态，与 no_job 同类。
       slow_slot_skip|disk_wait|budget_pause|paused) res="idle" ;;
       esac
-      log "RUN_SUMMARY mode=$MODE run=${RUN_KEY:-none} result=$res bytes=$bytes secs=$secs mbps=$mbps attempts=${UPLOAD_ATTEMPTS:-0} reason=$reason"
+      log "RUN_SUMMARY mode=$MODE run=${RUN_KEY:-none} result=$res bytes=$bytes secs=$secs mbps=$mbps attempts=${UPLOAD_ATTEMPTS:-0} reason=$reason lane=${ACTIVE_LANE:-none}"
       }
 
 # 账号级租约：拿到才能用这个 slot 的 session；被别的机器占着就退出，等下一轮。
@@ -1230,7 +1230,8 @@ for L in $LANES_ORDER; do
       break
       ;;
     no_job)
-      log "NOJOB lane=$L reason=$REASON"
+      SKIPS=$($VENV -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]).get("skip_reasons") or {},separators=(",",":"),sort_keys=True))' "$JOB_JSON" 2>/dev/null || echo unknown)
+      log "NOJOB lane=$L reason=$REASON skip_reasons=$SKIPS"
       ;;
     no_session)
       # 2026-12-05：号池只有 slot1/2 两个号，远端 lane（3-6）必须租到其中一个；
