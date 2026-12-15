@@ -34,11 +34,8 @@ def qual_of(doc):
     for a in (doc.document.attributes or []):
         if hasattr(a, "w"):
             w, h = int(getattr(a, "w", 0) or 0), int(getattr(a, "h", 0) or 0)
-            if w >= 3000 or h >= 1800:
-                return "2160p", w, h
-            if w >= 1700 or h >= 1000:
-                return "1080p", w, h
-            return "720p", w, h
+            from quality_gate import qual_from_dims
+            return qual_from_dims(w, h), w, h
     return "1080p", 0, 0
 
 

@@ -48,14 +48,13 @@ PART_RE = re.compile(r"\.part(\d+)$")
 NAME_QUALITY_RE = re.compile(
     r"(?i)(\s+-\s+)(2160p|1440p|1080p|720p|480p|sd)(?:-hq)?(\.[^.]+)$")
 Q_RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "480p": 0, "sd": 0}
-# 与服务器 pipeline/best_pick.py 的新入库兜底线保持一致。
-# 低于该线的文件不上传，避免 PC 先收进库后又被服务器判为待升级。
+# 与服务器 pipeline/quality_gate.py 的 STOCK_MIN_MBPS 保持一致。
+# 这条线决定存量是否会进入 upgrade；1440p 在服务器 STOCK 表中未设阈值，
+# 因此不在 PC 侧额外加严（选源排序/ADMIT 是另一条策略线）。
 QUALITY_FLOOR_MBPS = {
-    "2160p": 3.0,
-    "1440p": 2.0,
-    "1080p": 1.5,
-    "720p": 0.6,
-    "sd": 0.15,
+    "2160p": 2.0,
+    "1080p": 0.8,
+    "720p": 0.4,
 }
 PARTIAL_DIR = os.getenv(
     "TG_PARTIAL_DIR",
@@ -321,6 +320,8 @@ def probe_media(path, fallback_runtime=0):
         dur = float((json.loads(p.stdout).get("format") or {}).get("duration") or 0)
     except Exception:                                          # noqa: BLE001
         dur = 0.0
+    if dur <= 0 and fallback_runtime:
+        dur = float(fallback_runtime)
     # 2026-12-09：字幕也是选片维度。全库实测 83.1% 条目没有字幕轨（外挂 0 条），
     # 内封是唯一可靠来源，落地时必须把字幕轨数记下来，否则选片永远看不见它。
     subs_n, subs_langs = 0, ""
@@ -343,7 +344,6 @@ def probe_media(path, fallback_runtime=0):
         "subs": subs_n,
         "subs_langs": subs_langs,
         "quality": quality_from_dims(width, height),
-        "duration": dur,
         "size": int(os.path.getsize(path)),
         "bitrate_mbps": (int(os.path.getsize(path)) * 8 / dur / 1e6) if dur > 0 else 0.0,
     }
@@ -435,9 +435,16 @@ def probe_and_gate(job_file, payload, job, target):
     判据只有一条：只要这份字节要入库，就必须过一次 ffprobe 和同样的闸 —— 不分它从哪来。
     """
     try:
-        probe = probe_media(target)
+        fallback_runtime = float(job.get("runtime") or 0) / 10_000_000
+        probe = probe_media(target, fallback_runtime=fallback_runtime)
     except Exception as e:  # noqa: BLE001
         raise QualityRejected("真实画质探测失败：%s" % str(e)[:300])
+    floor_ok, floor_reason = quality_floor_verdict(probe)
+    if not floor_ok:
+        raise QualityRejected(
+            "实测码率低于服务器兜底线：%s (%dx%d, %.2fMbps)" % (
+                floor_reason, probe["width"], probe["height"],
+                probe.get("bitrate_mbps") or 0.0))
     actual_rank = Q_RANK.get(probe["quality"], 0)
     # 2026-12-08：**假 4K 入库否决**（用户红线：一票否决）。
     # 以前这里只比分辨率档位不看码率 —— 温暖的弦 S01E01 3820x2160 实际 1.50 Mbps，
@@ -478,9 +485,10 @@ def probe_and_gate(job_file, payload, job, target):
         target = apply_actual_quality(job_file, payload, job, target, probe)
     except Exception as e:  # noqa: BLE001
         raise QualityRejected("真实画质修正失败：%s" % str(e)[:300])
-    print("MEDIA=%s\nSIZE=%d\nACTUAL=%dx%d %s\nSUBS=%d %s" % (
+    print("MEDIA=%s\nSIZE=%d\nACTUAL=%dx%d %s bitrate=%.2fMbps duration=%.1fs\nSUBS=%d %s" % (
         target, os.path.getsize(target), probe["width"],
-        probe["height"], probe["quality"], probe.get("subs", 0),
+        probe["height"], probe["quality"], probe.get("bitrate_mbps") or 0.0,
+        probe.get("duration") or 0.0, probe.get("subs", 0),
         probe.get("subs_langs", "")))
     return target
 

@@ -40,16 +40,15 @@ def _rows(rel):
 def _rank_of(width, height, rel):
     """画质档位：宽度优先（与 tgpipe.parse_quality 同口径）。0=未知。"""
     w, h = int(width or 0), int(height or 0)
-    if w >= 3000 or h >= 1800:
-        return 4
-    if w >= 1700 or h >= 1000:
-        return 3
-    if w >= 1200 or h >= 700:
-        return 2
+    if w and h:
+        from quality_gate import tier_canon
+        return {'sd': 1, '720p': 2, '1080p': 3, '1440p': 3.5, '2160p': 4}[tier_canon(w, h)]
     # 没有探测值时退回文件名标签
     name = str(rel or "").lower()
     if "2160p" in name or "4k" in name:
         return 4
+    if "1440p" in name:
+        return 3.5
     if "1080p" in name:
         return 3
     if "720p" in name:
@@ -86,8 +85,16 @@ def _bigger_exists(rel):
     finally:
         con.close()
     _mw, _mh = (mine or (0, 0))
+    if not _mw or not _mh:
+        return False, my_mb
     my_rank = _rank_of(_mw, _mh, rel)
     for cand_rel, cand_mb, cand_w, cand_h in rows:
+        if not cand_w or not cand_h or not cand_mb:
+            continue
+        if os.path.dirname(cand_rel) != os.path.dirname(rel):
+            continue
+        if not re.match(re.escape(stem) + r'(?=\s|\.|$)', os.path.basename(cand_rel)):
+            continue
         if _better_than(my_rank, my_mb,
                         _rank_of(cand_w, cand_h, cand_rel), cand_mb):
             return True, my_mb

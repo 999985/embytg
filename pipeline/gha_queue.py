@@ -89,7 +89,7 @@ def publish_auto():
                                     "JOB_CLAIM_TTL": os.environ.get("EMBYTG_CLAIM_TTL", "21600")})
         except Exception as e:                               # noqa: BLE001
             print("  %s 调用失败: %s" % (lane, str(e)[:60]))
-            continue
+            return 1
         out = (r.stdout or "").strip()
         # 2026-11-21：gha_next3 每次会打**多行 JSON**（scan_gate_retry / source_budget /
         # no_job / job）。原来取「最后一行」，于是经常拿到 no_job 或 gate 提示，
@@ -115,7 +115,12 @@ def publish_auto():
                         break
                     except Exception:                        # noqa: BLE001
                         continue
-        if cand and cand.get("ok"):
+        if r.returncode or not cand:
+            print("  调度响应异常 %s rc=%d" % (lane, r.returncode))
+            return 1
+        if cand.get('ok') and not cand.get('job'):
+            return 1
+        if cand.get("ok"):
             _j = cand.get("job") or {}
             _sz = int(_j.get("size") or 0)
             _src = str(_j.get("source_label") or "")
@@ -169,7 +174,10 @@ def publish_auto():
             job = cand
             print("  lane %s 领到活" % lane)
             break
-        print("  lane %s 无活（%s）" % (lane, (cand or {}).get("reason") or out[-60:]))
+        reason = cand.get('reason')
+        print("  lane %s 无活（%s）" % (lane, reason or 'bad_json'))
+        if reason not in ('no_job', 'lane_done', 'empty_queue', 'source_budget', 'session_too_slow', 'claimed'):
+            return 1
     if job and job.get("job") and not job.get("source_url"):
         job = job["job"]          # 外层是 {ok, job:{...}}，直链在内层
     if not job or job.get("ok") is False:

@@ -15,6 +15,7 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+import re
 import shutil
 import json
 import os
@@ -44,6 +45,8 @@ def background_io(path='/run/lock/embytg-prewarm.lock'):
 
 
 def disk_ready(request_bytes):
+    if request_bytes <= 0:
+        return False
     try:
         return all(shutil.disk_usage(path).free >= RESERVE + request_bytes
                    for path in ('/', '/opt/embytg/cache', '/var/lib/docker'))
@@ -77,6 +80,17 @@ def file_id_of(name):
     return (r.stdout or "").strip()
 
 
+def range_length(headers, limit):
+    match = re.fullmatch(r'bytes 0-(\d+)/(\d+|\*)', headers.get('Content-Range', '').strip(), re.I)
+    if not match:
+        return 0
+    length = int(match[1]) + 1
+    expected = limit if match[2] == '*' else min(limit, int(match[2]))
+    if length != expected or headers.get('Content-Length', str(length)) != str(length):
+        return 0
+    return length
+
+
 def warm(fid, mb=HEAD_MB):
     remaining = mb * 1024 ** 2
     if remaining <= 0 or not disk_ready(remaining):
@@ -92,14 +106,19 @@ def warm(fid, mb=HEAD_MB):
     try:
         with ur.urlopen(req, timeout=120) as r:
             n = 0
-            if r.status != 206 or not r.headers.get('Content-Range', '').startswith('bytes 0-'):
+            remaining = range_length(r.headers, remaining) if r.status == 206 else 0
+            if not remaining:
                 return False, 'invalid range response'
             while n < remaining:
+                if n and n % (4 << 20) == 0 and not disk_ready(remaining - n):
+                    return False, 'disk guard'
                 b = r.read(min(1 << 20, remaining - n))
                 if not b:
                     break
                 n += len(b)
-        return n > 0, "%.1fMB %.1fs" % (n / 1e6, time.time() - t0)
+        if n != remaining:
+            return False, 'short read %d/%d' % (n, remaining)
+        return True, "%.1fMB %.1fs" % (n / 1e6, time.time() - t0)
     except Exception as e:                                  # noqa: BLE001
         return False, str(e)[:70]
 

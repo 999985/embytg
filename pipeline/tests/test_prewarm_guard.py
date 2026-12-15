@@ -49,3 +49,11 @@ class WarmGuard(unittest.TestCase):
         response.read.return_value = bytes(1048576)
         self.assertTrue(prewarm.warm('test', 1)[0])
         response.read.assert_called_once_with(1048576)
+        response.read.side_effect = [b'x', b'']
+        self.assertFalse(prewarm.warm('test', 1)[0])
+
+    def test_range_response_contract(self):
+        for value, expected in [('bytes 0-3/4', 4), ('bytes 0-2/4', 0), ('bytes 1-4/5', 0),
+                                ('bytes 0-7/20', 8), ('bytes 0-9/20', 0), ('bytes 0-7/*', 8)]:
+            self.assertEqual(prewarm.range_length({'Content-Range': value}, 8), expected)
+        self.assertEqual(prewarm.range_length({'Content-Range': 'bytes 0-7/20', 'Content-Length': '4'}, 8), 0)

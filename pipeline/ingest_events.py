@@ -1,0 +1,83 @@
+import argparse
+import json
+import sqlite3
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent / '.landings'
+
+
+def open_ledger(folder):
+    folder = Path(folder)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    database = sqlite3.connect(folder / 'events.sqlite3', timeout=3)
+    database.executescript('''
+        CREATE TABLE IF NOT EXISTS events (
+            run_id TEXT NOT NULL, stage TEXT NOT NULL, ts INTEGER NOT NULL,
+            payload TEXT NOT NULL, PRIMARY KEY (run_id, stage)
+        );
+        CREATE INDEX IF NOT EXISTS events_time ON events(stage, ts);
+        CREATE TRIGGER IF NOT EXISTS immutable_update BEFORE UPDATE ON events
+        BEGIN SELECT RAISE(ABORT, 'append only'); END;
+        CREATE TRIGGER IF NOT EXISTS immutable_delete BEFORE DELETE ON events
+        BEGIN SELECT RAISE(ABORT, 'append only'); END;
+        CREATE TRIGGER IF NOT EXISTS immutable_replace BEFORE INSERT ON events
+        WHEN EXISTS (SELECT 1 FROM events WHERE run_id=NEW.run_id AND stage=NEW.stage)
+        BEGIN SELECT RAISE(IGNORE); END;
+    ''')
+    return database
+
+
+def append(database, stage, record):
+    run = record.get('run_id')
+    stamp = record.get('ts')
+    if not isinstance(run, str) or not run.strip() or type(stamp) is not int or stamp <= 0:
+        raise ValueError('invalid run_id or timestamp')
+    payload = json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    return database.execute('INSERT INTO events VALUES (?,?,?,?)', (run, stage, stamp, payload)).rowcount
+
+
+def record_event(stage, record, folder=ROOT):
+    with closing(open_ledger(folder)) as database, database:
+        return append(database, stage, record)
+
+
+def lifecycle(stage, job, folder=ROOT):
+    row = {key: job.get(key) for key in ('run_id', 'worker', 'lane', 'tmdb', 'season', 'ep',
+                                         'quality', 'target_rel', 'size', 'source_label')}
+    row['ts'] = int(time.time())
+    try:
+        return record_event(stage, row, folder)
+    except (OSError, ValueError, TypeError, sqlite3.Error) as error:
+        print('event write failed', stage, row['run_id'], error, file=sys.stderr)
+
+
+def reconcile(folder=ROOT):
+    inserted = 0
+    scanned = 0
+    with closing(open_ledger(folder)) as database:
+        for path in sorted(Path(folder).glob('????-??-??.jsonl')):
+            with path.open(encoding='utf-8') as stream, database:
+                for line in stream:
+                    inserted += append(database, 'verified', json.loads(line))
+                    scanned += 1
+        count = database.execute("SELECT count(*) FROM events WHERE stage='verified'").fetchone()[0]
+        return dict(scanned=scanned, inserted=inserted, verified=count)
+
+
+def verified(folder, start, end):
+    path = Path(folder) / 'events.sqlite3'
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as database:
+        return [json.loads(row[0]) for row in database.execute(
+            "SELECT payload FROM events WHERE stage='verified' AND ts BETWEEN ? AND ? ORDER BY ts,run_id",
+            (start, end))]
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--reconcile', action='store_true', required=True)
+    parser.parse_args()
+    print(json.dumps(reconcile()))

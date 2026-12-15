@@ -405,6 +405,23 @@ def runner_events(start, end):
     return sorted(events.values(), key=lambda row: row['ts'])
 
 
+def completion_events(start, end):
+    rows = runner_events(start, end)
+    try:
+        import ingest_events
+        ledger = ingest_events.verified(os.path.join(HERE, '.landings'), start, end)
+    except (ImportError, OSError, sqlite3.Error, ValueError):
+        return rows, 'landings' if rows is not None else 'ledger_estimate'
+    if rows is None:
+        return ledger, 'event_store_unconfirmed'
+    by_run = {row['run_id']: row for row in ledger}
+    if by_run == {row['run_id']: row for row in rows}:
+        return ledger, 'event_store'
+    for row in rows:
+        by_run.setdefault(row['run_id'], row)
+    return sorted(by_run.values(), key=lambda row: row['ts']), 'event_store_mismatch'
+
+
 def upload_totals(events):
     totals = dict(uploaded_bytes=0, unknown=0, zero_bytes=0, measured=0, lanes={})
     for row in events:
@@ -723,8 +740,7 @@ def main():
         rep["done_total"] = 0
         rep["done_today"] = 0
     now = time.time()
-    events = runner_events(now - 86400, now)
-    rep['completion_source'] = 'landings' if events is not None else 'ledger_estimate'
+    events, rep['completion_source'] = completion_events(now - 86400, now)
     rep['uploads_today'] = None
     _rate_src = [stamp for stamp in ep_list if now - 86400 <= stamp <= now]
     if events is not None:

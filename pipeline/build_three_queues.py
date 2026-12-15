@@ -234,7 +234,7 @@ def load_upgrade(limit):
             "size": int(r["size"] or 0),
             "dur": float(r["dur"] or 0),
             # E591：带上实测高（待修条目回写 done 时要用它反推档位）
-            "h": int(r["height"] or 0),
+            "h": int(r["height"] or 0), "w": int(r["width"] or 0),
         }
         # E537（2026-12-12 18:1x）：同一集现在可能有**多份文件**（并存 ` HQ` /
         # 换字节的降级副本 ` 低码` / 洗版 `-HQ`）。旧写法是 dict 直接赋值 =
@@ -325,7 +325,7 @@ def load_upgrade(limit):
             _ck = (_name, int(season), int(ep))
             _prev_best = _cur_mbps.get(_ck)
             if _prev_best is None or _mbps > _prev_best[0]:
-                _cur_mbps[_ck] = (_mbps, int(v.get("h") or 0))
+                _cur_mbps[_ck] = (_mbps, int(v.get("h") or 0), int(v.get("w") or 0))
             if v["rank"] >= 4 and not _is_lowq:
                 continue
             # 2026-12-08：假 4K 持久拒绝 —— 命中过的集不再反复搜源（TTL 30 天）
@@ -466,12 +466,13 @@ def _sweep_repair_done(cur_mbps=None, path=None):
         else:
             mbps, height = float(cur), 0
         tier = str(v.get("tier") or "").strip().lower()
-        if tier not in ("2160p", "1080p", "720p", "sd"):
+        if tier not in ("2160p", "1440p", "1080p", "720p", "sd"):
             # 老条目没存 tier（audit_bitrate_backfill 写的那批 18 条）：
             # 用**实测高**反推档位（与 quality_watch 的 _tier 同口径）；推不出就跳过，
             # 宁可不动，不许误标 done。
-            tier = ("2160p" if height >= 1800 else "1080p" if height >= 1000
-                    else "720p" if height >= 700 else "sd" if height else "")
+            from quality_gate import tier_canon
+            width = cur[2] if height and len(cur) > 2 else 0
+            tier = tier_canon(width or height, height) if height else ''
         import best_pick as bp       # E592：标准档唯一真源（模块内既有写法，见 _std_mbps）
         std = bp.STD.get(tier)
         if std is None:

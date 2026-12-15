@@ -256,7 +256,11 @@ def quality_of(doc):
                 h = int(a.h or 0)
             except (TypeError, ValueError):
                 h = 0
+            if h and getattr(a, 'w', None):
+                from quality_gate import qual_from_dims
+                return qual_from_dims(a.w, h)
             if h >= 2160: return "2160p"
+            if h >= 1440: return "1440p"
             if h >= 1080: return "1080p"
             if h >= 720:  return "720p"
             if h > 0:     return "SD"

@@ -1149,7 +1149,7 @@ def _ordered_sources(g, exclude=None, max_hosts=0, order_labels=None, host_pref=
 
 
 def best_ms(episode):
-    """从一个 episode 的多个 MediaSource 里挑码率最高的那个（2026-12-10）。
+    """按准入、实测档位和码率选择 MediaSource。
 
     lite.cn2gias.uk 等源同一集暴露多个版本（喜羊羊 E56：v0 1.21Mbps/137MB、
     v1 2.63Mbps/286MB）。旧代码 `(episode['MediaSources'] or [{}])[0]` 恒取第一个，
@@ -1162,15 +1162,16 @@ def best_ms(episode):
         return mss[0]
 
     def _rate(ms):
-        br = int(ms.get("Bitrate") or 0)
+        video = next((stream for stream in ms.get('MediaStreams') or [] if stream.get('Type') == 'Video'), {})
+        br = int(video.get('BitRate') or ms.get("Bitrate") or 0)
         if br:
             return br
         sz = int(ms.get("Size") or 0)
-        ticks = int(ms.get("RunTimeTicks") or 0)
+        ticks = int(episode.get('RunTimeTicks') or ms.get("RunTimeTicks") or 0)
         return int(sz * 8 / (ticks / 1e7)) if (sz and ticks) else 0
 
     def _tier_ok(ms):
-        """这个版本的**档位**是否达到该档地板（2160p≥3.0 / 1080p≥1.5 / 720p≥0.6）。
+        """按 quality_gate 的准入规则比较源站版本。
 
         2026-12-13 用户口径：「每个源可能存在多版本，记得考虑」+「画质要高」。
         纯按码率挑会把 2160p 丢掉（源里常有 2160p 6Mbps + 1080p 8Mbps 并存的集，
@@ -1184,18 +1185,10 @@ def best_ms(episode):
                       if s.get("Type") == "Video"), {})
             h = int(v.get("Height") or 0)
             w = int(v.get("Width") or 0)
-            mb = _rate(ms) / 1e6 if ms.get("Bitrate") else (
-                (int(ms.get("Size") or 0) * 8 / (int(ms.get("RunTimeTicks") or 1) / 1e7) / 1e6)
-                if ms.get("Size") and ms.get("RunTimeTicks") else 0.0)
-            if h >= 1800 or w >= 3000:
-                floor, rank = 3.0, 4
-            elif h >= 1000 or w >= 1800:
-                floor, rank = 1.5, 3
-            elif h >= 700:
-                floor, rank = 0.6, 2
-            else:
-                floor, rank = 0.15, 1
-            return (1 if mb >= floor else 0), rank
+            import quality_gate as QG
+            bitrate = _rate(ms)
+            verdict = QG.judge(w, h, bitrate / 1e6 if bitrate else None)
+            return int(verdict['ok']), verdict['rank']
         except Exception:                                      # noqa: BLE001
             return 0, 0
 
@@ -1238,6 +1231,8 @@ def quality_of(episode):
         low = name.lower()
         if "2160p" in low or "4k" in low:
             label, rank = "2160p", 4
+        elif "1440p" in low:
+            label, rank = "1440p", 3
         elif "1080p" in low:
             label, rank = "1080p", 2
         elif "720p" in low:

@@ -593,7 +593,22 @@ class H(http.server.SimpleHTTPRequestHandler):
             body = json.loads(self.rfile.read(ln).decode() or "{}")
         except Exception:                                      # noqa: BLE001
             body = {}
-        if u.path == "/api/v2/watchlist":
+        handlers = {'/api/v2/requests':catalog_v2.edit_requests, '/api/v2/controls':catalog_v2.control_action,
+                    '/api/v2/identity':catalog_v2.identity_action,
+                    '/api/v2/maintenance':catalog_v2.catalog_maintenance.launch}
+        if u.path in handlers:
+            if self.headers.get_content_type() != 'application/json':
+                self.send_error(415)
+                return
+            try:
+                self._json(handlers[u.path](DB,body))
+            except LookupError:
+                self.send_error(409)
+            except (ValueError, TypeError, OverflowError):
+                self.send_error(400)
+            except (sqlite3.Error,OSError):
+                self.send_error(503)
+        elif u.path == "/api/v2/watchlist":
             try:
                 self._json(catalog_v2.watchlist(body))
             except (ValueError, TypeError, OverflowError):

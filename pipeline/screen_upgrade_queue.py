@@ -60,8 +60,7 @@ def load_cache():
             tmdb = int(tmdb)
         except Exception:  # noqa: BLE001
             continue
-        h = int(h or 0)
-        r = 4 if h >= 1800 else 3 if h >= 1400 else 2 if h >= 1000 else 1 if h >= 700 else 0
+        r = QG.rank_of_dims(w, h)
         cur = series_max.get(tmdb, 0)
         if r > cur:
             series_max[tmdb] = r

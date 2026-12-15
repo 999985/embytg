@@ -346,6 +346,11 @@ def journal_path(run_id):
 LANDING_LOG_DIR = os.path.join(HERE, ".landings")
 
 
+def record_stage(stage, job):
+    import ingest_events
+    ingest_events.lifecycle(stage, job, LANDING_LOG_DIR)
+
+
 def warm_landing(fid):
     import prewarm
     try:
@@ -400,12 +405,18 @@ def log_landing(job):
             "event": "upgrade_verified" if job.get("upgrade") else "registration_verified",
             "uploaded_bytes": job.get("uploaded_bytes"),
             "registration": job.get("registration"),
+            "source_label": job.get("source_label"),
         }
+        try:
+            import ingest_events
+            ingest_events.record_event('verified', rec, LANDING_LOG_DIR)
+        except Exception as error:
+            print('verified event write failed', rec['run_id'], error, file=sys.stderr)
         with open(os.path.join(LANDING_LOG_DIR, "%s.jsonl" % day), "a",
                   encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except Exception:                                       # noqa: BLE001
-        pass
+    except Exception as error:
+        print('landing log write failed', job.get('run_id'), error, file=sys.stderr)
 
 
 def write_journal(job, stage, extra=None):
@@ -1079,6 +1090,8 @@ def main():
             raise RuntimeError("清单大小 %d 与源大小 %d 差异过大" % (
                 total, int(job["size"])))
 
+        if manifest.get('done') and total > 0:
+            record_stage('manifest_verified', job)
         with finish_lock(a.lock_wait):
             rel = job["target_rel"]
             target = target_abs(rel)
@@ -1106,6 +1119,7 @@ def main():
                     raise RuntimeError("pre_dup 后 .dup 未进入 teldrive")
 
             fid = register_from_manifest(job, manifest)
+            record_stage('registered', job)
             # 2026-11-13（E028 根因修复）：**通知 Emby 之前**先做 teldrive Range 直读探测。
             # wait_mount_file 只证明「文件出现在 rclone 挂载上」，不证明读得出来；
             # 坏 chunk 的文件被通知给 Emby 后，Emby 的 ffprobe 走 FUSE 读会永久挂起，
@@ -1288,6 +1302,7 @@ def main():
             except Exception:                                 # noqa: BLE001
                 pass
             GS.release_claim(claim_path)
+            record_stage('closed', job)
             try:
                 _wk = GS.item_key(job)
                 GS.release_item(_wk)

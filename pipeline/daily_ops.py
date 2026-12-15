@@ -23,6 +23,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tgpipe as TP                                             # noqa: E402  画质分档唯一真源
 import quality_gate as QG                                       # noqa: E402  E592：达标线唯一真源
+from fix_quality_labels import real_quality as measured_label, tagged_quality
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -870,19 +871,7 @@ def main():
         except Exception:                                            # noqa: BLE001
             _rows = []
 
-        def _real(w, h):
-            w, h = w or 0, h or 0
-            if h > w:                          # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
-                w, h = h, w
-            if w >= 3000 or h >= 1800:
-                return "2160p"
-            if w >= 1700 or h >= 1000:
-                return "1080p"
-            if w >= 1200 or h >= 700:
-                return "720p"
-            # 文件名只有 2160p/1080p/720p/480p 四档；以前这里返回 "SD" 永不等于任何
-            # 标签 → 850x464 这类文件永远判 FAIL，改名也没用（6.6 又把 480p 当成 720p）。
-            return "480p"
+        _real = measured_label
 
         def _rank(q):
             return {"480p": 0, "720p": 1, "1080p": 2, "1440p": 3, "2160p": 4}.get(q, -1)
@@ -893,8 +882,7 @@ def main():
             if not (_w or _h):
                 continue                     # 还没探测到分辨率，不参与判定
             _nm = _rel.split("/")[-1]
-            _tag = ("2160p" if "2160p" in _nm else "1080p" if "1080p" in _nm
-                    else "720p" if "720p" in _nm else "480p" if "480p" in _nm else None)
+            _tag = tagged_quality(_nm)
             if not _tag:
                 continue
             # 只有「名 > 实」（虚高/假 4K）才算故障。名低实高是保守标注：

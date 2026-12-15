@@ -73,6 +73,11 @@ def probe_item(base, tok, it):
     try:
         with urllib.request.urlopen(req, timeout=20) as f:
             code = f.getcode()
+            from prewarm import range_length
+            expected = range_length(f.headers, RANGE_BYTES) if code == 206 else min(
+                RANGE_BYTES, int(f.headers.get('Content-Length', RANGE_BYTES)))
+            if expected <= 0:
+                return None
             first = f.read(1)              # 等第一个字节 = 起播延迟
             t1 = time.monotonic()
             if not first:
@@ -80,10 +85,10 @@ def probe_item(base, tok, it):
             got = 1
             # 硬上限：服务端忽略 Range 返回 200 时也只读到 RANGE_BYTES 就断开，
             # 绝不让一次探测变成整片读（旧 curl 实现在 200 下会下到 max-time）。
-            while got < RANGE_BYTES:
-                chunk = f.read(min(65536, RANGE_BYTES - got))
+            while got < expected:
+                chunk = f.read(min(65536, expected - got))
                 if not chunk:
-                    break
+                    return None
                 got += len(chunk)
             t2 = time.monotonic()
     except Exception:                                          # noqa: BLE001
@@ -129,23 +134,24 @@ def main():
     a = ap.parse_args()
     if a.n <= 0:
         ap.error('n must be positive')
-    if a.record:
-        from prewarm import background_io, disk_ready
-        with background_io() as acquired:
-            if not acquired or not disk_ready(64 << 20):
-                print('后台读任务繁忙或磁盘余量不足，推迟采样')
-                return 0
-            return run(a)
-    return run(a)
+    from prewarm import background_io, disk_ready
+    with background_io() as acquired:
+        if not acquired or not disk_ready(64 << 20):
+            print('后台读任务繁忙或磁盘余量不足，推迟采样')
+            return 0
+        return run(a)
 
 
 def run(a):
     from quality_gate import tier_canon
+    from prewarm import disk_ready
 
     base, tok = emby()
     res = []
     samples = []
     for it in pick(a.n, a.kind):
+        if not disk_ready(64 << 20):
+            break
         source = (it.get('MediaSources') or [{}])[0]
         video = next((stream for stream in source.get('MediaStreams') or [] if stream.get('Type') == 'Video'), {})
         tier = tier_canon(video['Width'], video['Height']) if video.get('Width') and video.get('Height') else 'unknown'

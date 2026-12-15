@@ -454,6 +454,8 @@ def read_claims():
 
 def write_claim(lane, job):
     GS.write_claim(lane, job)
+    import ingest_events
+    ingest_events.lifecycle('claimed', job, os.path.join(HERE, '.landings'))
 
 
 def refresh_new_queue(limit=500, cooldown=3600):
@@ -590,6 +592,67 @@ def save_cursor(lane, value):
         f.write(str(int(value)))
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
+
+
+def priority_path(lane, run_id):
+    owner = 'gha' if run_id.startswith('gha-auto-slot') else str(rate_slot_of(0, run_id))
+    return os.path.join(HERE, 'logs', '.priority-%s-%s.json' % (lane, owner))
+
+
+def pending_higher_lane(lane, run_id):
+    higher = []
+    if lane != 'fill':
+        higher.append('fill')
+    if lane.startswith('new'):
+        higher.extend(name for name in ('upgrade', 'upgrade2') if name in LANES)
+    for name in higher:
+        if os.path.exists(priority_path(name, run_id)):
+            return name
+    return None
+
+
+def sweep_key(item):
+    identity = [item.get(field) for field in ('tmdb', 'series', 'season', 'ep', 'current_rel',
+                                              'current_quality', 'current_size', 'target_quality',
+                                              'source_label', 'source_series_id', 'missing', 'lib', 'dir')]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def fill_batches(items, limit, hot, resident):
+    limit = max(1, limit)
+    for item in items:
+        kept = item_keep_eps(item, resident)
+        episodes = sorted({int(ep) for ep in item.get('missing') or []}, reverse=True)
+        pending = [ep for ep in episodes if ep in kept or not ep_cooled(hot, item, item['season'], ep)]
+        pending.sort(key=lambda ep: ep not in kept)
+        for offset in range(0, len(pending), limit):
+            batch = pending[offset:offset + limit]
+            yield dict(item, missing=batch, _partial_season=len(batch) < len(episodes))
+
+
+def sweep_pending(items, path):
+    try:
+        with open(path, encoding='utf-8') as stream:
+            seen = set(json.load(stream))
+    except (OSError, ValueError, TypeError):
+        seen = set()
+    keys = {id(item): sweep_key(item) for item in items}
+    seen.intersection_update(keys.values())
+    return [item for item in items if keys[id(item)] not in seen], keys, seen
+
+
+def save_sweep(path, seen):
+    if not seen:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temp = path + '.tmp'
+    with open(temp, 'w', encoding='utf-8') as stream:
+        json.dump(sorted(seen), stream)
+    os.replace(temp, path)
 
 
 def _session_speeds(now_min=180):
@@ -3950,6 +4013,8 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
     # series_partial_done 同理，给 12h 短冷却。
     # 不算冷却是「确实还有真缺但本轮没扫到」（max_eps_scan=2 轮转）：
     # 那种情况下一轮会轮到别的集，不能冷却，否则真缺永远补不上。
+    if item.get('_partial_season'):
+        return None
     _missing = [int(x) for x in (item.get("missing") or [])]
     if _missing:
         # 2026-12-03（E3xx）：这一段以前对**队列声明的每一集**再调一次
@@ -4907,6 +4972,10 @@ def main():
 
     stage("lock_acquired")
     _start_lock_watchdog(a.lane)
+    higher = pending_higher_lane(a.lane, a.run_id)
+    if higher:
+        emit({'ok': False, 'reason': 'scan_pending', 'lane': higher, 'requested': a.lane})
+        return 0
 
     if os.path.exists(PAUSE_FILE) and not a.force:
         try:
@@ -5029,6 +5098,7 @@ def main():
             return 0
 
     if LQ.is_done(a.lane) and not a.force:
+        save_sweep(priority_path(a.lane, a.run_id), set())
         emit({"ok": False, "reason": "lane_done", "lane": a.lane})
         return 0
 
@@ -5041,7 +5111,8 @@ def main():
     data = {}
     items = []
     if os.path.exists(qpath):
-        data = json.load(open(qpath, encoding="utf-8"))
+        with open(qpath, encoding="utf-8") as stream:
+            data = json.load(stream)
         items = [GS.norm_job(x) for x in (data.get("items") or [])]
 
     if _qkind == "new" and not items:
@@ -5053,8 +5124,12 @@ def main():
         if os.path.exists(qpath):
             data = json.load(open(qpath, encoding="utf-8"))
             items = [GS.norm_job(x) for x in (data.get("items") or [])]
+    import catalog_controls
+    controls, _control_history = catalog_controls.snapshot(LANE_MODE[a.lane])
     if _qkind == "fill":
-        items = A.dedupe_items(items)
+        requested = catalog_controls.requested_fills(controls)
+        items = A.dedupe_items(items + [GS.norm_job(item) for item in requested])
+    items = catalog_controls.candidates(items, controls)
     if _qkind == "new":
         if os.path.exists(os.path.join(HERE, ".gha_new5_enabled")):
             shards = 5
@@ -5097,6 +5172,7 @@ def main():
                       "detail": "new_shard_empty", "queue_remaining": full_items})
                 return 0
     if not items:
+        save_sweep(priority_path(a.lane, a.run_id), set())
         emit({"ok": False, "reason": "empty_queue", "lane": a.lane})
         return 0
     # 2026-11-14：分片块在 `if a.lane in (...)` 里，某些 lane 不会经过那里，
@@ -5396,6 +5472,7 @@ def main():
         if a.lane in ("new", "new2"):
             items = _apply_series_lock(items)
         if not items:
+            save_sweep(priority_path(a.lane, a.run_id), set())
             emit({"ok": False, "reason": "no_job", "lane": a.lane,
                   "detail": "all_cooldown:%d" % len(_hot)})
             return 0
@@ -5464,11 +5541,22 @@ def main():
             items = _kfirst + [x for x in items if x not in _kfirst]
             print("fill: _keep 代传优先 %d 条（本机已有整集字节）"
                   % len(_kfirst), file=sys.stderr, flush=True)
+    sweep_path = None
+    partial = False
+    if a.lane in ('fill', 'upgrade', 'upgrade2'):
+        if a.lane == 'fill':
+            items = list(fill_batches(items, a.max_eps_scan, _hot, _kall))
+        else:
+            items = [item for item in items if upgrade_cool_key(item) not in _hot]
+        sweep_path = priority_path(a.lane, _rid)
+        items, sweep_keys, seen = sweep_pending(items, sweep_path)
     attempts = 0
     # 2026-11-14：no_job 只告诉我们“试了 N 条都跳过”，不告诉为什么。
     # 排查时只能猜（cooldown？series_active？no_source？）。
     # 这里记一份直方图随 no_job 一起输出。
     skip_reasons = {}
+    items = catalog_controls.prioritize(items, controls, lambda item:
+        not _aset or item.get('source_label') in _aset or item_keep_eps(item, _kall))
     for item in items:
         # 2026-11-14：已按"点名源是否可用"排序。撞到第一个不匹配的就停 ——
         # 继续往下试只会得到 hint_source_busy 或 no_source，前者白耗循环，
@@ -5478,15 +5566,22 @@ def main():
         if item.get("source_label") in _skip_labels:
             continue
         if _aset and item.get("source_label") not in _aset and not item_keep_eps(item, _kall):
-            break
+            if not sweep_path:
+                break
+            if item.get('source_label'):
+                continue
         if attempts >= a.max_attempts:
+            partial = bool(sweep_path)
             break
         # 2026-12-13：**慢号的空转成本要压掉。** 实测 slot2 的 SLOW_SLOT_CAP 只有
         # 0.29GB（该号实测 0.25MB/s），fill 队列里几乎没有 ≤0.29GB 的集，于是它
         # 每轮把 120 次尝试全部扫完仍 no_job，5 分钟一轮地转（日志 11:45/11:50/11:51/11:55）。
         # 上限 0.6GB 以下时 20 次尝试足够判定「这段没有它能领的」，别再烧 100 次源查询。
         if attempts >= 20 and max_bytes and max_bytes <= 600_000_000:
+            partial = bool(sweep_path)
             break
+        if sweep_path:
+            seen.add(sweep_keys[id(item)])
         # 2026-11-14（E088）：预算/租约类跳过不消耗尝试次数。
         # 原来 `attempts += 1` 打在 try_* 之前，实测一轮 10 次机会里 9 次被
         # hint_fetch_failed / hint_source_busy 吃掉（6h 内 81 条），
@@ -5652,6 +5747,8 @@ def main():
         # M80：把本轮生效的单集上限落进 claim。下次不必再靠车道日志反推
         # 「1.20GB 上限为什么会建出 5.78GB 的单」——claim 上就写着 cap_gb。
         job.setdefault("cap_gb", round(float(a.max_size_gb), 3))
+        if sweep_path:
+            save_sweep(sweep_path, set())
         write_claim(a.lane, job)
         mode = "洗版" if job.get("upgrade") else ("补缺" if a.lane == "fill" else "新增")
         broadcast("三线领取[%s/%s]：%s S%02dE%02d，画质=%s，源=%s，频道=%s，会话=%s；"
@@ -5663,8 +5760,11 @@ def main():
         emit({"ok": True, "job": job})
         return 0
 
-    save_cursor(a.lane, (start + attempts) % len(items))
-    emit({"ok": False, "reason": "no_job", "lane": a.lane,
+    if sweep_path:
+        save_sweep(sweep_path, seen if partial else set())
+    elif items:
+        save_cursor(a.lane, (start + attempts) % len(items))
+    emit({"ok": False, "reason": "scan_pending" if partial else "no_job", "lane": a.lane,
           "attempts": attempts, "skip_reasons": skip_reasons})
     return 0
 

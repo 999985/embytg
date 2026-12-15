@@ -397,6 +397,14 @@ def _stage_swap(c):
         for nm, vsql in views.items():
             cc.execute("DROP VIEW IF EXISTS %s" % nm)
             cc.execute(vsql)
+        if cc.execute("select 1 from sqlite_master where name='cat_identity'").fetchone():
+            cc.execute('''update cat_identity set ended=strftime('%s','now'), outcome='superseded'
+                where ended is null and not exists (select 1 from resource_state r where r.path=cat_identity.path
+                and r.size=cat_identity.size and r.landed_at is cat_identity.landed_at and r.kind=cat_identity.kind
+                and coalesce(r.tmdb,0)<=0)''')
+            cc.execute('''update resource_state as r set tmdb=m.tmdb,
+                note=case when r.note='identity_unknown' then null else r.note end
+                from cat_identity m where m.ended is null and r.path=m.path and coalesce(r.tmdb,0)<=0''')
     _tg_write(c, _swap)
 
 def episode_scraped_ts(nfos, rel):
@@ -592,9 +600,10 @@ def status(c):
         n = c.execute("SELECT count(*) FROM resource_state WHERE %s>0" % col).fetchone()[0]
         print("  %-16s %6d  %5.1f%%" % (name, n, n * 100.0 / tot))
     print("=== 画质分布 ===")
-    for r in c.execute("""SELECT CASE
-            WHEN height>=2160 THEN '2160p' WHEN height>=1080 THEN '1080p'
-            WHEN height>=720 THEN '720p' WHEN height>0 THEN 'SD' ELSE '未探测' END q,
+    from quality_gate import qual_from_dims
+    c.create_function('quality_label', 2, qual_from_dims)
+    for r in c.execute("""SELECT CASE WHEN width>0 AND height>0 THEN quality_label(width,height)
+            ELSE '未探测' END q,
             count(*) FROM resource_state GROUP BY q ORDER BY 2 DESC"""):
         print("  %-8s %6d" % (r[0], r[1]))
     print("=== 字幕覆盖（已探测）===")

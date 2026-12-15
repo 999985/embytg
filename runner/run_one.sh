@@ -530,7 +530,7 @@ run_summary() {
       # 2026-12-03：**idle 不等于 fail。** 之前一轮没领到活也记 result=fail，
       # 日检把 no_job 当失败统计，误报「AWS 窗口内失败 5 次」，掩盖真正的上传失败。
       case "$reason" in
-      no_job|idle|lease_busy|capacity_full|quota_rest|source_budget) res="idle" ;;
+      no_job|idle|lease_busy|capacity_full|quota_rest|source_budget|scan_pending) res="idle" ;;
       # E500：**主动让路/按闸门等待也是 idle。** E483 的口径是「result 表达这轮
       # 干了什么」，可 slow_slot_skip（慢号让路）、disk_wait（装不下不领）、
       # budget_pause/paused（额度/暂停）仍被写成 result=fail：slot2 实测每 180s
@@ -1168,6 +1168,7 @@ for L in $LANES_ORDER; do
       log "CLAIM_TRANSPORT_STILL_RUNNING run=$RUN_KEY"
     fi
     ERRORS=1
+    case "$L" in fill|upgrade|upgrade2) ROUND_REASON=claim_transport_failed; exit 1 ;; esac
     continue
   fi
   JOB_JSON="$(json_last "$JOB" 2>/dev/null || echo '{}')"
@@ -1187,7 +1188,7 @@ for L in $LANES_ORDER; do
     log "CLAIMED $SUMMARY"
     break
   fi
-  REASON=$($VENV -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("reason") or d.get("error") or "no_job")' "$JOB_JSON" 2>/dev/null || echo bad_json)
+  REASON=$($VENV -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("reason") or d.get("error") or "bad_json")' "$JOB_JSON" 2>/dev/null || echo bad_json)
   if [ "$L" != "upgrade2" ]; then
     policy note --lane "$(policy_lane "$L")" --result "$REASON"
   fi
@@ -1212,6 +1213,7 @@ for L in $LANES_ORDER; do
     no_queue)
       log "LANE_NO_QUEUE lane=$L"
       ERRORS=1
+      case "$L" in fill|upgrade|upgrade2) ROUND_REASON=$REASON; break ;; esac
       ;;
     paused)
       log "GLOBAL_STOP lane=$L reason=$REASON"
@@ -1230,6 +1232,11 @@ for L in $LANES_ORDER; do
       log "CAPACITY_FULL lane=$L active=$($VENV -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("active","?"))' "$JOB" 2>/dev/null || echo ?)"
       CAPACITY=1
       break
+      ;;
+    scan_pending)
+      log "SCAN_PENDING lane=$L $JOB_JSON"
+      ROUND_REASON=scan_pending
+      exit 0
       ;;
     no_job)
       SKIPS=$($VENV -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]).get("skip_reasons") or {},separators=(",",":"),sort_keys=True))' "$JOB_JSON" 2>/dev/null || echo unknown)
@@ -1256,6 +1263,7 @@ for L in $LANES_ORDER; do
     *)
       log "NOJOB lane=$L reason=$REASON"
       ERRORS=1
+      case "$L" in fill|upgrade|upgrade2) ROUND_REASON=$REASON; break ;; esac
       ;;
   esac
 done

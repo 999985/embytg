@@ -46,27 +46,13 @@ SIDE_EXT = (".nfo", "-poster.jpg", ".srt")
 
 
 def real_quality(w, h):
-    """库内命名口径（与 daily_ops 4.5 / 15.4 完全一致）。
-
-    注意不能用 gha_finish.quality_from_dims —— 它多一个 1440p 档，而库内/文件名
-    只用 2160p|1080p|720p|480p 四档；混用会把 2560 宽的 1080p 全改成 1440p，
-    反而制造新的不一致。
-    """
-    w, h = w or 0, h or 0
-    if h > w:                                  # 竖屏（1080x1920）：1920 行不是 2160p，按短边判档
-        w, h = h, w
-    if w >= 3000 or h >= 1800:
-        return "2160p"
-    if w >= 1700 or h >= 1000:
-        return "1080p"
-    if w >= 1200 or h >= 700:
-        return "720p"
-    # 与 daily_ops 4.5 / 6.6 同口径：文件名只有 480p 档，没有 "SD" 这个标签。
-    return "480p"
+    from quality_gate import tier_canon
+    tier = tier_canon(w, h)
+    return '480p' if tier == 'sd' else tier
 
 
 def tagged_quality(name):
-    for q in ("2160p", "1080p", "720p", "480p"):
+    for q in ("2160p", "1440p", "1080p", "720p", "480p"):
         if q in name:
             return q
     return None

@@ -37,15 +37,21 @@ STD = BP.STD
 
 
 def _tier(rec):
+    import quality_gate as QG
+    try:
+        if int(rec.get('w') or 0) > 0 and int(rec.get('h') or 0) > 0:
+            return QG.tier_canon(rec['w'], rec['h'])
+    except (TypeError, ValueError):
+        pass
     t = (rec.get("tier") or rec.get("tier_qg") or rec.get("quality") or "").lower()
-    for k in STD:
+    for k in QG.RANK:
         if t.startswith(k):
             return k
     try:
         h = int(rec.get("h") or 0)
     except (TypeError, ValueError):
         h = 0
-    return "2160p" if h >= 1800 else "1080p" if h >= 1000 else "720p" if h >= 700 else "sd"
+    return QG.tier_canon(h, h)
 
 
 def read_new(reset=False):

@@ -290,8 +290,8 @@ def cold_files(limit, stats=None):
     return out
 
 
-def probe(host, cpath, timeout):
-    if not disk_ready(64 << 20):
+def probe(host, cpath, timeout, concurrency=1):
+    if not disk_ready(concurrency * (64 << 20)):
         return None
     # 必须调 /bin/ffprobe（= shim 包装层）才会写缓存；调 REAL 真身虽 rc=0 但不落缓存。
     # 12:39 实测踩过：20/20 探测成功但缓存 +0，全被误记进 skip。
@@ -397,7 +397,7 @@ def run(a):
     before = len(glob.glob(os.path.join(CACHE, "*.json")))
     ok = timeout_list = deferred = 0
     with ThreadPoolExecutor(max_workers=a.concurrency) as ex:
-        futs = {ex.submit(probe, h, cp, a.timeout): (h, cp) for h, cp in files}
+        futs = {ex.submit(probe, h, cp, a.timeout, a.concurrency): (h, cp) for h, cp in files}
         for f in as_completed(futs):
             h, cp = futs[f]
             try:

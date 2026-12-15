@@ -470,6 +470,8 @@ def parse_quality(w, h, cap):
             return "720p"
     if "#4k" in txt or "2160" in txt or "4k" in txt:
         return "2160p"
+    if "#1440" in txt or "1440p" in txt:
+        return "1440p"
     if "#1080" in txt or "1080p" in txt:
         return "1080p"
     return "SD"
@@ -563,7 +565,8 @@ def parse_episode(cap):
         return None
     t = cap.replace("\n", " ").strip()
     qual = "2160p" if re.search(r"#\s*4k|\b4K\b|2160p", t, re.I) else \
-           ("1080p" if re.search(r"#\s*1080|1080p", t, re.I) else None)
+           ("1440p" if re.search(r"#\s*1440|1440p", t, re.I) else
+            "1080p" if re.search(r"#\s*1080|1080p", t, re.I) else None)
     # 2026-12-12 新增：`#剧名《英文名》EP203` 这类欧美/国漫发帖格式。
     # 现有分支只认「第X集 / 相册区间 / 综艺日期」，于是 fanrenxiuxian12345、
     # future21999999999 两个源整频道解析出 0 条（实测）。EP 号本身无歧义，
@@ -1187,7 +1190,7 @@ def _file_qual(n):
     E547：只升不降 —— 实测档更低时保留名字档。假 4K 存量由 A2/洗版清，
     不在这道守卫里悄悄把「名 2160p 实 1080p」降成 1080p 去放行新候选。
     """
-    m = re.search(r"(2160p|1080p|720p)", n, re.I)
+    m = re.search(r"(2160p|1440p|1080p|720p)", n, re.I)
     if m:
         q = m.group(1).lower()
     elif re.search(r"2160|4K", n, re.I):
@@ -1208,13 +1211,8 @@ def _stream_qual(x):
     for s in (x.get("MediaStreams") or []):
         if s.get("Type") == "Video":
             h, w = s.get("Height") or 0, s.get("Width") or 0
-            if h >= 1800 or w >= 3000:
-                return "2160p"
-            if h >= 1000:
-                return "1080p"
-            if h >= 700:
-                return "720p"
-            return "SD"
+            from quality_gate import qual_from_dims
+            return qual_from_dims(w, h) if w and h else parse_quality(w, h, '')
     return "*"
 
 
