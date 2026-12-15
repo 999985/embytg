@@ -452,12 +452,13 @@ def read_claims():
     return GS.read_claims()
 
 
-def write_claim(lane, job):
+def write_claim(lane, job, discovered_at=None):
     GS.write_claim(lane, job)
     try:
         import ingest_events
         owner = sweep_owner(str(job.get('run_id') or ''))
-        ingest_events.lifecycle('claimed', dict(job, sweep_owner=owner), os.path.join(HERE, '.landings'))
+        ingest_events.lifecycle('claimed', dict(job, sweep_owner=owner, discovered_at=discovered_at),
+                                os.path.join(HERE, '.landings'))
     except Exception as error:
         print('claim event unavailable', job.get('run_id'), error, file=sys.stderr)
 
@@ -5228,7 +5229,7 @@ def main():
                       "detail": "upgrade_shard_empty",
                       "queue_remaining": full_items})
                 return 0
-    start = load_cursor(a.lane) % len(items)
+    start = 0 if a.lane in ('fill', 'upgrade', 'upgrade2') else load_cursor(a.lane) % len(items)
     items = items[start:] + items[:start]
 
     # 2026-11-13：源站日配额全满时，不要拿 1900 部的 `new` 队列逐条空转
@@ -5622,6 +5623,7 @@ def main():
         # 只统计「真发起源站请求」的条目：下面的 why 若属于未发请求的早退，
         # 记账时退票（见 finally）。
         skip_charge = False
+        discovered_at = int(time.time())
         try:
             if a.lane == "fill":
                 job = try_fill(item, available_labels, leased, min_bytes, max_bytes,
@@ -5792,7 +5794,7 @@ def main():
         job.setdefault("cap_gb", round(float(a.max_size_gb), 3))
         if sweep_path:
             save_sweep(sweep_path, set())
-        write_claim(a.lane, job)
+        write_claim(a.lane, job, discovered_at)
         mode = "洗版" if job.get("upgrade") else ("补缺" if a.lane == "fill" else "新增")
         broadcast("三线领取[%s/%s]：%s S%02dE%02d，画质=%s，源=%s，频道=%s，会话=%s；"
                   "已查 Emby有效季集/state_key/resource/teldrive（任意画质）。" % (

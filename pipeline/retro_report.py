@@ -117,6 +117,12 @@ def throughput(hours=24, now=None, db=None):
 
 _ELAPSED_RE = re.compile(r"\belapsed=([0-9.]+)s")
 
+## 2026-12-15（E637 指挥官）：记账提交（docs/chore/test 前缀）不是修复。
+## 现场：12:45 现网 15 条里 14 条判 True，其中 4 条是 docs 记账（bf8d169 / 456abf7 /
+## 7f0651d / a3c7893）——「修/根因/收口」词根在记账正文里同样出现，于是 fix 占比
+## 14/15=93.3% 虚高成「九成在还债」，第④信号变成常亮。前缀是提交自己声明的身份，
+## 比正文词根更硬：docs/chore/test 一律不算修复（混写 `docs(...)+fix(...)` 也按保守
+## 方向算非修复；要记修复请把代码改动单独成一条 fix 提交）。
 # 2026-12-14（E604）：fix 占比的判据按**本仓实际用词**来。旧正则
 # `\bfix|revert|回滚|修正` 在中文提交上恒 0：24h 15 条里 12 条是修复
 # （E591/E595/E596/E597/E598/E599/E600…），报告却写「fix/revert 0 条」——
@@ -128,6 +134,8 @@ _ELAPSED_RE = re.compile(r"\belapsed=([0-9.]+)s")
 # 掉成「33%」，又是 M43/M35/M5「拿一页样本当全库、给一个自信的错数」。
 # 修法：不再枚举复合词，改认**字级通用修复词根**（中文单字/短词不随具体事故改名而失效），
 # 并由回归测试钉住两个不同时刻的真实 git 窗口 + 现网窗口下限（见 test_e604_git_fix_like）。
+_NON_FIX_PREFIX_RE = re.compile(r"^(?:[0-9a-f]{7,40}\s+)?(docs|chore|test)\b", re.I)
+
 FIX_LIKE_RE = re.compile(
     r"\bfix|revert|回滚|修正|修复|修好|补记|补登|收口|拆|饿死|隐形|白占|白烧|"
     r"白下|误杀|死代码|卡死|不一致|失败|漏|坏|错|止血|只能压小|判死|作废"
@@ -502,6 +510,10 @@ def is_fix_like(subject):
     判据要按本仓实际用词来（修复/补记/补登/收口/拆/饿死/隐形/白占/误杀/判死…）。
     这是 M43/M75/M35 同族：指标不随数据形状更新，给出一个自信的错数。
     """
+    # E637：记账提交的先验身份。`git log --oneline` 形如 `5534802 docs(ops-log): ...`，
+    # hash 可有可无（测试快照常不带）。docs/chore/test 前缀 = 账本/杂务/测试，不算修复。
+    if _NON_FIX_PREFIX_RE.match(str(subject or "")):
+        return False
     return bool(FIX_LIKE_RE.search(str(subject or "")))
 
 

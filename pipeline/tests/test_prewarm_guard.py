@@ -6,6 +6,31 @@ import prewarm
 
 
 class WarmGuard(unittest.TestCase):
+    def test_standalone_read_guard(self):
+        import read_verify
+        from contextlib import nullcontext
+        with patch.object(read_verify, 'background_io') as lock, patch.object(read_verify, 'disk_ready') as disk, \
+                patch.object(read_verify, '_read_windows', return_value=(True, '')) as read:
+            for acquired, ready in [(False, True), (True, False)]:
+                lock.return_value = nullcontext(acquired)
+                disk.return_value = ready
+                with self.assertRaises(BlockingIOError):
+                    read_verify._probe_once('media')
+            read.assert_not_called()
+            lock.return_value = nullcontext(False)
+            with patch.object(read_verify, '_verify_resource', side_effect=lambda *args: read_verify._probe_once('media')):
+                self.assertEqual(read_verify.verify('ingest'), (True, ''))
+            self.assertFalse(read_verify._batch_locked.get())
+            lock.return_value = nullcontext(True)
+            disk.return_value = True
+            self.assertEqual(read_verify._probe_once('media'), (True, ''))
+            lock.reset_mock()
+            with patch('sys.argv', ['verify', '--retry']), \
+                    patch.object(read_verify, 'run', side_effect=lambda args: read_verify._probe_once('media')):
+                self.assertEqual(read_verify.main(), (True, ''))
+            lock.assert_called_once()
+            self.assertFalse(read_verify._batch_locked.get())
+
     def test_file_id_cooldown_skips_repeat_reads(self):
         args = SimpleNamespace(hours=1, limit=2, mb=1, dry=False)
         with tempfile.TemporaryDirectory() as folder, patch.object(prewarm, 'WARM_STATE', folder + '/state.json'), \

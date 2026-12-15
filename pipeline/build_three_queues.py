@@ -10,6 +10,8 @@ It deliberately reuses the project's existing state:
 """
 import argparse
 import datetime
+from contextlib import closing
+from pathlib import Path
 import json
 import os
 import re
@@ -201,6 +203,28 @@ def load_fill():
                                 if str(x.get("season") or "").isdigit() else 0),
                               -len(x["missing"])))
     return items
+
+
+def verified_creations():
+    ledger = Path(DB).parent / '.landings' / 'events.sqlite3'
+    if not ledger.is_file():
+        return set()
+    try:
+        with closing(sqlite3.connect(ledger.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as database:
+            rows = database.execute('''SELECT json_extract(payload, '$.rel'), json_extract(payload, '$.size'),
+                json_extract(payload, '$.tmdb'), json_extract(payload, '$.season'), json_extract(payload, '$.ep')
+                FROM events WHERE stage='verified' AND json_extract(payload, '$.registration')='created' ''')
+            return {tuple(map(str, row)) for row in rows if None not in row}
+    except sqlite3.Error as error:
+        print('upgrade attribution unavailable', error, file=sys.stderr)
+        return set()
+
+
+def debt_priority(item, created):
+    if item['reason'] != 'low_bitrate' or item.get('_pinned') or not item['mbps']:
+        return 0
+    identity = tuple(str(item[field]) for field in ('current_rel', 'current_size', 'tmdb', 'season', 'ep'))
+    return -1 if identity in created else 0
 
 
 def load_upgrade(limit):
@@ -396,7 +420,8 @@ def load_upgrade(limit):
     # 轮换放在码率之前：同优先级内先按每轮种子打散，再「最差的先洗」。
     # 若码率在前，同剧各集码率各不相同 → 每轮排序完全一致，第 4 集以后照样饿死
     # （实测 49 条一直进不去）。
-    candidates.sort(key=lambda x: (x["priority"], _rot(x),
+    created = verified_creations()
+    candidates.sort(key=lambda x: (x["priority"], debt_priority(x, created), _rot(x),
                                    round(float(x.get("mbps") or 0.0), 2),
                                    x["tmdb"], x["season"], x["ep"]))
     # 2026-11-19：原来直接 candidates[:limit]，把「整部剧都没有 2160p」的剧（priority=2）

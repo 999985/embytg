@@ -88,6 +88,11 @@ def lifecycle(stage, job, folder=ROOT):
         row['sweep_owner'] = job['sweep_owner']
     row['ts'] = int(time.time())
     try:
+        observed = job.get('discovered_at')
+        if stage == 'claimed' and type(observed) is int and 0 < observed <= row['ts']:
+            with closing(open_ledger(folder)) as database, database:
+                append(database, 'discovered', dict(row, ts=observed, origin='candidate_probe'))
+                return append(database, stage, row)
         return record_event(stage, row, folder)
     except (OSError, ValueError, TypeError, sqlite3.Error) as error:
         print('event write failed', stage, row['run_id'], error, file=sys.stderr)

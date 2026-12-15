@@ -467,6 +467,10 @@ def write_journal(job, stage, extra=None):
         json.dump(data, f, ensure_ascii=False, indent=1)
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
+    if stage in ('before_pre_dup', 'before_old_rename', 'coexist_keep_old', 'old_dropped'):
+        record_stage(stage, job)
+    elif stage in ('pre_dup_renamed', 'old_renamed'):
+        record_stage('old_already_renamed' if data.get('rename_action') == 'already' else stage, job)
     return path
 
 
@@ -523,6 +527,22 @@ def restore_dup(job):
         os.rename(src, dst)
         moved.append(os.path.basename(dst))
     return "restored:%d" % len(moved)
+
+
+def rollback_pre_dup(job, error):
+    try:
+        outcome = restore_dup(job)
+    except Exception as failure:
+        outcome = 'rollback_failed:%s' % str(failure)[:200]
+        stage = 'rollback_failed'
+    else:
+        stage = 'rolled_back' if outcome.startswith('restored:') else 'rollback_skipped'
+    record_stage(stage, job)
+    try:
+        write_journal(job, stage, {'rollback': outcome, 'error': str(error)[:500]})
+    except Exception as failure:
+        print('rollback journal unavailable', failure, file=sys.stderr)
+    return outcome
 
 
 def _dup_to_drop(job, dup_rel):
@@ -1375,14 +1395,7 @@ def main():
             except Exception:                              # noqa: BLE001
                 target_landed = True                       # PG 不明时不冒险回滚
             if not target_landed:
-                try:
-                    rollback = restore_dup(job)
-                    if rollback.startswith('restored:'):
-                        record_stage('rolled_back', job)
-                    write_journal(job, "rolled_back", {
-                        "rollback": rollback, "error": str(e)[:500]})
-                except Exception as re:                    # noqa: BLE001
-                    rollback = "rollback_failed:%s" % str(re)[:200]
+                rollback = rollback_pre_dup(job, e)
         if claim_path:
             record_stage('finish_failed', job)
             try:

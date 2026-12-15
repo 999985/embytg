@@ -33,6 +33,9 @@ import subprocess
 import sys
 import random
 from prewarm import background_io, disk_ready
+from contextvars import ContextVar
+
+_batch_locked = ContextVar('read_verify_batch_locked', default=False)
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -191,6 +194,15 @@ def _rot_window(tries):
 
 
 def _probe_once(p, windows="all", timeout_factor=6):
+    if _batch_locked.get():
+        return _read_windows(p, windows, timeout_factor)
+    with background_io() as acquired:
+        if not acquired or not disk_ready(48 << 20):
+            raise BlockingIOError('后台读任务繁忙或磁盘余量不足')
+        return _read_windows(p, windows, timeout_factor)
+
+
+def _read_windows(p, windows, timeout_factor):
     """读一次：windows=all 读头/中/尾三窗口，否则只读一个窗口。返回 (ok, err)。"""
     ok, err = True, ""
     # 必须用子进程 + 硬超时：FUSE 上的读会永久阻塞，进程内 read() 没法超时，
@@ -227,6 +239,14 @@ def _probe_once(p, windows="all", timeout_factor=6):
 
 
 def verify(rel, c=None, rotate=False, contended=False):
+    token = _batch_locked.set(True)
+    try:
+        return _verify_resource(rel, c, rotate, contended)
+    finally:
+        _batch_locked.reset(token)
+
+
+def _verify_resource(rel, c=None, rotate=False, contended=False):
     """验一条。返回 (ok, err, ms)。写 read_verify。
 
     E426：rotate=True 只用于 7 天复查（targets 的兜底分支）。理由见 _rot_window：
@@ -477,7 +497,11 @@ def main():
         if not acquired or not disk_ready(48 << 20):
             print('后台读任务繁忙或磁盘余量不足，延后读回验证')
             return 0
-        return run(a)
+        token = _batch_locked.set(True)
+        try:
+            return run(a)
+        finally:
+            _batch_locked.reset(token)
 
 
 def run(a):
