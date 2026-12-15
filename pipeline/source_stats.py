@@ -41,6 +41,9 @@ DDL = """create table if not exists source_stat (
     secs    real
 )"""
 IDX = "create index if not exists source_stat_ts on source_stat(ts)"
+LOCAL_FAILURES = ('pc_register 登记失败', 'post_ingest 失败', '洗版后 Emby 定向刷新未收敛',
+                  'Emby 实测分辨率未收敛', 'teldrive 直读探测失败', '等待收尾锁超时',
+                  'manifest 目标越过已领取', 'tg.db.state_key ')
 
 
 def _conn(write=False):
@@ -93,15 +96,17 @@ def report(days=14):
     con.close()
     agg = {}
     for src, result, reason, mbps, secs in rows:
-        a = agg.setdefault(src, {"n": 0, "ok": 0, "fail": 0, "reasons": {},
+        a = agg.setdefault(src, {"n": 0, "ok": 0, "fail": 0, "local_fail": 0, "reasons": {},
                                  "mbps": [], "secs": []})
         a["n"] += 1
         if result == "ok":
             a["ok"] += 1
         else:
             a["fail"] += 1
+            if (reason or '').startswith(LOCAL_FAILURES):
+                a['local_fail'] += 1
             a["reasons"][reason or "unknown"] = a["reasons"].get(reason or "unknown", 0) + 1
-        if mbps:
+        if result == 'ok' and mbps:
             a["mbps"].append(float(mbps))
         if result == 'ok' and secs is not None and secs > 0:
             a["secs"].append(float(secs))
@@ -111,16 +116,20 @@ def report(days=14):
     out = {}
     for src, a in agg.items():
         rate = a["ok"] / a["n"] if a["n"] else 0.0
+        eligible = a['n'] - a['local_fail']
+        score_rate = a['ok'] / eligible if eligible else None
         med = statistics.median(a["mbps"]) if a["mbps"] else 0.0
         out[src] = {
             "n": a["n"], "ok": a["ok"], "fail": a["fail"],
             "success_rate": round(rate, 3),
+            'local_failures': a['local_fail'],
+            'scored_success_rate': round(score_rate, 3) if eligible else None,
             "median_mbps": round(med, 2),
             "median_secs": round(statistics.median(a["secs"]), 1) if a["secs"] else None,
             "claim_to_finish_samples": len(a["secs"]),
             "top_reasons": dict(sorted(a["reasons"].items(), key=lambda kv: -kv[1])[:3]),
             # 权重：成功率 70% + 码率相对值 30%，烂源自然沉底
-            "weight": round(0.7 * rate + 0.3 * (med / top_mbps if top_mbps else 0), 3),
+            "weight": round(0.7 * score_rate + 0.3 * (med / top_mbps if top_mbps else 0), 3) if eligible else 0.5,
         }
     return {"days": days, "sources": out}
 

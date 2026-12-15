@@ -29,6 +29,7 @@ if _PIPE not in sys.path:
     sys.path.insert(0, _PIPE)
 from pathlib import Path
 import catalog_v2
+import catalog_admin
 import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
 
 PORT = 8899
@@ -484,9 +485,14 @@ class H(http.server.SimpleHTTPRequestHandler):
             self._poster(qs)
             return
         if path.startswith("/api/"):
-            if path.startswith("/api/v2/"):
+            if path.startswith(("/api/v2/", "/api/v3/")):
                 try:
-                    payload = catalog_v2.query(DB, path[8:], qs)
+                    section = path[8:]
+                    if section == 'events':
+                        return catalog_admin.stream(self, DB)
+                    readers = {'title': api_title, 'meta': lambda params: api_meta(), 'coverage': api_coverage,
+                               'audit': lambda params: catalog_admin.audit(DB, params)}
+                    payload = readers[section](qs) if section in readers else catalog_v2.query(DB, section, qs)
                 except (ValueError, KeyError, OverflowError):
                     self.send_error(400)
                     return
@@ -588,41 +594,33 @@ class H(http.server.SimpleHTTPRequestHandler):
         if not (_cookie_auth(self.headers) or self._tok_ok(qs, self.headers)):
             self.send_error(403)
             return
-        if u.path.startswith('/api/v2/'):
+        if u.path.startswith(('/api/v2/','/api/v3/')) or u.path in ('/api/fav','/api/req'):
             if self.headers.get('Sec-Fetch-Site') in ('cross-site','same-site'):
                 self.send_error(403)
                 return
-            if self.headers.get_content_type() != 'application/json':
+            if u.path.startswith(('/api/v2/','/api/v3/')) and self.headers.get_content_type() != 'application/json':
                 self.send_error(415)
                 return
         ln = int(self.headers.get("Content-Length") or 0)
         try:
             body = json.loads(self.rfile.read(ln).decode() or "{}")
         except Exception:                                      # noqa: BLE001
-            body = {}
-        handlers = {'/api/v2/requests':catalog_v2.edit_requests, '/api/v2/controls':catalog_v2.control_action,
-                    '/api/v2/identity':catalog_v2.identity_action,
-                    '/api/v2/maintenance':catalog_v2.catalog_maintenance.launch}
-        if u.path in handlers:
+            body = None
+        handlers = {'requests':catalog_v2.edit_requests, 'controls':catalog_v2.control_action,
+                    'identity':catalog_v2.identity_action, 'maintenance':catalog_v2.catalog_maintenance.launch,
+                    'watchlist':lambda database, data: catalog_v2.watchlist(data),
+                    'fav':lambda database, data: api_toggle('fav', data),
+                    'req':lambda database, data: api_toggle('req', data)}
+        area = u.path[8:] if u.path.startswith(('/api/v2/','/api/v3/')) else u.path[5:] if u.path in ('/api/fav','/api/req') else ''
+        if area in handlers:
             try:
-                self._json(handlers[u.path](DB,body))
-            except LookupError:
-                self.send_error(409)
-            except (ValueError, TypeError, OverflowError):
-                self.send_error(400)
-            except (sqlite3.Error,OSError):
-                self.send_error(503)
-        elif u.path == "/api/v2/watchlist":
-            try:
-                self._json(catalog_v2.watchlist(body))
-            except (ValueError, TypeError, OverflowError):
-                self.send_error(400, "invalid watchlist request")
-            except OSError:
-                self.send_error(503)
-        elif u.path == "/api/fav":
-            self._json(api_toggle("fav", body))
-        elif u.path == "/api/req":
-            self._json(api_toggle("req", body))
+                actor = 'admin' if _cookie_auth(self.headers) else 'api'
+                status, payload = catalog_admin.execute(DB, actor, area, body, handlers[area])
+            except (OSError,sqlite3.Error):
+                return self.send_error(503)
+            if status != 200:
+                return self.send_error(status)
+            self._json(payload)
         else:
             self.send_error(404)
 

@@ -225,9 +225,15 @@ def history():
             event = json.loads(line)
         except ValueError:
             continue
-        events.append({key: event.get(key) for key in ('ts', 'result', 'rc', 'bytes', 'lane', 'slot')})
+        run = event.get('claim')
+        item = {key: event.get(key) for key in ('ts', 'result', 'rc', 'bytes', 'lane', 'slot')}
+        item['taskId'] = run if isinstance(run,str) and re.fullmatch(r'[\w-]{1,128}',run) else None
+        events.append(item)
         if len(events) == 100:
             break
+    stages = job_stages([dict(run_id=item['taskId']) for item in events], detailed=True)
+    for item in events:
+        item['stages'] = stages[item['taskId']]
     return events
 
 
@@ -278,10 +284,13 @@ def followup(connection, now):
 
 LEDGER = Path('/opt/embytg/pipeline/.landings/events.sqlite3')
 STAGES = {'claimed':'已领取','manifest_verified':'分片已核验','registered':'已登记','index_pending':'等待索引',
-          'verified':'已核验','closed':'已收尾','cancelled':'已取消','source_download_failed':'来源下载失败'}
+          'verified':'已核验','closed':'已收尾','cancelled':'已取消','source_download_failed':'来源下载失败',
+          'local_check':'检查本地文件','downloading':'获取来源','media_ready':'媒体就绪',
+          'download_stage_failed':'获取失败','uploading_1':'开始上传','uploading_2':'再次上传',
+          'upload_attempt_1_failed':'首次上传失败','upload_attempt_2_failed':'再次上传失败','uploaded':'上传结束'}
 
 
-def job_stages(entries):
+def job_stages(entries, detailed=False):
     runs = {entry['run_id'] for entry in entries if entry['run_id']}
     result = defaultdict(list)
     if not runs:
@@ -291,20 +300,25 @@ def job_stages(entries):
             placeholders = ','.join('?' for run in runs)
             for run,stage,stamp in ledger.execute(f'select run_id,stage,ts from events where run_id in ({placeholders}) order by ts,rowid',tuple(runs)):
                 if stage in STAGES:
-                    result[run].append(dict(label=STAGES[stage],ts=stamp))
+                    event = dict(label=STAGES[stage],ts=stamp)
+                    if detailed:
+                        event.update(taskId=run,stage=stage)
+                    result[run].append(event)
     except sqlite3.Error:
         result.clear()
     return result
 
 
-def tasks(connection, now):
+def active_jobs(connection, now):
     jobs = []
     entries = rows(connection, 'select key,worker,ts,run_id from job_claim where ts+ttl>? order by ts desc', (now,))
-    stages = job_stages(entries)
+    stages = job_stages(entries, detailed=True)
     for entry in entries:
         entry['stages'] = stages[entry['run_id']]
-        entry.update(transfer(entry.pop('run_id'), entry['worker'], entry['ts'], now))
+        run = entry.pop('run_id')
+        entry.update(transfer(run, entry['worker'], entry['ts'], now))
         key = entry.pop('key')
+        entry['taskId'] = run or 'claim-' + hashlib.sha256(f"{key}:{entry['ts']}".encode()).hexdigest()[:20]
         match = re.search(r'id:(\d+)', key)
         episode = re.search(r'S\d+E\d+', key, re.I)
         kind = 'tv' if key.startswith('tv|') else 'movie'
@@ -312,6 +326,11 @@ def tasks(connection, now):
         title = connection.execute('select title from catalog where tmdb_id=? and kind=?', (ident, kind)).fetchone()
         jobs.append(dict(entry, title=title[0] if title else f'TMDB {ident}' if ident else '待匹配',
                          episode=episode[0] if episode else '', tmdb=ident, kind=kind))
+    return jobs
+
+
+def tasks(connection, now):
+    jobs = active_jobs(connection, now)
     workers = rows(connection, '''select worker,ok,fail_worker,fail_source,fail_auth,last_ts,consec_fail
         from worker_stat order by last_ts desc''')
     states, changes = catalog_controls.snapshot('worker')

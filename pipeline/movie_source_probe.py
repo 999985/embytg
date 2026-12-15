@@ -125,7 +125,14 @@ def _login(src):
         if code == 200:
             _SESS[lab] = (_base, _arch)
             return _SESS[lab]
-        # 存档 token 失效 → 继续走下面的正常登录流程（不要在这里 return）
+        # E636：只有 401 才等于「token 失效」。403/404/500/0 是 /Users/Me 这个端点
+        # 在魔改站上本身不给（cf.sfcj/yuntv/xqd=403、ct/bangumi/ibukifuko=500），
+        # 拿它判 token 会把好 token 判死 → 每探一次重登一次（撞账号级登录限流）。
+        # 这些码一律沿用存档 token，让真正的搜索请求去说话。
+        if code != 401:
+            _SESS[lab] = (_base, _arch)
+            return _SESS[lab]
+        # 存档 token 401 → 继续走下面的正常登录流程（不要在这里 return）
     # 429 = 被限流，别继续试（会把账号彻底锁死）：冷却 15 分钟
     if _cool_get(lab) > time.time():
         SRC_STATUS[lab] = "限流冷却中"
