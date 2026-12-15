@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import time
+from urllib.error import HTTPError, URLError
 import catalog_controls
 import catalog_maintenance
 import hashlib
@@ -276,10 +277,13 @@ def followup(connection, now):
     for item in failures:
         key = f"{item['tmdb']}:{item['season']}:{item['ep']}"
         pattern = re.compile(rf"S0*{int(item['season'] or 0)}E0*{int(item['ep'])}(?!\d)",re.I)
-        copies = [sync for rel,sync in connection.execute(
-            "select rel,emby_at from resource_state where tmdb=? and kind='episode'",(item['tmdb'],))
+        versions = [(sync,landed) for rel,sync,landed in connection.execute(
+            "select rel,emby_at,landed_at from resource_state where tmdb=? and kind='episode'",(item['tmdb'],))
             if pattern.search(Path(rel or '').name)]
+        copies = [sync for sync,landed in versions]
         item.update(copies=len(copies),synced=sum(bool(sync) for sync in copies),state=states.get(item['target']))
+        item['reconciled'] = bool(copies and all(copies) and item['category'] in ('媒体库同步','入库登记')
+                                  and max(landed or 0 for sync,landed in versions)>=item['ts']-1800)
         if item['queue']=='upgrade' and re.fullmatch(r'[1-9]\d*:[1-9]\d*:[1-9]\d*',key):
             item.update(upgradeKey=key,upgrade=upgrades.get(key),paused=upgrades.get(str(item['tmdb']),{}).get('action')=='pause')
         elif not copies and item['queue']!='upgrade' and catalog_controls.fill_item(connection,key):
@@ -717,6 +721,13 @@ def identity_key(item):
 def identity_action(database, body):
     if not isinstance(body,dict) or body.get('action') not in ('link','undo'):
         raise ValueError
+    if body['action']=='link':
+        if not valid_ids([body.get('tmdb')]) or not isinstance(body.get('target'),str):
+            raise ValueError
+        with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True,timeout=3)) as source:
+            source.row_factory=sqlite3.Row
+            candidate=find_identity_candidate(source,body)
+        verify_identity_candidate(candidate,body['tmdb'])
     with contextlib.closing(sqlite3.connect(database,timeout=3)) as connection, connection:
         connection.row_factory = sqlite3.Row
         connection.execute('begin immediate')
@@ -738,21 +749,69 @@ def identity_action(database, body):
                 raise LookupError
             connection.execute("update cat_identity set ended=?,outcome='undo' where id=?",(now,mapping['id']))
         else:
-            if not valid_ids([body.get('tmdb')]) or not isinstance(body.get('target'),str):
-                raise ValueError
-            missing = connection.execute("select * from resource_state where kind in ('movie','episode') and coalesce(tmdb,0)<=0")
-            item = next((row for row in missing if identity_key(row)==body['target']),None)
-            if not item:
-                raise LookupError
-            match = connection.execute('select title from catalog where kind=? and tmdb_id=? and title=?',
-                ('tv' if item['kind']=='episode' else 'movie',body['tmdb'],item['title'])).fetchone()
-            if not match or not item['size'] or not item['path']:
+            item = find_identity_candidate(connection,body)
+            if item['title']!=candidate['title']:
                 raise LookupError
             connection.execute('''insert into cat_identity(path,kind,size,landed_at,title,tmdb,original,note,ts)
                 values(?,?,?,?,?,?,?,?,?)''',(item['path'],item['kind'],item['size'],item['landed_at'],item['title'],body['tmdb'],item['tmdb'],item['note'],now))
             connection.execute('''update resource_state set tmdb=?,note=case when note='identity_unknown' then null else note end
                 where path=?''',(body['tmdb'],item['path']))
         return dict(changed=1)
+
+
+def find_identity_candidate(connection,body):
+    missing = connection.execute("select * from resource_state where kind in ('movie','episode') and coalesce(tmdb,0)<=0")
+    item = next((row for row in missing if identity_key(row)==body['target']),None)
+    if not item or not item['size'] or not item['path']:
+        raise LookupError
+    match = connection.execute('select 1 from catalog where kind=? and tmdb_id=? and title=?',
+        ('tv' if item['kind']=='episode' else 'movie',body['tmdb'],item['title'])).fetchone()
+    if not match:
+        raise LookupError
+    return item
+
+
+def verify_identity_candidate(item,ident):
+    from catalog import _tmdb
+    kind = 'tv' if item['kind']=='episode' else 'movie'
+    try:
+        metadata = _tmdb(f'/{kind}/{ident}',append_to_response='alternative_titles')
+    except HTTPError as error:
+        if error.code==404:
+            raise LookupError('TMDB 编号不存在') from error
+        raise OSError('TMDB 暂不可用') from error
+    except (URLError,TimeoutError,ValueError) as error:
+        raise OSError('TMDB 暂不可用') from error
+    title,_,year = (item['title'] or '').rpartition(' (')
+    if not re.fullmatch(r'\d{4}\)',year):
+        title,year=item['title'],''
+    date=metadata.get('first_air_date' if kind=='tv' else 'release_date') or ''
+    aliases=metadata.get('alternative_titles') or {}
+    names=[metadata.get(key) for key in ('title','original_title','name','original_name')]
+    names.extend(entry.get('title') for entry in (aliases.get('results') or aliases.get('titles') or []))
+    normalize=lambda value: ' '.join((value or '').split()).casefold()
+    if metadata.get('id')!=ident or (year and date[:4]!=year[:4]) or normalize(title) not in map(normalize,names):
+        raise LookupError('TMDB 片名、类型或年份与文件不符')
+    return dict(title=metadata.get('name') or metadata.get('title'),date=date,tmdb=ident)
+
+
+def identity_lookup(database,params):
+    try:
+        body=dict(target=params.get('target',[''])[0],tmdb=int(params.get('tmdb',['0'])[0]))
+    except (TypeError,ValueError,OverflowError) as error:
+        raise ValueError from error
+    if not valid_ids([body['tmdb']]):
+        raise ValueError
+    with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True,timeout=3)) as source:
+        source.row_factory=sqlite3.Row
+        try:
+            candidate=find_identity_candidate(source,body)
+        except LookupError:
+            return dict(verified=False,reason='文件状态已变化，请刷新认片清单')
+    try:
+        return dict(verified=True,**verify_identity_candidate(candidate,body['tmdb']))
+    except LookupError as error:
+        return dict(verified=False,reason=str(error))
 
 
 def missing_resources(connection,kind):
@@ -839,6 +898,8 @@ def review(connection, params, now):
 
 
 def query(database, section, params):
+    if section=='identity-lookup':
+        return identity_lookup(database,params)
     if section == 'maintenance':
         with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
             return dict(catalog_maintenance.dashboard(),sync=sync_report(connection))

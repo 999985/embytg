@@ -1,13 +1,17 @@
 import hashlib
 import json
+import logging
+import os
 import re
 import sqlite3
 import threading
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 import catalog_admin
+import catalog_controls
 import catalog_health as health
 import catalog_tasks as tasks
 import catalog_v2
@@ -44,6 +48,8 @@ def candidates(database):
             'select key from job_claim where ts+ttl>unixepoch()')}
     delays = gha_state.episode_blocked_index()
     for item in failures:
+        if item.get('reconciled'):
+            continue
         if (item['state'] or {}).get('action')=='checked':
             continue
         ident,season,episode = (item[key] for key in ('tmdb','season','ep'))
@@ -79,6 +85,7 @@ def candidates(database):
             if version:
                 add(entry['name'],'登记后缺索引','rescan',dict(run=run,revision=target[1],rel=target[0],token=version[0]),'#upload')
     report = health.report(database,{})
+    review_states = catalog_controls.snapshot('review')[0]
     for item in report['items']:
         name = Path(item['rel']).name
         key = dict(token=item['target'],rel=item['rel'])
@@ -87,10 +94,23 @@ def candidates(database):
         elif item['difference']==3:
             add(name,'仅 Emby 存在','manual',key,'#health?tab=extra','请核对路径')
         elif not item['tmdb']:
-            add(name,'缺少 TMDB 编号','manual',key,'#review','请人工认片')
+            with closing(health.reader(database)) as source:
+                row = source.execute('select kind,lib,rel,size,landed_at from resource_state where rel=?',(item['rel'],)).fetchone()
+            state = review_states.get(catalog_v2.identity_key(row),{}) if row else {}
+            if state.get('action')!='ignore':
+                add(name,'缺少 TMDB 编号','manual',key,'#review?panel=identity&q='+quote(name),'请核对候选，或标记待补编号')
+                items[next(reversed(items))]['state']=state
         elif not item['synced'] or item['difference'] or item['incomplete']:
             add(name,'索引或媒体信息异常','manual',key,'#health','请核对资源健康记录')
-    return items
+    return dict(sorted(items.items(),key=lambda entry: (bool(entry[1]['block']),priority(entry[1]))))
+
+
+def priority(item):
+    if item['cause'] in ('读回失败','登记后缺索引') or item['operation']=='fill':
+        return 1
+    if item['operation']=='verify' or item['cause'] in ('缺少 TMDB 编号','入库登记','媒体库同步'):
+        return 2
+    return 3
 
 
 def check(source,row):
@@ -126,7 +146,7 @@ def report(database,params):
                 record['result'] = '服务中断，请复核后重试'
             record.pop('evidence')
             history.append(record)
-    return dict(items=[{key:value for key,value in item.items() if key!='details'} for item in items.values()],
+    return dict(items=[dict({key:value for key,value in item.items() if key!='details'},priority=priority(item)) for item in items.values()],
                 history=history,busy=database in health.ACTIVE)
 
 
@@ -212,3 +232,30 @@ def launch(database,body):
             health.ACTIVE.discard(database)
             raise
     return dict(changed=len(batch),submitted=True)
+
+
+def automatic_once(database):
+    if database in health.ACTIVE:
+        return
+    with store(database) as journal:
+        recent = {row[0] for row in journal.execute('select distinct target from repairs where started>unixepoch()-86400')}
+        recent.update(row[0] for row in journal.execute("select distinct target from actions where area='repairs' and actor='system' and ts>unixepoch()-86400"))
+        used = journal.execute("""select coalesce(sum(json_extract(result,'$.changed')),0) from actions
+            where area='repairs' and actor='system' and status=200 and ts>unixepoch()-86400""").fetchone()[0]
+    budget = max(0,int(os.environ.get('EMBYTG_AUTO_REPAIR_LIMIT','6')))-used
+    if budget <= 0:
+        return
+    targets = [item['target'] for item in candidates(database).values()
+               if item['operation'] in ('fill','rescan','verify') and not item['block'] and item['target'] not in recent][:min(3,budget)]
+    if targets:
+        catalog_admin.execute(database,'system','repairs',dict(action='repair',ids=targets,retries=0),launch)
+
+
+def automatic_loop(database):
+    interval = int(os.environ.get('EMBYTG_AUTO_REPAIR_INTERVAL','900'))
+    while interval > 0:
+        try:
+            automatic_once(database)
+        except (OSError,sqlite3.Error,ValueError,LookupError):
+            logging.exception('Automatic resource repair check failed')
+        time.sleep(interval)

@@ -717,6 +717,7 @@ class H(http.server.SimpleHTTPRequestHandler):
 def main():
     socketserver.TCPServer.allow_reuse_address = True
     with socketserver.ThreadingTCPServer(("0.0.0.0", PORT), H) as srv:
+        threading.Thread(target=catalog_repairs.automatic_loop,args=(DB,),daemon=True).start()
         print("  webapp on :%d" % PORT)
         sys.stdout.flush()
         srv.serve_forever()
