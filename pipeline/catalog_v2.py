@@ -14,6 +14,7 @@ import catalog_controls
 import catalog_maintenance
 import hashlib
 import quality_gate
+import identity_notes as IDN   # E656：「TMDB 无此片」唯一词表
 
 
 _lock = threading.Lock()
@@ -748,9 +749,10 @@ def identity_action(database, body):
             if not mapping:
                 raise LookupError
             changed = connection.execute('''update resource_state set tmdb=:original,
-                note=case when :outcome='no_tmdb' then 'identity_unknown'
-                          when note is null and :note='identity_unknown' then :note else note end
-                where path=:path and size=:size and landed_at is :landed_at and kind=:kind and tmdb is :tmdb''',dict(mapping))
+                note=case when :outcome='no_tmdb' then '%s'
+                          when note is null and :note in %s then '%s' else note end
+                where path=:path and size=:size and landed_at is :landed_at and kind=:kind and tmdb is :tmdb'''
+                % (IDN.NO_TMDB_NOTE, IDN.NO_TMDB_SQL_IN, IDN.NO_TMDB_NOTE), dict(mapping))
             if changed.rowcount!=1:
                 raise LookupError
             connection.execute("update cat_identity set ended=?,outcome='undo' where id=?",(now,mapping['id']))
@@ -762,8 +764,8 @@ def identity_action(database, body):
                                (now,item['path']))
             connection.execute('''insert into cat_identity(path,kind,size,landed_at,title,tmdb,original,note,ts)
                 values(?,?,?,?,?,?,?,?,?)''',(item['path'],item['kind'],item['size'],item['landed_at'],item['title'],body['tmdb'],item['tmdb'],item['note'],now))
-            connection.execute('''update resource_state set tmdb=?,note=case when note='identity_unknown' then null else note end
-                where path=?''',(body['tmdb'],item['path']))
+            connection.execute('''update resource_state set tmdb=?,note=case when note in %s then null else note end
+                where path=?''' % IDN.NO_TMDB_SQL_IN,(body['tmdb'],item['path']))
         else:
             if not isinstance(body.get('target'),str):
                 raise ValueError
@@ -776,7 +778,7 @@ def identity_action(database, body):
             connection.execute('''insert into cat_identity(path,kind,size,landed_at,title,tmdb,original,note,ts,outcome)
                 values(?,?,?,?,?,NULL,NULL,?,?, 'no_tmdb')''',
                 (item['path'],item['kind'],item['size'],item['landed_at'],item['title'],item['note'],now))
-            connection.execute("update resource_state set note='identity_no_tmdb' where path=?",(item['path'],))
+            connection.execute("update resource_state set note=? where path=?",(IDN.NO_TMDB_NOTE,item['path']))
         return dict(changed=1)
 
 

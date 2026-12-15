@@ -16,6 +16,7 @@ import catalog_health as health
 import catalog_tasks as tasks
 import catalog_v2
 import gha_state
+import identity_notes as IDN   # E656：「TMDB 无此片」唯一词表
 
 
 @contextmanager
@@ -93,9 +94,11 @@ def candidates(database):
             add(name,'读回失败' if item['state']==2 else '尚未读回','verify',key,'#health')
         elif item['difference']==3:
             add(name,'仅 Emby 存在','manual',key,'#health?tab=extra','请核对路径')
-        elif not item['tmdb'] and item.get('note')!='identity_no_tmdb':
+        elif not item['tmdb'] and not IDN.is_no_tmdb(item.get('note')):
             with closing(health.reader(database)) as source:
-                row = source.execute('select kind,lib,rel,size,landed_at from resource_state where rel=?',(item['rel'],)).fetchone()
+                row = source.execute('select kind,lib,rel,size,landed_at,note from resource_state where rel=?',(item['rel'],)).fetchone()
+            if row and IDN.is_no_tmdb(row['note']):
+                continue
             state = review_states.get(catalog_v2.identity_key(row),{}) if row else {}
             if state.get('action')!='ignore':
                 add(name,'缺少 TMDB 编号','manual',key,'#review?panel=identity&q='+quote(name),'请核对候选，或标记待补编号')

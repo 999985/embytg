@@ -38,6 +38,7 @@ sys.path.insert(0, HERE)
 
 import pertitle_migrate as PM            # noqa: E402
 from nfo_sidecar import rename_with_sidecars  # noqa: E402
+import identity_notes as IDN             # noqa: E402  E656：「TMDB 无此片」唯一词表
 
 JOURNAL_DIR = os.path.join(HERE, "tmp", "pertitle_normalize_journal")
 RS_LOCK = PM.RS_LOCK
@@ -312,12 +313,13 @@ def main():
         with PM.rs_guard():
             PM.tg_tx(_subs_fix)
 
-        # ---- 7) 台账补 tmdb：identity_unknown 是「TMDB 无此片」的标记，确认 id 后必须去掉，
+        # ---- 7) 台账补 tmdb：无 TMDB 确认标记（identity_notes 的两个值）确认 id 后必须去掉，
         #        否则 invariant_audit A5 永久不再报、按 tmdb 判重的 lane 也当它不存在。
         def _idfix(con):
             con.execute("update resource_state set tmdb=?, "
-                        "note=case when note='identity_unknown' then '' else note end "
-                        "where rel=? and (tmdb is null or tmdb=0 or tmdb=?)",
+                        "note=case when note in %s then '' else note end "
+                        "where rel=? and (tmdb is null or tmdb=0 or tmdb=?)"
+                        % IDN.NO_TMDB_SQL_IN,
                         (a.tmdb, plan["new_rel"], a.tmdb))
         with PM.rs_guard():
             PM.tg_tx(_idfix)

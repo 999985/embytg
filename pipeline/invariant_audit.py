@@ -35,6 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import quality_gate as QG      # noqa: E402  E592：假 4K 线与达标线同一棵树
+import identity_notes as IDN   # noqa: E402  E656：「TMDB 无此片」唯一词表
 DB = os.path.join(HERE, "tg.db")
 MNT = "/opt/embytg/mnt/embytg"
 BASE = os.path.join(HERE, "logs", "invariant_baseline.json")
@@ -514,6 +515,16 @@ def a6_missing_nfo(exists, nfo_exists, landed, now, mtime=0.0):
     return (not ref) or (now - ref) > NFO_GRACE
 
 
+def a5_missing_tmdb(rel, note):
+    """A5 缺 TMDB：路径里没有 `{tmdb=}` 且没有被人工确认为「TMDB 无此片」。
+
+    判据只此一处（E656）：确认标记认 identity_notes 的两个值（面板写的
+    identity_no_tmdb / 旧入口写的 identity_unknown）；以前只豁免后者，
+    面板一标 no_tmdb 就会被当成新增脏数据报 P1。
+    """
+    return "{tmdb=" not in rel and not IDN.is_no_tmdb(note)
+
+
 def collect():
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
     rows = con.execute(
@@ -546,9 +557,11 @@ def collect():
         if tier_of(w, h) == "2160p" and dur and size:      # 竖屏不算 4K 档（E479）
             if size * 8 / 1e6 / dur < FLOOR4K:
                 bad.setdefault("A2_fake4k", set()).add(k)
-        # A5 只算「新出现的无 ID」：已经人工确认为 identity_unknown 的（TMDB 无此片）
-        # 不再计入，否则存量噪音会淹没真正的漏网（用户口径：不要从海里找错误）
-        if "{tmdb=" not in rel and note != "identity_unknown":
+        # A5 只算「新出现的无 ID」：已经人工确认为无 TMDB 的（TMDB 无此片）不再计入，
+        # 否则存量噪音会淹没真正的漏网（用户口径：不要从海里找错误）。
+        # E656：判据走 identity_notes.is_no_tmdb —— 面板写 identity_no_tmdb、
+        # 旧入口写 identity_unknown，两把尺子曾让已确认的 no-tmdb 被报成新增 P1。
+        if a5_missing_tmdb(rel, note):
             bad.setdefault("A5_no_tmdb", set()).add(k)
         ik = identity_key(rel, "episode", tmdb) if kind == "episode" else None
         if ik:

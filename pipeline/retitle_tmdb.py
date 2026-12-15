@@ -16,6 +16,7 @@ import sys
 import time
 
 import tgstore
+import identity_notes as IDN   # E656：「TMDB 无此片」唯一词表
 
 HERE = "/opt/embytg/pipeline"
 BK = os.path.join(HERE, "logs", "retitle_backup")
@@ -59,7 +60,7 @@ def update_ledger(c, rel, new_rel, tmdb=0, drop_id=False):
     """
     sets, vals = ["rel=?"], [new_rel]
     if drop_id:
-        sets += ["tmdb=NULL", "note='identity_unknown'"]
+        sets += ["tmdb=NULL", "note='%s'" % IDN.NO_TMDB_NOTE]
     elif tmdb:
         sets += ["tmdb=?", "note=''"]
         vals.append(tmdb)

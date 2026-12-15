@@ -80,6 +80,7 @@
   "gha_stock.sh",
   "ghost_clean.py",
   "ghost_clean_cron.sh",
+  "identity_notes.py",
   "ingest_quota.py",
   "ingest_review.py",
   "integrity_contract.py",

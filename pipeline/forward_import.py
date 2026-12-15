@@ -31,6 +31,7 @@ sys.path.insert(0, "/opt/embytg-runner")
 import tgpipe as TP                    # noqa: E402  (teldrive 登记)
 import emos_import as EI               # noqa: E402  (tg.db 登记 / NFO / 扫描)
 import gha_state as GS                 # noqa: E402
+import identity_notes as IDN           # noqa: E402  E656：「TMDB 无此片」唯一词表
 from telethon import TelegramClient    # noqa: E402
 from telethon.sessions import StringSession  # noqa: E402
 
@@ -174,7 +175,7 @@ def main():
             import sqlite3 as _s
             _rel = "%s/%s" % (a.dir.strip("/"), a.name)
             _c = _s.connect("/opt/embytg/pipeline/tg.db", timeout=30)
-            _c.execute("update resource_state set note='identity_unknown' where rel=?", (_rel,))
+            _c.execute("update resource_state set note=? where rel=?", (IDN.NO_TMDB_NOTE, _rel))
             _c.commit()
             _c.close()
             print("  已标记 identity_unknown（无 tmdb）")

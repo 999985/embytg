@@ -31,6 +31,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 import tgstore
+import identity_notes as IDN   # E656：「TMDB 无此片」唯一词表
 
 DB = "/opt/embytg/pipeline/tg.db"
 CFG = "/opt/embytg/config.json"
@@ -404,8 +405,9 @@ def _stage_swap(c):
                 and r.size=cat_identity.size and r.landed_at is cat_identity.landed_at and r.kind=cat_identity.kind
                 and coalesce(r.tmdb,0)<=0)''')
             cc.execute('''update resource_state as r set tmdb=m.tmdb,
-                note=case when r.note='identity_unknown' then null else r.note end
-                from cat_identity m where m.ended is null and r.path=m.path and coalesce(r.tmdb,0)<=0''')
+                note=case when r.note in %s then null else r.note end
+                from cat_identity m where m.ended is null and r.path=m.path
+                and coalesce(r.tmdb,0)<=0 and coalesce(m.tmdb,0)>0''' % IDN.NO_TMDB_SQL_IN)
     _tg_write(c, _swap)
 
 def episode_scraped_ts(nfos, rel):
