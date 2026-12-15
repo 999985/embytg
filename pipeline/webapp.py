@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""webapp.py —— 片库 Web 服务：/catalog（1:1 仿 EMOS /video）+ /coverage（覆盖看板）。
+"""webapp.py —— 片库管理控制台。
 
 路由：
-  /                      → 跳 /catalog
-  /catalog               → 片库卡片页（海报墙）
+  /                      → /v2
+  /catalog               → /v2#library
   /coverage              → 库覆盖看板（缺集/队列未入库）
   /api/list?tab=&q=&page= → 卡片数据（tab: all/tv/movie/tmdb/todb/deleted/media）
   /api/fav | /api/req     → POST {tmdb,kind} 收藏 / 求片（落 cat_fav / cat_req）
@@ -455,10 +455,19 @@ class H(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
-        if u.path in ("/", "/catalog", "/v2", "/v2/") and not _cookie_auth(self.headers):
+        legacy = {'': 'home', '/catalog': 'coverage' if qs.get('view') == ['cov'] else 'library',
+                  '/coverage': 'coverage', '/idcheck': 'review'}
+        destination = legacy.get(u.path.rstrip('/'))
+        if destination:
+            self.send_response(302)
+            self.send_header('Location', '/v2?section=' + destination + '#' + destination)
+            self.end_headers()
+            return
+        if u.path in ("/v2", "/v2/") and not _cookie_auth(self.headers):
             login = LOGIN_HTML.replace("__ERR__", "")
-            if u.path.rstrip("/") == "/v2":
-                login = login.replace('action="/login"', 'action="/login?next=v2"')
+            section = qs.get('section', ['v2'])[0]
+            target = section if section in legacy.values() else 'v2'
+            login = login.replace('action="/login"', 'action="/login?next=' + target + '"')
             body = login.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -504,16 +513,6 @@ class H(http.server.SimpleHTTPRequestHandler):
             else:
                 self.send_error(404)
             return
-        if path in ("/", ""):
-            self.send_response(302)
-            self.send_header("Location", "/catalog?t=%s" % qs.get("t", [""])[0])
-            self.end_headers()
-            return
-        if path.strip("/") == "coverage":
-            self.send_response(302)
-            self.send_header("Location", "/catalog?t=%s&view=cov" % qs.get("t", [""])[0])
-            self.end_headers()
-            return
         if path.startswith("/fonts/"):
             name = os.path.basename(path)
             fp = os.path.join(ROOT, "fonts", name)
@@ -528,7 +527,7 @@ class H(http.server.SimpleHTTPRequestHandler):
                 return
             self.send_error(404)
             return
-        fname = {"v2": "v2.html", "catalog": "app2.html", "idcheck": "idcheck.html"}.get(path.strip("/"))
+        fname = {"v2": "v2.html"}.get(path.strip("/"))
         if fname:
             fp = os.path.join(ROOT, fname)
             if not os.path.exists(fp):
@@ -565,7 +564,8 @@ class H(http.server.SimpleHTTPRequestHandler):
             given = (form.get("p") or [""])[0].strip()
             if given == PASS_CODE:
                 self.send_response(302)
-                self.send_header("Location", "/v2" if qs.get("next") == ["v2"] else "/catalog")
+                section = qs.get('next', ['v2'])[0]
+                self.send_header('Location', '/v2#' + section if section in ('library','coverage','review') else '/v2')
                 # 30 天滑动：每次登录/访问都续期，超过 30 天不活动才失效
                 self.send_header("Set-Cookie",
                                  "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
@@ -574,8 +574,9 @@ class H(http.server.SimpleHTTPRequestHandler):
                 self.end_headers()
                 return
             login = LOGIN_HTML.replace("__ERR__", '<div class="err">密码不对</div>')
-            if qs.get("next") == ["v2"]:
-                login = login.replace('action="/login"', 'action="/login?next=v2"')
+            section = qs.get('next', ['v2'])[0]
+            if section in ('library','coverage','review','v2'):
+                login = login.replace('action="/login"', 'action="/login?next=' + section + '"')
             body = login.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")

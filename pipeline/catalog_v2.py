@@ -399,6 +399,28 @@ def personal(connection, params):
     return dict(items=records,total=len(records))
 
 
+def review(connection, params, now):
+    missing = "kind in ('movie','episode') and coalesce(tmdb,0)<=0"
+    counts = {row['kind']: row['amount'] for row in rows(connection,
+        f'select kind,count(*) amount from resource_state where {missing} group by kind')}
+    report = dict(timestamp=now, movies=counts.get('movie',0), episodes=counts.get('episode',0))
+    if params.get('summary') == ['1']:
+        return report
+    kind = params.get('tab',['all'])[0]
+    if kind not in ('movie','episode','all'):
+        raise ValueError(kind)
+    search = params.get('q',[''])[0].strip().lower()
+    offset = max(0,int(params.get('page',['0'])[0])) * 40
+    records = rows(connection, f'''select title,kind,lib,rel,landed_at,size,width,height,dur_sec
+        from resource_state where {missing} and (?='all' or kind=?)
+        order by landed_at desc,rel''', (kind,kind))
+    for item in records:
+        item['name'] = Path(item.pop('rel') or '').name
+    if search:
+        records = [item for item in records if search in (item['title'] or '').lower() or search in item['name'].lower()]
+    return dict(report, total=len(records), items=records[offset:offset+40])
+
+
 def query(database, section, params):
     if section == 'watchlist':
         return read_watchlist()
@@ -406,6 +428,8 @@ def query(database, section, params):
         connection.row_factory = sqlite3.Row
         connection.create_function('quality',2,quality,deterministic=True)
         now = int(time.time())
+        if section == 'review':
+            return review(connection,params,now)
         if section in ('calendar','library'):
             return library(connection,params,now,section)
         if section == 'ops':
