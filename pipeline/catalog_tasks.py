@@ -1,0 +1,192 @@
+import contextlib
+import json
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+import catalog_admin
+import catalog_v2
+
+
+@contextlib.contextmanager
+def store(database, write=False):
+    with catalog_admin.journal(database) as connection:
+        connection.execute('''create table if not exists gates(
+            run text primary key, phase text, state text, revision integer, deadline integer,
+            stamp integer, budget text, disk text, load text)''')
+        connection.execute('''create table if not exists task_log(
+            run text, ts integer, label text)''')
+        connection.execute('create index if not exists task_log_run on task_log(run,ts)')
+        if write:
+            connection.execute('begin immediate')
+        yield connection
+
+
+def reader(database):
+    return contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=2))
+
+
+def lease(database, run):
+    with reader(database) as source:
+        row = source.execute('select ts+ttl from job_claim where run_id=? and ts+ttl>unixepoch()', (run,)).fetchone()
+        return row[0] if row else 0
+
+
+def log(connection, run, label):
+    connection.execute('insert into task_log values(?,unixepoch(),?)', (run, label))
+
+
+PHASES = {'download':'下载前', 'upload':'上传前', 'retry':'重传前', 'finish':'登记前'}
+VERBS = {'pause':'请求暂停', 'resume':'请求继续', 'cancel':'请求取消'}
+
+
+def checkpoint(database, run, phase, budget='', disk='', load=''):
+    with store(database, True) as connection:
+        expires = lease(database, run)
+        if not expires:
+            return 'stale'
+        now = int(time.time())
+        old = connection.execute('select * from gates where run=?', (run,)).fetchone()
+        state = old['state'] if old else 'running'
+        deadline = old['deadline'] if old else 0
+        if state in ('sealed','releasing'):
+            return 'cancel' if state=='releasing' else 'go'
+        if state=='cancel':
+            state = 'releasing'
+        elif state in ('pause','paused') and expires-now>600 and (not deadline or now<deadline):
+            state = 'paused'
+            deadline = deadline or min(now+900, expires-600)
+        else:
+            if state in ('pause','paused'):
+                log(connection, run, '暂停到期或领取时间不足，自动继续')
+            deadline = 0
+            state = 'sealed' if phase=='finish' else 'running'
+        changed = not old or state!=old['state'] or phase!=old['phase']
+        revision = (old['revision'] if old else 0) + int(changed)
+        connection.execute('insert or replace into gates values(?,?,?,?,?,?,?,?,?)',
+                           (run,phase,state,revision,deadline,now,budget,disk,load))
+        if changed:
+            log(connection,run,PHASES[phase]+' · '+{'paused':'已暂停','releasing':'开始释放领取',
+                'sealed':'进入登记，停止接收指令','running':'放行'}[state])
+        return {'paused':'wait','releasing':'cancel'}.get(state,'go')
+
+
+def command(database, body):
+    run, action, revision = (body.get(key) for key in ('target','action','revision'))
+    if not isinstance(run,str) or not run or len(run)>150 or type(revision)!=int:
+        raise ValueError
+    if action=='rescan':
+        return rescan(database,run,revision)
+    if action not in VERBS:
+        raise ValueError
+    with store(database,True) as connection:
+        row = connection.execute('select * from gates where run=? and revision=?',(run,revision)).fetchone()
+        if not row or row['state'] not in ('running','pause','paused'):
+            raise LookupError
+        remaining = lease(database,run)-time.time()
+        if remaining<=0 or (action=='pause' and (remaining<=600 or row['state']!='running')):
+            raise LookupError
+        if action=='resume' and row['state']=='running':
+            raise LookupError
+        state = 'running' if action=='resume' and row['state']=='pause' else action
+        connection.execute('update gates set state=?,revision=revision+1,deadline=0 where run=?',(state,run))
+        log(connection,run,VERBS[action])
+    return dict(changed=1,revision=revision+1)
+
+
+def events(run):
+    if not catalog_v2.LEDGER.exists():
+        return []
+    with reader(catalog_v2.LEDGER) as ledger:
+        ledger.row_factory = sqlite3.Row
+        return [dict(row) for row in ledger.execute('select * from events where run_id=? order by ts,rowid',(run,))]
+
+
+def pending(database, run, entries):
+    stages = {entry['stage']:entry for entry in entries}
+    if not {'registered','index_pending','closed','verified'} <= stages.keys() or 'indexed' in stages or lease(database,run):
+        return None
+    data = json.loads(stages['registered']['payload'])
+    rel = data['target_rel']
+    verified = json.loads(stages['verified']['payload'])
+    if verified.get('rel')!=rel or not verified.get('file_id') or not verified.get('size'):
+        return None
+    if not rel.startswith('TV/') or '..' in rel.split('/') or Path(rel).suffix.lower() not in ('.mp4','.mkv','.avi','.m4v','.ts','.mov'):
+        return None
+    with reader(database) as source:
+        row = source.execute("select emby_at from resource_state where rel=? and tmdb=? and size=? and kind='episode'",(rel,data['tmdb'],verified['size'])).fetchone()
+        if row and not row[0]:
+            return rel, stages['registered']['ts']
+
+
+def rescan(database,run,revision):
+    with store(database,True) as connection:
+        target = pending(database,run,events(run))
+        if not target or target[1]!=revision or connection.execute(
+                "select 1 from task_log where label='提交单集补扫' and ts>unixepoch()-300 and run=?",(run,)).fetchone():
+            raise LookupError
+        log(connection,run,'提交单集补扫')
+    import emby_scan
+    result = emby_scan.scan_paths(['/mnt/embytg/'+target[0]],timeout=30)
+    accepted = bool(result.get('Created') or result.get('Refreshed'))
+    with store(database) as connection:
+        log(connection,run,'已提交，等待台账同步' if accepted else '补扫未命中或处于去重窗口')
+    return dict(ok=accepted,changed=int(accepted),why='' if accepted else '补扫未命中或处于去重窗口')
+
+
+def unresolved(database):
+    if not catalog_v2.LEDGER.exists():
+        return []
+    with reader(catalog_v2.LEDGER) as ledger:
+        candidates = ledger.execute('''select run_id from events as pending where stage='index_pending'
+            and not exists(select 1 from events where run_id=pending.run_id and stage='indexed')
+            order by ts desc limit 20''').fetchall()
+    result = []
+    for ident, in candidates:
+        target = pending(database,ident,events(ident))
+        if target:
+            result.append(dict(run=ident,name=Path(target[0]).stem))
+    return result
+
+
+def report(database,params):
+    run = params.get('id',[''])[0][:150]
+    with store(database) as connection:
+        with reader(database) as source:
+            claims = source.execute('select worker,run_id,ts+ttl from job_claim where ts+ttl>unixepoch()').fetchall()
+        gates = {}
+        for worker,ident,expires in claims:
+            row = connection.execute('select * from gates where run=?',(ident,)).fetchone()
+            if row:
+                gates[ident] = dict(row,expires=expires)
+        lines = catalog_v2.rows(connection,'select ts,label from task_log where run=? order by ts,rowid',(run,)) if run else []
+    import node_registry
+    import gha_state
+    nodes = []
+    for node in node_registry.nodes():
+        slots = ['slot'+str(slot) for slot in node['lanes']]
+        jobs = [ident for worker,ident,expires in claims if worker in slots]
+        beats = [gha_state.hb_state(ident) for ident in jobs]
+        nodes.append(dict(name=node['name'],slots=slots,jobs=jobs,fresh=beats.count('fresh'),stale=beats.count('stale')))
+    entries = events(run) if run else []
+    target = pending(database,run,entries) if entries else None
+    for entry in entries:
+        data = json.loads(entry.get('payload') or '{}')
+        source = str(data.get('source_label') or '')
+        label = catalog_v2.STAGES.get(entry['stage'],entry['stage'])
+        if re.fullmatch(r'[\w.-]{1,40}',source):
+            label += ' · '+source
+        lines.append(dict(ts=entry['ts'],label=label))
+    budget = {}
+    try:
+        recent = json.loads((Path(database).parent/'logs/.budget_gate_state.json').read_text())
+        budget = {key:recent.get(key) for key in ('ts','daily_gb','remaining_eff_gb','reason','wait_sec')}
+    except (OSError,ValueError):
+        pass
+    return dict(nodes=nodes,budget=budget,gates=gates,pending=unresolved(database),lines=sorted(lines,key=lambda line:line['ts']),scan=target and target[1])
+
+
+if __name__=='__main__':
+    print(checkpoint(Path(__file__).with_name('tg.db'),*sys.argv[1:]))

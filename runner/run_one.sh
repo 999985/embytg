@@ -604,6 +604,32 @@ cancel_claim() {
   printf '%s %s %s\n' "$(date '+%F %T')" "$RUN_KEY" "$reason" >>"$BASE/logs/cancel_failed.log" 2>/dev/null || true
   return 1
 }
+task_checkpoint() {
+  local phase="$1" decision load_value failures=0
+  while :; do
+    read -r load_value _ < /proc/loadavg
+    decision=$(ssh_o "cd /opt/embytg/pipeline && python3 catalog_tasks.py '$RUN_KEY' '$phase' '${BUDGET_CAP:-}' '${AVAIL_GB:-}' '$load_value'") || decision=unavailable
+    case "$decision" in
+      go) return 0 ;;
+      wait) failures=0; sleep 5 ;;
+      cancel)
+        ROUND_REASON=manual_cancel
+        if cancel_claim manual_cancel; then CLAIM_ACTIVE=0; exit 0; fi
+        KEEP_CLAIM=1
+        exit 1 ;;
+      stale) ROUND_REASON=expired_claim; KEEP_CLAIM=1; exit 1 ;;
+      *)
+        failures=$((failures+1))
+        if [ "$failures" -eq 3 ]; then log "CHECKPOINT_UNAVAILABLE $phase"; fi
+        if [ "$failures" -ge 30 ]; then
+          ROUND_REASON=checkpoint_unavailable
+          KEEP_CLAIM=1
+          exit 1
+        fi
+        sleep 5 ;;
+    esac
+  done
+}
 policy() {
   "$VENV" "$POLICY" "$@" >/dev/null 2>&1 || true
 }
@@ -1406,6 +1432,7 @@ if [ -n "${SLOT:-}" ] && [ "${SLOT:-0}" != "0" ]; then
   fi
 fi
 ROUND_STAGE=download
+task_checkpoint download
 LOCAL_MEDIA=0
 if [ -n "${MEDIA_NAME:-}" ] && [ -s "$MEDIA_DIR/$MEDIA_NAME" ]; then LOCAL_MEDIA=1; fi
 RUN_TIMES="$LOCAL_MEDIA,$(date +%s)"
@@ -1448,6 +1475,7 @@ if [ -n "${MEDIA_NAME:-}" ] && [ -f "$MEDIA_DIR/$MEDIA_NAME" ]; then
   UP_BYTES=$(stat -c %s "$MEDIA_DIR/$MEDIA_NAME" 2>/dev/null || echo 0)
 fi
 for attempt in 1 2; do
+  if [ "$attempt" = 1 ]; then task_checkpoint upload; else task_checkpoint retry; fi
   printf '\n=== upload attempt %s ===\n' "$attempt" >>"$WORK/upload.log"
   RUN_TIMES+=",$(date +%s)"
   timeout "$UPLOAD_OUTER_TIMEOUT" "$VENV" "$BASE/gha_upload.py" --job "$JOB" --media-dir "$MEDIA_DIR" --manifest-out "$WORK/manifest.path" >>"$WORK/upload.log" 2>&1
@@ -1584,6 +1612,7 @@ if [ -n "$MEDIA_NAME" ]; then
   mkdir -p "$BASE/logs"
   printf '%s\t%s\n' "$(date -Is)" "$MEDIA_NAME" >>"$UPLOAD_LEDGER"
 fi
+task_checkpoint finish
 ssh_o 'mkdir -p /opt/embytg/pipeline/_gha_manifests && chmod 700 /opt/embytg/pipeline/_gha_manifests' >/dev/null 2>&1 || true
 if ! scp -i "$ORACLE_KEY" $SSH_MUX_OPTS -o BatchMode=yes -o StrictHostKeyChecking=accept-new -P "$ORACLE_PORT" "$MANIFEST" "$ORACLE_USER@$ORACLE_HOST:/opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >"$WORK/scp.log" 2>&1; then
   log "SCP failed; see $WORK/scp.log"

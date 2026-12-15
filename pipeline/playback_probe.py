@@ -138,7 +138,7 @@ def active_clients(base, tok):
     return None
 
 
-def record(samples, path, clients=None):
+def record(samples, path, clients=None, *, poll_failed=False):
     db = sqlite3.connect(path, timeout=3)
     try:
         now = int(time.time())
@@ -150,7 +150,9 @@ def record(samples, path, clients=None):
                 for kind, tier, codec, row in samples])
             db.execute('DELETE FROM probe WHERE ts < ?', (now - 90 * 86400,))
             db.execute('CREATE TABLE IF NOT EXISTS client_sample(ts INTEGER, family TEXT, method TEXT, active INTEGER)')
-            if clients is not None:
+            if poll_failed:
+                db.execute('INSERT INTO client_sample VALUES(?,?,?,?)', (now, 'error', 'none', 0))
+            elif clients is not None:
                 db.executemany('INSERT INTO client_sample VALUES(?,?,?,?)',
                                [(now, family, method, count) for (family, method), count in clients.items()]
                                or [(now, 'idle', 'none', 0)])
@@ -166,12 +168,27 @@ def history(path, hours):
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as db:
         db.row_factory = sqlite3.Row
         rows = db.execute('SELECT code,ttfb,speed FROM probe WHERE ts>=?', (start,)).fetchall()
-        result = dict(hours=hours, server=summarize(rows), client_polls=0, client_observations=[])
+        result = dict(hours=hours, server=summarize(rows), client_polls=0, client_poll_failures=0,
+                      client_idle_polls=0, client_observations=[])
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='client_sample'").fetchone():
-            result['client_polls'] = db.execute('SELECT count(DISTINCT ts) FROM client_sample WHERE ts>=?', (start,)).fetchone()[0]
+            result['client_polls'], result['client_poll_failures'], result['client_idle_polls'] = db.execute('''
+                SELECT count(DISTINCT CASE WHEN family!='error' THEN ts END),
+                       count(DISTINCT CASE WHEN family='error' THEN ts END),
+                       count(DISTINCT CASE WHEN family='idle' THEN ts END)
+                FROM client_sample WHERE ts>=?''', (start,)).fetchone()
             result['client_observations'] = [dict(row) for row in db.execute('''SELECT family,method,sum(active) observations
                 FROM client_sample WHERE ts>=? AND active>0 GROUP BY family,method ORDER BY observations DESC''', (start,))]
         return result
+
+
+def record_poll(base, tok, samples, out):
+    from prewarm import disk_ready
+    clients = active_clients(base, tok)
+    out['active_clients'] = sum(clients.values()) if clients is not None else None
+    if disk_ready(64 << 20):
+        record(samples, os.path.join(HERE, 'logs', 'playback.sqlite'), clients, poll_failed=clients is None)
+    else:
+        out['record_deferred'] = 'disk'
 
 
 def main():
@@ -190,15 +207,12 @@ def main():
     from prewarm import background_io, disk_ready
     with background_io() as acquired:
         if not disk_ready(64 << 20):
-            print('磁盘余量不足，推迟采样')
+            print(json.dumps({'deferred': 'disk'}) if a.json else '磁盘余量不足，推迟采样')
             return 0
         if not acquired:
             out = {'deferred': 'background_io'}
             if a.record:
-                clients = active_clients(*emby())
-                out['active_clients'] = sum(clients.values()) if clients is not None else None
-                if clients is not None and disk_ready(64 << 20):
-                    record([], os.path.join(HERE, 'logs', 'playback.sqlite'), clients)
+                record_poll(*emby(), [], out)
             print(json.dumps(out) if a.json else '后台读任务繁忙，推迟媒体探测')
             return 0
         return run(a)
@@ -223,9 +237,7 @@ def run(a):
             res.append(x)
     out = summarize([sample[-1] for sample in samples])
     if a.record:
-        clients = active_clients(base, tok)
-        record(samples, os.path.join(HERE, 'logs', 'playback.sqlite'), clients)
-        out['active_clients'] = sum(clients.values()) if clients is not None else None
+        record_poll(base, tok, samples, out)
     if not res:
         print(json.dumps(out) if a.json else '没有成功样本')
         return 1

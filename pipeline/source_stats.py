@@ -23,6 +23,7 @@ import os
 import sqlite3
 import statistics
 import time
+from contextlib import closing
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "tg.db")
@@ -89,11 +90,10 @@ def record(src, lane, tmdb=0, season=0, ep=0, result="ok", reason="",
 
 def report(days=14):
     since = time.time() - days * 86400
-    con = _conn()
-    rows = con.execute(
-        "select src, result, reason, mbps, secs from source_stat where ts>=?", (since,)
-    ).fetchall()
-    con.close()
+    with closing(_conn()) as con:
+        rows = con.execute(
+            "select src, result, reason, mbps, secs from source_stat where ts>=?", (since,)
+        ).fetchall()
     agg = {}
     for src, result, reason, mbps, secs in rows:
         a = agg.setdefault(src, {"n": 0, "ok": 0, "fail": 0, "local_fail": 0, "reasons": {},
@@ -139,14 +139,21 @@ _W = {"t": 0.0, "m": {}, "days": None}
 
 def weights(days=14, ttl=600):
     """带缓存的全源权重表（调度热路径每秒可能问很多次）。"""
-    if _W['days'] != days or time.time() - _W["t"] > ttl:
-        try:
-            r = report(days)
-            _W["m"] = {k: float(v["weight"]) for k, v in (r.get("sources") or {}).items()}
-        except Exception:                                      # noqa: BLE001
-            _W["m"] = {}
-        _W["t"] = time.time()
-        _W['days'] = days
+    now = time.monotonic()
+    if _W['days'] != days:
+        _W.update(days=days, t=None, m={}, retry=0)
+    age = now - _W['t'] if _W['t'] is not None else float('inf')
+    if age <= ttl:
+        return _W['m']
+    if now < _W.get('retry', 0):
+        return _W['m'] if age <= 2 * ttl else {}
+    try:
+        sources = report(days)['sources']
+        scores = {name: float(row['weight']) for name, row in sources.items()}
+    except Exception:
+        _W['retry'] = time.monotonic() + min(30, ttl)
+        return _W['m'] if age <= 2 * ttl else {}
+    _W.update(t=time.monotonic(), m=scores, retry=0)
     return _W["m"]
 
 

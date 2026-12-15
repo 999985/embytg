@@ -30,6 +30,7 @@ if _PIPE not in sys.path:
 from pathlib import Path
 import catalog_v2
 import catalog_admin
+import catalog_tasks
 import catalog_health
 import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
 
@@ -491,7 +492,8 @@ class H(http.server.SimpleHTTPRequestHandler):
                     section = path[8:]
                     if section == 'events':
                         return catalog_admin.stream(self, DB)
-                    readers = {'title': api_title, 'meta': lambda params: api_meta(), 'coverage': api_coverage,
+                    readers = {'task-center': lambda params: catalog_tasks.report(DB,params),
+                               'title': api_title, 'meta': lambda params: api_meta(), 'coverage': api_coverage,
                                'health': lambda params: catalog_health.report(DB, params),
                                'audit': lambda params: catalog_admin.audit(DB, params)}
                     payload = readers[section](qs) if section in readers else catalog_v2.query(DB, section, qs)
@@ -608,7 +610,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             body = json.loads(self.rfile.read(ln).decode() or "{}")
         except Exception:                                      # noqa: BLE001
             body = None
-        handlers = {'health':catalog_health.launch,'requests':catalog_v2.edit_requests, 'controls':catalog_v2.control_action,
+        handlers = {'task-center':catalog_tasks.command,'health':catalog_health.launch,'requests':catalog_v2.edit_requests, 'controls':catalog_v2.control_action,
                     'identity':catalog_v2.identity_action, 'maintenance':catalog_v2.catalog_maintenance.launch,
                     'watchlist':lambda database, data: catalog_v2.watchlist(data),
                     'fav':lambda database, data: api_toggle('fav', data),

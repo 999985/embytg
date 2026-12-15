@@ -283,7 +283,7 @@ def followup(connection, now):
 
 
 LEDGER = Path('/opt/embytg/pipeline/.landings/events.sqlite3')
-STAGES = {'claimed':'已领取','manifest_verified':'分片已核验','registered':'已登记','index_pending':'等待索引',
+STAGES = {'indexed':'索引完成','upload_failed':'上传失败','claimed':'已领取','manifest_verified':'分片已核验','registered':'已登记','index_pending':'等待索引',
           'verified':'已核验','closed':'已收尾','cancelled':'已取消','source_download_failed':'来源下载失败',
           'local_check':'检查本地文件','downloading':'获取来源','media_ready':'媒体就绪',
           'download_stage_failed':'获取失败','uploading_1':'开始上传','uploading_2':'再次上传',
@@ -510,7 +510,7 @@ def episode_key(row):
     return f"{row.get('tmdb')}:{row.get('season')}:{row.get('ep')}"
 
 
-def queue_page(params):
+def queue_page(params, connection=None):
     lane = params.get('lane', ['new'])[0]
     data = queue_data(lane)
     search = params.get('q', [''])[0].casefold()
@@ -524,10 +524,37 @@ def queue_page(params):
             if not any(row['tmdb']==item['tmdb'] and row['season']==item['season'] and item['missing'][0] in row['missing'] for row in matches):
                 if search in item['series'].casefold() or search==str(item['tmdb']):
                     matches.insert(0,item)
+    page = matches[start:start+40]
+    import gha_state
+    blocked = gha_state.episode_blocked_index()
+    cooled = gha_state.cooled_sources([row.get('source_label') for row in page])
+    claims = [(gha_state.parse_ep_identity(key),worker) for key,worker in connection.execute(
+        'select key,worker from job_claim where ts+ttl>unixepoch()')] if connection else []
+
+    def explain(row):
+        ident, season = row.get('tmdb'), row.get('season')
+        episodes = row.get('missing') or [row.get('ep')]
+        reasons = []
+        source = row.get('source_label')
+        if source:
+            reasons.append('来源 '+source+(' · 冷却或停用' if source in cooled else ''))
+        for key in (str(ident),episode_key(row)):
+            rule = states.get(key,{})
+            if rule.get('action') in ('pause','priority','fill'):
+                reasons.append({'pause':'已暂停','priority':'优先','fill':'指定补集'}[rule['action']])
+        for identity,worker in claims:
+            if identity and identity[0]==ident and (not season or identity[1]==season and identity[2] in episodes):
+                reasons.append(f'S{identity[1]}E{identity[2]} 已由 {worker} 领取')
+        delays = blocked.get((ident,season),{})
+        for episode in [number for number in episodes if number in delays][:3]:
+            seconds = float(delays[episode]['next_check'])-time.time()
+            reasons.append(f'E{episode} 冷却剩余 {max(1,int(seconds/60)+1)} 分钟')
+        return ' · '.join(reasons) or '候选中，领取时核对来源和节点额度'
+
     return dict(total=len(matches), generated=data['generated_at'],history=history,
                 active=[state for state in states.values() if state['action']!='reset'],
                 items=[dict({key:row.get(key) for key in fields},state=states.get(str(row.get('tmdb'))),
-                            upgrade=states.get(episode_key(row))) for row in matches[start:start+40]])
+                            reason=explain(row),upgrade=states.get(episode_key(row))) for row in page])
 
 
 def valid_ids(entries):
@@ -826,7 +853,7 @@ def query(database, section, params):
         if section == 'ops':
             return operations()
         if section == 'queue':
-            return queue_page(params)
+            return queue_page(params,connection)
         if section == 'personal':
             return personal(connection,params)
         if section == 'tasks':
