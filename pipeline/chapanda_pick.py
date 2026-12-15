@@ -68,13 +68,9 @@ def probe(item):
     m = (d.get("MediaSources") or [None])[0]
     if not m:
         return None
-    h = 0
-    w = 0
-    for st in m.get("MediaStreams") or []:
-        if st.get("Type") == "Video":
-            h = int(st.get("Height") or 0)
-            w = int(st.get("Width") or 0)
-            break
+    video = QG.first_video_stream(m.get("MediaStreams"))
+    h = int(video.get("Height") or 0)
+    w = int(video.get("Width") or 0)
     size = int(m.get("Size") or 0)
     mbps = float(m.get("Bitrate") or 0) / 1e6
     return {"size_gb": size / 1e9, "width": w, "height": h, "mbps": mbps,

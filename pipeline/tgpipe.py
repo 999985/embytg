@@ -1208,11 +1208,12 @@ def _file_qual(n):
 
 
 def _stream_qual(x):
-    for s in (x.get("MediaStreams") or []):
-        if s.get("Type") == "Video":
-            h, w = s.get("Height") or 0, s.get("Width") or 0
-            from quality_gate import qual_from_dims
-            return qual_from_dims(w, h) if w and h else parse_quality(w, h, '')
+    import quality_gate as QG
+    s = QG.first_video_stream(x.get("MediaStreams"))
+    if s:
+        h, w = s.get("Height") or 0, s.get("Width") or 0
+        from quality_gate import qual_from_dims
+        return qual_from_dims(w, h) if w and h else parse_quality(w, h, '')
     return "*"
 
 

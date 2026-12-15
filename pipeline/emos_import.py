@@ -129,10 +129,10 @@ def quality_of(ms):
     2026-11-21 事故：源站把 720x576 的 DVD 花絮标成「720p」，旧代码照抄标签，
     于是 `武林外传 S01E01 - 720p.mkv` 实际是 SD，daily_ops 判「标720p实SD」。
     """
-    for s in ms.get("MediaStreams") or []:
-        if s.get("Type") == "Video" and s.get("Height"):
-            h, w = s["Height"], s.get("Width") or 0
-            return quality_from_dims(w, h), w, h
+    video = QG.first_video_stream(ms.get("MediaStreams"), ("Height",))
+    if video.get("Height"):
+        h, w = video["Height"], video.get("Width") or 0
+        return quality_from_dims(w, h), w, h
     return "SD", 0, 0
 
 

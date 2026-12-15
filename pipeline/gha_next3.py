@@ -1365,8 +1365,7 @@ def emby_effective_episodes(item):
             if season < 0 or ep <= 0:
                 continue
             local = os.path.normpath(P.emby_path_to_local(episode.get("Path") or ""))
-            video = next((s for s in (episode.get("MediaStreams") or [])
-                          if (s.get("Type") or "").lower() == "video"), {})
+            video = QG.first_video_stream(episode.get("MediaStreams"))
             mapping.setdefault((season, ep), []).append({
                 "path": local,
                 "width": int(video.get("Width") or 0),

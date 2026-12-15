@@ -34,6 +34,8 @@ import re
 import time
 import urllib.parse
 import urllib.request
+import quality_gate as QG
+from quality_gate import tier_canon
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -229,7 +231,6 @@ def main():
 
 
 def run(a):
-    from quality_gate import tier_canon
     from prewarm import disk_ready
 
     base, tok = emby()
@@ -239,7 +240,7 @@ def run(a):
         if not disk_ready(64 << 20):
             break
         source = (it.get('MediaSources') or [{}])[0]
-        video = next((stream for stream in source.get('MediaStreams') or [] if stream.get('Type') == 'Video'), {})
+        video = QG.first_video_stream(source.get('MediaStreams'))
         tier = tier_canon(video['Width'], video['Height']) if video.get('Width') and video.get('Height') else 'unknown'
         x = probe_item(base, tok, it)
         samples.append((it.get('Type', 'unknown'), tier, video.get('Codec', 'unknown'), x))

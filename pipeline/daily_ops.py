@@ -182,12 +182,10 @@ def stock_floor(tier):
 
 
 def recent_media_floor(source, name):
-    for stream in source.get('MediaStreams') or []:
-        if stream.get('Type') != 'Video' or stream.get('IsAttachedPic'):
-            continue
-        width, height = stream.get('Width'), stream.get('Height')
-        if width and height:
-            return bitrate_floor(width, height)
+    stream = QG.first_video_stream(source.get('MediaStreams'), ('Width', 'Height'))
+    width, height = stream.get('Width'), stream.get('Height')
+    if width and height:
+        return bitrate_floor(width, height)
     return stock_floor(tagged_quality(name.lower()))
 
 
@@ -994,10 +992,9 @@ def main():
                 _sz3 = _ms.get("Size") or 0
                 if not _d3 or not _sz3:
                     continue
-                _vs = [s for s in (_ms.get("MediaStreams") or []) if s.get("Type") == "Video"]
+                video = QG.first_video_stream(_ms.get("MediaStreams"))
                 _r3.append(dict(rel=_it.get("Path") or "", size=_sz3, dur=_d3,
-                                w=(_vs[0].get("Width") or 0) if _vs else 0,
-                                h=(_vs[0].get("Height") or 0) if _vs else 0))
+                                w=video.get("Width") or 0, h=video.get("Height") or 0))
         # 兜底账：全历史按 (series,season,ep) 对账，不做时间窗（见 load_fallback_index 注释）。
         _cand3 = {episode_key_of(x.get("rel")) for x in _r3}
         _fb3 = load_fallback_index(os.path.join(_base3, "logs", "quality_fallback.jsonl"), _cand3)
@@ -2313,9 +2310,9 @@ select count(*) from tree
             for _it2 in _its2:
                 _tot2 += 1
                 _ms2 = (_it2.get("MediaSources") or [{}])[0]
-                _v2 = [x for x in (_ms2.get("MediaStreams") or []) if x.get("Type") == "Video"]
-                _w2 = (_v2[0].get("Width") if _v2 else 0) or 0
-                _h2 = (_v2[0].get("Height") if _v2 else 0) or 0
+                video = QG.first_video_stream(_ms2.get("MediaStreams"))
+                _w2 = video.get("Width") or 0
+                _h2 = video.get("Height") or 0
                 if not _w2 and not _h2:
                     continue
                 # 与 4.5 同一口径：只有「名 > 实」（虚高）才算不一致；名低实高是

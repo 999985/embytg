@@ -297,8 +297,8 @@ def search_movie(src, title, year):
         # 分辨率在 MediaStreams 里的视频流上，不在 MediaSources 顶层
         # （实测 aaa.yusen6 的列表只给 Size/RunTimeTicks，Width/Height 全空，
         #  于是 34Mbps 的 1080p Remux 被当成 SD）。
-        _vs = next((x for x in (ms.get("MediaStreams") or [])
-                    if str(x.get("Type") or "").lower() == "video"), {})
+        import quality_gate as QG
+        _vs = QG.first_video_stream(ms.get("MediaStreams"))
         w = int(ms.get("Width") or it.get("Width") or _vs.get("Width") or 0)
         h = int(ms.get("Height") or it.get("Height") or _vs.get("Height") or 0)
         out.append({

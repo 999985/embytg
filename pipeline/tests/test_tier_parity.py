@@ -13,6 +13,44 @@ import tgpipe
 
 
 class TierParity(unittest.TestCase):
+    def test_cover_cannot_hide_fake_4k(self):
+        import gha_finish
+        picture = dict(Type='Video', IsAttachedPic=True, Width=1920, Height=1080)
+        feature = dict(Type='video', Width=3840, Height=2160, BitRate=1000000)
+        episode = dict(MediaStreams=[picture, feature], Size=125000000, RunTimeTicks=10000000000)
+        self.assertEqual(gha_finish.episode_rank(episode), 4)
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+                gha_finish, 'FLOOR_ENDCHECK_LOG', str(Path(folder) / 'floor.jsonl')), \
+                patch.dict('os.environ', QG_FLOOR_ENDCHECK='block_fake4k'):
+            with self.assertRaises(gha_finish.QualityReject):
+                gha_finish.floor_endcheck({}, episode, 0, 0)
+
+    def test_cover_only_uses_filename_and_not_cover_bitrate(self):
+        picture = dict(Type='Video', IsAttachedPic=True, Width=3840, Height=2160, BitRate=99000000)
+        source = dict(MediaStreams=[picture], Path='sample-1080p.mp4')
+        quality = source_pull.quality_of(dict(MediaSources=[source]))
+        self.assertEqual((quality['label'], quality['bitrate']), ('1080p', 0))
+        feature = dict(Type='Video', Width=1920, Height=1080, BitRate=3000000)
+        source['MediaStreams'].append(feature)
+        better = dict(MediaStreams=[dict(feature, BitRate=4000000)])
+        self.assertIs(source_pull.best_ms(dict(MediaSources=[source, better])), better)
+
+    def test_first_video_stream_skips_attached_pictures(self):
+        attached = dict(Type="Video", IsAttachedPic=True, Width=3840, Height=2160)
+        feature = dict(Type="Video", Width=1920, Height=1080)
+        self.assertIs(quality_gate.first_video_stream([attached, feature]), feature)
+        self.assertIs(quality_gate.first_video_stream([feature, attached]), feature)
+        missing_flag = dict(Type="video", Width=1920)
+        self.assertIs(quality_gate.first_video_stream([missing_flag]), missing_flag)
+        self.assertEqual(quality_gate.first_video_stream([]), {})
+
+    def test_tier_consumers_ignore_attached_picture(self):
+        streams = [dict(Type="Video", IsAttachedPic=True, Width=3840, Height=2160),
+                   dict(Type="Video", Width=1920, Height=1080)]
+        self.assertEqual(tgpipe._stream_qual(dict(MediaStreams=streams)), "1080p")
+        episode = dict(MediaSources=[dict(MediaStreams=streams)])
+        self.assertEqual(source_pull.quality_of(episode)["label"], "1080p")
+
     def test_recent_media_uses_measured_tier_and_stock_table(self):
         import daily_ops
         source = {'MediaStreams': [dict(Type='Video', IsAttachedPic=True, Width=3840, Height=2160),

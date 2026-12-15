@@ -31,8 +31,8 @@ def main():
         print(f"\n[{r['label']}] item={e.get('Id')} 版本数={len(mss)} "
               f"quality_of选={q.get('width')}x{q.get('height')} {q.get('bitrate')/1e6:.2f}Mbps")
         for i, ms in enumerate(mss):
-            v = next((s for s in (ms.get("MediaStreams") or [])
-                      if s.get("Type") == "Video"), {})
+            import quality_gate as QG
+            v = QG.first_video_stream(ms.get("MediaStreams"))
             br = int(ms.get("Bitrate") or 0) or int(v.get("BitRate") or 0)
             sz = int(ms.get("Size") or 0)
             print(f"    版本{i}: id={ms.get('Id')} {v.get('Width')}x{v.get('Height')} "

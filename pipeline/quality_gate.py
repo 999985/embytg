@@ -97,6 +97,13 @@ FLOOR_MBPS = 2.0                                              # 假 4K 一票否
 RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "sd": 0}
 
 
+def first_video_stream(streams, required=()):
+    return next((stream for stream in streams or []
+                 if str(stream.get("Type") or "").lower() == "video"
+                 and not stream.get("IsAttachedPic")
+                 and all(stream.get(field) for field in required)), {})
+
+
 # ── 分辨率判档（OR 逻辑）──────────────────────────────────────────────────
 def tier(width, height):
     """按 OR 逻辑判档 → 2160p / 1440p / 1080p / 720p / sd。

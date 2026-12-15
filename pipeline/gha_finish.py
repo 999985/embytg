@@ -120,8 +120,8 @@ def floor_endcheck(job, episode, width, height):
     if mode in ("off", "0", "no"):
         return None
     try:
-        _v = next((s for s in (episode.get("MediaStreams") or [])
-                   if (s.get("Type") or "").lower() == "video"), {})
+        import quality_gate as QG
+        _v = QG.first_video_stream(episode.get("MediaStreams"))
         # 调用方没给像素时退回视频流实测值（Emby 的 Width/Height 只在流上）
         w = int(width or _v.get("Width") or 0)
         h = int(height or _v.get("Height") or 0)
@@ -137,7 +137,7 @@ def floor_endcheck(job, episode, width, height):
             "w": w, "h": h,
             "size": int(episode.get("Size") or 0),
             "dur_s": round(int(episode.get("RunTimeTicks") or 0) / 1e7, 1),
-            "video_bitrate": int(_v.get("Bitrate") or 0),
+            "video_bitrate": int(_v.get("BitRate") or _v.get("Bitrate") or 0),
             "rel": job.get("target_rel") or job.get("rel"),
         })
         _k = (rec.get("run_id"), rec.get("rel"), rec.get("size"))
@@ -708,9 +708,8 @@ def emby_episode_paths(job):
 
 def episode_rank(episode):
     import quality_gate as QG      # 与 quality_from_dims 同一真源（E548/E555）
-    for stream in (episode.get("MediaStreams") or []):
-        if (stream.get("Type") or "").lower() != "video":
-            continue
+    stream = QG.first_video_stream(episode.get("MediaStreams"))
+    if stream:
         width = int(stream.get("Width") or 0)
         height = int(stream.get("Height") or 0)
         # E548/E555：这里曾是第七份手抄表（1440p `h>=1400 or w>=2400`）。Emby 侧
@@ -876,8 +875,8 @@ def verify_actual_emby(job, width, height, timeout=180, allow_missing=False):
         episode = next((e for path, e in rows
                         if os.path.normpath(path) == os.path.normpath(target)), None)
         if episode:
-            video = next((s for s in (episode.get("MediaStreams") or [])
-                          if (s.get("Type") or "").lower() == "video"), {})
+            import quality_gate as QG
+            video = QG.first_video_stream(episode.get("MediaStreams"))
             got_w = int(video.get("Width") or 0)
             got_h = int(video.get("Height") or 0)
             last = "%sx%s" % (got_w, got_h)

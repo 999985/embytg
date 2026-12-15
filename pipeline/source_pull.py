@@ -1159,7 +1159,8 @@ def best_ms(episode):
         return mss[0]
 
     def _rate(ms):
-        video = next((stream for stream in ms.get('MediaStreams') or [] if stream.get('Type') == 'Video'), {})
+        import quality_gate as QG
+        video = QG.first_video_stream(ms.get('MediaStreams'))
         br = int(video.get('BitRate') or ms.get("Bitrate") or 0)
         if br:
             return br
@@ -1178,11 +1179,10 @@ def best_ms(episode):
         假 4K 档位不达标，自然让位给达标的 1080p。
         """
         try:
-            v = next((s for s in (ms.get("MediaStreams") or [])
-                      if s.get("Type") == "Video"), {})
+            import quality_gate as QG
+            v = QG.first_video_stream(ms.get("MediaStreams"))
             h = int(v.get("Height") or 0)
             w = int(v.get("Width") or 0)
-            import quality_gate as QG
             bitrate = _rate(ms)
             verdict = QG.judge(w, h, bitrate / 1e6 if bitrate else None)
             return int(verdict['ok']), verdict['rank']
@@ -1200,7 +1200,8 @@ def quality_of(episode):
     """
     ms = best_ms(episode)
     streams = ms.get("MediaStreams") or []
-    video = next((s for s in streams if s.get("Type") == "Video"), {})
+    import quality_gate as QG
+    video = QG.first_video_stream(streams)
     width = int(video.get("Width") or 0)
     height = int(video.get("Height") or 0)
     size = int(ms.get("Size") or episode.get("Size") or 0)
