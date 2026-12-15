@@ -210,30 +210,109 @@ def download_evidence(claim):
 WORK_ROOT = "/opt/embytg-runner/work"
 
 
-def no_runner_process(claim):
-    """本机上根本没有任何 runner/上传进程在跑 → 这个 claim 必然是僵尸。
+# E652：run_one 的 argv 有两种形状（与 watchdog_quick.RUN_ONE_ARGV_MARKS 同源）：
+# 老版 `bash .../run_one.sh`，E468 起每轮 `bash .../.run_one.snap.<pid>.sh`（远端带 slotN）。
+# 判「这个 claim 还有人跑吗」不能只认字面 run_one.sh —— 快照在飞时 pgrep 只靠子进程
+# （gha_upload 等）兜底，一旦落在纯 bash 阶段（下载/上传衔接、ffprobe、收尾 shell），
+# 活 claim 就被判孤儿（slot1 年龄门槛只有 3 分钟）→ gha_cancel 砍在飞上传。
+RUN_ONE_ARGV_MARKS = ("run_one.sh", ".run_one.snap.")
+# 任务子进程（继承 RUNNER_SLOT）——用来认「正在跑这份活」的 python 子进程；
+# 监督进程（.loop.snap.N / runner_loop.sh / tee）虽然有 RUNNER_SLOT，但它们不干活，
+# 任何时候都在 → 不能算「这份 claim 有人跑」（否则孤儿永远回收不了）。
+_JOB_CHILD_MARKS = ("gha_download.py", "gha_upload.py", "pc_upload.py",
+                    "pc_worker.py", "gha_finish.py")
+
+
+def _script_basename(cmd):
+    """cmdline 里带路径的 .py/.sh 脚本 token 的 basename 列表（工具命令里的字面量不算）。"""
+    out = []
+    for tok in cmd.replace("\0", " ").split():
+        if "/" not in tok:
+            continue
+        base = os.path.basename(tok)
+        if base.endswith((".py", ".sh")):
+            out.append(base)
+    return out
+
+
+def _is_run_one_argv(cmd):
+    """argv 是 run_one.sh / .run_one.snap.*.sh 本体（带路径的脚本 token）。"""
+    for base in _script_basename(cmd):
+        if base == "run_one.sh" or (base.startswith(".run_one.snap.") and base.endswith(".sh")):
+            return True
+    return False
+
+
+def _is_job_child(cmd):
+    """argv 是真正的下载/上传子进程（gha_download/gha_upload/pc_upload/pc_worker/gha_finish）。"""
+    return any(base in _JOB_CHILD_MARKS for base in _script_basename(cmd))
+
+
+def live_runner_procs(proc="/proc"):
+    """扫 /proc 返回 (活 runner 槽位集合, 活 runner cmdline 列表, 有无未标槽的 runner)。
+
+    「runner 类」进程 = ① argv 是 run_one.sh / .run_one.snap.*.sh 本体，或
+    ② argv 是 gha_download/gha_upload/pc_upload/pc_worker/gha_finish 子进程。
+    监督进程（.loop.snap.N / runner_loop.sh / tee）不算 —— 它们永远在，不干活。
+    槽位只认 environ 的 RUNNER_SLOT/SLOT=；读不到 environ 的记 unlabeled
+    （保守：无法证明它是别的槽 → 不能判这份 claim 已死）。
+    """
+    slots, cmds = set(), []
+    unlabeled = False
+    for pid in os.listdir(proc):
+        if not pid.isdigit():
+            continue
+        d = os.path.join(proc, pid)
+        try:
+            with open(os.path.join(d, "cmdline"), "rb") as fh:
+                cmd = fh.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except OSError:
+            continue
+        if not (_is_run_one_argv(cmd) or _is_job_child(cmd)):
+            continue
+        try:
+            with open(os.path.join(d, "environ"), "rb") as fh:
+                env = fh.read().decode("utf-8", "replace")
+        except OSError:
+            env = ""
+        m = re.search(r"(?:^|\x00)(?:RUNNER_SLOT|SLOT)=(\d+)", env)
+        cmds.append(cmd)
+        if m:
+            slots.add(m.group(1))
+        else:
+            unlabeled = True
+    return slots, cmds, unlabeled
+
+
+def no_runner_process(claim, proc="/proc"):
+    """本机上这份 claim 的 runner/上传进程确实没了 → 孤儿，可提前回收。
 
     2026-11-14（E082）：僵尸 claim 的真正来源是 `cancel_claim` 走 SSH 失败后
-    被 `|| true` 吞掉（现在已改成直连 + 重试 + 显式失败记录）。
-    但**兜底判据必须有**：只要 claim 在、进程全没了，它就一定死了，
+    被 `|| true` 吞掉。但**兜底判据必须有**：只要 claim 在、进程全没了，它就一定死了，
     不该等 150 分钟的超时上限。
 
-    注意：云盒的 claim 由云盒上的进程消费，本机看不到 →
-    所以只对**本机 lane** 用这条判据（l它的 run_id 前缀带 slot1）。
+    注意：云盒的 claim 由云盒上的进程消费，本机看不到 → 只对**本机 lane** 用
+    （slot1 / slot2；非本机或 ext_ip 一律 False）。
+
+    E652 修：判据从「命令行里搜 run_id」改成扫 /proc 的 run_one 槽位（认快照名）
+    —— ① 同槽有活 run_one（哪怕还没 spawn python 子进程）就不判孤儿；
+    ② 进程命令行带 run_id 一样算活；③ 未标槽的 runner 保守放过。
     """
-    rid = claim.get("run_id") or ""
+    rid = str(claim.get("run_id") or "")
     if not is_local_claim(claim):
         return False                        # 非本机槽位（如个人 PC 间歇上片），本机看不见进程，跳过
     try:
-        out = subprocess.run(
-            ["pgrep", "-af", "run_one.sh|gha_download.py|gha_upload.py|pc_upload.py|gha_finish.py"],
-            capture_output=True, text=True, timeout=15).stdout
+        slots, cmds, unlabeled = live_runner_procs(proc)
     except Exception:                       # noqa: BLE001
         return False
-    live = [ln for ln in out.splitlines() if ln.strip()]
-    if not live:
-        return True                         # 一个都没有 → 全死光
-    return rid not in out
+    if not cmds:
+        return True                         # 一个 runner/上传进程都没有 → 必然僵尸
+    if rid and any(rid in c for c in cmds):
+        return False                        # 有进程命令行带这个 run_id
+    slot = _claim_slot(claim) or "slot1"
+    if unlabeled or slot in slots:
+        return False                        # 同槽（或无法归槽）的 run_one 在飞 → 不判孤儿
+    return True                             # 活着的只是别的槽 → 这份 claim 的进程确实没了
 
 
 def no_work_dir(claim):
