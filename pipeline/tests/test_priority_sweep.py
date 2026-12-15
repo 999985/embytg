@@ -8,6 +8,7 @@ import unittest
 
 import gha_next3 as scheduler
 import gha_queue
+import catalog_controls
 
 
 class PrioritySweep(unittest.TestCase):
@@ -190,7 +191,9 @@ class PrioritySweep(unittest.TestCase):
         args = ['next', '--run-id', 'test-slot3', '--lane', lane, '--max-attempts', str(attempts),
                 '--max-size-gb', str(cap)]
         with patch.object(sys, 'argv', args), patch('socket.setdefaulttimeout'), patch('fcntl.flock'), \
-                patch.object(scheduler.LQ, 'is_done', return_value=done), patch.multiple(
+                patch.object(scheduler.LQ, 'is_done', return_value=done), \
+                patch.object(catalog_controls, 'STORE',
+                             Path(folder) / '.catalog_controls.no_live.sqlite3'), patch.multiple(
                     scheduler, HERE=folder, LOCK=folder + '/test.lock', PAUSE_FILE=folder + '/pause',
                     LANES=('new', 'new2', 'fill', 'upgrade'), QUEUE_FILES={lane: str(path)},
                     GS=state, SG=guard, emit=emitted.append,

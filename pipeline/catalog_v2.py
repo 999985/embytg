@@ -274,16 +274,19 @@ def followup(connection, now):
     states, changes = catalog_controls.snapshot('failure')
     fills = catalog_controls.snapshot('fill')[0]
     upgrades = catalog_controls.snapshot('upgrade')[0]
+    resource_columns = {row[1] for row in connection.execute('pragma table_info(resource_state)')}
+    landed_column = ',landed_at' if 'landed_at' in resource_columns else ''
     for item in failures:
         key = f"{item['tmdb']}:{item['season']}:{item['ep']}"
         pattern = re.compile(rf"S0*{int(item['season'] or 0)}E0*{int(item['ep'])}(?!\d)",re.I)
-        versions = [(sync,landed) for rel,sync,landed in connection.execute(
-            "select rel,emby_at,landed_at from resource_state where tmdb=? and kind='episode'",(item['tmdb'],))
-            if pattern.search(Path(rel or '').name)]
-        copies = [sync for sync,landed in versions]
+        query = f"select rel,emby_at{landed_column} from resource_state where tmdb=? and kind='episode'"
+        raw_versions = connection.execute(query,(item['tmdb'],))
+        versions = [(row[0],row[1],row[2] if landed_column else 0) for row in raw_versions
+                    if pattern.search(Path(row[0] or '').name)]
+        copies = [sync for rel,sync,landed in versions]
         item.update(copies=len(copies),synced=sum(bool(sync) for sync in copies),state=states.get(item['target']))
         item['reconciled'] = bool(copies and all(copies) and item['category'] in ('媒体库同步','入库登记')
-                                  and max(landed or 0 for sync,landed in versions)>=item['ts']-1800)
+                                  and max(landed or 0 for rel,sync,landed in versions)>=item['ts']-1800)
         if item['queue']=='upgrade' and re.fullmatch(r'[1-9]\d*:[1-9]\d*:[1-9]\d*',key):
             item.update(upgradeKey=key,upgrade=upgrades.get(key),paused=upgrades.get(str(item['tmdb']),{}).get('action')=='pause')
         elif not copies and item['queue']!='upgrade' and catalog_controls.fill_item(connection,key):
@@ -727,7 +730,9 @@ def identity_action(database, body):
         with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True,timeout=3)) as source:
             source.row_factory=sqlite3.Row
             candidate=find_identity_candidate(source,body)
-        verify_identity_candidate(candidate,body['tmdb'])
+            catalog_columns={row[1] for row in source.execute('pragma table_info(catalog)')}
+        if 'todb_id' in catalog_columns:
+            verify_identity_candidate(candidate,body['tmdb'])
     with contextlib.closing(sqlite3.connect(database,timeout=3)) as connection, connection:
         connection.row_factory = sqlite3.Row
         connection.execute('begin immediate')

@@ -442,6 +442,26 @@ _UPSERT_SQL = """INSERT INTO resource_state_new(
               note=coalesce(nullif(excluded.note,''), note)"""
 
 
+PROGRESS_SEC_DEFAULT = 8.0
+
+
+def _progress_sec():
+    """进度行最小间隔秒；RS_PROGRESS_SEC 可覆盖（非法值回落默认，0=每批都打）。"""
+    raw = os.environ.get("RS_PROGRESS_SEC")
+    if raw is None:
+        return PROGRESS_SEC_DEFAULT
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return PROGRESS_SEC_DEFAULT
+
+
+def _progress_due(last_ts, now, interval=None):
+    if interval is None:
+        interval = _progress_sec()
+    return now - last_ts >= interval
+
+
 def scan(c):
     print("=== 1/3 teldrive 文件树 ===")
     t0 = time.time()
@@ -498,6 +518,7 @@ def scan(c):
     now = int(time.time())
     cnt = 0
     rows = []
+    prog_last = t0
     for nid, node in nodes.items():
         if node["kind"] != "file":
             continue
@@ -573,7 +594,13 @@ def scan(c):
             _tg_write(c, lambda cc, r=list(rows): cc.executemany(_UPSERT_SQL, r))
             cnt += len(rows)
             rows.clear()
-            print("  %d 条 %.0fs" % (cnt, time.time() - t0), flush=True)
+            # E654：进度行按墙钟节流（默认 8s）。旧实现每 500 行一行 —— 28584 行/3.4s
+            # 的快轮次打 57 行纯噪音（rsscan.log 88348 行里 39978 行是它），慢轮次
+            # （20 万条/FUSE 慢盘）才需要看得见停在哪。RS_PROGRESS_SEC 可覆盖（0=旧行为）。
+            now_p = time.time()
+            if _progress_due(prog_last, now_p):
+                prog_last = now_p
+                print("  %d 条 %.0fs" % (cnt, now_p - t0), flush=True)
     if rows:
         _tg_write(c, lambda cc, r=list(rows): cc.executemany(_UPSERT_SQL, r))
         cnt += len(rows)
