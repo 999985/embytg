@@ -192,6 +192,14 @@ class RunnerEvents(unittest.TestCase):
             self.assertEqual(runner_report.completion_events(stamp, stamp+1), ([row, second], 'event_store_mismatch'))
             path.unlink()
             self.assertEqual(runner_report.completion_events(stamp, stamp+1), ([row, second], 'event_store_unconfirmed'))
+            logs = Path(folder) / 'logs'
+            logs.mkdir()
+            (logs / 'source_requests.log').write_text((json.dumps({'ts': stamp}) + '\n') * 7)
+            self.assertEqual(runner_report._req_per_ep_recent(stamp+1), 3.5)
+            with patch.object(runner_report, 'completion_events') as fetch:
+                self.assertEqual(runner_report._req_per_ep_recent(stamp+1, completed=2), 3.5)
+                self.assertEqual(runner_report._req_per_ep_recent(stamp+1, completed=0), runner_report.REQ_PER_EP)
+                fetch.assert_not_called()
 
     def test_midnight_and_retries(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(runner_report, 'HERE', folder):

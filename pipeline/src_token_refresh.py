@@ -124,7 +124,7 @@ def check(src, dry=False):
     clients = [pol.get("client")] if pol.get("client") else []
     clients += [c for c in P.CLIENT_NAMES if c not in clients]
     for cl in clients:
-        body = json.dumps({"Username": src["user"], "Pw": src["pw"]}).encode()
+        body = json.dumps({"Username": src["user"], str(src.get("pw_field") or "Pw"): src["pw"]}).encode()
         code, raw = P._post(base + "/Users/AuthenticateByName", body,
                             proxy=P._proxy_for(lab), client=str(cl or ""))
         if code == 429:

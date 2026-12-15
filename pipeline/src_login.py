@@ -62,9 +62,12 @@ def pick(label):
     return None
 
 
-def login(host, user, pw, dry=False):
+def login(host, user, pw, dry=False, pw_field="Pw"):
+    # 2026-12-15：we 源（nhk.wemby.top:1234 / wedg.top）只认 {"Password": ...}，
+    # 发 {"Pw": ...} 会一直 401 无效用户名或密码（跟出口地域无关，香港/日本都 401）。
+    # 字段名放 sources.json 的 pw_field（默认 Pw），不改其它源的协议。
     url = host.rstrip("/") + "/Users/AuthenticateByName"
-    body = json.dumps({"Username": user, "Pw": pw}).encode()
+    body = json.dumps({"Username": user, pw_field: pw}).encode()
     hdr = {
         "User-Agent": UA,
         "X-Emby-Authorization": 'MediaBrowser Client="Hills Windows", Device="Windows", '
@@ -165,7 +168,7 @@ def main():
         print("✗ %s 没有密码" % a.label)
         return 1
     print("== 登录 %s（user=%s）==" % (a.label, user))
-    tok = login(host, user, pw, a.dry)
+    tok = login(host, user, pw, a.dry, pw_field=str(x.get("pw_field") or "Pw"))
     if a.dry:
         return 0
     if not tok:

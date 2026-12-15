@@ -144,7 +144,7 @@ def _login(src):
         order = [known] + [c for c in CLIENT_NAMES if c != known]
         proxy = _proxy_for(lab)
         for client in order:
-            body = json.dumps({"Username": src["user"], "Pw": src["pw"]}).encode()
+            body = json.dumps({"Username": src["user"], str(src.get("pw_field") or "Pw"): src["pw"]}).encode()
             code, raw = _post(base + "/Users/AuthenticateByName", body,
                               proxy=proxy, client=client)
             try:

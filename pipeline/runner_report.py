@@ -437,7 +437,7 @@ def upload_totals(events):
     return totals
 
 
-def _req_per_ep_recent(now=None, window_h=24):
+def _req_per_ep_recent(now=None, window_h=24, completed=None):
     """近 24h 实测「每集消耗多少次源站请求」。
 
     供给侧判据必须用实测比值，不能用想当然的常数：实测 11-19 是 3.14 次/集
@@ -445,7 +445,11 @@ def _req_per_ep_recent(now=None, window_h=24):
     用固定常数会把「其实还有额度」判成见底，或者反过来。
     """
     now = now or time.time()
-    eps = len(runner_events(now - window_h * 3600, now) or [])
+    if completed is None:
+        events, _ = completion_events(now - window_h * 3600, now)
+        completed = len(events or [])
+    if not completed:
+        return REQ_PER_EP
     req = 0
     try:
         for ln in open(os.path.join(HERE, "logs", "source_requests.log"),
@@ -466,9 +470,9 @@ def _req_per_ep_recent(now=None, window_h=24):
                 req += 1
     except Exception:                                          # noqa: BLE001
         return REQ_PER_EP
-    if not eps or not req:
+    if not req:
         return REQ_PER_EP
-    return max(1.0, min(20.0, req / float(eps)))
+    return max(1.0, min(20.0, req / float(completed)))
 
 
 def source_supply(rate_24h_per_h=0.0, hours=None, req_per_ep=None):
@@ -767,7 +771,7 @@ def main():
     rep["rate_3h_per_h"] = round(rep["done_3h"] / float(NO_FINISH_HOURS), 2)
     rep["byte_budget"] = _bb
     rep["gate_blocked_3h"] = gate_blocked_window()
-    _supply = source_supply(rep["rate_24h_per_h"])
+    _supply = source_supply(rep["rate_24h_per_h"], req_per_ep=_req_per_ep_recent(now, completed=len(events or [])))
     rep["source_supply"] = _supply
     rep["throughput_ok"] = throughput_verdict(rep["done_3h"], rep["rate_24h_per_h"],
                                               _bb, rep["gate_blocked_3h"], _supply)

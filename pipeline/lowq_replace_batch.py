@@ -134,7 +134,7 @@ def _base_token():
         proxy = P._proxy_for(label)
         if not proxy:
             return ""
-        body = json.dumps({"Username": src.get("user"), "Pw": src.get("pw")}).encode()
+        body = json.dumps({"Username": src.get("user"), str(src.get("pw_field") or "Pw"): src.get("pw")}).encode()
         clients = []
         try:
             import source_policy
@@ -183,7 +183,7 @@ def _base_token():
                 tok = _login_via_proxy(base, src, label)
             if not tok:
                 try:
-                    tok = src_login.login(u, src.get("user"), src.get("pw")) or ""
+                    tok = src_login.login(u, src.get("user"), src.get("pw"), pw_field=str(src.get("pw_field") or "Pw")) or ""
                 except Exception:                              # noqa: BLE001
                     tok = ""
             if tok:
