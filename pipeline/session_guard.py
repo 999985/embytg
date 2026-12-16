@@ -22,6 +22,7 @@ import time
 ENV = "/opt/embytg-runner/runner.env"
 SEALED = "/opt/embytg-runner/runner.env.sealed"
 LOG = "/opt/embytg/pipeline/logs/session_guard.log"
+SKIP_HEARTBEAT_SEC = float(os.environ.get("SESSION_GUARD_SKIP_HEARTBEAT_SEC", "21600"))
 
 
 def keys(path):
@@ -53,6 +54,28 @@ def log(msg):
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, "a", encoding="utf-8") as f:
         f.write("%s %s\n" % (time.strftime("%F %T"), msg))
+
+
+def last_skip_remote(path):
+    """返回日志里最近一条 skip_remote 的 (签名, epoch秒)；没有则 None。
+
+    E687：skip_remote 是稳态（远程号一直在封存里），15 分钟打一行没有信息量。
+    直接从日志尾部回读，不另设状态文件（日志被截断/轮转 = 重新打一次，安全方向）。
+    """
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            lines = fh.readlines()[-400:]
+    except OSError:
+        return None
+    for line in reversed(lines):
+        m = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) skip_remote (\S+)", line)
+        if m:
+            try:
+                ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+            except ValueError:
+                return None
+            return m.group(2), ts
+    return None
 
 
 def main():
@@ -124,8 +147,18 @@ def main():
     allowed = allowed_slots(sealed, remote)
     denied = [k for k in sealed if slot_of(k) in remote]
     if denied:
-        print("  跳过远程号（属于别的机器）：%s" % ", ".join(sorted(denied)))
-        log("skip_remote %s" % ",".join(sorted(denied)))
+        sig = ",".join(sorted(denied))
+        prev = last_skip_remote(LOG)
+        now = time.time()
+        if prev and prev[0] == sig and (now - prev[1]) < SKIP_HEARTBEAT_SEC:
+            pass
+        else:
+            print("  跳过远程号（属于别的机器）：%s" % ", ".join(sorted(denied)))
+            tail = ""
+            if prev and prev[0] == sig:
+                tail = " (已连续跳过 %.0fh，每 %.0fh 心跳一次)" % (
+                    (now - prev[1]) / 3600.0, SKIP_HEARTBEAT_SEC / 3600.0)
+            log("skip_remote %s%s" % (sig, tail))
 
     # 结构闸：本机 env 里出现远程号的 session 时直接摘掉，而不是只告警。
     # 20:23 add_session.py 就把 3-6 号写了回来，靠人记得复查不可靠。
