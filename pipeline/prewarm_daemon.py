@@ -113,16 +113,23 @@ def _save_skip_stat(keys):
         pass
 
 
-def skip_log(key, msg, now=None):
-    """同一跳过原因只在首次/变因/心跳到期时 print；不同原因各自计时。"""
+def skip_log(key, msg, now=None, sig=None):
+    """同一跳过原因只在首次/变因/心跳到期时 print；不同原因各自计时。
+
+    E681：判「变因」必须用稳定的 sig，不能用 msg —— 生产 G2 的 msg 里嵌了
+    当轮 busy 计数（2↔4 每轮交替），msg 保持不等 → 每 10 分钟重印一遍，
+    去重形同虚设。sig 不传时退回 msg（旧行为/旧状态兼容）。
+    """
     now = time.time() if now is None else now
+    sig = msg if sig is None else sig
     keys = _load_skip_stat()
     prev = keys.get(key) or {}
-    same = prev.get("msg") == msg
+    prev_sig = prev.get("sig", prev.get("msg"))
+    same = prev_sig == sig
     age = now - float(prev.get("ts") or 0)
     if same and age < SKIP_HEARTBEAT_SEC:
         return False
-    keys[key] = {"msg": msg, "ts": now}
+    keys[key] = {"sig": sig, "msg": msg, "ts": now}
     _save_skip_stat(keys)
     if same:
         log("（已连续跳过 %.1fh，同一原因不重复打印）%s" % (age / 3600.0, msg))
@@ -417,7 +424,8 @@ def run(a):
         return
     busy = busy_agents()
     if busy:
-        skip_log("g2_busy", "G2 FAIL: 有 %d 个 apply/force-pack/prewarm 在跑，本轮跳过" % busy)
+        skip_log("g2_busy", "G2 FAIL: 有 %d 个 apply/force-pack/prewarm 在跑，本轮跳过" % busy,
+                 sig="g2_busy")
         return
     skip_reset()
     log("G1/G2 PASS: scan=%s busy=%d" % (st, busy))

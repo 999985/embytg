@@ -38,6 +38,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from embytg_conf import cfg
+import quality_gate as QG
 
 E = cfg("emby_url")
 T = cfg("emby_token")
@@ -46,7 +47,114 @@ MOUNT = os.environ.get("EMBYTG_MOUNT", "/opt/embytg/mnt/embytg")  # 宿主挂载
 FIELDS = "Name,Genres,Overview,ProviderIds,Path,Type"
 
 PLOT_RE = re.compile(r"<plot>(.*?)</plot>", re.S | re.I)
-GENRE_RE = re.compile(r"<genre>(.*?)</genre>", re.S | re.I)
+GENRE_RE = re.compile(r"<genre>(.*?)</genre>", re.I)
+
+# E682：永久缺口（NFO 无 plot/无 NFO）不再每 30 分钟重试。
+# 现象：定时器每轮挑中同一批「元数据不全」→ write_one 永远 no_plot → 2 轮 + 两遍 recheck，
+# 同一行 156 轮里重印（metafill.log 2085 行 / 96% 重复），bad 永远不为 0（新坏件也看不出增量）。
+# 这里只记「本轮真的失败过」的条目：NFO 指纹（mtime_ns,size）不变且未过 TTL 就跳过；
+# NFO 被重写（指纹变）或 TTL 到期会自动重试一次。
+SKIP_STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "metafill_skip.json")
+SKIP_STATE_ENV = "EMBYTG_METAFILL_SKIP_STATE"
+SKIP_TTL_ENV = "EMBYTG_METAFILL_SKIP_TTL_H"
+SKIP_TTL_DEFAULT_H = 168.0
+PERMANENT_STATUSES = ("no_plot", "no_nfo")
+
+
+def skip_state_path():
+    return os.environ.get(SKIP_STATE_ENV) or SKIP_STATE
+
+
+def skip_ttl_s():
+    try:
+        h = float(os.environ.get(SKIP_TTL_ENV, "") or SKIP_TTL_DEFAULT_H)
+    except ValueError:
+        h = SKIP_TTL_DEFAULT_H
+    return (h if h > 0 else SKIP_TTL_DEFAULT_H) * 3600.0
+
+
+def nfo_sig(x):
+    """NFO 指纹（mtime_ns,size）；无文件 = None。NFO 一改指纹就变 → 允许重试。"""
+    p = host_nfo(x)
+    if not p:
+        return None
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return [st.st_mtime_ns, st.st_size]
+
+
+def load_skip_state():
+    try:
+        with open(skip_state_path(), encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:                                          # noqa: BLE001
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def save_skip_state(state):
+    """原子写跳过名单；测试进程未把 env 指到临时文件时拒写（E655/E657 同口径）。"""
+    p = skip_state_path()
+    if not os.environ.get(SKIP_STATE_ENV) and QG.in_test_process():
+        sys.stderr.write("nfo_to_emby: 测试进程拒绝写生产状态 %s（请把 %s 指到临时文件）\n"
+                         % (p, SKIP_STATE_ENV))
+        return
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, sort_keys=True)
+    os.replace(tmp, p)
+
+
+def known_skip_entry(entry, x, now, ttl):
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("sig") != nfo_sig(x):
+        return False
+    try:
+        return now - float(entry.get("ts") or 0) < ttl
+    except (TypeError, ValueError):
+        return False
+
+
+def filter_known_bad(bad, state, now=None, ttl=None):
+    """返回 (work, known, state)。known = NFO 未变且未过 TTL、本轮跳过的条目 id 列表。"""
+    now = time.time() if now is None else now
+    ttl = skip_ttl_s() if ttl is None else ttl
+    work, known = [], []
+    for x in bad:
+        iid = str(x.get("Id"))
+        if known_skip_entry((state or {}).get(iid), x, now, ttl):
+            known.append(iid)
+        else:
+            work.append(x)
+    return work, known, dict(state or {})
+
+
+def prune_state(state, bad):
+    ids = {str(x.get("Id")) for x in bad}
+    return {k: v for k, v in (state or {}).items() if k in ids}
+
+
+def record_failures(state, results, bad, now=None, ttl=None):
+    """把本轮 write_one 的 no_plot/no_nfo 结果记进名单（首见时间固定；TTL 到期后重试
+    失败才重新计时）；同时按当前 bad 清单剪枝 —— 修好的条目自动出名单。"""
+    now = time.time() if now is None else now
+    ttl = skip_ttl_s() if ttl is None else ttl
+    by_id = {str(x.get("Id")): x for x in bad}
+    st = prune_state(state, bad)
+    for iid, status, _name in results:
+        if status not in PERMANENT_STATUSES or iid not in by_id:
+            continue
+        sig = nfo_sig(by_id[iid])
+        old = st.get(iid)
+        if (isinstance(old, dict) and old.get("sig") == sig
+                and now - float(old.get("ts") or 0) < ttl):
+            continue
+        st[iid] = {"sig": sig, "ts": now, "status": status}
+    return st
 
 
 def api(path, method="GET", body=None, timeout=120):
@@ -185,38 +293,61 @@ def main():
     print("# bad %d / uid=%s / apply=%s / %.1fs"
           % (len(bad), uid, apply, time.time() - t0))
     if not bad:
+        if apply:
+            save_skip_state({})
+        return 0
+    # E682：永久缺口（no_plot/no_nfo）按 NFO 指纹 + TTL 短路，避免每轮重试同一条目。
+    state = load_skip_state()
+    work, known, state = filter_known_bad(bad, state)
+    if known:
+        print("#  skip known %d（NFO 未变，%dh 后重试）: %s"
+              % (len(known), int(skip_ttl_s() // 3600), ",".join(known[:10])))
+    if not work:
+        if apply:
+            save_skip_state(state)
         return 0
     # E007 self-heal: each round re-page the still-incomplete items and write again,
     # so queued Refresh Metadata blanking Overview gets repaired (eventual consistency).
     rounds = a.rounds if apply else 1
     for rnd in range(1, rounds + 1):
-        if not bad:
+        if not work:
             break
         counts = {}
         samples = []
+        results = []
         with ThreadPoolExecutor(max_workers=a.workers) as ex:
-            futs = [ex.submit(write_one, uid, x, apply) for x in bad]
+            futs = [ex.submit(write_one, uid, x, apply) for x in work]
             for i, f in enumerate(as_completed(futs), 1):
                 iid, status, name = f.result()
+                results.append((iid, status, name))
                 counts[status] = counts.get(status, 0) + 1
                 if status not in ("ok", "dry") and len(samples) < 15:
                     samples.append((iid, status, name))
                 if i % 100 == 0:
-                    print("#  progress %d/%d" % (i, len(bad)))
+                    print("#  progress %d/%d" % (i, len(work)))
         print("# round %d done %s" % (rnd, json.dumps(counts, ensure_ascii=False)))
         for smp in samples:
             print("#  err %s %s %s" % smp)
+        if apply:
+            state = record_failures(state, results, bad)
         if not apply or rnd >= rounds:
             break
         time.sleep(5)
         bad = paged_bad(limit=a.limit)
-        print("# round %d recheck: still bad %d" % (rnd, len(bad)))
+        work, known, state = filter_known_bad(bad, state)
+        state = prune_state(state, bad)
+        print("# round %d recheck: still bad %d（known %d / actionable %d）"
+              % (rnd, len(bad), len(known), len(work)))
     if apply:
         time.sleep(5)
         left = paged_bad(limit=a.limit)
-        print("# final recheck: still bad %d" % len(left))
-        for x in left[:10]:
+        state = prune_state(state, left)
+        final_work, final_known, _ = filter_known_bad(left, state)
+        print("# final recheck: still bad %d（known %d / actionable %d）"
+              % (len(left), len(final_known), len(final_work)))
+        for x in final_work[:10]:
             print("#   left %s %s %s" % (x.get("Id"), x.get("Name"), x.get("Type")))
+        save_skip_state(state)
     return 0
 
 

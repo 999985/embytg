@@ -120,18 +120,92 @@ def probe_mount():
     return ["PROBE mount %s 不可读 %s" % (target, state.replace("\n", " ")[:90])]
 
 
+RUNS = os.environ.get("EMBYTG_RUNNER_RUN", "/opt/embytg-runner/run")
+# run_one.sh 本机每 30s / 远端每 60s 刷一次 run/<run_id>.hb；10 分钟没刷 = 进程已死
+HB_STALE_SEC = 600
+# 落盘间隔实测（12-14~16 共 794 条）：中位 3.4 / p99 29 / 最大 37 分钟；>2× 最大值才算真停
+STALL_GAP_MIN = 90
+
+
+def claim_run_ids(out):
+    """从 status_now 的 `[队列] ... claim=N a.json,b.json` 取 run_id 列表。"""
+    m = re.search(r"claim=(\d+)(?: ([^\s]+))?", out)
+    if not m or int(m.group(1)) <= 0 or not m.group(2):
+        return []
+    ids = []
+    for x in m.group(2).split(","):
+        x = os.path.basename(x.strip())
+        if x.endswith(".json"):
+            x = x[:-5]
+        for pfx in ("fill.", "new.", "upgrade."):       # 文件名=<lane>.<run_id>.json
+            if x.startswith(pfx):
+                x = x[len(pfx):]
+                break
+        if x:
+            ids.append(x)
+    return ids
+
+
+def hb_age_sec(run_id, runs=None, now=None):
+    """run/<run_id>.hb 心跳年龄（秒）；文件不存在/读不了返回 None。"""
+    path = os.path.join(runs or RUNS, run_id + ".hb")
+    try:
+        with open(path, encoding="utf-8") as f:
+            ts = int(f.read().strip() or 0)
+    except Exception:                                          # noqa: BLE001
+        return None
+    if ts <= 0:
+        try:
+            ts = int(os.path.getmtime(path))
+        except Exception:                                      # noqa: BLE001
+            return None
+    return max(0, int((now if now is not None else time.time()) - ts))
+
+
+def last_video_age_min():
+    """teldrive 里最近一个活跃视频是哪分钟前入库的；读不到返回 None。"""
+    q = ("docker exec -i teldrive-postgres psql -U teldrive -d teldrive -At -c "
+         "\"select coalesce(floor(extract(epoch from now()-max(created_at))/60), -1) "
+         "from files where status='active' and lower(name) ~ '\\\\.(mp4|mkv|avi|ts|mov)$'\"")
+    out = sh(q, 30).strip()
+    try:
+        return int(out.splitlines()[0].strip())
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
 def probe_upload():
-    """lanes 在跑但长时间零进展。判据取 status_now 的「近30分钟」与 claim 列表。"""
+    """lanes 在跑但真停摆 —— 判据看「还活着没」+「多久没落盘」。
+
+    E683（2026-12-17）：旧判据「有 claim 且近 30 分钟入库 0」在任何一批慢槽
+    领片后的正常等待期都命中：5 条 claim 都是 23:28~00:11 刚领的长单（slot1
+    0.26MB/s 一集 74 分钟），心跳每 30s 在刷、紧邻的 00:00 还有落盘 →
+    假异常淹真异常。改为：claim 有新鲜心跳(≤10min) 且距上次落盘 <90 分钟
+    → 正常推进不报；心跳全停，或心跳在刷但 >90 分钟零落盘 → 才报。
+    """
     out = sh("cd %s && timeout 120 python3 status_now.py 2>&1" % HERE, 150)
     bad = []
     m = re.search(r"近30分钟 .*?视频\+(\d+)", out)
     new = int(m.group(1)) if m else -1
     claims = re.search(r"claim=(\d+)", out)
     nclaim = int(claims.group(1)) if claims else 0
-    if nclaim > 0 and new == 0:
-        bad.append("PROBE upload %d 条 claim 在跑但近 30 分钟入库 0" % nclaim)
     if "结论: 【稳定】" not in out and "结论: 【" not in out:
         bad.append("PROBE upload status_now 无结论行（输出异常）")
+    if nclaim <= 0 or new > 0:
+        return bad
+    ids = claim_run_ids(out)
+    ages = [hb_age_sec(r) for r in ids]
+    fresh = [a for a in ages if a is not None and a <= HB_STALE_SEC]
+    if not ids or not fresh:
+        old = [a for a in ages if a is not None]
+        why = ("，最老 %d 分钟" % (max(old) // 60)) if old else "（无 hb 文件）"
+        bad.append("PROBE upload %d 条 claim 心跳全停%s（近 30 分钟入库 0）"
+                   % (nclaim, why))
+        return bad
+    gap = last_video_age_min()
+    if gap is not None and gap > STALL_GAP_MIN:
+        bad.append("PROBE upload %d 条 claim 心跳在刷但已 %d 分钟零入库（>%d）"
+                   % (nclaim, gap, STALL_GAP_MIN))
     return bad
 
 
