@@ -469,7 +469,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             return
         if u.path in ("/", "", "/v2", "/v2/") and not _cookie_auth(self.headers):
             login = LOGIN_HTML.replace("__ERR__", "")
-            login = login.replace('action="/login"', 'action="/login?next=v2"')
+            login = login.replace('action="/login"', 'action="/login?next=v2"' if u.path.rstrip("/") == "/v2" else 'action="/login?next=home"')
             body = login.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -614,6 +614,7 @@ class H(http.server.SimpleHTTPRequestHandler):
         except Exception:                                      # noqa: BLE001
             body = None
         handlers = {'task-center':catalog_tasks.command,'health':catalog_health.launch,'controls':catalog_v2.control_action,
+                    'resources':catalog_v2.resource_action,
                     'repairs':catalog_repairs.launch,
                     'infra':catalog_infra.change,
                     'identity':catalog_v2.identity_action, 'maintenance':catalog_v2.catalog_maintenance.launch,

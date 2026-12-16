@@ -395,6 +395,10 @@ def tasks(connection, now):
     return dict(jobs=jobs, workers=workers, channels=channels, changes=changes, timestamp=now, history=history(),failures=failures,resolutions=resolutions)
 
 
+def resource_token(rel, size, landed):
+    return hashlib.sha256(f'{rel}\0{size}\0{landed}'.encode()).hexdigest()
+
+
 def media(connection, params):
     ident = int(params['tmdb'][0])
     kind = 'episode' if params['kind'][0] == 'tv' else 'movie'
@@ -402,7 +406,11 @@ def media(connection, params):
         s.ext,s.langs,quality(width,height) quality from resource_state r left join subs_emb s
         on s.item_id=r.emby_item and s.rel='/mnt/embytg/'||r.rel where tmdb=? and kind=? order by r.rel''', (ident, kind))
     for item in files:
-        item['name'] = item.pop('rel').split('/')[-1]
+        rel = item['rel']
+        item['path'] = rel
+        item['target'] = resource_token(rel, item.get('size') or 0, item.get('landed_at') or 0)
+        item['name'] = rel.split('/')[-1]
+        item.pop('rel', None)
         match = re.search(r'S(\d+)E(\d+)', item['name'], re.I)
         if match:
             item.update(season=int(match[1]), ep=int(match[2]))
@@ -422,6 +430,51 @@ def media(connection, params):
         except (OSError,ValueError,KeyError):
             upgrades = None
     return dict(files=files, episodes=sorted(episodes,key=lambda row:(row['season'],row['ep'])),attempts=attempts,fills=fills,upgrades=upgrades)
+
+
+def resource_action(database, body):
+    """Run a bounded operation against one immutable resource version.
+
+    The target is the resource_state token (rel + size + landed_at), so a stale
+    browser cannot accidentally operate on a replacement version. All actions
+    keep the media and ledger intact and leave a catalog_admin audit record.
+    """
+    if not isinstance(body, dict) or body.get('action') not in ('sync','metadata','identify','verify'):
+        raise ValueError('action')
+    target = body.get('target')
+    note = body.get('note','')
+    if not isinstance(target, str) or not re.fullmatch(r'[a-f0-9]{64}', target):
+        raise ValueError('target')
+    if not isinstance(note, str) or len(note) > 300:
+        raise ValueError('note')
+    rel = body.get('path')
+    size = body.get('size')
+    landed = body.get('landed_at')
+    if not isinstance(rel, str) or not isinstance(size, (int, float)) or not isinstance(landed, (int, float)):
+        raise ValueError('resource version')
+    if resource_token(rel, size, landed) != target:
+        raise LookupError('resource changed')
+    with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=3)) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute('''select rel,size,landed_at,tmdb,kind,title,emby_at
+            from resource_state where rel=? and size=? and landed_at=?''', (rel, size, landed)).fetchone()
+    if row is None or resource_token(row['rel'], row['size'] or 0, row['landed_at'] or 0) != target:
+        raise LookupError('resource changed')
+    if row['emby_at'] is None and body['action'] == 'metadata':
+        raise LookupError('resource is not indexed')
+    if not isinstance(rel, str) or rel.startswith('/') or '..' in Path(rel).parts:
+        raise ValueError('path')
+    if body['action'] == 'verify':
+        import catalog_health
+        files = catalog_health.resolve(database, [target])
+        passed = catalog_health.probe(files[0][1])
+        return dict(ok=True, action='verify', target=target, passed=bool(passed), status='读回通过' if passed else '读回失败')
+    import emby_scan
+    result = emby_scan.scan_paths(['/mnt/embytg/'+rel], timeout=60)
+    accepted = bool(result.get('Created') or result.get('Refreshed'))
+    labels = {'sync':'重新同步','metadata':'刷新元数据','identify':'重新识别'}
+    return dict(ok=accepted, action=body['action'], target=target, status=labels[body['action']] + ('已提交' if accepted else '未确认'), result=result,
+                scope=dict(title=row['title'] or '', path=rel, size=row['size'] or 0, kind=row['kind'], tmdb=row['tmdb'] or 0))
 
 
 def cron_status():
