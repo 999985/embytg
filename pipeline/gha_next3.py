@@ -290,7 +290,7 @@ LANES = tuple(LANE_MODE.keys())
 CURSOR_FILES = {ln: os.path.join(HERE, ".gha_cursor_%s" % ln) for ln in LANES}
 _QF = os.path.join(HERE, ".gha_queue_%s.json")
 QUEUE_FILES = {ln: (_QF % LANE_MODE[ln]) for ln in LANES}
-Q_RANK = QG.RANK
+Q_RANK = {"2160p": 4, "1440p": 3, "1080p": 2, "720p": 1, "sd": 0}
 SE_RE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,4})")
 VIDEO_MAGIC = (b"\x1aE\xdf\xa3", b"RIFF", b"\xff\xd8")
 _EMBY_EP_CACHE = {}
@@ -452,17 +452,10 @@ def read_claims():
     return GS.read_claims()
 
 
-def write_claim(lane, job, discovered_at=None, *, worker=None):
-    if worker:
-        job['worker'] = worker
+def write_claim(lane, job):
     GS.write_claim(lane, job)
-    try:
-        import ingest_events
-        owner = sweep_owner(str(job.get('run_id') or ''))
-        ingest_events.lifecycle('claimed', dict(job, sweep_owner=owner, discovered_at=discovered_at),
-                                os.path.join(HERE, '.landings'))
-    except Exception as error:
-        print('claim event unavailable', job.get('run_id'), error, file=sys.stderr)
+    import ingest_events
+    ingest_events.lifecycle('claimed', job, os.path.join(HERE, '.landings'))
 
 
 def refresh_new_queue(limit=500, cooldown=3600):
@@ -601,16 +594,9 @@ def save_cursor(lane, value):
     os.replace(tmp, path)
 
 
-def sweep_owner(run_id):
-    owner = 'gha' if run_id.startswith('gha-auto-slot') else str(rate_slot_of(0, run_id))
-    node = os.environ.get('EMBYTG_SWEEP_OWNER', '').strip()
-    if node and owner != 'gha':
-        owner += '-' + hashlib.sha256(node.encode()).hexdigest()[:16]
-    return owner
-
-
 def priority_path(lane, run_id):
-    return os.path.join(HERE, 'logs', '.priority-%s-%s.json' % (lane, sweep_owner(run_id)))
+    owner = 'gha' if run_id.startswith('gha-auto-slot') else str(rate_slot_of(0, run_id))
+    return os.path.join(HERE, 'logs', '.priority-%s-%s.json' % (lane, owner))
 
 
 def pending_higher_lane(lane, run_id):
@@ -644,32 +630,15 @@ def fill_batches(items, limit, hot, resident):
             yield dict(item, missing=batch, _partial_season=len(batch) < len(episodes))
 
 
-def remember_retry_size(item, size):
-    if item is not None and '_retry_size' in item and size > 0:
-        item['_retry_size'] = min(item['_retry_size'] or size, size)
-
-
-def sweep_pending(items, path, max_bytes=0):
+def sweep_pending(items, path):
     try:
         with open(path, encoding='utf-8') as stream:
             seen = set(json.load(stream))
     except (OSError, ValueError, TypeError):
         seen = set()
     keys = {id(item): sweep_key(item) for item in items}
-    current = set(keys.values())
-    retained = set()
-    scanned = set()
-    for token in seen:
-        if not isinstance(token, str):
-            continue
-        key, separator, threshold = token.partition(':')
-        if key not in current:
-            continue
-        if separator and (not threshold.isdecimal() or len(threshold) > 20 or max_bytes >= int(threshold)):
-            continue
-        retained.add(token)
-        scanned.add(key)
-    return [item for item in items if keys[id(item)] not in scanned], keys, retained
+    seen.intersection_update(keys.values())
+    return [item for item in items if keys[id(item)] not in seen], keys, seen
 
 
 def save_sweep(path, seen):
@@ -1365,7 +1334,8 @@ def emby_effective_episodes(item):
             if season < 0 or ep <= 0:
                 continue
             local = os.path.normpath(P.emby_path_to_local(episode.get("Path") or ""))
-            video = QG.first_video_stream(episode.get("MediaStreams"))
+            video = next((s for s in (episode.get("MediaStreams") or [])
+                          if (s.get("Type") or "").lower() == "video"), {})
             mapping.setdefault((season, ep), []).append({
                 "path": local,
                 "width": int(video.get("Width") or 0),
@@ -1652,9 +1622,6 @@ def valid_candidates(cands, min_bytes, max_bytes, item=None, ctx=None):
             continue
         why = invalid_candidate(c["episode"], c["size"], min_bytes, max_bytes)
         if why:
-            if why.startswith('too_big=') and item is not None and '_retry_size' in item:
-                size = int(c['size'])
-                remember_retry_size(item, size)
             reasons.append("%s:%s" % (c["st"].label, why))
             continue
         try:
@@ -1962,14 +1929,6 @@ TIER_JUMP_MIN_RATIO_SLOW = 1.8
 _BETTER_CODEC = {"hevc", "h265", "h.265", "av1"}
 
 
-def _upscale_need_ratio(new_codec, cur_codec):
-    """跨档候选要越过的最低码率倍数（同一份判据给过滤与日志文案用）。"""
-    _new_codec = str(new_codec or "").strip().lower()
-    _cur_ok = str(cur_codec or "").strip().lower() in _BETTER_CODEC
-    return (TIER_JUMP_MIN_RATIO if _new_codec in _BETTER_CODEC and not _cur_ok
-            else TIER_JUMP_MIN_RATIO_SLOW)
-
-
 def _filter_upscale_risk(cands, cur_mbps, cur_codec="", ratio=None):
     """剔除「档位更高但码率不足以支撑该档位」的候选（疑似插值/劣化 4K）。
 
@@ -1979,6 +1938,7 @@ def _filter_upscale_risk(cands, cur_mbps, cur_codec="", ratio=None):
     if cur_mbps <= 0:
         return list(cands), []
     import best_pick as _BP
+    _cur_ok = str(cur_codec or "").strip().lower() in _BETTER_CODEC
     keep, drop = [], []
     for c in cands or []:
         mbps = _BP.estimate_mbps(int(c.get("size") or 0),
@@ -1988,7 +1948,8 @@ def _filter_upscale_risk(cands, cur_mbps, cur_codec="", ratio=None):
             continue
         _new_codec = str((c.get("episode") or {}).get("vcodec")
                          or (c.get("quality") or {}).get("vcodec") or "").strip().lower()
-        _need = _upscale_need_ratio(_new_codec, cur_codec)
+        _need = (TIER_JUMP_MIN_RATIO if _new_codec in _BETTER_CODEC and not _cur_ok
+                 else TIER_JUMP_MIN_RATIO_SLOW)
         if ratio:
             _need = float(ratio)
         if mbps < _need * cur_mbps:
@@ -2066,8 +2027,7 @@ def upgrade_target(item, cands, min_bytes, max_bytes):
     # 实测：恋爱小行星 S01E10 旧 1080p 635MB/1421s = 3.57Mbps，
     # 新 2160p 427MB = 2.40Mbps —— 单位像素信息量只有旧的 1/5，
     # 大概率是 1080p 插值上去的「高分低码」，换过去反而更糊。
-    # 规则：档位更高但码率不足「旧版 × 插值风险线」的候选一律不接（判 upscale_risk），
-    # 线由 `_upscale_need_ratio` 给出（换到更好的编码 1.3×，同编码 1.8×），
+    # 规则：档位更高但码率不足旧版 60% 的候选一律不接（判 upscale_risk），
     # 让这一集留在原版本；真正该升的（原生 4K）码率不会比 1080p 低这么多。
     # 同档位的 low_bitrate 候选已由上面按 1.3× 旧码率筛过，不再吃这条 1.8× 闸。
     if _cur_mbps > 0:
@@ -2076,10 +2036,8 @@ def upgrade_target(item, cands, min_bytes, max_bytes):
         _cross, _dropped = _filter_upscale_risk(_cross, _cur_mbps, _cur_codec)
         good = _cross + [c for c in good if id(c) in _same_ids]
         for _c, _mbps in _dropped[:3]:
-            _need = _upscale_need_ratio((_c.get("episode") or {}).get("vcodec")
-                                        or (_c.get("quality") or {}).get("vcodec"), _cur_codec)
-            print("upgrade: 跳过疑似插值版 %s E%s（%.2fMbps < 旧版 %.2fMbps × %.1f）"
-                  % (str(item.get("series"))[:18], item.get("ep"), _mbps, _cur_mbps, _need),
+            print("upgrade: 跳过疑似插值版 %s E%s（%.2fMbps < 旧版 %.2fMbps 的 60%%）"
+                  % (str(item.get("series"))[:18], item.get("ep"), _mbps, _cur_mbps),
                   file=sys.stderr, flush=True)
     good, reasons = valid_candidates(good, min_bytes, max_bytes, item=item,
                                      ctx="%s (tmdb=%s) S%sE%s" % (
@@ -3590,7 +3548,7 @@ def make_keep_job(lane, item, season, ep, fname, store_ch, store_channels,
             size = os.path.getsize(os.path.join(_keep_dir(), fname))
         except OSError:
             return None
-    m = re.search(r"-\s*(%s|576p|480p)\b" % '|'.join(Q_RANK), fname, re.I)
+    m = re.search(r"-\s*(2160p|1080p|720p|576p|480p|sd)\b", fname, re.I)
     quality = (m.group(1).lower() if m else "")
     if not quality or not size:
         return None
@@ -3796,7 +3754,6 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                                     keep_files=keep_files_for_call(_ks),
                                     cap_bytes=max_bytes)
             except TooBig as _bs:
-                remember_retry_size(item, round(_bs.actual_gb * 1e9))
                 # E619：这一集的本机字节比本轮上限还大，本号按实测吞吐必然传不完。
                 # 只跳过它，别把整条 item 放弃 —— 够快的号下一轮照样能代传。
                 print("fill: _keep 代传跳过 %s S%sE%s（%.2fGB > 本轮上限 %.2fGB，E619）"
@@ -3812,8 +3769,6 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                   % (str(item.get("series"))[:20], item.get("season"), _e, _fn,
                      _kj["size"] / 1e9), file=sys.stderr, flush=True)
             return _kj
-    if not available_labels:
-        return None
     # 2026-11-15（E128）：**跳过已经确认「在库」的集。**
     # 原来只记 duplicate 不落冷却，队列里的陈旧 missing 每轮都会重扫一遍源站。
     _hot = new_done_hot_set()
@@ -4979,9 +4934,6 @@ def main():
                          "run_one 带入；控制面据此只给**字节确实在它机器上**的槽位发代传单（E612/E587）")
     ap.add_argument("--keep-list", default="",
                     help="同上，明文「文件名<TAB>字节」多行（手工调试用）")
-    ap.add_argument("--claim-ttl", type=int, default=None,
-                    help="E671：本单 claim 的 TTL（秒，写 job_claim 行）。慢号长单由 run_one"
-                         "按 systemd 墙钟+1800s 传入；不传=ITEM_TTL（默认 4h）")
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args()
     # 2026-12-14（E612）：领片任何一步用 `_keep` 之前先把清单落定 —— 台账优先级、
@@ -5000,14 +4952,6 @@ def main():
     except Exception:                                    # noqa: BLE001
         pass
     stage("argparse")
-    import catalog_controls
-    worker_name = os.environ.get('EMBYTG_WORKER')
-    if worker_name:
-        if os.environ.get('EMBYTG_HOST'):
-            worker_name = os.environ['EMBYTG_HOST'] + ':' + worker_name
-        if catalog_controls.worker_paused(worker_name):
-            emit({'ok': False, 'reason': 'worker_paused', 'worker': worker_name})
-            return 0
 
     # 2026-11-20：**锁按 lane 分，不再全进程独占。**
     # 原来是单文件 .gha_next.lock，谁抢到谁独占整个「选片+扫描」过程——
@@ -5153,8 +5097,7 @@ def main():
                   "active": len(active)})
             return 0
 
-    lane_done = not a.force and LQ.is_done(a.lane)
-    if lane_done and a.lane != 'fill':
+    if LQ.is_done(a.lane) and not a.force:
         save_sweep(priority_path(a.lane, a.run_id), set())
         emit({"ok": False, "reason": "lane_done", "lane": a.lane})
         return 0
@@ -5181,14 +5124,10 @@ def main():
         if os.path.exists(qpath):
             data = json.load(open(qpath, encoding="utf-8"))
             items = [GS.norm_job(x) for x in (data.get("items") or [])]
-    controls, _control_history = catalog_controls.snapshot(LANE_MODE[a.lane])
     if _qkind == "fill":
-        requested = catalog_controls.requested_fills(controls)
-        items = A.dedupe_items(items + [GS.norm_job(item) for item in requested])
-        if lane_done and not items:
-            save_sweep(priority_path(a.lane, a.run_id), set())
-            emit({'ok': False, 'reason': 'lane_done', 'lane': a.lane})
-            return 0
+        items = A.dedupe_items(items)
+    import catalog_controls
+    controls, _control_history = catalog_controls.snapshot(LANE_MODE[a.lane])
     items = catalog_controls.candidates(items, controls)
     if _qkind == "new":
         if os.path.exists(os.path.join(HERE, ".gha_new5_enabled")):
@@ -5255,7 +5194,7 @@ def main():
                       "detail": "upgrade_shard_empty",
                       "queue_remaining": full_items})
                 return 0
-    start = 0 if a.lane in ('fill', 'upgrade', 'upgrade2') else load_cursor(a.lane) % len(items)
+    start = load_cursor(a.lane) % len(items)
     items = items[start:] + items[:start]
 
     # 2026-11-13：源站日配额全满时，不要拿 1900 部的 `new` 队列逐条空转
@@ -5493,7 +5432,6 @@ def main():
                 _rate[_l] = max(float(_rate.get(_l) or 0.0), _fl)
         items = sorted(items, key=lambda x: -_rate.get(str(x.get("source_label")), 0.5))
 
-    _kall = keep_resident_eps(slot=_kslot) if a.lane == "fill" and keep_allowed(_kslot) else set()
     if _hot:
         # E488：过滤之前先撤销「前提已失效」的停泊（no_tmdb 但条目已有 tmdb），
         # 让队列口径与日报口径一起回到真实值；仍然成立的停泊一条不动。
@@ -5506,7 +5444,7 @@ def main():
         # 只缺一次上传；而它之所以被停泊，往往正是那次失败（no_source/无源冷却）。
         # 不做这个豁免，刚下好的字节永远轮不到被传。
         items = [x for x in items
-                 if not item_parked(x, _hot) or item_keep_eps(x, _kall)]
+                 if (not item_parked(x, _hot)) or (keep_allowed(_kslot) and item_keep_eps(x, slot=_kslot))]
         # 2026-12-13：fill 里「每一集都在按集冷却」的死条目直接跳过，
         # 否则同一批条目每轮重走，attempts 被吃光 → 全 lane 空转。
         if a.lane == "fill":
@@ -5515,7 +5453,17 @@ def main():
             # 大多已经被失败冷却了（正是失败才留下字节），但它们不需要源站，
             # 只需要一次上传。否则刚下好的 4GB 永远送不上去。
             items = [x for x in items
-                     if not item_all_eps_cooled(x, _hot) or item_keep_eps(x, _kall)]
+                     if (not item_all_eps_cooled(x, _hot)) or (keep_allowed(_kslot) and item_keep_eps(x, slot=_kslot))]
+            # `_keep` 里已有整集字节的条目排到最前 —— 谁在跑就先把这堆字节送上去
+            # （跨号代传靠的就是这个顺序 + KEEP_HIT 的按文件名命中）。
+            # 2026-12-14（E612）：字节在**这台机器**上（远端 lane 也有自己的 `_keep`），
+            # 判据用提问方上报的清单；没有字节的机器一条都排不到前面。
+            if keep_allowed(_kslot):
+                _kall = keep_resident_eps(slot=_kslot)
+                if _kall:
+                    _kfirst = [x for x in items if item_keep_eps(x, _kall)]
+                    if _kfirst:
+                        items = _kfirst + [x for x in items if x not in _kfirst]
             if len(items) < _before:
                 print("fill: 跳过 %d 条全集冷却的条目（剩 %d 条可尝试）"
                       % (_before - len(items), len(items)), file=sys.stderr, flush=True)
@@ -5557,19 +5505,10 @@ def main():
             items = _unsharded
             print("  本分片源全部不可用，跨分片兜底到 %s"
                   % ",".join(_allowed_now), file=sys.stderr, flush=True)
-    sources_throttled = bool(_qsrc and not _allowed_now)
-    if sources_throttled:
-        resident_items = []
-        for item in items:
-            episodes = item_keep_eps(item, _kall)
-            if episodes:
-                resident_items.append(dict(item, missing=sorted(episodes)))
-        items = resident_items
-        if not items:
-            emit({"ok": False, "reason": "source_budget", "lane": a.lane,
-                  "detail": "queue_sources_throttled:%d" % len(_qsrc)})
-            return 0
-        available_labels = []
+    if _qsrc and not _allowed_now:
+        emit({"ok": False, "reason": "source_budget", "lane": a.lane,
+              "detail": "queue_sources_throttled:%d" % len(_qsrc)})
+        return 0
     _aset = set(_allowed_now)
     _skip_labels = set()          # 本轮升级为源级失败的源（预检连败），后续条目直接跳过
     # 本轮每源预检「不是视频」的连败计数；封顶逻辑与理由见 _note_preflight_run_skip。
@@ -5594,6 +5533,7 @@ def main():
     # 2026-12-14（E612）：字节在**提问方那台机器**上（否侧远端 lane 的 `_keep` 永远
     # 进不了优先队列，E587 ①）。清单由 run_one `--keep-b64` 上报，`keep_allowed`
     # 已经是「这台机器上报了字节」，不再按 is_external_run 一刀切。
+    _kall = keep_resident_eps(slot=_kslot) if (a.lane == "fill" and keep_allowed(_kslot)) else set()
     if _kall:
         _kfirst = [x for x in items if item_keep_eps(x, _kall)]
         if _kfirst:
@@ -5608,16 +5548,15 @@ def main():
         else:
             items = [item for item in items if upgrade_cool_key(item) not in _hot]
         sweep_path = priority_path(a.lane, _rid)
-        items, sweep_keys, seen = sweep_pending(items, sweep_path, max_bytes)
+        items, sweep_keys, seen = sweep_pending(items, sweep_path)
     attempts = 0
     # 2026-11-14：no_job 只告诉我们“试了 N 条都跳过”，不告诉为什么。
     # 排查时只能猜（cooldown？series_active？no_source？）。
     # 这里记一份直方图随 no_job 一起输出。
     skip_reasons = {}
-    request_states = catalog_controls.request_priorities() if _qkind == 'new' else None
+    request_states = catalog_controls.request_priorities() if _qkind in ('new', 'fill') else None
     items = catalog_controls.prioritize(items, controls, lambda item:
-        not _aset or item.get('source_label') in _aset or item_keep_eps(item, _kall),
-        request_states)
+        not _aset or item.get('source_label') in _aset or item_keep_eps(item, _kall), request_states)
     for item in items:
         # 2026-11-14：已按"点名源是否可用"排序。撞到第一个不匹配的就停 ——
         # 继续往下试只会得到 hint_source_busy 或 no_source，前者白耗循环，
@@ -5642,7 +5581,7 @@ def main():
             partial = bool(sweep_path)
             break
         if sweep_path:
-            item['_retry_size'] = None
+            seen.add(sweep_keys[id(item)])
         # 2026-11-14（E088）：预算/租约类跳过不消耗尝试次数。
         # 原来 `attempts += 1` 打在 try_* 之前，实测一轮 10 次机会里 9 次被
         # hint_fetch_failed / hint_source_busy 吃掉（6h 内 81 条），
@@ -5650,7 +5589,6 @@ def main():
         # 只统计「真发起源站请求」的条目：下面的 why 若属于未发请求的早退，
         # 记账时退票（见 finally）。
         skip_charge = False
-        discovered_at = int(time.time())
         try:
             if a.lane == "fill":
                 job = try_fill(item, available_labels, leased, min_bytes, max_bytes,
@@ -5673,9 +5611,6 @@ def main():
                     print("new: %s %s" % (item.get("series", "")[:30], why),
                           file=sys.stderr)
         except TooBig as e:
-            if sweep_path and e.actual_gb > 0:
-                size = round(e.actual_gb * 1e9)
-                remember_retry_size(item, size)
             # M80：实测超上限不是源坏，也不是这一集坏 —— 只换号/等余量。
             # 不调 record_source_failure（会冻好源）、不调 record_preflight_failure
             # （会冻这一集 1~30 天）。skip_charge 保持 False：预检请求确实花掉了。
@@ -5733,10 +5668,6 @@ def main():
                 a.lane, item.get("series", "")[:30], str(e)[:160]), file=sys.stderr)
             continue
         finally:
-            if sweep_path:
-                threshold = item.pop('_retry_size', None)
-                key = sweep_keys[id(item)]
-                seen.add(f'{key}:{threshold}' if threshold and threshold > max_bytes else key)
             # 被 try_new 在**未发请求阶段**提前返回的（cooldown / series_active /
             # no_missing / hint_source_busy / hint_fetch_failed）不计入
             # --max-attempts（默认 10）：实测 6h 内 81 条这类空跳把整轮名额吃光，
@@ -5809,10 +5740,7 @@ def main():
         # worker 身份：优先环境变量，其次从 run_id 里的 slotN 推断。
         # PC 的远程调用不会传 EMBYTG_WORKER，但它的 run_id 一定含 slot5，
         # 这样不依赖对方改脚本也能正确归属（用户 2026-11-20 反馈）。
-        if catalog_controls.worker_paused(_worker):
-            emit({'ok': False, 'reason': 'worker_paused', 'worker': _worker})
-            return 0
-        if not GS.claim_item(_wkey, _worker, ttl=a.claim_ttl,
+        if not GS.claim_item(_wkey, _worker,
                              run_id=job.get("run_id") or a.run_id):
             skip_reasons["claim_taken"] = skip_reasons.get("claim_taken", 0) + 1
             continue
@@ -5821,7 +5749,7 @@ def main():
         job.setdefault("cap_gb", round(float(a.max_size_gb), 3))
         if sweep_path:
             save_sweep(sweep_path, set())
-        write_claim(a.lane, job, discovered_at, worker=_worker)
+        write_claim(a.lane, job)
         mode = "洗版" if job.get("upgrade") else ("补缺" if a.lane == "fill" else "新增")
         broadcast("三线领取[%s/%s]：%s S%02dE%02d，画质=%s，源=%s，频道=%s，会话=%s；"
                   "已查 Emby有效季集/state_key/resource/teldrive（任意画质）。" % (
@@ -5836,8 +5764,7 @@ def main():
         save_sweep(sweep_path, seen if partial else set())
     elif items:
         save_cursor(a.lane, (start + attempts) % len(items))
-    reason = "scan_pending" if partial else "source_budget" if sources_throttled else "no_job"
-    emit({"ok": False, "reason": reason, "lane": a.lane,
+    emit({"ok": False, "reason": "scan_pending" if partial else "no_job", "lane": a.lane,
           "attempts": attempts, "skip_reasons": skip_reasons})
     return 0
 

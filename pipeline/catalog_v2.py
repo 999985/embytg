@@ -393,7 +393,7 @@ def media(connection, params):
             if len(candidates) == 1:
                 candidates[0]['catalog_season'] = episode['season']
                 candidates[0]['catalog_ep'] = episode['ep']
-    attempts = rows(connection, '''select ts,season,ep,result,size,lane from source_stat
+    attempts = rows(connection, '''select ts,src,season,ep,result,reason,size,lane,mbps,secs from source_stat
         where tmdb=? and (coalesce(season,0)>0)=? order by ts desc limit 30''',(ident,kind=='episode'))
     states = catalog_controls.snapshot('fill')[0] if kind=='episode' else {}
     fills = {key:state for key,state in states.items() if key.startswith(f'{ident}:')}
@@ -645,7 +645,7 @@ def watchlist(action):
 
 
 def edit_requests(database, body):
-    if not isinstance(body,dict) or body.get('action') not in ('add','update'):
+    if not isinstance(body,dict) or body.get('action') not in ('add','update','delete'):
         raise ValueError('action')
     items = body.get('items')
     if not isinstance(items,list) or not 1 <= len(items) <= 60:
@@ -673,8 +673,6 @@ def edit_requests(database, body):
             if body['action']=='add':
                 if current:
                     continue
-                if not connection.execute('select 1 from catalog where tmdb_id=? and kind=?',key).fetchone():
-                    raise ValueError('unknown title')
                 created = now
                 connection.execute('insert into cat_req(tmdb_id,kind,ts) values(?,?,?)',(*key,created))
             else:
@@ -685,6 +683,18 @@ def edit_requests(database, body):
                     where tmdb_id=? and kind=? and created=?''',(*key,created)).fetchone()[0]
                 if revision!=item.get('revision'):
                     raise LookupError('request changed')
+                if body['action']=='delete':
+                    connection.execute('delete from cat_req where tmdb_id=? and kind=?',key)
+                    connection.execute('delete from cat_req_history where tmdb_id=? and kind=? and created=?',(*key,created))
+                    if item['kind']=='tv':
+                        row=connection.execute('select title from catalog where tmdb_id=? and kind=?',key).fetchone()
+                        title=row[0] if row and row[0] else f'TMDB {item["tmdb"]}'
+                        for lane in ('new','fill','upgrade'):
+                            state=catalog_controls.snapshot(lane)[0].get(str(item['tmdb']))
+                            if state and state.get('action')!='reset':
+                                catalog_controls.record(lane,str(item['tmdb']),title,'reset','需求已删除',state.get('revision',0))
+                    changed += 1
+                    continue
             connection.execute('''insert into cat_req_history(tmdb_id,kind,created,changed,stage,priority,note)
                 values(?,?,?,?,?,?,?)''',(*key,created,now,stage,priority,note.strip()))
             changed += 1

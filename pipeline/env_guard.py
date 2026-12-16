@@ -19,23 +19,41 @@ import time
 
 HERMES = "/root/.hermes/hermes-agent"
 LOG = "/opt/embytg/pipeline/logs/env_guard.log"
+PROD_LOG = LOG                     # 生产默认路径（E675 测试进程守卫比较用）
+LOG_ENV = "TG_ENV_GUARD_LOG"          # 用例/排查把日志指到临时文件
 
 
 def log(m):
     line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), m)
     print(line)
+    p = os.environ.get(LOG_ENV) or LOG
+    # E675（2026-12-16）：测试进程不许写生产 env_guard。
+    # 现场：unittest 进程 import 本模块直接 log() → 每跑一遍就往生产日志追加一行
+    # （本轮探针实测 4 个模块各 +36B）。口径同 E658/E655：解析结果是**生产默认路径**
+    # 且 quality_gate.in_test_process() → 拒写并在 stderr 说明；
+    # env/属性 显式指到临时文件的用例照常写（E505 依赖这点）。
+    if p == PROD_LOG:
+        try:
+            import quality_gate as _QG
+            if _QG.in_test_process():
+                sys.stderr.write(
+                    "env_guard: 测试进程拒绝写生产日志 %s（%s 未设置；"
+                    "用例请把 %s 指到临时文件）\n" % (p, LOG_ENV, LOG_ENV))
+                return
+        except Exception:                                  # noqa: BLE001
+            pass                                           # 守卫故障不改记账行为
     # 2026-12-12：stdout 已经指向这份日志时不要再写一遍。
     # 这些单元都是 StandardOutput=append:<本文件>，而 log() 又 open(LOG,'a')
     # 写一次 —— 实测同一秒同一行出现 2 遍（env_guard 49.6%、series_nfo_heal
     # 49.9%、orphan_finish 52.4% 的行是同秒重复），排障时要先分辨噪声。
     # 判据同 stall_watch.py：stdout 与日志文件同 inode 就跳过文件写入。
     try:
-        if os.stat(LOG).st_ino == os.fstat(sys.stdout.fileno()).st_ino:
+        if os.stat(p).st_ino == os.fstat(sys.stdout.fileno()).st_ino:
             return
     except Exception:                                      # noqa: BLE001
         pass
     try:
-        with open(LOG, "a", encoding="utf-8") as f:
+        with open(p, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception:                                          # noqa: BLE001
         pass
