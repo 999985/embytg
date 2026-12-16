@@ -14,8 +14,7 @@ import catalog_controls
 import catalog_maintenance
 import hashlib
 import quality_gate
-import identity_notes as IDN
-import nfo_std
+import identity_notes as IDN   # E656：「TMDB 无此片」唯一词表
 
 
 _lock = threading.Lock()
@@ -364,36 +363,12 @@ def media(connection, params):
         s.ext,s.langs,quality(width,height) quality from resource_state r left join subs_emb s
         on s.item_id=r.emby_item and s.rel='/mnt/embytg/'||r.rel where tmdb=? and kind=? order by r.rel''', (ident, kind))
     for item in files:
-        item['path'] = item.pop('rel')
-        item['name'] = item['path'].split('/')[-1]
+        item['name'] = item.pop('rel').split('/')[-1]
         match = re.search(r'S(\d+)E(\d+)', item['name'], re.I)
         if match:
             item.update(season=int(match[1]), ep=int(match[2]))
     episodes = schedule(connection,'','9999-12-31',ident) if kind == 'episode' else []
-    if kind == 'episode':
-        def clean_episode_title(value):
-            return re.sub(r'\s+', '', str(value or '')).casefold()
-
-        def nfo_title(file):
-            try:
-                path = Path('/opt/embytg/mnt/embytg') / file['path']
-                text = path.with_suffix('.nfo').read_text(encoding='utf-8', errors='ignore')
-                return nfo_std.title_of(text)
-            except (OSError, UnicodeError):
-                return ''
-
-        exact = {(file.get('season'), file.get('ep')) for file in files}
-        for episode in episodes:
-            key = (episode['season'], episode['ep'])
-            if key in exact:
-                continue
-            candidates = [file for file in files if file.get('ep') == episode['ep']
-                          and file.get('season') != episode['season']
-                          and clean_episode_title(nfo_title(file)) == clean_episode_title(episode.get('name'))]
-            if len(candidates) == 1:
-                candidates[0]['catalog_season'] = episode['season']
-                candidates[0]['catalog_ep'] = episode['ep']
-    attempts = rows(connection, '''select ts,src,season,ep,result,reason,size,lane,mbps,secs from source_stat
+    attempts = rows(connection, '''select ts,season,ep,result,size,lane from source_stat
         where tmdb=? and (coalesce(season,0)>0)=? order by ts desc limit 30''',(ident,kind=='episode'))
     states = catalog_controls.snapshot('fill')[0] if kind=='episode' else {}
     fills = {key:state for key,state in states.items() if key.startswith(f'{ident}:')}
@@ -645,7 +620,7 @@ def watchlist(action):
 
 
 def edit_requests(database, body):
-    if not isinstance(body,dict) or body.get('action') not in ('add','update','delete'):
+    if not isinstance(body,dict) or body.get('action') not in ('add','update'):
         raise ValueError('action')
     items = body.get('items')
     if not isinstance(items,list) or not 1 <= len(items) <= 60:
@@ -673,6 +648,8 @@ def edit_requests(database, body):
             if body['action']=='add':
                 if current:
                     continue
+                if not connection.execute('select 1 from catalog where tmdb_id=? and kind=?',key).fetchone():
+                    raise ValueError('unknown title')
                 created = now
                 connection.execute('insert into cat_req(tmdb_id,kind,ts) values(?,?,?)',(*key,created))
             else:
@@ -683,18 +660,6 @@ def edit_requests(database, body):
                     where tmdb_id=? and kind=? and created=?''',(*key,created)).fetchone()[0]
                 if revision!=item.get('revision'):
                     raise LookupError('request changed')
-                if body['action']=='delete':
-                    connection.execute('delete from cat_req where tmdb_id=? and kind=?',key)
-                    connection.execute('delete from cat_req_history where tmdb_id=? and kind=? and created=?',(*key,created))
-                    if item['kind']=='tv':
-                        row=connection.execute('select title from catalog where tmdb_id=? and kind=?',key).fetchone()
-                        title=row[0] if row and row[0] else f'TMDB {item["tmdb"]}'
-                        for lane in ('new','fill','upgrade'):
-                            state=catalog_controls.snapshot(lane)[0].get(str(item['tmdb']))
-                            if state and state.get('action')!='reset':
-                                catalog_controls.record(lane,str(item['tmdb']),title,'reset','需求已删除',state.get('revision',0))
-                    changed += 1
-                    continue
             connection.execute('''insert into cat_req_history(tmdb_id,kind,created,changed,stage,priority,note)
                 values(?,?,?,?,?,?,?)''',(*key,created,now,stage,priority,note.strip()))
             changed += 1
@@ -722,8 +687,6 @@ def personal(connection, params):
                 candidates[lane] = None
     pending = candidates.get('new') or {}
     active = {row[0] for row in connection.execute('select key from job_claim where ts+ttl>unixepoch()')}
-    has_video_table = connection.execute(
-        "select 1 from sqlite_master where type='table' and name='todb_video'").fetchone()
     for item in records:
         ident = item['tmdb']
         if action=='req':
@@ -739,28 +702,25 @@ def personal(connection, params):
                     enabled = state and state['action']!='reset'
                     if enabled or (item['stage'] in ('pending','working') and (count or lane=='new')):
                         item['dispatch'].append(dict(lane=lane,count=count,state=state,enabled=bool(enabled)))
-            item['catalog_missing'] = not item['title']
-            fallback = connection.execute('''select title,video_type,video_id,tmdb_id from todb_video
-                where tmdb_id=? and title is not null and title!=''
-                order by case when video_type=? then 0 else 1 end limit 1''',
-                (str(ident), item['kind'])).fetchone() if has_video_table else None
-            item['source_kind'] = fallback[1] if fallback else None
+        item['catalog_missing'] = not item['title']
+        item['source_title'] = None
+        item['missing'] = item['catalog_missing']
+        if item['missing']:
+            try:
+                fallback = connection.execute('select title from todb_video where tmdb_id=? and video_type=? limit 1',
+                                              (str(ident),item['kind'])).fetchone()
+            except sqlite3.OperationalError:
+                fallback = None
             item['source_title'] = fallback[0] if fallback else None
-            item['kind_mismatch'] = bool(not item['catalog_missing'] and fallback and fallback[1] != item['kind'])
-            if item['catalog_missing']:
-                item['title'] = fallback[0] if fallback else f'TMDB {ident}'
-            item['missing'] = not item['title']
+            item['title'] = item['source_title'] or f'TMDB {ident}'
         item['local'] = (item['poster'] or '').startswith('local:')
         if item['local']:
             item['poster'] = ''
         item['have'] = connection.execute('select count(*) from resource_state where tmdb=? and kind=?',
             (ident,'episode' if item['kind']=='tv' else 'movie')).fetchone()[0]
-        item['state'] = ('需求类型与台账不一致' if item.get('kind_mismatch')
-                         else '已领取' if any(key.startswith(f"{item['kind']}|id:{ident}|") for key in active)
+        item['state'] = ('已领取' if any(key.startswith(f"{item['kind']}|id:{ident}|") for key in active)
                          else '已有资源' if item['have'] else '位于新增队列' if item['kind']=='tv' and str(ident) in pending
-                         else '待匹配目录' if item.get('catalog_missing') else '已提交')
-        if item.get('kind_mismatch'):
-            item['dispatch'] = []
+                         else '待匹配目录' if item['missing'] else '已提交')
     return dict(items=records,total=len(records))
 
 

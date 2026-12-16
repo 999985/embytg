@@ -148,6 +148,16 @@ class PrioritySweep(unittest.TestCase):
             requested.return_value = []
             self.assertEqual(self.scan(folder, [], probe, done=True)['reason'], 'lane_done')
 
+    def test_requested_fill_survives_missing_queue_file(self):
+        request = dict(tmdb=123, series='Example', season=1, missing=[3])
+        probe = Mock(return_value=dict(request, ep=3, source_label='local'))
+        with tempfile.TemporaryDirectory() as folder, \
+                patch('catalog_controls.snapshot', return_value=({}, [])), \
+                patch('catalog_controls.requested_fills', return_value=[request]):
+            result = self.scan(folder, [], probe, done=True, queue_exists=False)
+            self.assertTrue(result['ok'], result)
+            probe.assert_called_once()
+
     def test_source_budget_does_not_skip_resident_fill(self):
         row = dict(tmdb=123, series='Example', dir='Example', season=1, missing=[2, 3], source_label='local')
         other = dict(row, tmdb=456, series='Other', dir='Other')
@@ -174,9 +184,11 @@ class PrioritySweep(unittest.TestCase):
             probe.assert_called_once()
             duplicate_probe.assert_not_called()
 
-    def scan(self, folder, items, probe, lane='fill', attempts=1, cap=1, done=False, keep=False):
+    def scan(self, folder, items, probe, lane='fill', attempts=1, cap=1, done=False, keep=False,
+             queue_exists=True):
         path = Path(folder) / 'queue.json'
-        path.write_text(json.dumps({'items': items}))
+        if queue_exists:
+            path.write_text(json.dumps({'items': items}))
         emitted = []
         state = Mock()
         state.norm_job.side_effect = dict

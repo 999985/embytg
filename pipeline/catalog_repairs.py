@@ -16,7 +16,7 @@ import catalog_health as health
 import catalog_tasks as tasks
 import catalog_v2
 import gha_state
-import identity_notes as IDN   # E656：「TMDB 无此片」唯一词表
+import identity_notes as IDN
 
 
 @contextmanager
@@ -40,8 +40,11 @@ def candidates(database):
     def add(title, cause, operation, details, link, block=''):
         raw = json.dumps([operation,details],sort_keys=True)
         target = hashlib.sha256(raw.encode()).hexdigest()
-        items[target] = dict(target=target,title=title,cause=cause,operation=operation,
-                             details=details,link=link,block=block)
+        item = dict(target=target,title=title,cause=cause,operation=operation,
+                    details=details,link=link,block=block)
+        if details.get('failure'):
+            item['failure'] = details['failure']
+        items[target] = item
 
     with closing(health.reader(database)) as source:
         failures = catalog_v2.followup(source,int(time.time()))[0]
@@ -50,8 +53,6 @@ def candidates(database):
     delays = gha_state.episode_blocked_index()
     for item in failures:
         if item.get('reconciled'):
-            continue
-        if (item['state'] or {}).get('action')=='checked':
             continue
         ident,season,episode = (item[key] for key in ('tmdb','season','ep'))
         title = f"{item['title'] or ident} S{season}E{episode}"
@@ -68,15 +69,22 @@ def candidates(database):
         elif item.get('paused'):
             block = '整剧已暂停'
         elif rule.get('action') in ('priority','fill'):
-            block = '调度规则已生效'
+            block = '调度规则已生效，等待新任务领取'
         elif (ident,season,episode) in claimed:
             block = '执行器已领取'
         elif episode in delays.get((ident,season),{}):
             block = '本集仍在冷却'
         elif (item['state'] or {}).get('action')=='working':
             block = '正在人工处理'
-        add(title,item['category'],lane if key else 'manual',dict(key=key,failure=item['target'],
-            revision=rule.get('revision',0)), '#upload?result=fail',block)
+        elif (item['state'] or {}).get('action')=='checked':
+            block = '已人工核验，可重新打开'
+        detail = dict(key=key, failure=item['target'], tmdb=ident, season=season,
+                      episode=episode, revision=rule.get('revision',0))
+        link = f'#detail?kind=tv&tmdb={ident}&season={season}&ep={episode}'
+        add(title,item['category'],lane if key else 'manual',detail,link,block)
+        items[next(reversed(items))]['state'] = item.get('state') or {}
+        if key:
+            items[next(reversed(items))]['queueLink'] = f'#queue?lane={lane}&q={ident}'
     for entry in tasks.unresolved(database):
         run = entry['run']
         target = tasks.pending(database,run,tasks.events(run))
@@ -255,7 +263,7 @@ def automatic_once(database):
         targets = upgrades[:10]
     else:
         budget = max(0,int(os.environ.get('EMBYTG_AUTO_REPAIR_LIMIT','6')))-used
-        targets = [item['target'] for item in eligible if item['operation'] in ('rescan','verify')][:min(3,budget)]
+        targets = [item['target'] for item in eligible if item['operation'] in ('rescan','verify')][:min(3,budget)] if budget > 0 else []
     if targets:
         catalog_admin.execute(database,'system','repairs',dict(action='repair',ids=targets,retries=0),launch)
 
