@@ -324,7 +324,12 @@ def acquire(slot, owner, ttl=DEFAULT_TTL, note="", cred=""):
             now = time.time()        # 重试时重新取，TTL 不能被退避时间吃掉
             # 预约旗优先：旗有效期内的号不许别人领（立旗者本人及其子进程除外）。
             _rsv = _reserve_holder(int(slot))
-            if _rsv and str(_rsv) != str(owner) and not _is_descendant_of(owner, _rsv):
+            _fill_override = (
+                str(_rsv or "").startswith("emos-night-") and
+                str(note or "") == "fill-first"
+            )
+            if (_rsv and str(_rsv) != str(owner) and
+                    not _is_descendant_of(owner, _rsv) and not _fill_override):
                 return False, ("slot:%d" % int(slot), _rsv, host, now, now + ttl)
             row = c.execute("select owner, expires from cred_leases where key=?", (key,)).fetchone()
             ok = False

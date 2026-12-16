@@ -1336,8 +1336,142 @@ def fix_slot_freeze(apply):
     return out
 
 
+# ── R. 无主工具进程拿 FUSE 挂载读整库（E668）────────────────────────────
+# 2026-12-16 08:30 某 cron 的 `grep -Rni ... . /opt/embytg-runner`（cwd=/opt/embytg）
+# 跑在 `tr -d "\r" | bash -e` 壳里，父进程早退成孤儿，`.` 把 mnt/embytg 整库扫了进去：
+# /proc/PID/io rchar 158.9GB / 1h45m（≈21MB/s）；teldrive 被 rclone 拉着从 TG 读回
+# 20.4MB/s、再吐 35.5MB/s，直到 10:36 人工 kill 才停。这类读不入库、无上限，纯烧 TG 流量。
+READER_TOOLS = frozenset(x.strip() for x in os.environ.get(
+    "EMBYTG_READER_TOOLS",
+    "grep,egrep,fgrep,rg,ag,find,cat,tac,head,tail,less,more,tar,cp,rsync,cmp,diff,"
+    "strings,md5sum,sha1sum,sha256sum,awk,sed").split(",") if x.strip())
+READER_MIN_GB = float(os.environ.get("EMBYTG_READER_MIN_GB") or 4)
+
+
+def _proc_stat_fields(pid):
+    """(ppid, start_ticks)；读不到（进程没了）返回 (0, 0)。"""
+    try:
+        with open("/proc/%d/stat" % pid, encoding="utf-8") as fh:
+            rest = fh.read().rsplit(")", 1)[1].split()
+        return int(rest[1]), int(rest[19])
+    except (OSError, ValueError, IndexError):
+        return 0, 0
+
+
+def _proc_rchar(pid):
+    try:
+        with open("/proc/%d/io" % pid, encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("rchar:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _holds_mount_fd(pid, root):
+    prefix = root.rstrip("/") + "/"
+    fd_dir = "/proc/%d/fd" % pid
+    try:
+        names = os.listdir(fd_dir)
+    except OSError:
+        return False
+    for n in names:
+        try:
+            tgt = os.readlink(os.path.join(fd_dir, n))
+        except OSError:
+            continue
+        if tgt.startswith(prefix):
+            return True
+    return False
+
+
+def _mount_reader_scan(root=None, tools=None, min_gb=None):
+    """列出「工具进程 + 持有 FUSE 挂载 fd + rchar ≥ 阈值」的进程（只认 READER_TOOLS）。"""
+    root = root or MNT_HOST
+    tools = READER_TOOLS if tools is None else tools
+    min_bytes = int((READER_MIN_GB if min_gb is None else min_gb) * (1 << 30))
+    skip = set(_rclone_mount_pids())
+    found = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        pid = int(d)
+        if pid <= 1 or pid in skip or pid == os.getpid():
+            continue
+        try:
+            with open("/proc/%d/comm" % pid, encoding="utf-8") as fh:
+                comm = fh.read().strip()
+        except OSError:
+            continue
+        if comm not in tools:
+            continue
+        try:
+            with open("/proc/%d/cgroup" % pid, encoding="utf-8") as fh:
+                cg = fh.read()
+        except OSError:
+            continue
+        # 正式消费者（systemd embytg-* 服务）与容器里的不动
+        if "docker" in cg or "embytg-" in cg:
+            continue
+        if not _holds_mount_fd(pid, root):
+            continue
+        rchar = _proc_rchar(pid)
+        if rchar < min_bytes:
+            continue
+        ppid, ticks = _proc_stat_fields(pid)
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                cmd = fh.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except OSError:
+            cmd = ""
+        found.append({"pid": pid, "ppid": ppid, "ticks": ticks, "comm": comm,
+                      "rchar_gb": round(rchar / float(1 << 30), 2), "cmd": cmd[:200]})
+    return found
+
+
+def fix_runaway_reader(apply, _scan=None):
+    """杀掉拿 FUSE 挂载读到整库量级的无主工具进程（review：先证据 → SIGTERM → SIGKILL）。"""
+    out = {"name": "runaway_reader", "found": [], "fixed": [], "blocked": []}
+    try:
+        if not os.path.isdir(MNT_HOST):
+            return out
+        rows = list(_scan() if _scan else _mount_reader_scan())
+    except OSError as e:
+        out["blocked"].append("scan: %s" % str(e)[:80])
+        return out
+    for r in rows:
+        out["found"].append(r)
+        if not apply:
+            continue
+        pid = int(r.get("pid") or 0)
+        if pid <= 1:
+            out["blocked"].append({"pid": pid, "why": "pid<=1"})
+            continue
+        if _proc_stat_fields(pid)[1] != r.get("ticks"):
+            out["blocked"].append({"pid": pid, "why": "pid 已退出/已复用"})
+            continue
+        try:
+            os.kill(pid, 15)
+        except OSError as e:
+            out["blocked"].append({"pid": pid, "why": str(e)[:60]})
+            continue
+        for _ in range(15):
+            time.sleep(0.2)
+            if _proc_stat_fields(pid)[1] != r.get("ticks"):
+                break
+        else:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        out["fixed"].append({"pid": pid, "comm": r.get("comm"), "rchar_gb": r.get("rchar_gb")})
+    return out
+
+
 CHECKS = {
     "stale_lock": fix_stale_lock,
+    "runaway_reader": fix_runaway_reader,
     "code_fresh": fix_code_fresh,
     "mount": fix_mount,
     "trashed_newer": fix_trashed_newer,

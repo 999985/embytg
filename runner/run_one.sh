@@ -222,8 +222,8 @@ lease_cli() {
 }
 lease_acquire() {
     [ "${TG_SLOT_LEASE:-1}" = "1" ] || return 0
-    local out
-    out="$(lease_cli acquire --slot "$SLOT" --owner "$LEASE_OWNER" --ttl 1800 --note "${RUNNER_LANE:-auto}")" || true
+    local requested_note="${1:-fill-first}" out
+    out="$(lease_cli acquire --slot "$SLOT" --owner "$LEASE_OWNER" --ttl 1800 --note "$requested_note")" || true
     case "$out" in
       *'"ok": true'*) LEASE_SLOT_HELD=1; log "LEASE_ACQUIRED slot=$SLOT owner=$LEASE_OWNER"; return 0 ;;
       *'"ok": false'*) log "LEASE_BUSY slot=$SLOT holder=$out"; return 1 ;;
@@ -584,7 +584,7 @@ run_summary() {
 
 # 账号级租约：拿到才能用这个 slot 的 session；被别的机器占着就退出，等下一轮。
 # lease_cli 自包含（不依赖 ssh_o），所以这里调用是安全的。
-if ! lease_acquire; then
+if ! lease_acquire fill-first; then
   # 号被别的机器占着：退避后再试，别让 systemd 立刻重启把日志刷爆
   ROUND_REASON=lease_busy
   run_summary
@@ -1322,6 +1322,19 @@ for L in $LANES_ORDER; do
       case "$L" in fill|upgrade|upgrade2) ROUND_REASON=$REASON; break ;; esac
       ;;
   esac
+  # fill 是严格第一优先级。若本轮 fill 没有可执行任务，释放临时的
+  # fill-first 资格，再按普通预约规则尝试 upgrade/new；不能让空 fill
+  # 持续挡住夜窗或其他机器。
+  if [ "$L" = "fill" ] && [ "$SELECTED" != "1" ]; then
+    lease_release
+    if ! lease_acquire post-fill; then
+      ROUND_REASON=lease_busy
+      run_summary
+      sleep 90
+      exit 0
+    fi
+    lease_renew_loop
+  fi
 done
 
 if [ "$SELECTED" != "1" ]; then

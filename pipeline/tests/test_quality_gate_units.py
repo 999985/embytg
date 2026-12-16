@@ -124,6 +124,29 @@ class TestSlotReservationOwnership(unittest.TestCase):
         GS.slot_unreserve(2, "ysdq-auto")
         self.assertTrue(GS.slot_lease(2, "hermes-ops", ttl=60))
 
+    def test_fill_can_preempt_waiting_emos_reservation(self):
+        GS.slot_reserve(3, "emos-night-1234", ttl=600)
+        self.assertTrue(GS.slot_lease(3, "runner-localhost-1235-fill", ttl=60),
+                        "可执行 fill 不能被尚未使用的夜窗预约挡住")
+
+    def test_non_fill_still_yields_to_emos_reservation(self):
+        GS.slot_reserve(4, "emos-night-1234", ttl=600)
+        self.assertFalse(GS.slot_lease(4, "runner-localhost-1235-upgrade", ttl=60),
+                         "upgrade 仍必须给夜窗预约让行")
+
+    def test_run_one_releases_fill_priority_before_fallback(self):
+        from pathlib import Path
+        source = Path("/opt/embytg-runner/run_one.sh").read_text(encoding="utf-8")
+        fill_acquire = source.index("if ! lease_acquire fill-first; then")
+        lanes_loop = source.index("for L in $LANES_ORDER; do")
+        fallback = source.index('if [ "$L" = "fill" ] && [ "$SELECTED" != "1" ]; then')
+        release = source.index("lease_release", fallback)
+        ordinary_acquire = source.index("lease_acquire post-fill", fallback)
+        loop_end = source.index("done", fallback)
+        self.assertLess(fill_acquire, lanes_loop)
+        self.assertLess(fallback, loop_end)
+        self.assertLess(release, ordinary_acquire)
+
 
 class TestStateKeyLandingAnchor(unittest.TestCase):
     """「在频道里见过」≠「已入库」——state_key 必须有落地锚点才作数。

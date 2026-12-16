@@ -1961,6 +1961,17 @@ def release_slot_by_run(run_id):
     return n
 
 
+def _reservation_allows_run(holder, run_id):
+    """fill 可抢占 emos-night 的等待预约，其他车道继续让行。
+
+    夜窗预约是「当前集传完后优先交班」的软预约；fill 是用户要求的最高
+    生产优先级，不能被一个尚未开始使用账号的预约旗挡住。这里只放行
+    emos-night 预约与明确 fill run 的组合，tgpipe 等其他预约仍保持硬互斥。
+    """
+    return (str(holder or "").startswith("emos-night-") and
+            re.search(r"(?:^|-)fill(?:-|$)", str(run_id or "")) is not None)
+
+
 def slot_lease(n, run_id, ttl=SLOT_TTL):
     """尝试独占第 n 个 TG session。成功 True，被别人占着 False。
 
@@ -1979,7 +1990,7 @@ def slot_lease(n, run_id, ttl=SLOT_TTL):
                 _holder = str((json.load(_f) or {}).get("holder") or "")
         except Exception:                                  # noqa: BLE001
             _holder = ""
-        if _holder != str(run_id):
+        if _holder != str(run_id) and not _reservation_allows_run(_holder, run_id):
             return False
     pth = _slot_path(n)
     payload = json.dumps({"run_id": str(run_id), "ts": int(time.time()),
