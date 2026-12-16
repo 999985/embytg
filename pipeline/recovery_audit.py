@@ -42,6 +42,7 @@ REQUIRED_RECOVERY = {
     "emby/data/activitylog.db": "Emby activity database",
     "restore/restore_to_new_host_v2.sh": "automated restore entrypoint",
     "restore/recovery_verify.py": "post-restore verification",
+    "restore/recovery_r2_fetch.py": "R2 chunk reassembly client",
     "host/systemd/embytg-mount.service": "Teldrive mount service",
     "host/nginx/vhost.conf": "public web entry",
     "host/bin/rclone": "storage mount binary",

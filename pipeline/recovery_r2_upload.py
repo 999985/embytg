@@ -20,10 +20,12 @@ FALLBACK_CRED = ROOT / ".r2_backup.json"
 CONFIG_CRED = Path(os.environ.get("EMBYTG_R2_CREDENTIALS", str(ROOT / "config" / "r2_credentials.json")))
 LATEST = BACKUP / "recovery_LATEST.json"
 PREVIOUS = BACKUP / ".r2_prev_recovery.tar.gz"
+PREVIOUS_META = BACKUP / ".r2_prev_recovery.json"
 LATEST_KEY = "recovery-latest.tar.gz"
 PREVIOUS_KEY = "recovery-prev.tar.gz"
 MANIFEST_KEY = "recovery-manifest.json"
 HARD_LIMIT_GB = float(os.environ.get("R2_HARD_LIMIT_GB", "5.0"))
+CHUNK_SIZE = int(os.environ.get("R2_RECOVERY_CHUNK_MB", "64")) * 1024 * 1024
 
 
 def checksum(path):
@@ -68,6 +70,24 @@ def put(key, payload, content_type="application/gzip"):
         raise RuntimeError("R2 put failed: %s %s" % (status, result))
 
 
+def delete(key):
+    status, result = api("DELETE", "/" + key)
+    if status not in (200, 204) and result.get("success") is not True:
+        raise RuntimeError("R2 delete failed: %s %s" % (status, result))
+
+
+def chunks(key, payload):
+    total = (len(payload) + CHUNK_SIZE - 1) // CHUNK_SIZE
+    result = []
+    for index in range(total):
+        start = index * CHUNK_SIZE
+        part = payload[start:start + CHUNK_SIZE]
+        object_key = "%s/part-%04d" % (key, index)
+        result.append({"key": object_key, "index": index, "size": len(part),
+                       "sha256": hashlib.sha256(part).hexdigest(), "data": part})
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry", action="store_true")
@@ -81,35 +101,56 @@ def main():
         raise RuntimeError("recovery archive is absent or checksum-mismatched")
     current = archive.read_bytes()
     previous = PREVIOUS.read_bytes() if PREVIOUS.is_file() else current
+    if PREVIOUS_META.is_file():
+        previous_archive = json.loads(PREVIOUS_META.read_text(encoding="utf-8"))
+    else:
+        previous_archive = dict(latest)
+        previous_archive["sha256"] = hashlib.sha256(previous).hexdigest()
+        previous_archive["size_bytes"] = len(previous)
     existing = objects()
     sizes = {item.get("key"): int(item.get("size") or 0) for item in existing}
-    replacement = {
-        LATEST_KEY: len(current),
-        PREVIOUS_KEY: len(previous),
-        MANIFEST_KEY: 4096,
-    }
-    total = sum(sizes.values())
+    current_parts = chunks(LATEST_KEY, current)
+    previous_parts = chunks(PREVIOUS_KEY, previous)
+    replacement = {item["key"]: item["size"] for item in current_parts + previous_parts}
+    replacement[MANIFEST_KEY] = 65536
+    old_recovery_keys = {key for key in sizes if key == MANIFEST_KEY or
+                         key.startswith(LATEST_KEY + "/") or key.startswith(PREVIOUS_KEY + "/")}
+    total = sum(size for key, size in sizes.items() if key not in old_recovery_keys)
     for key, size in replacement.items():
         total += size - sizes.get(key, 0)
-    plan = {"current": len(current), "previous": len(previous), "planned_total_gb": total / 2**30,
-            "hard_limit_gb": HARD_LIMIT_GB, "archive_sha256": latest["sha256"]}
+    plan = {"current": len(current), "previous": len(previous), "chunk_size": CHUNK_SIZE,
+            "current_chunks": len(current_parts), "previous_chunks": len(previous_parts),
+            "planned_total_gb": total / 2**30, "hard_limit_gb": HARD_LIMIT_GB,
+            "archive_sha256": latest["sha256"]}
     if total / 2**30 > HARD_LIMIT_GB:
         raise RuntimeError("R2 hard limit would be exceeded: %s" % json.dumps(plan))
     if args.dry:
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         return 0
-    put(PREVIOUS_KEY, previous)
-    put(LATEST_KEY, current)
+    for item in previous_parts + current_parts:
+        put(item["key"], item["data"])
     manifest = {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "objects": {LATEST_KEY: len(current), PREVIOUS_KEY: len(previous)},
-                "archive": latest, "restore": "restore/restore_to_new_host_v2.sh"}
+                "chunk_size": CHUNK_SIZE,
+                "objects": {
+                    LATEST_KEY: [{key: item[key] for key in ("key", "index", "size", "sha256")}
+                                 for item in current_parts],
+                    PREVIOUS_KEY: [{key: item[key] for key in ("key", "index", "size", "sha256")}
+                                   for item in previous_parts],
+                },
+                "archives": {LATEST_KEY: latest, PREVIOUS_KEY: previous_archive},
+                "restore": "restore/restore_to_new_host_v2.sh"}
     put(MANIFEST_KEY, json.dumps(manifest, ensure_ascii=False, indent=2).encode(), "application/json")
     PREVIOUS.write_bytes(current)
+    PREVIOUS_META.write_text(json.dumps(latest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     verified = {item.get("key"): int(item.get("size") or 0) for item in objects()}
-    for key, size in ((LATEST_KEY, len(current)), (PREVIOUS_KEY, len(previous)),
-                      (MANIFEST_KEY, len(json.dumps(manifest, ensure_ascii=False, indent=2).encode()))):
+    expected = {item["key"]: item["size"] for item in current_parts + previous_parts}
+    expected[MANIFEST_KEY] = len(json.dumps(manifest, ensure_ascii=False, indent=2).encode())
+    for key, size in expected.items():
         if verified.get(key) != size:
             raise RuntimeError("R2 verification mismatch: %s" % key)
+    stale = old_recovery_keys.difference(expected)
+    for key in sorted(stale):
+        delete(key)
     print(json.dumps({"status": "uploaded", **plan}, ensure_ascii=False, indent=2))
     return 0
 

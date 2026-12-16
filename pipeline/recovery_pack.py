@@ -297,7 +297,7 @@ def create_package():
             pinned_compose(compose_source, locks, pinned_compose_path)
             add_file(entries, pinned_compose_path, "runtime/compose.restore.yaml", kind="runtime")
 
-            for filename in ("restore_to_new_host_v2.sh", "recovery_verify.py"):
+            for filename in ("restore_to_new_host_v2.sh", "recovery_verify.py", "recovery_r2_fetch.py"):
                 source = PIPE / filename
                 if source.is_file():
                     add_file(entries, source, "restore/%s" % filename, kind="restore-tool")

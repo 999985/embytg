@@ -37,11 +37,12 @@ def identity(key):
 def candidates(database):
     items = {}
 
-    def add(title, cause, operation, details, link, block=''):
+    def add(title, cause, operation, details, link, block='', recommendation=''):
         raw = json.dumps([operation,details],sort_keys=True)
         target = hashlib.sha256(raw.encode()).hexdigest()
         item = dict(target=target,title=title,cause=cause,operation=operation,
-                    details=details,link=link,block=block)
+                    details=details,link=link,block=block,
+                    recommendation=recommendation or recommendation_for(cause,operation,details,block))
         if details.get('failure'):
             item['failure'] = details['failure']
         items[target] = item
@@ -81,7 +82,8 @@ def candidates(database):
         elif (item['state'] or {}).get('action')=='checked':
             block = '已人工核验，可重新打开'
         detail = dict(key=key, failure=item['target'], tmdb=ident, season=season,
-                      episode=episode, revision=rule.get('revision',0))
+                      episode=episode, revision=rule.get('revision',0), copies=item['copies'],
+                      synced=item['synced'], source=item.get('src'), reason=item.get('reason'))
         link = f'#detail?kind=tv&tmdb={ident}&season={season}&ep={episode}'
         add(title,item['category'],lane if key else 'manual',detail,link,block)
         items[next(reversed(items))]['state'] = item.get('state') or {}
@@ -116,6 +118,36 @@ def candidates(database):
         elif not item['synced'] or item['difference'] or item['incomplete']:
             add(name,'索引或媒体信息异常','manual',key,'#health','请核对资源健康记录')
     return dict(sorted(items.items(),key=lambda entry: (bool(entry[1]['block']),priority(entry[1]))))
+
+
+def recommendation_for(cause, operation, details, block):
+    if cause == '缺少 TMDB 编号':
+        return '进入认片核验，确认候选 TMDB 后写回台账。'
+    if operation == 'fill':
+        return '安排缺集，系统会进入补集队列并按来源、预算和节点条件领取。'
+    if operation == 'upgrade':
+        return '优先升级本集，已有版本保留，出现更高画质候选后再替换。'
+    if operation == 'verify':
+        return '重新读取文件并记录结果；失败时再转到资源健康处理。'
+    if operation == 'rescan':
+        return '提交单集补扫，让 Emby 重新发现已经落盘的文件。'
+    if cause in ('画质检查','媒体库同步') and details.get('copies'):
+        return '已有文件，请先确认是否接受当前版本；需要更高画质时重新打开并升级。'
+    if block:
+        return block + '。打开详情查看证据和下一步。'
+    return '打开详情核对资源状态，再选择处理方式。'
+
+
+def workflow_status(item):
+    action = (item.get('state') or {}).get('action')
+    block = item.get('block') or ''
+    if action == 'working' or block in ('执行器已领取','正在人工处理','刚执行过，5 分钟内不重复提交'):
+        return 'working'
+    if not block:
+        return 'ready'
+    if block.startswith(('调度规则已生效','本集仍在冷却','整剧已暂停','请先核对索引')):
+        return 'waiting'
+    return 'decision'
 
 
 def priority(item):
@@ -159,8 +191,15 @@ def report(database,params):
                 record['result'] = '服务中断，请复核后重试'
             record.pop('evidence')
             history.append(record)
-    return dict(items=[dict({key:value for key,value in item.items() if key!='details'},priority=priority(item)) for item in items.values()],
-                history=history,busy=database in health.ACTIVE)
+    output=[]
+    for item in items.values():
+        item['status']=workflow_status(item)
+        item['evidence']={key:value for key,value in item['details'].items()
+                          if key in ('copies','synced','source','reason') and value not in (None,'')}
+        output.append(dict({key:value for key,value in item.items() if key!='details'},priority=priority(item)))
+    summary={key:sum(item['status']==key for item in output)
+             for key in ('decision','ready','working','waiting')}
+    return dict(items=output,summary=summary,history=history,busy=database in health.ACTIVE)
 
 
 def apply_one(database,item):

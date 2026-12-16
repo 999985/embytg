@@ -4,12 +4,16 @@ set -Eeuo pipefail
 ROOT=/opt/embytg
 WORK=/opt/embytg-recovery
 ARCHIVE=
+R2_CREDENTIALS=
+R2_GENERATION=recovery-latest.tar.gz
 FRESH=0
 die() { printf 'restore failed: %s\n' "$*" >&2; exit 1; }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --archive) ARCHIVE="$2"; shift 2 ;;
+    --r2-credentials) R2_CREDENTIALS="$2"; shift 2 ;;
+    --r2-generation) R2_GENERATION="$2"; shift 2 ;;
     --root) ROOT="$2"; shift 2 ;;
     --work) WORK="$2"; shift 2 ;;
     --fresh) FRESH=1; shift ;;
@@ -18,10 +22,43 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ "$(id -u)" = 0 ] || die "run as root"
-[ -n "$ARCHIVE" ] && [ -f "$ARCHIVE" ] || die "provide --archive"
 command -v docker >/dev/null || die "docker is not installed"
 docker compose version >/dev/null 2>&1 || die "docker compose is not installed"
 command -v python3 >/dev/null || die "python3 is not installed"
+if [ -z "$ARCHIVE" ] && [ -n "$R2_CREDENTIALS" ]; then
+  ARCHIVE="$WORK/recovery.tar.gz"
+  python3 - "$R2_CREDENTIALS" "$ARCHIVE" "$R2_GENERATION" <<'PY'
+import hashlib, json, sys, urllib.error, urllib.request
+credentials, output, generation = sys.argv[1:]
+config = json.load(open(credentials, encoding="utf-8"))
+base = "https://api.cloudflare.com/client/v4/accounts/%s/r2/buckets/%s/objects" % (config["account_id"], config["bucket"])
+headers = {"Authorization": "Bearer " + config["api_key"]}
+def get(key):
+    request = urllib.request.Request(base + "/" + key, headers=headers)
+    with urllib.request.urlopen(request, timeout=180) as response:
+        return response.read()
+manifest = json.loads(get("recovery-manifest.json"))
+parts = (manifest.get("objects") or {}).get(generation)
+if not parts:
+    raise SystemExit("recovery generation missing: " + generation)
+digest = hashlib.sha256()
+temporary = output + ".part"
+with open(temporary, "wb") as stream:
+    for item in sorted(parts, key=lambda value: value["index"]):
+        data = get(item["key"])
+        if len(data) != item["size"] or hashlib.sha256(data).hexdigest() != item["sha256"]:
+            raise SystemExit("chunk checksum mismatch: " + item["key"])
+        digest.update(data)
+        stream.write(data)
+archive_meta = (manifest.get("archives") or {}).get(generation) or manifest.get("archive") or {}
+if digest.hexdigest() != archive_meta["sha256"]:
+    raise SystemExit("reassembled archive checksum mismatch")
+import os
+os.replace(temporary, output)
+print("downloaded and verified %d chunks" % len(parts))
+PY
+fi
+[ -n "$ARCHIVE" ] && [ -f "$ARCHIVE" ] || die "provide --archive or --r2-credentials"
 mkdir -p "$WORK" "$ROOT"
 rm -rf "$WORK/extract"
 mkdir -p "$WORK/extract"
