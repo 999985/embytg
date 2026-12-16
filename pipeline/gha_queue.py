@@ -74,119 +74,138 @@ def publish_auto():
     source_allow = os.environ.get("GHA_SOURCE_ALLOW")
     if not source_allow:
         import src_guard as _SG
-        source_allow = ",".join(sorted(set(_SG.Guard(verbose=False).states) - set(slow_sources)))
+        source_allow = ",".join(sorted(
+            label for label in set(_SG.Guard(verbose=False).states)
+            if not any(token in label for token in slow_sources)))
+    gha_cap_mb = int(os.environ.get("GHA_MAX_FILE_MB", "8000"))
     for lane in ("fill", "upgrade", "new"):
-        try:
-            # E681：参数表先构造再交给子进程启动，源码守卫（test_priority_sweep）要求
-            # --source-allow 与启动调用同处可见且在前——别再内联回 run([...])。
-            next_args = [sys.executable, os.path.join(HERE, "gha_next3.py"),
-                         "--lane", lane, "--run-id", rid,
-                         "--source-allow", source_allow,
-                         # 2026-11-22：--max-attempts 1 意味着「试一个系列就退出」。
-                         # 队列里有 393 部剧 / 6000 集缺口，但每次只试 1 部，
-                         # 那一部恰好无源就报 no_job —— 用户看到的「没活」就是这么来的。
-                         "--max-attempts", os.environ.get("GHA_MAX_ATTEMPTS", "8"),
-                         "--lock-wait", "120"]
-            r = subprocess.run(next_args,
-                               capture_output=True, text=True, timeout=600, cwd=HERE,
-                               env={**os.environ, "EMBYTG_EXTERNAL": "1",
-                                    "EMBYTG_WORKER": "gha",
-                                    # 预留时长：GHA 每 6 小时才醒一次，锁 30 分钟
-                                    # 根本等不到它。默认 6 小时，可用
-                                    # EMBYTG_CLAIM_TTL 覆盖。本地 worker 看到
-                                    # 已占用会自动跳过这一集，等于给 GHA 预留。
-                                    "JOB_CLAIM_TTL": os.environ.get("EMBYTG_CLAIM_TTL", "21600")})
-        except Exception as e:                               # noqa: BLE001
-            print("  %s 调用失败: %s" % (lane, str(e)[:60]))
-            return 1
-        out = (r.stdout or "").strip()
-        # 2026-11-21：gha_next3 每次会打**多行 JSON**（scan_gate_retry / source_budget /
-        # no_job / job）。原来取「最后一行」，于是经常拿到 no_job 或 gate 提示，
-        # 真正的 job 行被跳过 —— 表现为「领到活但没有直链」。
-        # 正确做法：在所有行里挑 ok=true 且带 job 的那一条。
-        cand = None
-        for line in (r.stdout or "").splitlines():
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
+        lane_max_size_gb = None
+        while True:
             try:
-                obj = json.loads(line)
-            except Exception:                                # noqa: BLE001
-                continue
-            if obj.get("ok") and obj.get("job"):
-                cand = obj
-        if cand is None:
-            for line in reversed((r.stdout or "").splitlines()):
+                next_args = [sys.executable, os.path.join(HERE, "gha_next3.py"),
+                             "--lane", lane, "--run-id", rid,
+                             "--source-allow", source_allow,
+                             # 2026-11-22：--max-attempts 1 意味着「试一个系列就退出」。
+                             # 队列里有 393 部剧 / 6000 集缺口，但每次只试 1 部，
+                             # 那一部恰好无源就报 no_job —— 用户看到的「没活」就是这么来的。
+                             "--max-attempts", os.environ.get("GHA_MAX_ATTEMPTS", "8"),
+                             "--lock-wait", "120",
+                             ]
+                if lane_max_size_gb is not None:
+                    next_args.extend(("--max-size-gb", "%.9f" % lane_max_size_gb))
+                r = subprocess.run(next_args,
+                                   capture_output=True, text=True, timeout=600, cwd=HERE,
+                                   env={**os.environ, "EMBYTG_EXTERNAL": "1",
+                                        "EMBYTG_WORKER": "gha",
+                                        # 预留时长：GHA 每 6 小时才醒一次，锁 30 分钟
+                                        # 根本等不到它。默认 6 小时，可用
+                                        # EMBYTG_CLAIM_TTL 覆盖。本地 worker 看到
+                                        # 已占用会自动跳过这一集，等于给 GHA 预留。
+                                        "JOB_CLAIM_TTL": os.environ.get("EMBYTG_CLAIM_TTL", "21600")})
+            except Exception as e:                               # noqa: BLE001
+                print("  %s 调用失败: %s" % (lane, str(e)[:60]))
+                return 1
+            out = (r.stdout or "").strip()
+            # 2026-11-21：gha_next3 每次会打**多行 JSON**（scan_gate_retry / source_budget /
+            # no_job / job）。原来取「最后一行」，于是经常拿到 no_job 或 gate 提示，
+            # 真正的 job 行被跳过 —— 表现为「领到活但没有直链」。
+            # 正确做法：在所有行里挑 ok=true 且带 job 的那一条。
+            cand = None
+            for line in (r.stdout or "").splitlines():
                 line = line.strip()
-                if line.startswith("{"):
+                if not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:                                # noqa: BLE001
+                    continue
+                if obj.get("ok") and obj.get("job"):
+                    cand = obj
+            if cand is None:
+                for line in reversed((r.stdout or "").splitlines()):
+                    line = line.strip()
+                    if line.startswith("{"):
+                        try:
+                            cand = json.loads(line)
+                            break
+                        except Exception:                        # noqa: BLE001
+                            continue
+            if r.returncode or not cand:
+                print("  调度响应异常 %s rc=%d" % (lane, r.returncode))
+                return 1
+            if cand.get('ok') and not cand.get('job'):
+                return 1
+            if cand.get("ok"):
+                _j = cand.get("job") or {}
+                _sz = int(_j.get("size") or 0)
+                _src = str(_j.get("source_label") or "")
+                # 2026-11-22 实测：run #6 派了 1.2GB / bangumi 的集，
+                # 20 分钟连下载都没完成（该源一直有证书告警、速度极慢），
+                # 最后只能取消。GHA 的窗口有限（单 job 45 分钟），
+                # 慢源 + 大文件必须挡在派单之外，否则每次都是白跑。
+                # 2026-11-22 用户决定（方案 C）：**只按源站快慢筛，不按体积筛。**
+                # 依据：run #6 失败是 bangumi 太慢，不是 1.2GB 大；
+                # GHA 自己下载有 20MB/s，1-3GB 的集在窗口内完全跑得完。
+                # 窗口已放宽到 90 分钟：慢源 1MB/s 也能搬 5GB 左右，
+                # 所以慢源不再一律拒绝，只拒绝「慢源 + 超大」（>2GB）这种必超时的组合。
+                # 2026-11-22 实测修正：bangumi 从 GitHub 网络也慢得离谱——
+                # run #8 拉 1GB 卡了 35 分钟还没完成（run #6 同样），
+                # 说明这不是「文件大」的问题，是那条源对 GHA 不可用。
+                # 结论：GHA 只用快源（xqd / lite / aaa / emos / chapanda），
+                # 慢源（bangumi / 39.96 / ct.bgp）一律不派，与体积无关。
+                # 2026-11-22 二次修正（用户提醒）：**文件本来就是分片段上传的**，
+                # 2GB 只是单条消息上限，不是整集上限。gha_transport_run.py 现在
+                # 按 GHA_PART_MB（默认1800）切片，逐段上传，teldrive 拼回整集。
+                # 所以不再按体积过滤，只留一个防呆上限（默认 8GB）避免单 job 超窗口。
+                _CAP = gha_cap_mb * 1024 * 1024
+                _SLOW_SRC = slow_sources
+                _slow_source = any(source in _src for source in _SLOW_SRC)
+                if _sz > _CAP or _slow_source:
+                    if _sz > _CAP:
+                        print("  跳过 %s（%.0fMB > %dMB 上限，非 Premium 号传不了）"
+                              % (str(_j.get("series"))[:12], _sz / 1e6, _CAP // 1024 // 1024))
+                    if _slow_source:
+                        print("  跳过 %s（%s %.0fMB）：慢源，GHA 窗口不够"
+                              % (str(_j.get("series"))[:12], _src, _sz / 1e6))
+                    # 跳过时必须把 claim 文件也删掉：只释放 job_claim 的话，
+                    # claim 文件仍被 read_claims() 计入 active，几次跳过后
+                    # 就把容量顶满（实测 active=7/cap=7 就是这么来的）。
                     try:
-                        cand = json.loads(line)
-                        break
-                    except Exception:                        # noqa: BLE001
-                        continue
-        if r.returncode or not cand:
-            print("  调度响应异常 %s rc=%d" % (lane, r.returncode))
-            return 1
-        if cand.get('ok') and not cand.get('job'):
-            return 1
-        if cand.get("ok"):
-            _j = cand.get("job") or {}
-            _sz = int(_j.get("size") or 0)
-            _src = str(_j.get("source_label") or "")
-            # 2026-11-22 实测：run #6 派了 1.2GB / bangumi 的集，
-            # 20 分钟连下载都没完成（该源一直有证书告警、速度极慢），
-            # 最后只能取消。GHA 的窗口有限（单 job 45 分钟），
-            # 慢源 + 大文件必须挡在派单之外，否则每次都是白跑。
-            # 2026-11-22 用户决定（方案 C）：**只按源站快慢筛，不按体积筛。**
-            # 依据：run #6 失败是 bangumi 太慢，不是 1.2GB 大；
-            # GHA 自己下载有 20MB/s，1-3GB 的集在窗口内完全跑得完。
-            # 窗口已放宽到 90 分钟：慢源 1MB/s 也能搬 5GB 左右，
-            # 所以慢源不再一律拒绝，只拒绝「慢源 + 超大」（>2GB）这种必超时的组合。
-            # 2026-11-22 实测修正：bangumi 从 GitHub 网络也慢得离谱——
-            # run #8 拉 1GB 卡了 35 分钟还没完成（run #6 同样），
-            # 说明这不是「文件大」的问题，是那条源对 GHA 不可用。
-            # 结论：GHA 只用快源（xqd / lite / aaa / emos / chapanda），
-            # 慢源（bangumi / 39.96 / ct.bgp）一律不派，与体积无关。
-            # 2026-11-22 二次修正（用户提醒）：**文件本来就是分片段上传的**，
-            # 2GB 只是单条消息上限，不是整集上限。gha_transport_run.py 现在
-            # 按 GHA_PART_MB（默认1800）切片，逐段上传，teldrive 拼回整集。
-            # 所以不再按体积过滤，只留一个防呆上限（默认 8GB）避免单 job 超窗口。
-            _CAP = int(os.environ.get("GHA_MAX_FILE_MB", "8000")) * 1024 * 1024
-            _SLOW_SRC = slow_sources
-            if _sz > _CAP:
-                print("  跳过 %s（%.0fMB > %dMB 上限，非 Premium 号传不了）"
-                      % (str(_j.get("series"))[:12], _sz / 1e6, _CAP // 1024 // 1024))
-                try:
-                    import gha_state as _GS
-                    _GS.release_item(_GS.item_key(_j), _GS.worker_id(rid))
-                    _hit = _GS.find_claim(str(_j.get("run_id") or rid))
-                    if _hit and _hit[0] and os.path.exists(_hit[0]):
-                        os.remove(_hit[0])
-                except Exception:                            # noqa: BLE001
-                    pass
-                continue
-            if any(k in _src for k in _SLOW_SRC):
-                print("  跳过 %s（%s %.0fMB）：慢源，GHA 窗口不够"
-                      % (str(_j.get("series"))[:12], _src, _sz / 1e6))
-                # 跳过时必须把 claim 文件也删掉：只释放 job_claim 的话，
-                # claim 文件仍被 read_claims() 计入 active，几次跳过后
-                # 就把容量顶满（实测 active=7/cap=7 就是这么来的）。
-                try:
-                    import gha_state as _GS
-                    _GS.release_item(_GS.item_key(_j), _GS.worker_id(rid))
-                    _hit = _GS.find_claim(str(_j.get("run_id") or rid))
-                    if _hit and _hit[0] and os.path.exists(_hit[0]):
-                        os.remove(_hit[0])
-                except Exception:                            # noqa: BLE001
-                    pass
-                continue
-            job = cand
-            print("  lane %s 领到活" % lane)
+                        import gha_state as _GS
+                        _GS.release_item(_GS.item_key(_j), _GS.worker_id(rid))
+                        _hit = _GS.find_claim(str(_j.get("run_id") or rid))
+                        if _hit and _hit[0] and os.path.exists(_hit[0]):
+                            os.remove(_hit[0])
+                    except Exception:                            # noqa: BLE001
+                        pass
+                    if _sz > _CAP:
+                        next_cap = max(0.0, (_sz - 1) / 1e9)
+                        if lane_max_size_gb is not None and next_cap >= lane_max_size_gb:
+                            print("  无法继续收紧 %s 单集上限，停止以避免重复领取" % lane)
+                            return 1
+                        lane_max_size_gb = next_cap
+                    else:
+                        narrowed_allow = ",".join(
+                            label.strip() for label in source_allow.split(",")
+                            if label.strip() and not (
+                                label.strip().lower() in _src.lower()
+                                or _src.lower() in label.strip().lower()))
+                        if not narrowed_allow or narrowed_allow == source_allow:
+                            print("  无法从 %s 白名单排除慢源 %s，停止以避免重复领取"
+                                  % (lane, _src[:80]))
+                            return 1
+                        source_allow = narrowed_allow
+                    continue
+                job = cand
+                print("  lane %s 领到活" % lane)
+                break
+            reason = cand.get('reason')
+            print("  lane %s 无活（%s）" % (lane, reason or 'bad_json'))
+            if reason not in ('no_job', 'lane_done', 'empty_queue', 'source_budget', 'session_too_slow', 'claimed'):
+                return 1
             break
-        reason = cand.get('reason')
-        print("  lane %s 无活（%s）" % (lane, reason or 'bad_json'))
-        if reason not in ('no_job', 'lane_done', 'empty_queue', 'source_budget', 'session_too_slow', 'claimed'):
-            return 1
+        if job:
+            break
     if job and job.get("job") and not job.get("source_url"):
         job = job["job"]          # 外层是 {ok, job:{...}}，直链在内层
     if not job or job.get("ok") is False:

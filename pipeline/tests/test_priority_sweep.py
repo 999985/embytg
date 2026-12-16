@@ -136,15 +136,36 @@ class PrioritySweep(unittest.TestCase):
             self.assertEqual(gha_queue.publish_auto(), 1)
             self.assertEqual(run.call_count, 1)
 
-    def test_publisher_filters_github_slow_sources_before_claim(self):
-        import re
-        source = Path(gha_queue.__file__).read_text(encoding='utf-8')
-        body = source[source.index('def publish_auto'):]
-        self.assertIn('slow_sources', source)
-        self.assertIn('"--source-allow", source_allow', body)
-        self.assertLess(body.index('"--source-allow", source_allow'),
-                        body.index('r = subprocess.run'))
-        self.assertTrue(all(name in source for name in ('bangumi', '39.96.113.82', 'ct.cdn.bgp')))
+    def test_publisher_retries_filtered_candidate_in_same_lane(self):
+        rejected = dict(run_id='first', source_url='https://example.test/first',
+                        source_label='emby.bangumi.ca', size=1, series='First',
+                        target_rel='First.mp4')
+        accepted = dict(run_id='second', source_url='https://example.test/second',
+                        source_label='xqd', size=1, series='Second',
+                        target_rel='Second.mp4')
+        responses = [
+            Mock(returncode=0, stdout=json.dumps({'ok': True, 'job': rejected})),
+            Mock(returncode=0, stdout=json.dumps({'ok': True, 'job': accepted})),
+        ]
+        import gha_state
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(gha_queue, 'QUEUE', folder), \
+                patch.dict(os.environ, {'GHA_SOURCE_ALLOW': 'emby.bangumi.ca,xqd'}, clear=False), \
+                patch.object(gha_state, 'release_item') as release_item, \
+                patch.object(gha_state, 'find_claim', return_value=(None, None)), \
+                patch.object(gha_queue.subprocess, 'run', side_effect=responses) as run:
+            self.assertEqual(gha_queue.publish_auto(), 0)
+
+            lanes = [call.args[0][call.args[0].index('--lane') + 1]
+                     for call in run.call_args_list]
+            self.assertEqual(lanes, ['fill', 'fill'])
+            source_allow = [call.args[0][call.args[0].index('--source-allow') + 1]
+                            for call in run.call_args_list]
+            self.assertEqual(source_allow, ['emby.bangumi.ca,xqd', 'xqd'])
+            release_item.assert_called_once()
+            assignment = json.loads((Path(folder) / 'assign.json').read_text())
+            self.assertEqual(assignment['items'][0]['filename'], 'Second.mp4')
+            self.assertEqual(assignment['items'][0]['url'], accepted['source_url'])
 
     def test_requested_fill_survives_empty_done_queue(self):
         request = dict(tmdb=123, series='Example', season=1, missing=[3])
