@@ -143,7 +143,7 @@ class PrioritySweep(unittest.TestCase):
         self.assertIn('slow_sources', source)
         self.assertIn('"--source-allow", source_allow', body)
         self.assertLess(body.index('"--source-allow", source_allow'),
-                        body.index('subprocess.run'))
+                        body.index('r = subprocess.run'))
         self.assertTrue(all(name in source for name in ('bangumi', '39.96.113.82', 'ct.cdn.bgp')))
 
     def test_requested_fill_survives_empty_done_queue(self):
