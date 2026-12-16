@@ -17,6 +17,7 @@
 """
 import argparse
 import os
+import json
 import sqlite3
 import sys
 import time
@@ -29,6 +30,16 @@ import gha_state as GS                                     # noqa: E402
 TARGETS = [
     ("航海王", 1999, 37854, "TV/国漫/航海王 (1999) {tmdb=37854}/Season 01"),
 ]
+
+
+def classify_outcome(completed, planned, outcomes):
+    if completed >= planned:
+        return "completed", 0
+    if completed:
+        return "partial", 0
+    if outcomes and all(item["result"] == "not-started" for item in outcomes):
+        return "busy-no-slot", 0
+    return "no-landing", 0
 
 
 def local_4k(tmdb):
@@ -149,6 +160,7 @@ def main():
     ok = 0
     streak = 0
     rounds = 0
+    outcomes = []
     deadline = time.time() + a.minutes * 60
     os.environ["EMOS_DEADLINE"] = str(int(deadline))
     run_id = "emos-night-%d" % os.getpid()
@@ -218,9 +230,23 @@ def main():
             if landed:
                 ok += 1
                 streak = 0
+                outcomes.append({"ep": p["ep"], "result": "landed"})
                 break
+            if rc not in (0, 3):
+                outcomes.append({"ep": p["ep"], "result": "error", "rc": int(rc)})
+                print("  emos_import 返回真实错误 rc=%s（集 E%s），保留失败退出状态" %
+                      (rc, p["ep"]), flush=True)
+                if reserved is not None:
+                    GS.slot_unreserve(reserved, run_id)
+                    reserved = None
+                    os.environ.pop("EMOS_RESERVED_SLOT", None)
+                return int(rc) if int(rc) > 0 else 1
             if rc == 0:
                 print("  rc=0 但库里仍无该集 2160p（未起跑或未入库）→ 不计完成", flush=True)
+                outcome = "not-started"
+            else:
+                outcome = "upload-no-landing"
+            outcomes.append({"ep": p["ep"], "result": outcome, "rc": int(rc)})
             streak += 1
             pause = min(1800, max(300, int(max(60, deadline - time.time()) / 8)))
             if rounds >= 3 or time.time() + pause > deadline - 300:
@@ -256,7 +282,11 @@ def main():
         print("  撤预约旗 slot%d" % reserved, flush=True)
     print("  完成 %d/%d 集（窗口 %d 分钟）@%s" % (ok, len(picked), a.minutes,
                                                 time.strftime("%Y-%m-%d %H:%M:%S")), flush=True)
-    return 0 if ok else 1
+    result, exit_code = classify_outcome(ok, len(picked), outcomes)
+    summary = {"result": result, "completed": ok, "planned": len(picked), "outcomes": outcomes,
+               "finished_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    print("EMOS_OUTCOME=" + json.dumps(summary, ensure_ascii=False, sort_keys=True), flush=True)
+    return exit_code
 
 
 if __name__ == "__main__":

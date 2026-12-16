@@ -233,6 +233,28 @@ def upload_budget(size_bytes, mbps, jobs):
     return max(900, min(_cap, budget))
 
 
+def manifest_parts_on_disk(path):
+    """本文件在 pc_upload manifest 里已落地的区段数（磁盘真值，跨 slot 目录取最大）。
+
+    2026-12-16（E663）：pc_upload 的 manifest 名是**去扩展名**的 basename + ".json"
+    （pc_upload.py: base = os.path.splitext(os.path.basename(src))[0]）。超时后用
+    stdout 里开头的「已完成 N」判活，读到的是**本轮开始时**的旧值（首次必为 0）；
+    12-16 03:10–03:25 slot1 在 900s 探针里实落 8 段（_manifests/航海王 S01E245 - 2160p.json
+    8 段）却被读成 0 → 判死号换号。超时判活改以磁盘 manifest 相对本次尝试的增量为准。
+    """
+    import glob
+    import json as _json
+    stem = os.path.splitext(os.path.basename(path))[0]
+    best = 0
+    for p in glob.glob(os.path.join(RUNNER, "_manifests*/%s.json" % stem)):
+        try:
+            with open(p, encoding="utf-8") as f:
+                best = max(best, len((_json.load(f) or {}).get("parts") or []))
+        except Exception:                                    # noqa: BLE001
+            continue
+    return best
+
+
 def load_env(path=ENV):
     d = {}
     for line in open(path, encoding="utf-8"):
@@ -357,6 +379,7 @@ def upload(env, slot, path):
             _waited += _step
             continue
         _budget = _budget_now()
+        _parts_before = manifest_parts_on_disk(path)   # E663：超时判活用本轮磁盘增量
         try:
             r = subprocess.run(cmd, env=env2, capture_output=True, text=True, timeout=_budget)
         except subprocess.TimeoutExpired as _te:
@@ -372,6 +395,12 @@ def upload(env, slot, path):
                 _prog = max(int(_m.group(1)), _exist)
             elif _exist:
                 _prog = _exist
+            # E663（2026-12-16）：上面的正则读到的是 stdout 开头的「已完成 N」（本轮
+            # 开始时 manifest 的旧值，首次必为 0）；本轮真落地的区段在磁盘 manifest
+            # 里（12-16 E245 实落 8 段却判死号）。加上本轮磁盘增量，取最大。
+            _gained = max(0, manifest_parts_on_disk(path) - _parts_before)
+            if _gained > (_prog or 0):
+                _prog = _gained
             # 2026-12-12：超时但**有区段落地** = 慢但活着，不是死号。探针的目的只是
             # 「第一次判断这个号今天还活不活」，落地过就该解除钳制、按体积预算续传
             # （manifest 跨轮续传，已落地的区段不重传）。旧代码一律 raise →
@@ -402,7 +431,8 @@ def upload(env, slot, path):
     if r.returncode != 0 or not mani:
         print(out[-800:], flush=True)
         raise SystemExit("上传失败 rc=%s" % r.returncode)
-    j = json.load(open(mani, encoding="utf-8"))
+    with open(mani, encoding="utf-8") as _mf:
+        j = json.load(_mf)
     # parts 是 **list**（每项 part_no/message_id/channel_id/plain_size），按 part_no 排序
     raw = j["parts"]
     if isinstance(raw, dict):

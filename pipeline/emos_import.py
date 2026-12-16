@@ -463,15 +463,24 @@ def _remaining():
     return (dl - time.time()) if dl else 1e9
 
 
+MANIFEST_GLOB = "/opt/embytg-runner/_manifests*/%s.json"
+
+
 def _mani_parts(name):
     """这条文件已经落地的区段数（读 pc_upload 的 manifest，跨尝试单调递增）。
 
     探针判活必须用「本次尝试新增」而不是输出里的「已完成 N」——后者把上次已存在的
     区段也数进去（2026-11-24 实测：slot4 一个字节没传，输出仍写着「已完成 2」，
     只看它就会把死号判成活着，白等 37 分钟）。
+
+    2026-12-16（E663）：pc_upload 的 manifest 名是**去扩展名**的 basename + ".json"
+    （pc_upload.py: base = os.path.splitext(os.path.basename(src))[0]）。旧代码拿
+    「xxx.mkv.json」去 glob → 永远 0 命中 → 「本次新增 0 个区段（死号）」永远误判：
+    12-16 03:24 slot1 实落 8 段（_manifests/航海王 S01E245 - 2160p.json），日志却报 0。
     """
     import glob
-    for p in glob.glob("/opt/embytg-runner/_manifests*/%s.json" % name):
+    stem = os.path.splitext(str(name))[0]
+    for p in glob.glob(MANIFEST_GLOB % stem):
         try:
             with open(p, encoding="utf-8") as f:
                 return len((json.load(f) or {}).get("parts") or [])
@@ -646,13 +655,28 @@ def acquire_slot(run_id, jobs):
             _slow_min = float(os.environ.get("EMOS_SLOW_MIN_MBPS", "0.3"))
             _cand = sorted(((rows.get(n, (0.0, False))[0], n) for n in slot_order(rows)),
                            reverse=True)
-            for _mb, _n in _cand:
-                if _mb < _slow_min:
-                    continue
+            _eligible = [(mb, n) for mb, n in _cand if mb >= _slow_min]
+            for _mb, _n in _eligible:
                 if GS.slot_lease(_n, run_id, ttl=7200):
                     print("  整池都慢（最快 %.2fMB/s < 闸门 %.1f）→ best-effort 用 slot%d，"
                           "慢≠死，按续传跑" % (_mb, floor, _n), flush=True)
                     return _n
+            # 2026-12-16（E663）：够慢号门槛的候选被 lane 占着时，旧逻辑落到下面
+            # 「等 10 分钟再试」→ 12-16 夜窗 03:40–07:30 空转 4h：slot1 实测 0.30
+            # 被 lane 持着、slot2 0.03 低于门槛。按 E212 同判据给它立预约旗等交班，
+            # 不再指望亚秒空隙的 slot_lease 轮询。
+            if _eligible and _remaining() > 900:
+                _mb, _n = _eligible[0]
+                if GS.slot_reserve(_n, run_id, ttl=int(min(_remaining(), 10800))):
+                    os.environ["EMOS_RESERVED_SLOT"] = str(_n)
+                    atexit.register(GS.slot_unreserve, _n, run_id)
+                    print("  整池都慢（最快 %.2fMB/s < 闸门 %.1f）→ 给 slot%d 立预约旗等 lane 交班"
+                          % (_mb, floor, _n), flush=True)
+                    _got = _wait_reserved(_n, "  用预约号 slot%d（慢池已立旗）")
+                    if not _got:
+                        GS.slot_unreserve(_n, run_id)
+                        os.environ.pop("EMOS_RESERVED_SLOT", None)
+                    return _got
         if deadline is not None and datetime.datetime.now() >= deadline:
             if os.environ.get("EMOS_ALLOW_SLOW") == "1":
                 # best-effort：闸门是「别把整夜押在慢号上」，不是「宁可不跑」。
