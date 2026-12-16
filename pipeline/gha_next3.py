@@ -5162,9 +5162,6 @@ def main():
     _qkind = "new" if a.lane in ("new", "new2", "new3", "new4", "new5") else a.lane
 
     qpath = QUEUE_FILES[a.lane]
-    if not os.path.exists(qpath) and a.lane != "new":
-        emit({"ok": False, "reason": "no_queue", "lane": a.lane})
-        return 0
     data = {}
     items = []
     if os.path.exists(qpath):
@@ -5185,10 +5182,16 @@ def main():
     if _qkind == "fill":
         requested = catalog_controls.requested_fills(controls)
         items = A.dedupe_items(items + [GS.norm_job(item) for item in requested])
+        if not os.path.exists(qpath) and not requested:
+            emit({"ok": False, "reason": "no_queue", "lane": a.lane})
+            return 0
         if lane_done and not items:
             save_sweep(priority_path(a.lane, a.run_id), set())
             emit({'ok': False, 'reason': 'lane_done', 'lane': a.lane})
             return 0
+    elif not os.path.exists(qpath) and a.lane != "new":
+        emit({"ok": False, "reason": "no_queue", "lane": a.lane})
+        return 0
     items = catalog_controls.candidates(items, controls)
     if _qkind == "new":
         if os.path.exists(os.path.join(HERE, ".gha_new5_enabled")):
