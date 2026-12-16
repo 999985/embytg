@@ -14,7 +14,7 @@ import catalog_controls
 import catalog_maintenance
 import hashlib
 import quality_gate
-import identity_notes as IDN   # E656：「TMDB 无此片」唯一词表
+import identity_notes as IDN
 
 
 _lock = threading.Lock()
@@ -702,19 +702,28 @@ def personal(connection, params):
                     enabled = state and state['action']!='reset'
                     if enabled or (item['stage'] in ('pending','working') and (count or lane=='new')):
                         item['dispatch'].append(dict(lane=lane,count=count,state=state,enabled=bool(enabled)))
-        item['missing'] = not item['title']
-        if item['missing']:
-            fallback = connection.execute('select title from todb_video where tmdb_id=? and video_type=? limit 1',
-                                          (str(ident),item['kind'])).fetchone()
-            item['title'] = fallback[0] if fallback else f'TMDB {ident}'
+            item['catalog_missing'] = not item['title']
+            fallback = connection.execute('''select title,video_type,video_id,tmdb_id from todb_video
+                where tmdb_id=? and title is not null and title!=''
+                order by case when video_type=? then 0 else 1 end limit 1''',
+                (str(ident), item['kind'])).fetchone()
+            item['source_kind'] = fallback[1] if fallback else None
+            item['source_title'] = fallback[0] if fallback else None
+            item['kind_mismatch'] = bool(not item['catalog_missing'] and fallback and fallback[1] != item['kind'])
+            if item['catalog_missing']:
+                item['title'] = fallback[0] if fallback else f'TMDB {ident}'
+            item['missing'] = not item['title']
         item['local'] = (item['poster'] or '').startswith('local:')
         if item['local']:
             item['poster'] = ''
         item['have'] = connection.execute('select count(*) from resource_state where tmdb=? and kind=?',
             (ident,'episode' if item['kind']=='tv' else 'movie')).fetchone()[0]
-        item['state'] = ('已领取' if any(key.startswith(f"{item['kind']}|id:{ident}|") for key in active)
+        item['state'] = ('需求类型与台账不一致' if item.get('kind_mismatch')
+                         else '已领取' if any(key.startswith(f"{item['kind']}|id:{ident}|") for key in active)
                          else '已有资源' if item['have'] else '位于新增队列' if item['kind']=='tv' and str(ident) in pending
-                         else '待匹配目录' if item['missing'] else '已提交')
+                         else '待匹配目录' if item.get('catalog_missing') else '已提交')
+        if item.get('kind_mismatch'):
+            item['dispatch'] = []
     return dict(items=records,total=len(records))
 
 

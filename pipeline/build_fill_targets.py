@@ -50,6 +50,7 @@ def load_json(path, default):
         return default
 LEGACY = os.path.join(HERE, ".tmdb_season_cache.json")
 CACHE = os.path.join(HERE, ".fill_seasons.json")
+RETRY_STATE = os.path.join(HERE, ".fill_unknown.json")
 OUT = os.path.join(HERE, ".autoingest_queue.json")
 CONF = "/opt/embytg/config.json"
 EP_RE = re.compile(r"S(\d{2})E(\d{2,4})", re.I)
@@ -63,8 +64,12 @@ def cfg(k):
 
 
 _CACHE = None
+_RETRY_STATE = None
+_RETRY_DIRTY = [False]
 _API_LEFT = [60]
 _DEADLINE = [0.0]
+RETRY_INITIAL_SEC = 6 * 3600
+RETRY_MAX_SEC = 7 * 86400
 
 
 def _cache_load():
@@ -87,6 +92,82 @@ def _cache_save():
     os.replace(stream.name, CACHE)
 
 
+def _retry_state():
+    global _RETRY_STATE
+    if _RETRY_STATE is None:
+        data = load_json(RETRY_STATE, {})
+        rows = data.get("entries") if isinstance(data, dict) else {}
+        _RETRY_STATE = {str(key): dict(value) for key, value in (rows or {}).items()
+                        if isinstance(value, dict)}
+    return _RETRY_STATE
+
+
+def _retry_due(key, now=None):
+    row = _retry_state().get(str(key))
+    return not row or float(row.get("next_retry") or 0) <= (time.time() if now is None else now)
+
+
+def _mark_retry_failure(key, now=None):
+    now = time.time() if now is None else float(now)
+    rows = _retry_state()
+    previous = rows.get(str(key), {})
+    attempts = int(previous.get("attempts") or 0) + 1
+    delay = min(RETRY_INITIAL_SEC * (2 ** min(attempts - 1, 16)), RETRY_MAX_SEC)
+    rows[str(key)] = {"attempts": attempts, "last_attempt": int(now),
+                      "next_retry": int(now + delay)}
+    _RETRY_DIRTY[0] = True
+    return rows[str(key)]
+
+
+def _clear_retry_success(key):
+    if str(key) in _retry_state():
+        del _RETRY_STATE[str(key)]
+        _RETRY_DIRTY[0] = True
+
+
+def _prune_retry_state(valid_keys):
+    valid = {str(key) for key in valid_keys}
+    rows = _retry_state()
+    stale = [key for key in rows if key not in valid]
+    for key in stale:
+        del rows[key]
+    if stale:
+        _RETRY_DIRTY[0] = True
+    return len(stale)
+
+
+def _retry_save():
+    if not _RETRY_DIRTY[0]:
+        return
+    path = RETRY_STATE
+    with tempfile.NamedTemporaryFile('w', dir=os.path.dirname(path), delete=False) as stream:
+        json.dump({"updated_at": int(time.time()), "entries": _retry_state()},
+                  stream, ensure_ascii=False, separators=(",", ":"))
+    os.chmod(stream.name, 0o600)
+    os.replace(stream.name, path)
+    _RETRY_DIRTY[0] = False
+
+
+def _retry_scan_key(tmdb_id, season, now=None):
+    now = time.time() if now is None else float(now)
+    key = "%d|%d" % (tmdb_id, season)
+    row = _retry_state().get(key)
+    cached = _cache_load().get(key, {})
+    cache_ts = float(cached.get("ts") or 0)
+    if not row:
+        return (0, 0, cache_ts, int(tmdb_id), int(season))
+    next_retry = float(row.get("next_retry") or 0)
+    if next_retry <= now:
+        return (0, 1, float(row.get("last_attempt") or 0), cache_ts,
+                int(tmdb_id), int(season))
+    return (1, next_retry, int(row.get("attempts") or 0),
+            int(tmdb_id), int(season))
+
+
+def _series_retry_scan_key(tmdb_id, seasons, now=None):
+    return min(_retry_scan_key(tmdb_id, season, now) for season in seasons)
+
+
 def tmdb_season_counts(tmdb_id, season=None):
     """返回 {season: 集数}。
 
@@ -99,11 +180,15 @@ def tmdb_season_counts(tmdb_id, season=None):
     hit = cache.get(key, {})
     previous = {int(number): int(count) for number, count in hit.get('counts', {}).items()}
     ttl = 7 * 86400 if hit.get('historical') else 12 * 3600
-    if previous and 0 <= time.time() - float(hit.get('ts') or 0) < ttl:
+    now = time.time()
+    if previous and 0 <= now - float(hit.get('ts') or 0) < ttl:
+        _clear_retry_success(key)
         return previous
 
-    if _API_LEFT[0] <= 0 or time.time() > _DEADLINE[0]:
-        return previous if previous else None
+    if not _retry_due(key, now):
+        return None
+    if _API_LEFT[0] <= 0 or now > _DEADLINE[0]:
+        return None
     _API_LEFT[0] -= 1
     tok = str(cfg("tmdb_token") or "")
     base = "https://api.themoviedb.org/3/tv/%d" % tmdb_id
@@ -116,7 +201,8 @@ def tmdb_season_counts(tmdb_id, season=None):
             with urllib.request.urlopen(req, timeout=20) as r:
                 d = json.loads(r.read())
             if not isinstance(d, dict) or "episodes" not in d:
-                return previous if previous else None
+                _mark_retry_failure(key)
+                return None
             eps = d.get("episodes") or []
             counts[int(season)] = len(eps)
             dates = {int(entry['episode_number']): entry.get('air_date') for entry in eps
@@ -131,17 +217,20 @@ def tmdb_season_counts(tmdb_id, season=None):
             with urllib.request.urlopen(req, timeout=20) as r:
                 d = json.loads(r.read())
             if not isinstance(d, dict) or "seasons" not in d:
-                return previous if previous else None
+                _mark_retry_failure(key)
+                return None
             for s in d.get("seasons") or []:
                 n = int(s.get("season_number") or 0)
                 if n > 0:
                     counts[n] = int(s.get("episode_count") or 0)
     except Exception:                                      # noqa: BLE001
-        return previous if previous else None
+        _mark_retry_failure(key)
+        return None
+    _clear_retry_success(key)
     if season is not None or counts:
         cache[key] = dict(metadata, counts={str(number): count for number, count in counts.items()}, ts=int(time.time()))
         return counts
-    return previous if previous else {}
+    return {}
 
 
 def missing_numbers(tmdb, season, total, existing, review):
@@ -267,6 +356,9 @@ def main():
     _DEADLINE[0] = time.time() + a.time_budget
     output_snapshot = load_json(OUT, {})
     have = load_have()
+    valid_retry_keys = {"%d|%d" % (tmdb, season)
+                        for tmdb, series in have.items() for season in series["eps"]}
+    pruned_retry = _prune_retry_state(valid_retry_keys)
     items = []
     review = []
     unknown = set()
@@ -296,15 +388,16 @@ def main():
             file=sys.stderr, flush=True)
 
     done = 0
-    for tmdb in sorted(have, key=lambda series: min((float(_cache_load().get('%d|%d' % (series, number), {}).get('ts') or 0)
-                                                    for number in have[series]['eps']), default=0)):
+    scan_now = time.time()
+    for tmdb in sorted(have, key=lambda series: _series_retry_scan_key(
+            series, have[series]["eps"], scan_now)):
         s = have[tmdb]
         if tmdb == a.focus:
             continue
         done += 1
         if done % 100 == 0:
             print("  …已扫 %d 部（API 余 %d）" % (done, _API_LEFT[0]), file=sys.stderr, flush=True)
-        for season in sorted(s["eps"]):
+        for season in sorted(s["eps"], key=lambda season: _retry_scan_key(tmdb, season, scan_now)):
             counts = tmdb_season_counts(tmdb, season)
             if counts is None or season not in counts:
                 unknown.add((str(tmdb), int(season)))
@@ -347,12 +440,16 @@ def main():
     if a.dry:
         return 0
     _cache_save()
+    _retry_save()
     if os.path.exists(OUT):
         shutil.copyfile(OUT, OUT + '.bak.%s' % time.strftime('%H%M'))
     meta = {"ts": int(time.time()), "source": "build_fill_targets.py",
             "series": len(items), "episodes": total_eps, "review": review,
-            "unknown_seasons": [{"tmdb": int(tmdb), "season": season}
-                                 for tmdb, season in sorted(unknown)]}
+            "unknown_seasons": [{"tmdb": int(tmdb), "season": season,
+                                  "attempts": int(_retry_state().get("%s|%s" % (tmdb, season), {}).get("attempts") or 0),
+                                  "next_retry": _retry_state().get("%s|%s" % (tmdb, season), {}).get("next_retry")}
+                                 for tmdb, season in sorted(unknown)],
+            "retry_state_pruned": pruned_retry}
     with lane_queue.queue_lock():
         current = load_json(OUT, {})
         published = merge_fill_rebuild(items, output_snapshot.get("items") or [],

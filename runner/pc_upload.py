@@ -1576,6 +1576,29 @@ def _correct_name_quality(name, src):
     return fixed, (claim, label)
 
 
+def choose_resume_layout(old, total, new_chunk):
+    """E669（2026-12-16 自省）：旧清单 total 相同但分片大小变了 → 有已落地分片就沿用旧边界。
+
+    现场（12-16 slot6 三次续传）：分片自适应按波动速率把 38→31、36→50、50→70MiB，
+    旧代码把整份清单改名 `.bak` 并清空 parts 从头上传 —— 已落地的 7/2/2 段
+    （278.9 + 75.5 + 104.9 = 459MB）被丢掉，随后僵死闸门再杀一次，又是 0 段。
+    限速号速率 0.1–0.5 之间抖，分片每轮都变 → 续传永远从 0 开始、攒不出进度。
+    规则：parts 非空 → 用旧 chunk（parts 的偏移按旧边界记，换边界不能复用），
+    调用方重算 nreg；parts 为空 → 用新 chunk（没东西可丢）。
+    返回 (chunk, reused, kept_parts)。
+    """
+    try:
+        old = old if isinstance(old, dict) else {}
+        oc = int(old.get("chunk_bytes") or 0)
+        ot = old.get("total_size")
+        nparts = len(old.get("parts") or [])
+        if ot == total and oc and int(oc) != int(new_chunk) and nparts > 0:
+            return oc, True, nparts
+    except (TypeError, ValueError):
+        pass
+    return int(new_chunk), False, 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("src", nargs="?", default=None)
@@ -1768,33 +1791,18 @@ def main():
                 if not mani.get("parts"):
                     mani["channel_id"] = store_ch
             elif old.get("total_size") == total and old_chunk != chunk:
-                if old.get("parts"):
-                    # 2026-11-14（E098）：**拒绝覆盖是死路，不是保护。**
-                    # 这个任务会永久卡在这里：每次 attempt 都在同一行退出，
-                    # 既不上传也不失败，claim 一直占着 slot（实测整条 lane 空转）。
-                    # 触发场景很真实：自适应把分片从 128 降到 32，留下一份
-                    # 32MiB 清单；下次按 128 跑就再也过不去。
-                    #
-                    # 正确处理：分片大小变了 → 旧分片全部作废，重头传。
-                    # 上界代价是重传，但不重传就是永久卡死，重传明显更优。
-                    # 先把旧清单改名留证（便于排查），再清空分片记录。
-                    try:
-                        _bak = "%s.chunk%d.bak" % (mani_path, int(old_chunk or 0))
-                        os.replace(mani_path, _bak)
-                        print("  分片大小 %s→%s，旧清单已改名保留：%s"
-                              % (old_chunk, chunk, os.path.basename(_bak)),
-                              flush=True)
-                    except OSError:
-                        pass
-                    # 注意：不能只留 {"parts": []} —— name/channel_id/
-                    # total_size/mime_type 后面都要用，丢了会写出残废清单。
-                    mani = {"name": display, "src": src, "total_size": total,
-                            "channel_id": store_ch, "chunk_bytes": chunk,
-                            "mime_type": mime, "parts": [],
-                            "src_md5_full": None}
-                    print("  旧分片作废，从头上传（避免永久卡死）", flush=True)
+                # E669（2026-12-16）：续传优先。旧代码有 parts 就作废清单从头上传，
+                # 限速号分片每轮都变 → 每次都丢已落地字节（今日 3 次共 459MB）。
+                _use_chunk, _reused, _nkeep = choose_resume_layout(old, total, chunk)
+                if _reused:
+                    chunk = _use_chunk
+                    a.chunk_mib = max(1, chunk // (1024 * 1024))
+                    nreg = (total + chunk - 1) // chunk
+                    mani = old
+                    print("  分片大小 %s→%s：沿用旧分片续传（保留 %d 段已落地，不作废重传）"
+                          % (old_chunk, chunk, _nkeep), flush=True)
                 else:
-                    print("  忽略旧清单：分片大小已从 %s 调整为 %s"
+                    print("  忽略旧清单：分片大小已从 %s 调整为 %s（无已落地分片）"
                           % (old_chunk, chunk), flush=True)
         except (OSError, ValueError):
             pass
