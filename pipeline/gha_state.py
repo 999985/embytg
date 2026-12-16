@@ -822,7 +822,7 @@ STATIC_CONF = os.path.join(os.path.dirname(HERE), "config", "sources_static.json
 # 每个源记录里属于「当天计数/瞬时状态」的键。除此之外的键一律视为静态配置，跨日保留。
 _DAILY_REC_KEYS = frozenset((
     "day", "events", "fails", "cooldown_until", "download_fails",
-    "download_cooldown_until", "last", "ok", "budget_clip",
+    "download_cooldown_until", "download_streak", "last", "ok", "budget_clip",
     "last_download_error", "ok_at",
 ))
 # 跨日重建时显式写回的零值，保证下游（runner_report / quota_history 等直接读文件的地方）
@@ -831,7 +831,7 @@ _DAILY_REC_KEYS = frozenset((
 def _daily_reset():
     return {"day": 0, "events": [], "fails": 0, "cooldown_until": 0,
             "download_fails": 0, "download_cooldown_until": 0,
-            "last": 0, "ok": 0}
+            "download_streak": 0, "last": 0, "ok": 0}
 
 
 def static_source_conf():
@@ -907,6 +907,9 @@ def _source_record(d, label, now):
     rec.setdefault("cooldown_until", 0)
     rec.setdefault("download_fails", 0)
     rec.setdefault("download_cooldown_until", 0)
+    # 2026-12-17（E688）：`download_streak` 故意不在这里 setdefault ——
+    # record_source_failure 要能区分「旧记录（没有该字段）弹首次失败」与
+    # 「成功后连败从 0 起算」，用 `"download_streak" in rec` 作判据。
     rec.setdefault("last", 0)
     # 2026-11-13：产能归因。以前只记"打了多少枪"（day=hits）和"失败几次"，
     # **从不记"打中多少"**，于是"sources 里谁在白烧配额"永远只能靠感觉判断。
@@ -1403,10 +1406,22 @@ def record_source_failure(label, reason=""):
         # actually deliver video bytes.  Metadata probes must not clear this
         # counter; otherwise every failed download is forgotten immediately
         # and the same broken source is selected again on the next run.
+        # 2026-12-17（自省，E688）：**两个问题不能共用一个计数。**
+        # `download_fails` = 当天失败总数（喂 `_source_yield_penalty` 的失败率
+        #   df/(ok+df)，必须跨成功保留，否则 12-03 改的失败率判据永远读到 0）；
+        # `download_streak` = 连续失败次数（只它才该被成功清零，喂「2 次才冷却」）。
+        # 实测：emos 今日 9 次 403（download_throttled）被 6 次成功穿插清零 →
+        # download_fails=0 → 惩罚 1.0（不限量）、冷却从未触发，同源被反复选中。
         rec["download_fails"] = int(rec.get("download_fails") or 0) + 1
+        if "download_streak" in rec:
+            streak = int(rec.get("download_streak") or 0) + 1
+        else:
+            # 旧记录没有该字段：此前的 download_fails 语义就是「距上次成功的连败」
+            streak = rec["download_fails"]
+        rec["download_streak"] = streak
         rec["last"] = now
         rec["last_download_error"] = str(reason or "")[:200]
-        if rec["download_fails"] >= 2:
+        if streak >= 2:
             rec["download_cooldown_until"] = max(
                 float(rec.get("download_cooldown_until") or 0),
                 now + int(d["limits"]["fail_cooldown_sec"]))
@@ -2216,7 +2231,10 @@ def record_source_success(label):
         rec = _source_record(d, str(label), time.time())
         rec["fails"] = 0
         rec["cooldown_until"] = 0
-        rec["download_fails"] = 0
+        # 2026-12-17（E688）：成功只清「连续」计数，**不清当天失败总数**
+        # `download_fails` —— 它进失败率 df/(ok+df) 的分子，清了就把今天的
+        # 限流证据全部抹掉（emos 9 次 403 / ok=6 被判成 0 失败 → 不限量）。
+        rec["download_streak"] = 0
         rec["download_cooldown_until"] = 0
         # 2026-12-10：一次成功下载就是「这个源是好的」的证据 —— 预检连败计数清零，
         # 并刷新 ok_at（record_preflight_failure 用它判断「多久没成功了」）。
