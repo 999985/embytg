@@ -60,6 +60,150 @@ EARLY_REAP_AGE_MIN = {"1": 5, "2": 30, "3": 30, "4": 30}
 EARLY_REAP_DEFAULT_MIN = 30
 
 
+
+# ── E667（2026-12-16）：claim_reap.log 每 15 分钟一轮（2,840 轮 / 27,805 行 = 9.8 行/轮），
+# 60.6% 逐字重复：静态 0 行 + 同一份 claim 每轮重印「→ 保留」（只改 age）。
+# 本轮起 `--apply` 轮先缓冲，只打印：
+#   ① 新增 / 状态变化的 claim 行（签名去掉 age，与 cache/claim_reap_seen.json 比）；
+#   ② 非零 / 异常 / 动作行（回收、失败、隔离待修、僵尸租约释放…）；
+#   ③ 每轮一行摘要（检查/回收/保留/条目/终态/孤儿/租约/隔离/槽位计数）。
+# 稳态一轮 ~10 行 → 1 行。CLAIM_REAP_PRINT_ALL=1 回旧全量；只读模式始终全量。
+# 状态写侧有 env 出口 + 测试进程守卫（E655/E657 同族）。
+REAP_SEEN = os.path.join(HERE, "cache", "claim_reap_seen.json")
+REAP_SEEN_ENV = "EMBYTG_CLAIM_REAP_SEEN"
+_FALSE_VALS = ("", "0", "false", "False", "no", "off")
+
+
+def reap_seen_path():
+    return os.environ.get(REAP_SEEN_ENV) or REAP_SEEN
+
+
+def print_all_reap():
+    return os.environ.get("CLAIM_REAP_PRINT_ALL", "") not in _FALSE_VALS
+
+
+def load_reap_seen():
+    try:
+        with open(reap_seen_path(), encoding="utf-8") as fh:
+            d = json.load(fh)
+    except Exception:                                          # noqa: BLE001
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def save_reap_seen(seen):
+    p = reap_seen_path()
+    if not os.environ.get(REAP_SEEN_ENV):
+        try:
+            import quality_gate as QG
+            if QG.in_test_process():
+                sys.stderr.write(
+                    "claim_reap: 测试进程拒绝写生产状态 %s（请把 %s 指到临时文件）\n"
+                    % (p, REAP_SEEN_ENV))
+                return
+        except Exception:                                      # noqa: BLE001
+            pass
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(seen, fh, ensure_ascii=False, sort_keys=True)
+    os.replace(tmp, p)
+
+
+_CLAIM_LINE_RE = re.compile(r"^  (\S+\.json) .* age=\d+min .*→ (?:保留|回收)\s*$")
+_SUMMARY_RE = re.compile(r"^  检查 \d+ 个 claim，(?:已回收|待回收) \d+ 个$")
+
+
+def _claim_sig(line):
+    return re.sub(r" age=\d+min ", " age=* ", line)
+
+
+def _is_action_line(line):
+    """非零 / 异常 / 动作行：永远原样打印（不进摘要折叠）。"""
+    if line.startswith("    "):                # 缩进明细（回收结果/坏 claim/隔离仍不全）
+        return True
+    if _CLAIM_LINE_RE.match(line) or _SUMMARY_RE.match(line):
+        return False
+    if "→" in line:                            # 僵尸租约释放等单次事件
+        return True
+    if re.search(r"(?:跳过|失败|异常|✗|Traceback|错误)", line):
+        return True
+    if re.search(r"(?:已回收|可回收|已释放|可释放|已清|可清|已删|已隔离)\s*[1-9]\d*", line):
+        return True
+    if re.search(r"[1-9]\d*\s*(?:个|条|组)(?![a-zA-Z])", line):
+        return True
+    return False
+
+
+def _digest_line(lines, apply):
+    def _one(pat, default="0"):
+        for l in lines:
+            m = re.search(pat, l)
+            if m:
+                return m.group(1)
+        return default
+    return ("  检查 %s 个 claim，%s %s 个 | 条目过期 %s | 终态 %s | 孤儿行 %s | "
+            "僵尸租约 %s | 隔离 %s（好 %s 待修 %s）| 本机槽位 %s"
+            % (_one(r"检查 (\d+) 个 claim"),
+               "已回收" if apply else "待回收",
+               _one(r"检查 \d+ 个 claim，(?:已回收|待回收) (\d+) 个"),
+               _one(r"条目级 claim 过期清理: (\d+) 条"),
+               _one(r"终态 claim 清理（TTL [^）]+）: (?:已清|可清)?\s*(\d+) 个"),
+               _one(r"孤儿 claim 行（无文件）: (?:已回收|可回收)?\s*(\d+) 条"),
+               _one(r"僵尸租约: (\d+) 个"),
+               _one(r"隔离清单：检查 (\d+) 个"),
+               _one(r"隔离清单：检查 \d+ 个，(\d+) 个已好可结案"),
+               _one(r"隔离清单：检查 \d+ 个，\d+ 个已好可结案，(\d+) 个仍待修"),
+               _one(r"本机槽位=(.*?)（", "?")))
+
+
+def _emit_digest(lines, apply=True):
+    """一轮输出压成：动作/异常行 + 新增/变化 claim 行 + 一行摘要；状态按本轮剪枝。"""
+    seen = load_reap_seen()
+    prev_claims = seen.get("claims") if isinstance(seen.get("claims"), dict) else {}
+    cur, actions, new_claims = {}, [], []
+    for ln in lines:
+        m = _CLAIM_LINE_RE.match(ln)
+        if m:
+            base = m.group(1)
+            sig = _claim_sig(ln)
+            cur[base] = sig
+            if prev_claims.get(base) != sig:
+                new_claims.append(ln)
+            continue
+        if _is_action_line(ln):
+            actions.append(ln)
+    suppressed = len(cur) - len(new_claims)
+    out = list(actions) + list(new_claims)
+    if suppressed > 0:
+        out.append("  其余 %d 个 claim 与上轮相同，不重复打印（CLAIM_REAP_PRINT_ALL=1 可全列）"
+                   % suppressed)
+    out.append(_digest_line(lines, apply))
+    for ln in out:
+        print(ln)
+    if apply:
+        seen["claims"] = cur
+        save_reap_seen(seen)
+
+
+class _RoundBuffer(object):
+    def __init__(self):
+        self.lines = []
+        self._tail = ""
+
+    def write(self, s):
+        self._tail += s
+        while "\n" in self._tail:
+            ln, self._tail = self._tail.split("\n", 1)
+            self.lines.append(ln)
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+
 def local_slots():
     """本机 systemd 上真实存在的 runner 槽位（字符串集合）。
 
@@ -731,7 +875,35 @@ def sweep_orphan_claim_rows(apply=False, min_age_min=None, now=None, claims_dir=
     return out
 
 
+def _parse_args():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--aggressive", action="store_true")
+    ap.add_argument("--age-min", type=float, default=0)
+    ap.add_argument("--terminal-ttl-h", type=float, default=0,
+                    help="终态 claim 文件保留小时数（默认 CLAIM_TERMINAL_TTL_H=72）")
+    ap.add_argument("--orphan-min-age-min", type=float, default=0,
+                    help="job_claim 行没有 claim 文件时，至少多少分钟才回收（默认 30）")
+    return ap.parse_args()
+
+
 def main():
+    a = _parse_args()
+    # 只读模式与 CLAIM_REAP_PRINT_ALL=1 保持全量输出（人工诊断用）；只有 --apply 轮走摘要。
+    if not a.apply or print_all_reap():
+        return _run_round(a)
+    buf = _RoundBuffer()
+    saved = sys.stdout
+    sys.stdout = buf
+    try:
+        rc = _run_round(a)
+    finally:
+        sys.stdout = saved
+        _emit_digest(buf.lines, apply=a.apply)
+    return rc
+
+
+def _run_round(a):
     # 条目级 claim 的过期清理（2026-11-20）：TTL 到期的 key 必须放回去，
     # 否则某一集会被永久锁住、谁也领不了。
     try:
@@ -746,15 +918,6 @@ def main():
             print("  陈旧心跳清理: %d 个" % _h)
     except Exception as _e:                                   # noqa: BLE001
         print("  心跳清理跳过: %s" % str(_e)[:50])
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--apply", action="store_true")
-    ap.add_argument("--aggressive", action="store_true")
-    ap.add_argument("--age-min", type=float, default=0)
-    ap.add_argument("--terminal-ttl-h", type=float, default=0,
-                    help="终态 claim 文件保留小时数（默认 CLAIM_TERMINAL_TTL_H=72）")
-    ap.add_argument("--orphan-min-age-min", type=float, default=0,
-                    help="job_claim 行没有 claim 文件时，至少多少分钟才回收（默认 30）")
-    a = ap.parse_args()
 
     # E570：终态 claim 清理（只删死掉的文件，活 claim 不碰）。放在租约清理之后、
     # 逐份 claim 循环之前 —— 这样循环里的 checked 计数只含「值得判活」的那些。

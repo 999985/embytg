@@ -110,6 +110,25 @@ def save_state(st):
     os.replace(tmp, STATE_F)
 
 
+def emit_report(apply_mode, json_mode, msg, report, todo):
+    """一轮的摘要只出口一次（E666）。
+
+    --apply 时 log(msg) 已经把摘要写到日志（stdout 就是日志时打印一次），
+    原 main() 又无条件 print(msg) → 单元每轮写两行同内容（一行带时间戳、一行裸的）。
+    实测 logs/series_nfo_heal.log 1548 行里相邻同文 1414 行（91.3%），
+    每轮「缺口 0 部…」都是成对出现。摘要/清单只在这里输出。
+    """
+    if apply_mode:
+        log(msg)
+    if json_mode:
+        print(json.dumps(report, ensure_ascii=False))
+        return
+    if not apply_mode:
+        print(msg)
+    for lib, name in todo[:10]:
+        print("  - %s/%s" % (lib, name))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true", help="真补（默认只报告）")
@@ -143,14 +162,7 @@ def main():
            % (report["missing"], report["eligible"], report["healed"],
               report["skipped_cooldown"],
               ("；失败 %s" % ", ".join(report["failed"][:3])) if report["failed"] else ""))
-    if a.apply:
-        log(msg)
-    if a.json:
-        print(json.dumps(report, ensure_ascii=False))
-    else:
-        print(msg)
-        for lib, name in todo[:10]:
-            print("  - %s/%s" % (lib, name))
+    emit_report(a.apply, a.json, msg, report, todo)
     return 0 if not report["failed"] else 2
 
 
