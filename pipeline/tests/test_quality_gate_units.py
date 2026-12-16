@@ -128,6 +128,8 @@ class TestSlotReservationOwnership(unittest.TestCase):
         GS.slot_reserve(3, "emos-night-1234", ttl=600)
         self.assertTrue(GS.slot_lease(3, "runner-localhost-1235-fill", ttl=60),
                         "可执行 fill 不能被尚未使用的夜窗预约挡住")
+        self.assertFalse(os.path.exists(GS._slot_reserve_path(3)),
+                         "fill 接管槽位后必须消费夜窗预约，避免后续车道继续被旧旗挡住")
 
     def test_non_fill_still_yields_to_emos_reservation(self):
         GS.slot_reserve(4, "emos-night-1234", ttl=600)

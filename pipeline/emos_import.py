@@ -581,9 +581,23 @@ def acquire_slot(run_id, jobs):
             except Exception:                                   # noqa: BLE001
                 _busy = None
             if not _busy:
-                GS.slot_lease(n, run_id, ttl=10800)   # 拿得到就拿，拿不到不阻塞
-                print(tag % n, flush=True)
-                return n
+                try:
+                    _leased = bool(GS.slot_lease(n, run_id, ttl=10800))
+                except Exception:                              # noqa: BLE001
+                    _leased = False
+                if _leased:
+                    print(tag % n, flush=True)
+                    return n
+                # Credential leases and gha_state slot leases protect different
+                # phases. Never start a source download until both are available.
+                if _remaining() < 600:
+                    print("  预约号 slot%d 凭据空闲但槽位租约仍被占用，预算不足，本轮不起跑"
+                          % n, flush=True)
+                    return 0
+                print("  预约号 slot%d 凭据空闲但槽位仍被占用，等 20s" % n,
+                      flush=True)
+                time.sleep(20)
+                continue
             # 旗只保证「交完当前这集就不再领」，不抢别人正在传的那一集（会丢字节）。
             if _remaining() < 600:
                 print("  预约号 slot%d 仍被上一集占着（%s），预算不足，本轮不起跑"

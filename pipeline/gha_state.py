@@ -1980,6 +1980,7 @@ def slot_lease(n, run_id, ttl=SLOT_TTL):
     ← 孤儿判定见 `_run_is_alive()`；**TTL 不等于占用**这条是 E101 的核心。
     """
     os.makedirs(SLOT_DIR, exist_ok=True)
+    _preempted_reservation = None
     # 预约优先（见 slot_reserve）：旗有效期内，非 tgpipe 的调用方直接让位。
     # tgpipe 自己的 run_id 形如 `tgpipe-<pid>`，不受此限。
     # 2026-11-20：**立旗的人自己必须能领到**。原来只放行 tgpipe，
@@ -1990,8 +1991,10 @@ def slot_lease(n, run_id, ttl=SLOT_TTL):
                 _holder = str((json.load(_f) or {}).get("holder") or "")
         except Exception:                                  # noqa: BLE001
             _holder = ""
-        if _holder != str(run_id) and not _reservation_allows_run(_holder, run_id):
-            return False
+        if _holder != str(run_id):
+            if not _reservation_allows_run(_holder, run_id):
+                return False
+            _preempted_reservation = _holder
     pth = _slot_path(n)
     payload = json.dumps({"run_id": str(run_id), "ts": int(time.time()),
                           "ttl": int(ttl)}, ensure_ascii=False)
@@ -2000,6 +2003,11 @@ def slot_lease(n, run_id, ttl=SLOT_TTL):
             fd = os.open(pth, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(payload)
+            if _preempted_reservation:
+                # The fill run consumed the soft reservation. A live night
+                # process can re-acquire after this lease; a dead one must not
+                # leave a flag that blocks upgrade/new after fill finishes.
+                slot_unreserve(n, _preempted_reservation)
             return True
         except FileExistsError:
             pass
