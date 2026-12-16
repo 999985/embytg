@@ -104,7 +104,7 @@ def write_json(path, obj):
             concurrent = [item for item in current.get("items") or []
                           if (str(item.get("tmdb") or ""),
                               int(item.get("season") or 0)) not in fresh_keys]
-            obj = {**obj, "items": (fresh + concurrent)[:400]}
+            obj = {**obj, "items": fresh + concurrent}
         items = (obj or {}).get("items") if isinstance(obj, dict) else None
         if isinstance(items, list) and not items and os.path.exists(path):
             old = load_json(path, {}).get("items") or []

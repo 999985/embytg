@@ -1,6 +1,11 @@
 import unittest
+import contextlib
+import json
+import os
+import tempfile
 from unittest.mock import patch
 import build_fill_targets as fill
+import build_three_queues as queues
 
 
 class FillRefresh(unittest.TestCase):
@@ -101,6 +106,67 @@ class FillRefresh(unittest.TestCase):
         selected = unknown + fill._rotate(known, 4, span=21600)
         self.assertEqual(selected[0], unknown[0])
         self.assertEqual(len(selected), 5)
+
+    def test_zero_limit_publishes_all_fill_series(self):
+        items = [{"tmdb": number, "season": 1, "missing": [1]}
+                 for number in range(1, 405)]
+        published = fill.merge_fill_rebuild(items, [], [], 0)
+        self.assertEqual(len(published), len(items))
+
+    def test_positive_limit_remains_explicit_operator_cap(self):
+        items = [{"tmdb": number, "season": 1, "missing": [1]}
+                 for number in range(1, 405)]
+        published = fill.merge_fill_rebuild(items, [], [], 400)
+        self.assertEqual(len(published), 400)
+
+    def test_unbounded_selection_keeps_focus_unknown_and_known_targets(self):
+        focus = [{"tmdb": 1, "season": 1, "missing": list(range(1, 31))}]
+        unknown = [{"tmdb": 2, "season": 1, "missing": [1], "fill_unknown": True}]
+        known = [{"tmdb": number, "season": 1, "missing": [1]}
+                 for number in range(3, 410)]
+        selected, publish_limit = fill.select_fill_items(focus, unknown, known, 0)
+        self.assertEqual(len(selected), 409)
+        self.assertEqual(selected[0], focus[0])
+        self.assertEqual(selected[1], unknown[0])
+        self.assertEqual(len(selected[0]["missing"]), 30)
+        self.assertEqual(publish_limit, 0)
+        self.assertEqual(len(fill._rotate(list(range(75)), 0)), 75)
+
+    def test_positive_series_limit_remains_explicit(self):
+        focus = [{"tmdb": 1, "season": 1, "missing": [1]}]
+        unknown = [{"tmdb": 2, "season": 1, "missing": [1], "fill_unknown": True}]
+        known = [{"tmdb": number, "season": 1, "missing": [1]}
+                 for number in range(3, 410)]
+        selected, publish_limit = fill.select_fill_items(focus, unknown, known, 400)
+        self.assertEqual(len(selected), 400)
+        self.assertEqual(publish_limit, 400)
+
+    def test_queue_builder_preserves_fill_targets_above_400(self):
+        with tempfile.TemporaryDirectory(prefix="fill_queue_cap_") as folder:
+            fill_path = os.path.join(folder, "fill-input.json")
+            output_path = os.path.join(folder, "fill-output.json")
+            fresh = [{"tmdb": number, "season": 1, "missing": [1]}
+                     for number in range(1, 451)]
+            concurrent = [{"tmdb": 900 + number, "season": 1, "missing": [2]}
+                          for number in range(5)]
+            with open(fill_path, "w", encoding="utf-8") as stream:
+                json.dump({"items": fresh}, stream)
+            with open(output_path, "w", encoding="utf-8") as stream:
+                json.dump({"items": concurrent}, stream)
+
+            def write_queue(path, data):
+                with open(path, "w", encoding="utf-8") as stream:
+                    json.dump(data, stream)
+
+            with patch.object(queues, "OUT_FILL", output_path), \
+                    patch.object(queues, "FILL_IN", fill_path), \
+                    patch.object(queues.lane_queue, "queue_lock", contextlib.nullcontext), \
+                    patch.object(queues.lane_queue, "write_queue", write_queue):
+                queues.write_json(output_path, {"items": []})
+
+            with open(output_path, encoding="utf-8") as stream:
+                result = json.load(stream)
+            self.assertEqual(len(result["items"]), 455)
 
     def test_long_review_without_complete_episode_index(self):
         review = []

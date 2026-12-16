@@ -15,14 +15,14 @@
 - 只处理「库里已有 ≥1 集」的剧（全新剧走 new 车道，不归 fill）。
 - 跳过 Season 00（特别篇）：编号体系不同，补了会污染正片。
 - 单季集数 > 800 不凭总数推断编号；只有 TMDB 集号索引完整时才算已播差集，缺索引或缺日期集继续复核。
-- `--limit-series` / `--limit-missing-per-series` 控制单轮规模，长连载剧分多轮推进。
+- `--limit-series` / `--limit-missing-per-series` 可选控制单轮规模；设为 0 表示不限，长连载剧仍可按显式参数分轮推进。
 
 ## 用法
 
     python3 build_fill_targets.py --dry          # 只看统计
     python3 build_fill_targets.py                # 写 .autoingest_queue.json
     python3 build_fill_targets.py --focus 37854 --focus-missing 20
-        # 长连载剧专项：把某部剧排到最前，本轮只放 20 集
+        # 可选专项：把某部剧排到最前，本轮只放 20 集
 """
 import argparse
 import datetime
@@ -362,15 +362,32 @@ def merge_fill_rebuild(items, before_items, latest_items, limit, current_fill_it
             continue
         if item_key not in built:
             concurrent_additions.append(dict(current))
-    return (concurrent_additions + list(built.values()))[:limit]
+    merged = concurrent_additions + list(built.values())
+    return merged if limit <= 0 else merged[:limit]
+
+
+def select_fill_items(focus_items, unknown_items, known_items, limit):
+    if limit > 0:
+        available = max(0, limit - len(focus_items) - len(unknown_items))
+        selected_known = _rotate(known_items, available, span=21600) if available else []
+    else:
+        selected_known = known_items
+    items = focus_items + unknown_items + selected_known
+    preserved_unknown = sum(1 for item in items if item.get("fill_unknown"))
+    publish_limit = (max(limit, len(focus_items) + preserved_unknown)
+                     if limit > 0 else 0)
+    return items, publish_limit
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--limit-series", type=int, default=400)
-    ap.add_argument("--limit-missing-per-series", type=int, default=50)
+    ap.add_argument("--limit-series", type=int, default=0,
+                    help="每轮最多发布的剧季数；0=不限")
+    ap.add_argument("--limit-missing-per-series", type=int, default=0,
+                    help="每个剧季每轮最多发布的缺集数；0=不限")
     ap.add_argument("--focus", type=int, default=0, help="强制排到最前的 tmdb id")
-    ap.add_argument("--focus-missing", type=int, default=0, help="focus 剧本轮最多放几集")
+    ap.add_argument("--focus-missing", type=int, default=0,
+                    help="focus 剧本本轮最多放几集；0=不限")
     ap.add_argument("--api-budget", type=int, default=60, help="单轮最多打几次 TMDB")
     ap.add_argument("--time-budget", type=int, default=120, help="单轮最多跑几秒")
     ap.add_argument("--dry", action="store_true")
@@ -443,10 +460,9 @@ def main():
                            key=lambda row: (row['tmdb'], row['season']))
     known_items = sorted((item for item in items if not item.get("fill_unknown")),
                          key=lambda row: (row['tmdb'], row['season']))
-    available = max(0, a.limit_series - len(focus_items) - len(unknown_items))
-    items = focus_items + unknown_items + (_rotate(known_items, available, span=21600) if available else [])
+    items, publish_limit = select_fill_items(
+        focus_items, unknown_items, known_items, a.limit_series)
     preserved_unknown = sum(1 for item in items if item.get("fill_unknown"))
-    publish_limit = max(a.limit_series, len(focus_items) + preserved_unknown)
     print('  长季待复核 %d 个' % len(review))
     if unknown:
         print('  TMDB 未确认 %d 个剧季，沿用旧补集 %d 个' % (len(unknown), preserved_unknown),
