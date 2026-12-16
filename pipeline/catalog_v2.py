@@ -703,10 +703,15 @@ def personal(connection, params):
                     if enabled or (item['stage'] in ('pending','working') and (count or lane=='new')):
                         item['dispatch'].append(dict(lane=lane,count=count,state=state,enabled=bool(enabled)))
             item['catalog_missing'] = not item['title']
-            fallback = connection.execute('''select title,video_type,video_id,tmdb_id from todb_video
-                where tmdb_id=? and title is not null and title!=''
-                order by case when video_type=? then 0 else 1 end limit 1''',
-                (str(ident), item['kind'])).fetchone()
+            try:
+                fallback = connection.execute('''select title,video_type,video_id,tmdb_id from todb_video
+                    where tmdb_id=? and title is not null and title!=''
+                    order by case when video_type=? then 0 else 1 end limit 1''',
+                    (str(ident), item['kind'])).fetchone()
+            except sqlite3.OperationalError as error:
+                if 'no such table' not in str(error).lower() or 'todb_video' not in str(error).lower():
+                    raise
+                fallback = None
             item['source_kind'] = fallback[1] if fallback else None
             item['source_title'] = fallback[0] if fallback else None
             item['kind_mismatch'] = bool(not item['catalog_missing'] and fallback and fallback[1] != item['kind'])

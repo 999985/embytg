@@ -65,6 +65,7 @@ LABEL = {
     # E606（2026-12-14）：984e966 给 autofix.CHECKS 加了 slot_freeze 却没加中文称呼，
     # 报告里会露出裸键名，且 test_watch_covers_every_check 直接红。
     "slot_freeze": "全槽冻结自愈（全冷却时解冻一个最高吞吐）",
+    "runaway_reader": "野进程经 FUSE 读整库（超量读取器）",
 }
 
 
@@ -90,6 +91,48 @@ def lock(action, why=None, extra=()):
     return r.returncode, (r.stdout or r.stderr or "").strip()
 
 
+def _preflight(items, timeout=600):
+    """锁前只读预检（E670）：跑一次不加 --apply 的 autofix checks。
+
+    返回 results 列表；调用失败/超时/JSON 坏 → None（调用方按旧路径进锁再跑）。
+    为什么（2026-12-16 实测）：autofix_watch 每 30 分钟一轮，却先等 ops_lock 最多
+    900s 才跑 checks —— 12-05..12-16 共 57 次 lock_busy（等满放弃，整轮白过），
+    另有 69 次等待后才拿到锁（合计 20616s）。而 606 轮里 210 轮 checks 全空（无需
+    任何写动作）。空轮也抢锁会登记 waiter，长任务（relabel-drain 等）因此还得让锁。
+    只读检查不需要写者锁：先预检，真有问题再进锁 apply（apply 内重新判一遍）。
+    """
+    try:
+        r = subprocess.run([sys.executable, AUTOFIX, "--only", ",".join(items), "--json"],
+                           capture_output=True, text=True, timeout=timeout)
+    except Exception:                                          # noqa: BLE001
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        results = json.loads((r.stdout or "").strip() or "[]")
+    except json.JSONDecodeError:
+        return None
+    return results if isinstance(results, list) else None
+
+
+def _needs_work(results):
+    """预检结果里是否需要进锁动手：任一 error / found / blocked 都算（保守）。"""
+    if not isinstance(results, list):
+        return True
+    for r in results:
+        if not isinstance(r, dict):
+            return True
+        if r.get("error") or r.get("found") or r.get("blocked"):
+            return True
+    return False
+
+
+def _found_count(results):
+    if not isinstance(results, list):
+        return None
+    return sum(len(r.get("found") or []) for r in results if isinstance(r, dict))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true", help="只检查，不动手")
@@ -100,9 +143,16 @@ def main():
     a = ap.parse_args()
 
     items = [x.strip() for x in a.items.split(",") if x.strip()]
+    pre = None
     if a.dry:
         cmd = [sys.executable, AUTOFIX, "--only", ",".join(items)]
     else:
+        # E670：空轮不占锁（只读预检无 found/blocked/error → 本轮无写动作，直接记账退出）
+        pre = _preflight(items)
+        if pre is not None and not _needs_work(pre):
+            log({"dry": False, "fixed": 0, "blocked": 0, "errors": [],
+                 "results": pre, "preflight": "clean_no_lock"})
+            return 0
         if a.wait > 0:
             rc, out = lock("wait", "autofix_watch 白名单自动处置",
                            ["--timeout", str(a.wait), "--interval", str(a.interval)])
@@ -110,7 +160,10 @@ def main():
             rc, out = lock("acquire", "autofix_watch 白名单自动处置")
         if rc != 0:
             # 等满仍被占：别人正在改生产，本轮不动手，说一句就退（不绕过，CRON_COMMON §十）
-            log({"skipped": "lock_busy", "detail": out[:200], "wait_max_s": a.wait})
+            rec = {"skipped": "lock_busy", "detail": out[:200], "wait_max_s": a.wait}
+            if pre is not None:
+                rec["preflight_found"] = _found_count(pre)
+            log(rec)
             print("自动处置跳过：等锁 %ds 未取得（%s）" % (a.wait, out[:120] or "unknown"))
             return 0
         try:
