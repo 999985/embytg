@@ -99,6 +99,13 @@ def main():
     archive = Path(latest["archive"])
     if not archive.is_file() or checksum(archive) != latest.get("sha256"):
         raise RuntimeError("recovery archive is absent or checksum-mismatched")
+    try:
+        from .recovery_audit import audit_archive
+    except ImportError:
+        from recovery_audit import audit_archive
+    audit = audit_archive(archive, "full")
+    if audit["problems"]:
+        raise RuntimeError("recovery audit blocked: %s" % json.dumps(audit["problems"], ensure_ascii=False))
     current = archive.read_bytes()
     previous = PREVIOUS.read_bytes() if PREVIOUS.is_file() else current
     if PREVIOUS_META.is_file():
@@ -151,6 +158,11 @@ def main():
     stale = old_recovery_keys.difference(expected)
     for key in sorted(stale):
         delete(key)
+    log_path = ROOT / "pipeline" / "logs" / "recovery_r2_upload.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as log:
+        log.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                              "status": "uploaded", **plan}, ensure_ascii=False) + "\n")
     print(json.dumps({"status": "uploaded", **plan}, ensure_ascii=False, indent=2))
     return 0
 

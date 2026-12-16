@@ -129,10 +129,14 @@ def audit_restore_script(script):
     checks.append({"name": "starts_emby", "ok": starts_emby})
     if not starts_emby:
         problems.append({"check": "starts_emby", "reason": "restore leaves Emby startup to a manual step"})
-    leaves_manual = "接下来手动确认" in text or "systemctl start embytg-mount.service" in text
+    leaves_manual = "接下来手动确认" in text or "请手动" in text
     checks.append({"name": "manual_tail", "ok": not leaves_manual})
     if leaves_manual:
         problems.append({"check": "manual_tail", "reason": "restore script ends with manual recovery steps"})
+    uses_floating_helper = bool(re.search(r"docker\s+run[^\n]+\balpine\b", text))
+    checks.append({"name": "floating_helper_image", "ok": not uses_floating_helper})
+    if uses_floating_helper:
+        problems.append({"check": "floating_helper_image", "reason": "restore depends on an unpinned helper image"})
     return {"script": str(script), "checks": checks, "problems": problems}
 
 

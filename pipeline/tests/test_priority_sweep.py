@@ -59,7 +59,7 @@ class PrioritySweep(unittest.TestCase):
                                      '.priority-fill-gha.json')
             for node in ('server', '../other', ''):
                 with patch.dict(os.environ, EMBYTG_SWEEP_OWNER=node):
-                    self.assertEqual(scheduler.pending_higher_lane('new', 'test-slot3'), 'fill')
+                    self.assertIsNone(scheduler.pending_higher_lane('new', 'test-slot3'))
                     self.scan(folder, rows, probe)
                     self.assertIsNone(scheduler.pending_higher_lane('new', 'test-slot3'))
             self.assertEqual(observed, [3, 2] * 3 + [1] * 3)
@@ -207,7 +207,9 @@ class PrioritySweep(unittest.TestCase):
                 patch.object(catalog_controls, 'STORE',
                              Path(folder) / '.catalog_controls.no_live.sqlite3'), patch.multiple(
                     scheduler, HERE=folder, LOCK=folder + '/test.lock', PAUSE_FILE=folder + '/pause',
-                    LANES=('new', 'new2', 'fill', 'upgrade'), QUEUE_FILES={lane: str(path)},
+                    LANES=('new', 'new2', 'fill', 'upgrade'),
+                    QUEUE_FILES={name: str(path) for name in ('new', 'new2', 'new3', 'new4',
+                                                               'new5', 'fill', 'upgrade', 'upgrade2')},
                     GS=state, SG=guard, emit=emitted.append,
                     stage=Mock(), _start_lock_watchdog=Mock(), _lane_gated=Mock(return_value=False),
                     _lane_scan_gated=Mock(return_value=False), read_claims=list, _session_count=lambda: 2,
@@ -226,6 +228,68 @@ class PrioritySweep(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             self.scan(folder, rows, probe, 'upgrade')
             self.assertEqual(probe.call_args_list[0].args[0]['ep'], 5)
+
+    def test_stale_priority_marker_does_not_block_lower_lane(self):
+        current = dict(tmdb=123, series='Current', season=1, missing=[1])
+        stale = dict(tmdb=999, series='Old', season=1, missing=[1])
+        with tempfile.TemporaryDirectory() as folder, patch.object(scheduler, 'HERE', folder), \
+                patch.object(scheduler, 'LANES', ('fill', 'upgrade', 'new')), \
+                patch.object(scheduler, 'QUEUE_FILES', {
+                    'fill': str(Path(folder) / 'fill.json'),
+                    'upgrade': str(Path(folder) / 'upgrade.json'),
+                    'new': str(Path(folder) / 'new.json')}):
+            queue = Path(folder) / 'fill.json'
+            queue.write_text(json.dumps({'items': [current]}))
+            marker = Path(scheduler.priority_path('fill', 'test-slot3'))
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(json.dumps([scheduler.sweep_key(stale)]))
+            self.assertIsNone(scheduler.pending_higher_lane('upgrade', 'test-slot3'))
+
+    def test_completed_priority_marker_does_not_block_lower_lane(self):
+        current = dict(tmdb=123, series='Current', season=1, missing=[1])
+        with tempfile.TemporaryDirectory() as folder, patch.object(scheduler, 'HERE', folder), \
+                patch.object(scheduler, 'LANES', ('fill', 'upgrade', 'new')), \
+                patch.object(scheduler, 'QUEUE_FILES', {
+                    'fill': str(Path(folder) / 'fill.json'),
+                    'upgrade': str(Path(folder) / 'upgrade.json'),
+                    'new': str(Path(folder) / 'new.json')}):
+            queue = Path(folder) / 'fill.json'
+            queue.write_text(json.dumps({'items': [current]}))
+            marker = Path(scheduler.priority_path('fill', 'test-slot3'))
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(json.dumps([scheduler.sweep_key(current)]))
+            self.assertIsNone(scheduler.pending_higher_lane('upgrade', 'test-slot3'))
+
+    def test_unscanned_current_priority_item_blocks_lower_lane(self):
+        current = dict(tmdb=123, series='Current', season=1, missing=[1])
+        with tempfile.TemporaryDirectory() as folder, patch.object(scheduler, 'HERE', folder), \
+                patch.object(scheduler, 'LANES', ('fill', 'upgrade', 'new')), \
+                patch.object(scheduler, 'QUEUE_FILES', {
+                    'fill': str(Path(folder) / 'fill.json'),
+                    'upgrade': str(Path(folder) / 'upgrade.json'),
+                    'new': str(Path(folder) / 'new.json')}):
+            queue = Path(folder) / 'fill.json'
+            queue.write_text(json.dumps({'items': [current]}))
+            marker = Path(scheduler.priority_path('fill', 'test-slot3'))
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(json.dumps([]))
+            self.assertEqual(scheduler.pending_higher_lane('upgrade', 'test-slot3'), 'fill')
+
+    def test_long_fill_batches_still_block_lower_lane(self):
+        current = dict(tmdb=123, series='Current', season=1, missing=[1, 2, 3, 4, 5])
+        with tempfile.TemporaryDirectory() as folder, patch.object(scheduler, 'HERE', folder), \
+                patch.object(scheduler, 'LANES', ('fill', 'upgrade', 'new')), \
+                patch.object(scheduler, 'QUEUE_FILES', {
+                    'fill': str(Path(folder) / 'fill.json'),
+                    'upgrade': str(Path(folder) / 'upgrade.json'),
+                    'new': str(Path(folder) / 'new.json')}):
+            queue = Path(folder) / 'fill.json'
+            queue.write_text(json.dumps({'items': [current]}))
+            batches = list(scheduler.fill_batches([current], 2, set(), set()))
+            marker = Path(scheduler.priority_path('fill', 'test-slot3'))
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(json.dumps([scheduler.sweep_key(batches[0])]))
+            self.assertEqual(scheduler.pending_higher_lane('upgrade', 'test-slot3'), 'fill')
 
     def test_last_episode_is_reached_before_fallback(self):
         observed = []

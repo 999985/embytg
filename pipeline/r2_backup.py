@@ -85,6 +85,8 @@ OBJ_DAILY_LATEST = "daily-latest.tar.gz"
 OBJ_DAILY_PREV = "daily-prev.tar.gz"
 OBJ_FULL_LATEST = "full-latest.tar.gz"
 OBJ_ENV_LATEST = "env-latest.tar.gz"
+OBJ_RECOVERY_MANIFEST = "recovery-manifest.json"
+OBJ_RECOVERY_PREFIXES = ("recovery-latest/", "recovery-prev/")
 OBJ_MANIFEST = "manifest.json"
 
 # A 类：丢了不可逆（用户明确授权明文上传）
@@ -565,8 +567,10 @@ def main():
     # 3) 清理：删除任何不在白名单的对象（DeleteObject 免费）
     # 这是防止「按日期堆历史包」打满 10GB 的最后一道闸。白名单之外的任何东西
     # 都视为异常 —— 不只是删掉，还发告警，因为「桶里为什么会有这个」本身就是要查的事。
-    whitelist = {OBJ_DAILY_LATEST, OBJ_DAILY_PREV, OBJ_FULL_LATEST, OBJ_ENV_LATEST, OBJ_MANIFEST}
-    strays = [k for k in ck if k not in whitelist]
+    whitelist = {OBJ_DAILY_LATEST, OBJ_DAILY_PREV, OBJ_FULL_LATEST, OBJ_ENV_LATEST,
+                 OBJ_RECOVERY_MANIFEST, OBJ_MANIFEST}
+    strays = [k for k in ck if k not in whitelist and
+              not any(k.startswith(prefix) for prefix in OBJ_RECOVERY_PREFIXES)]
     for k in strays:
         delete_object(k)
         _count("delete")

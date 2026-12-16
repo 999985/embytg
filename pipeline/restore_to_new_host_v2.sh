@@ -106,6 +106,14 @@ for name in .env .token.json .apikey.json .bot_tokens.json compose.yaml config.j
 done
 cp -a "$PACKAGE_DIR/scripts/." "$ROOT/pipeline/" 2>/dev/null || true
 cp -a "$PACKAGE_DIR/runner/." "$RUNNER_DIR/" 2>/dev/null || true
+
+if [ -f "$PACKAGE_DIR/state/tg.db" ]; then
+  cp -a "$PACKAGE_DIR/state/tg.db" "$ROOT/pipeline/tg.db"
+fi
+if [ -d "$PACKAGE_DIR/runtime/pipeline" ]; then
+  mkdir -p "$ROOT/pipeline"
+  cp -a "$PACKAGE_DIR/runtime/pipeline/." "$ROOT/pipeline/"
+fi
 [ -f "$ROOT/.env" ] || die "missing runtime .env"
 [ -f "$PACKAGE_DIR/runtime/compose.restore.yaml" ] || die "missing digest-pinned compose"
 cp -a "$PACKAGE_DIR/runtime/compose.restore.yaml" "$ROOT/compose.restore.yaml"
@@ -123,7 +131,10 @@ docker compose -f "$ROOT/compose.restore.yaml" --env-file "$ROOT/.env" up -d tel
 
 docker volume create embytg_embydata >/dev/null
 if [ -d "$PACKAGE_DIR/emby" ]; then
-  docker run --rm -v embytg_embydata:/data -v "$PACKAGE_DIR/emby":/src:ro alpine sh -c 'cp -a /src/. /data/'
+  EMBY_VOLUME_MOUNT=$(docker volume inspect --format '{{.Mountpoint}}' embytg_embydata)
+  [ -n "$EMBY_VOLUME_MOUNT" ] || die "cannot resolve Emby volume mountpoint"
+  mkdir -p "$EMBY_VOLUME_MOUNT"
+  cp -a "$PACKAGE_DIR/emby/." "$EMBY_VOLUME_MOUNT/"
 fi
 if [ -d "$PACKAGE_DIR/host/systemd" ]; then cp -a "$PACKAGE_DIR/host/systemd/." /etc/systemd/system/; systemctl daemon-reload; fi
 if [ -f "$PACKAGE_DIR/host/bin/rclone" ]; then install -m 0755 "$PACKAGE_DIR/host/bin/rclone" /usr/bin/rclone; fi

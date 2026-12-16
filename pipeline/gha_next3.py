@@ -620,7 +620,26 @@ def pending_higher_lane(lane, run_id):
     if lane.startswith('new'):
         higher.extend(name for name in ('upgrade', 'upgrade2') if name in LANES)
     for name in higher:
-        if os.path.exists(priority_path(name, run_id)):
+        marker = priority_path(name, run_id)
+        if not os.path.exists(marker):
+            continue
+        qpath = QUEUE_FILES.get(name)
+        if not qpath or not os.path.exists(qpath):
+            continue
+        try:
+            with open(qpath, encoding='utf-8') as stream:
+                payload = json.load(stream) or {}
+            items = [GS.norm_job(item) for item in (payload.get('items') or [])]
+            if name == 'fill':
+                items = list(fill_batches(items, 2, set(), set()))
+            current = {sweep_key(item) for item in items}
+            with open(marker, encoding='utf-8') as stream:
+                seen = json.load(stream) or []
+            marked = {token.partition(':')[0] for token in seen
+                      if isinstance(token, str) and token}
+        except (OSError, TypeError, ValueError, AttributeError):
+            continue
+        if current and (not marked or (current & marked and current - marked)):
             return name
     return None
 
