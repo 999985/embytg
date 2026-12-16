@@ -571,8 +571,17 @@ def acquire_slot(run_id, jobs):
         lane「一次 run 持 3h」——预约旗只让它不再领新活，文件却挂到 TTL，夜窗于是
         整晚卡在「预约号正被上一集使用，等 20s」。真正会挡住上传的是 cred_leases
         （pc_upload 的 rc=9 闸门）：它空了就能上，slot 文件拿不到也不阻塞。
+
+        2026-12-17（E685）：fill 优先车道领同槽时会消费掉 emos-night 的预约旗
+        （gha_state.slot_lease 的 _preempted_reservation 分支）且不会替我们立回来
+        —— 实测 02:10 起 2h+ 旗已不在、等待循环仍在刷「正被上一集使用」，其他
+        车道也因此不再让行（与「fill 可抢占、其他车道继续让行」的约定相反）。
+        等待期间每轮若名下已无有效旗就重立（不碰别人持有的旗）；日志只在持有者
+        变化或 10 分钟心跳时打一行。
         """
         _env = None
+        _last_sig = None
+        _last_print = 0.0
         while True:
             try:
                 if _env is None:
@@ -594,16 +603,30 @@ def acquire_slot(run_id, jobs):
                     print("  预约号 slot%d 凭据空闲但槽位租约仍被占用，预算不足，本轮不起跑"
                           % n, flush=True)
                     return 0
-                print("  预约号 slot%d 凭据空闲但槽位仍被占用，等 20s" % n,
-                      flush=True)
-                time.sleep(20)
-                continue
-            # 旗只保证「交完当前这集就不再领」，不抢别人正在传的那一集（会丢字节）。
-            if _remaining() < 600:
-                print("  预约号 slot%d 仍被上一集占着（%s），预算不足，本轮不起跑"
-                      % (n, _busy), flush=True)
-                return 0
-            print("  预约号 slot%d 正被上一集使用（%s），等 20s" % (n, _busy), flush=True)
+                _sig = "slot_lease_busy"
+            else:
+                if _remaining() < 600:
+                    print("  预约号 slot%d 仍被上一集占着（%s），预算不足，本轮不起跑"
+                          % (n, _busy), flush=True)
+                    return 0
+                _sig = str(_busy)
+            # 旗只拦非 fill 车道（fill 的 _reservation_allows_run 仍可抢占并撤旗）；
+            # 被别人（如 tgpipe）持有的有效旗不碰，只在名下无有效旗时重立。
+            try:
+                if not GS._reserve_active(n) and _remaining() > 600:
+                    GS.slot_reserve(n, run_id, ttl=int(min(_remaining(), 10800)))
+            except Exception:                                  # noqa: BLE001
+                pass
+            _now = time.time()
+            if _sig != _last_sig or _now - _last_print >= 600:
+                if _busy:
+                    print("  预约号 slot%d 正被上一集使用（%s），等 20s" % (n, _busy),
+                          flush=True)
+                else:
+                    print("  预约号 slot%d 凭据空闲但槽位仍被占用，等 20s" % n,
+                          flush=True)
+                _last_sig = _sig
+                _last_print = _now
             time.sleep(20)
 
     def _pick(rows):
