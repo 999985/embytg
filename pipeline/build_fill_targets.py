@@ -103,7 +103,7 @@ def tmdb_season_counts(tmdb_id, season=None):
         return previous
 
     if _API_LEFT[0] <= 0 or time.time() > _DEADLINE[0]:
-        return previous
+        return previous if previous else None
     _API_LEFT[0] -= 1
     tok = str(cfg("tmdb_token") or "")
     base = "https://api.themoviedb.org/3/tv/%d" % tmdb_id
@@ -115,29 +115,33 @@ def tmdb_season_counts(tmdb_id, season=None):
             req = urllib.request.Request(url, headers={"Authorization": "Bearer " + tok})
             with urllib.request.urlopen(req, timeout=20) as r:
                 d = json.loads(r.read())
+            if not isinstance(d, dict) or "episodes" not in d:
+                return previous if previous else None
             eps = d.get("episodes") or []
-            if eps:
-                counts[int(season)] = len(eps)
-                dates = {int(entry['episode_number']): entry.get('air_date') for entry in eps
-                         if int(entry.get('episode_number') or 0) > 0}
-                if dates:
-                    metadata['dates'] = dates
-                    cutoff = (datetime.date.today() - datetime.timedelta(days=90)).isoformat()
-                    metadata['historical'] = all(day and day < cutoff for day in dates.values())
+            counts[int(season)] = len(eps)
+            dates = {int(entry['episode_number']): entry.get('air_date') for entry in eps
+                     if int(entry.get('episode_number') or 0) > 0}
+            if dates:
+                metadata['dates'] = dates
+                cutoff = (datetime.date.today() - datetime.timedelta(days=90)).isoformat()
+                metadata['historical'] = all(day and day < cutoff for day in dates.values())
         else:
             req = urllib.request.Request(base + "?language=zh-CN",
                                          headers={"Authorization": "Bearer " + tok})
             with urllib.request.urlopen(req, timeout=20) as r:
                 d = json.loads(r.read())
+            if not isinstance(d, dict) or "seasons" not in d:
+                return previous if previous else None
             for s in d.get("seasons") or []:
                 n = int(s.get("season_number") or 0)
                 if n > 0:
                     counts[n] = int(s.get("episode_count") or 0)
     except Exception:                                      # noqa: BLE001
-        return previous
-    if counts:
+        return previous if previous else None
+    if season is not None or counts:
         cache[key] = dict(metadata, counts={str(number): count for number, count in counts.items()}, ts=int(time.time()))
-    return counts or previous
+        return counts
+    return previous if previous else {}
 
 
 def missing_numbers(tmdb, season, total, existing, review):
@@ -186,6 +190,29 @@ def _rotate(seq, limit, span=7200):
     off = ((int(time.time()) // span) * limit) % len(seq)
     rot = list(seq)[off:] + list(seq)[:off]
     return rot[:limit]
+
+
+def preserve_unknown_targets(items, unknown_keys, previous_items, current_items=()):
+    """保留无法从 TMDB 确认的季，避免暂时故障被当成已补齐。"""
+    normalized = {(str(tmdb), int(season)) for tmdb, season in unknown_keys}
+    kept = list(items)
+    present = {(str(item.get("tmdb") or ""), int(item.get("season") or 0))
+               for item in kept}
+    for source in (current_items, previous_items):
+        for item in source or ():
+            key = (str(item.get("tmdb") or ""), int(item.get("season") or 0))
+            if key not in normalized or key in present:
+                continue
+            missing = sorted({int(ep) for ep in item.get("missing") or []})
+            if not missing:
+                continue
+            restored = dict(item)
+            restored["missing"] = missing
+            restored["total_missing"] = max(int(item.get("total_missing") or 0), len(missing))
+            restored["fill_unknown"] = True
+            kept.append(restored)
+            present.add(key)
+    return kept
 
 
 def merge_fill_rebuild(items, before_items, latest_items, limit, current_fill_items=()):
@@ -242,6 +269,7 @@ def main():
     have = load_have()
     items = []
     review = []
+    unknown = set()
     # focus 剧必须最先算：否则 800 部剧的扫描会先把 TMDB 预算吃光，
     # 轮到它时预算为 0 → 算出「无缺口」（2026-11-19 实测踩到）。
     focus_items = []
@@ -249,7 +277,10 @@ def main():
         sfs = have[a.focus]
         for season in sorted(sfs["eps"]):
             cnt = tmdb_season_counts(a.focus, season)
-            total = int(cnt.get(season) or 0)
+            if cnt is None or season not in cnt:
+                unknown.add((str(a.focus), int(season)))
+                continue
+            total = int(cnt[season])
             miss = missing_numbers(a.focus, season, total, sfs['eps'][season], review)
             if miss:
                 focus_items.append({"tmdb": a.focus, "lib": sfs["lib"], "dir": sfs["title"],
@@ -275,7 +306,10 @@ def main():
             print("  …已扫 %d 部（API 余 %d）" % (done, _API_LEFT[0]), file=sys.stderr, flush=True)
         for season in sorted(s["eps"]):
             counts = tmdb_season_counts(tmdb, season)
-            total = int(counts.get(season) or 0)
+            if counts is None or season not in counts:
+                unknown.add((str(tmdb), int(season)))
+                continue
+            total = int(counts[season])
             have_eps = s["eps"][season]
             missing = missing_numbers(tmdb, season, total, have_eps, review)
             if not missing:
@@ -286,10 +320,20 @@ def main():
                 "season": season, "missing": _rotate(missing, a.limit_missing_per_series),
                 "total_missing": len(missing),
             })
-    items.sort(key=lambda row: (row['tmdb'], row['season']))
-    available = max(0, a.limit_series - len(focus_items))
-    items = focus_items + (_rotate(items, available, span=21600) if available else [])
+    current_fill_items = load_json(os.path.join(HERE, ".gha_queue_fill.json"), {}).get("items") or []
+    items = preserve_unknown_targets(items, unknown, output_snapshot.get("items") or [], current_fill_items)
+    unknown_items = sorted((item for item in items if item.get("fill_unknown")),
+                           key=lambda row: (row['tmdb'], row['season']))
+    known_items = sorted((item for item in items if not item.get("fill_unknown")),
+                         key=lambda row: (row['tmdb'], row['season']))
+    available = max(0, a.limit_series - len(focus_items) - len(unknown_items))
+    items = focus_items + unknown_items + (_rotate(known_items, available, span=21600) if available else [])
+    preserved_unknown = sum(1 for item in items if item.get("fill_unknown"))
+    publish_limit = max(a.limit_series, len(focus_items) + preserved_unknown)
     print('  长季待复核 %d 个' % len(review))
+    if unknown:
+        print('  TMDB 未确认 %d 个剧季，沿用旧补集 %d 个' % (len(unknown), preserved_unknown),
+              file=sys.stderr)
 
     total_eps = sum(len(x["missing"]) for x in items)
     print("  系列 %d 个 / 缺集 %d 集" % (len(items), total_eps))
@@ -306,12 +350,14 @@ def main():
     if os.path.exists(OUT):
         shutil.copyfile(OUT, OUT + '.bak.%s' % time.strftime('%H%M'))
     meta = {"ts": int(time.time()), "source": "build_fill_targets.py",
-            "series": len(items), "episodes": total_eps, "review": review}
+            "series": len(items), "episodes": total_eps, "review": review,
+            "unknown_seasons": [{"tmdb": int(tmdb), "season": season}
+                                 for tmdb, season in sorted(unknown)]}
     with lane_queue.queue_lock():
         current = load_json(OUT, {})
         published = merge_fill_rebuild(items, output_snapshot.get("items") or [],
-                                       current.get("items") or [], a.limit_series,
-                                       load_json(os.path.join(HERE, ".gha_queue_fill.json"), {}).get("items") or [])
+                                       current.get("items") or [], publish_limit,
+                                       current_fill_items)
         lane_queue.write_queue(OUT, {**meta, "items": published})
     print("  已写 %s（系列 %d / 缺集 %d）" % (OUT, len(published),
                                                sum(len(x.get("missing") or []) for x in published)))
