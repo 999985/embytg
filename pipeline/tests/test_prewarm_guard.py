@@ -245,3 +245,41 @@ class WarmGuard(unittest.TestCase):
                                 ('bytes 0-7/20', 8), ('bytes 0-9/20', 0), ('bytes 0-7/*', 8)]:
             self.assertEqual(prewarm.range_length({'Content-Range': value}, 8), expected)
         self.assertEqual(prewarm.range_length({'Content-Range': 'bytes 0-7/20', 'Content-Length': '4'}, 8), 0)
+
+    @patch('prewarm.warm', return_value=(True, 'ok'))
+    @patch('prewarm.file_id_of', return_value=('id', '4'))
+    @patch('prewarm.subprocess.run', return_value=SimpleNamespace(returncode=3))
+    @patch('prewarm.disk_ready', return_value=True)
+    @patch('prewarm.prewarm_busy', side_effect=[False, False, True])
+    @patch('prewarm.recent_items', return_value=[('/a/movie.mkv', 1, 0), ('/a/b.mkv', 1, 0),
+                                                  ('/a/c.mkv', 1, 0)])
+    def test_multifile_prewarm_stops_when_busy_starts(self, rows, busy, disk, service, lookup, warm):
+        args = SimpleNamespace(hours=1, limit=3, mb=1, dry=False)
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(prewarm, 'WARM_STATE', folder + '/state.json'), \
+                patch('builtins.print') as printed:
+            prewarm.run(args)
+        self.assertEqual(warm.call_count, 1)
+        self.assertTrue(any('稍后重试' in str(call.args) for call in printed.call_args_list))
+
+    def test_daemon_batch_stops_cold_reads_when_busy_starts(self):
+        import prewarm_daemon as daemon
+        args = SimpleNamespace(scan=False, full=False, concurrency=1, timeout=45, max=2)
+        files = [('/mnt/embytg/a.mkv', '/mnt/embytg/a.mkv'),
+                 ('/mnt/embytg/b.mkv', '/mnt/embytg/b.mkv')]
+        with patch.object(daemon, 'cfg', return_value={'emby_token': 'token'}), \
+                patch.object(daemon, 'emby_scan_state', return_value='Idle'), \
+                patch.object(daemon, 'busy_agents', return_value=0), \
+                patch.object(daemon, 'prewarm_busy', side_effect=[False, True]), \
+                patch.object(daemon, 'scan_plan', return_value=('incr', 0)), \
+                patch.object(daemon, 'ledger_cold', return_value=(files, 5)), \
+                patch.object(daemon, 'ledger_sig', return_value={'n': 1, 'wm': 1, 'null': 0}), \
+                patch.object(daemon, 'cache_json_count', return_value=1), \
+                patch.object(daemon, 'load_state', return_value={}), \
+                patch.object(daemon, 'probe', return_value=True) as probe, \
+                patch.object(daemon, 'save_state') as save, \
+                patch.object(daemon, 'log') as logged:
+            daemon.run(args)
+        self.assertEqual(probe.call_count, 1)
+        save.assert_not_called()
+        self.assertTrue(any('保留原水位' in str(c.args[0]) for c in logged.call_args_list))

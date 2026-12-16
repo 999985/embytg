@@ -101,6 +101,18 @@ def live_external_claim(job, caller=None, hb=None):
                   "确认要停请加 --force" % (slot or "?", ext_ip or "?", ip or "本机"))
 
 
+def maintenance_live_claim(job, reason, hb=None):
+    """维护取消遇到 fresh heartbeat 时拒绝，除非调用方显式 force。"""
+    if reason != "owner:maintenance":
+        return False
+    if hb is None:
+        try:
+            hb = GS.hb_state(str(job.get("run_id") or ""))
+        except Exception:                                      # noqa: BLE001
+            hb = "missing"
+    return hb == "fresh"
+
+
 def record_cancel(job, reason):
     try:
         import ingest_events
@@ -187,6 +199,12 @@ def main():
                               "run_id": a.run_id, "detail": _detail,
                               "force_hint": "--force"},
                              ensure_ascii=False))
+            return 3
+        if maintenance_live_claim(job, a.reason) and not a.force:
+            print(json.dumps({"ok": False, "reason": "live_claim",
+                              "run_id": a.run_id,
+                              "detail": "维护取消遇到 fresh heartbeat，任务仍在运行；确认要停请加 --force",
+                              "force_hint": "--force"}, ensure_ascii=False))
             return 3
         # 2026-11-15（E109）：**TG 授权类失败要自动落闸门，不能等人。**
         #

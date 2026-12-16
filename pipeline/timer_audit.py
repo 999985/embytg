@@ -348,6 +348,9 @@ def _paused():
 
 
 SILENCE_SEC = int(os.environ.get("TIMER_AUDIT_SILENCE_SEC", 2 * 3600))
+# E665：进程起点只有 jiffies 精度（10ms）；快照 `cp 完立刻 exec` 的 mtime 与起点
+# 只差 1–2ms，零容差会把「按设计先写后跑」判成就地改写。见 script_edit_hazard()。
+EDIT_GRACE_S = float(os.environ.get("TIMER_AUDIT_EDIT_GRACE_S", 0.05))
 LOCK_STUCK_NEW = int(os.environ.get("TIMER_AUDIT_LOCK_SPAM", 40))
 LANE_HOLD_WARN_SEC = int(os.environ.get("TIMER_AUDIT_LANE_HOLD_SEC", 1200))
 
@@ -446,6 +449,13 @@ def script_edit_hazard(roots=("/opt/embytg", "/opt/embytg-runner")):
     判据（只有**同一 inode** 才算）：进程 fd 指向脚本 + 路径 inode 与 fd inode
     相同（没被 mv 换掉）+ 路径 mtime 晚于进程启动时间（写发生在它开始执行之后）。
     python 脚本不在此列：解释器启动时整份读入，改写不会让它执行半行代码。
+
+    E665（2026-12-16）：起点时间只有 jiffies 精度（10ms），而 runner_loop 每轮
+    `cp run_one.sh .run_one.snap.<pid>.sh && bash 快照` 的 cp→exec 间隔就是毫秒级
+    —— 实测 mtime 比算出的起点只早 **1.6ms**，零容差会把「按设计先写好再执行」的
+    快照判成「被就地改写」（每天 08:05 的 P2 全凭这一毫秒抖动，慢号长单跑 6h 时
+    几乎必中）。真实改写（部署/patch）发生在进程跑起来之后至少秒级，故给 50ms
+    容差：mtime <= 起点 + 50ms 一律不算。
     """
     out = []
     try:
@@ -480,8 +490,8 @@ def script_edit_hazard(roots=("/opt/embytg", "/opt/embytg-runner")):
                 continue
             if st_path.st_ino != st_fd.st_ino:
                 continue                    # 已原子替换 → 进程读的是旧 inode，安全
-            if st_path.st_mtime <= start:
-                continue                    # 写发生在启动之前，没有半行风险
+            if st_path.st_mtime <= start + EDIT_GRACE_S:
+                continue                    # 写发生在启动之前/同一毫秒内，没有半行风险
             out.append({"pid": pid, "script": tgt,
                         "age_s": int(time.time() - st_path.st_mtime)})
     return out

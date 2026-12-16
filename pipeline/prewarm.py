@@ -193,6 +193,11 @@ def run(a):
     state = load_warm_state()
     for rel, size, ts in rows:
         if not a.dry:
+            # 2026-12-16（E664）：闸门原来只在 run() 开头判一次，上传/扫描在批量中途开始后
+            # 剩余条仍继续冷读（最多 11×32MB）。每条读取前复判，开始即停。
+            if prewarm_busy():
+                print('预热暂停，上传或媒体库扫描已开始，稍后重试')
+                break
             if not disk_ready(a.mb * 1024 ** 2):
                 print('预热暂停，无法确认预热后仍有 8 GiB 可用空间')
                 break

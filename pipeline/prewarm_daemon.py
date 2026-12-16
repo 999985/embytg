@@ -406,16 +406,30 @@ def run(a):
         log("G3 PASS: 冷文件 %d 条（本轮上限 %d，全量 %s 目录 %.1fs）；G4 并发=%d；G5 单文件超时=%ds"
             % (len(files), a.max, stats.get("dirs"), _walk_s, a.concurrency, a.timeout))
     before = len(glob.glob(os.path.join(CACHE, "*.json")))
-    ok = timeout_list = deferred = 0
+    ok = timeout_list = deferred = busy_deferred = 0
+
+    def gated_probe(host, cpath):
+        # 2026-12-16（E664）：G1/G2 原来只在 run() 开头判一次；40 条批次用 4 线程跑
+        # 数十秒~几分钟，上传/扫描中途开始后剩余条照旧冷读。每条 probe 前复判，
+        # 中途开始即返回 'busy'（不读 FUSE、不计失败、不推水位）。
+        try:
+            if prewarm_busy():
+                return "busy"
+        except Exception:                                      # noqa: BLE001
+            return "busy"
+        return probe(host, cpath, a.timeout, a.concurrency)
+
     with ThreadPoolExecutor(max_workers=a.concurrency) as ex:
-        futs = {ex.submit(probe, h, cp, a.timeout, a.concurrency): (h, cp) for h, cp in files}
+        futs = {ex.submit(gated_probe, h, cp): (h, cp) for h, cp in files}
         for f in as_completed(futs):
             h, cp = futs[f]
             try:
                 good = f.result()
             except Exception:
                 good = False
-            if good is None:
+            if good == "busy":
+                busy_deferred += 1
+            elif good is None:
                 deferred += 1
             elif good:
                 ok += 1
@@ -423,6 +437,9 @@ def run(a):
                 timeout_list += 1
     if deferred:
         log('磁盘余量不足，延后 %d 条，保留原水位' % deferred)
+        return
+    if busy_deferred:
+        log('上传或媒体库扫描中途开始，停止后续 %d 条冷读，保留原水位' % busy_deferred)
         return
     after = len(glob.glob(os.path.join(CACHE, "*.json")))
 
