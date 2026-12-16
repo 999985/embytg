@@ -4972,6 +4972,8 @@ def main():
     ap.add_argument("--max-attempts", type=int, default=10)
     ap.add_argument("--max-eps-scan", type=int, default=2)
     ap.add_argument("--lock-wait", type=int, default=900)
+    ap.add_argument("--claim-ttl", type=int, default=None,
+                    help="条目 claim 有效秒数；缺省使用控制面默认值")
     ap.add_argument("--source-allow", default=os.getenv("GHA_SOURCE_ALLOW", ""),
                     help="逗号分隔的源标签白名单；为空表示不限制")
     ap.add_argument("--keep-b64", default="",
@@ -5807,7 +5809,7 @@ def main():
         if catalog_controls.worker_paused(_worker):
             emit({'ok': False, 'reason': 'worker_paused', 'worker': _worker})
             return 0
-        if not GS.claim_item(_wkey, _worker,
+        if not GS.claim_item(_wkey, _worker, ttl=a.claim_ttl,
                              run_id=job.get("run_id") or a.run_id):
             skip_reasons["claim_taken"] = skip_reasons.get("claim_taken", 0) + 1
             continue

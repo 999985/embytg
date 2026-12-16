@@ -1023,6 +1023,16 @@ if [ "${TG_SLOW_SLOT_GATE:-1}" != "0" ]; then
       ;;
   esac
 fi
+# E671：长单的 claim TTL 必须覆盖同一条已放行的外层墙钟，再留 30 分钟收尾余量。
+# 冷路径为空，gha_next3 继续使用控制面默认 4h；不把慢号策略扩散到普通任务。
+CLAIM_TTL_ARG=""
+if [ -n "${SLOW_LONG_SEC:-}" ]; then
+  case "$SLOW_LONG_SEC" in
+    ''|*[!0-9]*) log "CLAIM_TTL_INVALID slow_long=$SLOW_LONG_SEC" ;;
+    *) CLAIM_TTL_ARG="--claim-ttl $((SLOW_LONG_SEC + 1800))"
+       log "CLAIM_TTL long=${SLOW_LONG_SEC}s+1800s → $((SLOW_LONG_SEC + 1800))s" ;;
+  esac
+fi
 # 2026-12-10：**领单前先算这台机器装不装得下。**
 # node2 是 30G 盘跑 3 条 lane。三条同时下传时 df 只剩 8G，slot4 领到一单
 # 9GiB 的片，到 DISK_GUARD（下传前才检查）才被 cancel —— claim 白丢一轮。
@@ -1215,7 +1225,7 @@ for L in $LANES_ORDER; do
   # worker，worker_stat 的成功率/连续失败就分不清是哪条 lane，
   # 不健康剔除也就无从谈起（PC 之所以能看到 slot5，是因为它另外传了）。
   sweep_owner=$(printf '%s' "${EMBYTG_SWEEP_OWNER:-$HOSTNAME}" | sha256sum | cut -c1-16)
-  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_SWEEP_OWNER=$sweep_owner EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $SOURCE_ARG $SIZE_ARG $DISK_ARG $BUDGET_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
+  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_SWEEP_OWNER=$sweep_owner EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $CLAIM_TTL_ARG $SOURCE_ARG $SIZE_ARG $DISK_ARG $BUDGET_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
     log "CLAIM_TRANSPORT_FAILED lane=$L"
     sleep 2
     if ! ssh_o "pgrep -af 'gha_next3.py.*$RUN_KEY' >/dev/null 2>&1"; then

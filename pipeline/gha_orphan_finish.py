@@ -1150,6 +1150,17 @@ def candidates(min_age_min, window_h=None, quiet=True, remote=True,
     return ok, skipped
 
 
+def _ledger_rows(key, rel):
+    con = sqlite3.connect("file:%s?mode=ro" % A.TGDB, uri=True, timeout=30)
+    try:
+        key_row = con.execute("select 1 from state_key where k=?", (key,)).fetchone()
+        resource_row = con.execute(
+            "select stage,scraped_at from resource_state where rel=?", (rel,)).fetchone()
+        return key_row, resource_row
+    finally:
+        con.close()
+
+
 def recover(item):
     """登记 + 探测 + 刮削 + Emby 验收。返回 dict 结果。"""
     d, rel, key = item["manifest"], item["target_rel"], item["key"]
@@ -1225,13 +1236,18 @@ def recover(item):
             res["emby_pending"] = True
         F.run([sys.executable, os.path.join(HERE, "resource_state.py"), "--scan"],
               timeout=1800)
-        con = sqlite3.connect("file:%s?mode=ro" % A.TGDB, uri=True, timeout=30)
-        try:
-            k = con.execute("select 1 from state_key where k=?", (key,)).fetchone()
-            r2 = con.execute("select stage,scraped_at from resource_state where rel=?",
-                             (rel,)).fetchone()
-        finally:
-            con.close()
+        k, r2 = _ledger_rows(key, rel)
+        if not k or not r2 or not r2[1]:
+            _missing = F.wait_sidecars_in_td(job, timeout=120)
+            if not _missing:
+                log("  ↻ scraped_at 为空：sidecar 已进树，补扫一次")
+                _scan = F.run([sys.executable, os.path.join(HERE, "resource_state.py"),
+                               "--scan"], timeout=1800)
+                if _scan.returncode == 0:
+                    k, r2 = _ledger_rows(key, rel)
+            else:
+                log("  ⚠ ledger 重试时 sidecar 仍未进 teldrive：%s"
+                    % ", ".join(_missing)[:160])
         if not k or not r2 or not r2[1]:
             res.update(ok=False, stage="ledger", state_key=bool(k), row=r2)
             return res
