@@ -110,6 +110,10 @@ cp -a "$PACKAGE_DIR/runner/." "$RUNNER_DIR/" 2>/dev/null || true
 if [ -f "$PACKAGE_DIR/state/tg.db" ]; then
   cp -a "$PACKAGE_DIR/state/tg.db" "$ROOT/pipeline/tg.db"
 fi
+if [ -f "$PACKAGE_DIR/state/events.sqlite3" ]; then
+  mkdir -p "$ROOT/pipeline/.landings"
+  cp -a "$PACKAGE_DIR/state/events.sqlite3" "$ROOT/pipeline/.landings/events.sqlite3"
+fi
 if [ -d "$PACKAGE_DIR/runtime/pipeline" ]; then
   mkdir -p "$ROOT/pipeline"
   cp -a "$PACKAGE_DIR/runtime/pipeline/." "$ROOT/pipeline/"

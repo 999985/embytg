@@ -86,7 +86,7 @@ OBJ_DAILY_PREV = "daily-prev.tar.gz"
 OBJ_FULL_LATEST = "full-latest.tar.gz"
 OBJ_ENV_LATEST = "env-latest.tar.gz"
 OBJ_RECOVERY_MANIFEST = "recovery-manifest.json"
-OBJ_RECOVERY_PREFIXES = ("recovery-latest/", "recovery-prev/")
+OBJ_RECOVERY_PREFIXES = ("recovery-latest.tar.gz/", "recovery-prev.tar.gz/")
 OBJ_MANIFEST = "manifest.json"
 
 # A 类：丢了不可逆（用户明确授权明文上传）

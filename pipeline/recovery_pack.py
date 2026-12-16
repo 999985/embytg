@@ -184,7 +184,7 @@ def add_pipeline_sources(entries):
     for directory_name in ("config", "cron_specs", "docs", "state"):
         add_tree(entries, PIPE / directory_name, "scripts/%s" % directory_name,
                  excluded_dirs=excluded, excluded_suffixes=(".pyc",))
-    for filename in (".landings/events.sqlite3", ".gha_src_budget.json", ".gha_ep_fail.json",
+    for filename in (".gha_src_budget.json", ".gha_ep_fail.json",
                      ".gha_new_done.json", ".r2_backup_state.json", ".r2_quota_ledger.json"):
         add_file(entries, PIPE / filename, "runtime/pipeline/%s" % filename,
                  kind="runtime")

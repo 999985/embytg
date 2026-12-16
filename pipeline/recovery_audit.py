@@ -8,6 +8,7 @@ from pathlib import Path
 
 REQUIRED_FULL = {
     "state/tg.db": "platform state database",
+    "state/events.sqlite3": "platform event journal snapshot",
     "teldrive/teldrive_dump.sql.gz": "Teldrive PostgreSQL mapping",
     "config/.env": "Teldrive encryption and runtime environment",
     "config/compose.yaml": "container topology",
