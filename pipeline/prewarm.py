@@ -104,6 +104,14 @@ def save_warm_state(values):
     os.replace(temporary, WARM_STATE)
 
 
+def prewarm_busy():
+    try:
+        import prewarm_daemon
+        return prewarm_daemon.prewarm_busy()
+    except Exception:
+        return True
+
+
 def range_length(headers, limit):
     match = re.fullmatch(r'bytes 0-(\d+)/(\d+|\*)', headers.get('Content-Range', '').strip(), re.I)
     if not match:
@@ -170,7 +178,9 @@ def main():
 
 
 def run(a):
-
+    if not a.dry and prewarm_busy():
+        print('预热暂停，上传或媒体库扫描正在运行，稍后重试')
+        return 0
     landing = getattr(a, 'landing', None)
     if landing:
         from contextlib import closing

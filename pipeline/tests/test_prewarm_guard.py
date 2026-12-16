@@ -1,11 +1,42 @@
 import unittest
 import tempfile
+import importlib.util
+from pathlib import Path
+import os
+import subprocess
 from unittest.mock import patch
 from types import SimpleNamespace
 import prewarm
 
 
 class WarmGuard(unittest.TestCase):
+    def test_manual_ffprobe_prewarm_fails_closed_before_find(self):
+        script = Path(__file__).resolve().parents[1] / 'prewarm_ffprobe.sh'
+        with tempfile.TemporaryDirectory() as root:
+            marker = Path(root) / 'find-called'
+            bin_dir = Path(root) / 'bin'
+            bin_dir.mkdir()
+            python = bin_dir / 'python3'
+            python.write_text('#!/bin/sh\nexit "${FAKE_PYTHON_RC:-1}"\n')
+            python.chmod(0o755)
+            find = bin_dir / 'find'
+            find.write_text(f'#!/bin/sh\ntouch "{marker}"\nexit 0\n')
+            find.chmod(0o755)
+            env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH'])
+            env['FAKE_PYTHON_RC'] = '1'
+            result = subprocess.run(['bash', str(script), '/media', '2'], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 75)
+            self.assertFalse(marker.exists())
+            self.assertIn('跳过', result.stdout)
+
+    def test_manual_batch_stops_when_prewarm_fails(self):
+        script = Path(__file__).resolve().parents[1] / 'fix_series_all.sh'
+        text = script.read_text()
+        self.assertIn('if ! ./prewarm_ffprobe.sh "$D" 8', text)
+        self.assertIn('停止批量 refresh', text)
+        self.assertNotIn('prewarm_ffprobe.sh "$D" 8 2>&1 | tail', text)
+
     def test_scan_obeys_media_and_agent_gates(self):
         import prewarm_daemon as daemon
         args = SimpleNamespace(scan=True, full=False, concurrency=1, timeout=45, max=40)
@@ -30,6 +61,35 @@ class WarmGuard(unittest.TestCase):
             b'/opt/embytg-runner/venv/bin/python\0/opt/embytg-runner/pc_worker.py\0'
         self.assertEqual(daemon.busy_agents(), 1)
 
+    def test_prewarm_busy_requires_idle_scan_and_no_upload(self):
+        path = Path(prewarm.__file__).with_name('prewarm_daemon.py')
+        spec = importlib.util.spec_from_file_location('prewarm_daemon_candidate', path)
+        daemon = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(daemon)
+        with patch.object(daemon, 'cfg', return_value={'emby_token': 'token'}), \
+                patch.object(daemon, 'emby_scan_state', return_value='Idle'), \
+                patch.object(daemon, 'busy_agents', return_value=0):
+            self.assertFalse(daemon.prewarm_busy())
+        with patch.object(daemon, 'cfg', return_value={'emby_token': 'token'}), \
+                patch.object(daemon, 'emby_scan_state', return_value='Running'), \
+                patch.object(daemon, 'busy_agents', return_value=0):
+            self.assertTrue(daemon.prewarm_busy())
+        with patch.object(daemon, 'cfg', return_value={'emby_token': 'token'}), \
+                patch.object(daemon, 'emby_scan_state', return_value='Idle'), \
+                patch.object(daemon, 'busy_agents', return_value=1):
+            self.assertTrue(daemon.prewarm_busy())
+
+    @patch('prewarm.prewarm_busy', return_value=True)
+    @patch('prewarm.warm')
+    @patch('prewarm.file_id_of')
+    @patch('prewarm.disk_ready', return_value=True)
+    @patch('prewarm.recent_items', return_value=[('/a/movie.mkv', 1, 0)])
+    def test_skip_before_lookup_while_upload_or_scan_busy(self, rows, disk, lookup, warm, busy):
+        args = SimpleNamespace(hours=1, limit=1, mb=1, dry=False)
+        self.assertEqual(prewarm.run(args), 0)
+        lookup.assert_not_called()
+        warm.assert_not_called()
+
     def test_detached_landing(self):
         import gha_finish
         with patch.object(gha_finish.subprocess, 'run') as launch:
@@ -45,7 +105,8 @@ class WarmGuard(unittest.TestCase):
     @patch('prewarm.file_id_of', return_value=('id', '4'))
     @patch('prewarm.subprocess.run', return_value=SimpleNamespace(returncode=3))
     @patch('prewarm.disk_ready', return_value=True)
-    def test_landing_freshness(self, disk, service, lookup, warm):
+    @patch('prewarm.prewarm_busy', return_value=False)
+    def test_landing_freshness(self, busy, disk, service, lookup, warm):
         import sqlite3
         from contextlib import closing
         with tempfile.TemporaryDirectory() as root, patch.object(prewarm, 'PIPE', root), \
@@ -95,6 +156,7 @@ class WarmGuard(unittest.TestCase):
                 patch.object(prewarm, 'recent_items', return_value=[('/a/movie.mkv', 1, 0)]), \
                 patch.object(prewarm, 'file_id_of', return_value=('fid-1', '1')) as identity, \
                 patch.object(prewarm, 'warm', return_value=(True, 'ok')) as read, \
+                patch.object(prewarm, 'prewarm_busy', return_value=False), \
                 patch.object(prewarm, 'disk_ready', return_value=True), \
                 patch.object(prewarm.subprocess, 'run') as service:
             service.return_value.returncode = 1
@@ -151,7 +213,8 @@ class WarmGuard(unittest.TestCase):
     @patch('prewarm.recent_items', return_value=[('episode', 123, 0)])
     @patch('prewarm.subprocess.run')
     @patch('prewarm.disk_ready')
-    def test_skip_before_io(self, disk, service, rows, lookup):
+    @patch('prewarm.prewarm_busy', return_value=False)
+    def test_skip_before_io(self, busy, disk, service, rows, lookup):
         args = SimpleNamespace(hours=1, limit=1, mb=1, dry=False)
         disk.return_value = False
         prewarm.run(args)

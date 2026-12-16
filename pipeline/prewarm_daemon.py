@@ -111,6 +111,11 @@ def busy_agents():
     return n
 
 
+def prewarm_busy():
+    token = cfg().get("emby_token", "")
+    return not token or emby_scan_state(token) != "Idle" or busy_agents() > 0
+
+
 def cache_key(container_path, size):
     # 与 p0_3_ffprobe_shim.sh 完全一致：sha256(path | size | 归一化 argv)
     argv = "|" + "|".join(ARGV)

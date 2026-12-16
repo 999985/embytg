@@ -25,7 +25,10 @@ for lib in 国产剧 日韩剧 欧美剧 港台剧 国漫 日漫 综艺; do
   D="/opt/embytg/mnt/embytg/TV/$lib"
   [ -d "$D" ] || continue
   echo "[$(date '+%H:%M:%S')] 预热 $lib" | tee -a "$LOG"
-  ./prewarm_ffprobe.sh "$D" 8 2>&1 | tail -1 | tee -a "$LOG"
+  if ! ./prewarm_ffprobe.sh "$D" 8 >>"$LOG" 2>&1; then
+    echo "[$(date '+%H:%M:%S')] 预热失败或因安全闸跳过；停止批量 refresh" | tee -a "$LOG"
+    exit 1
+  fi
 done
 
 echo "[$(date '+%H:%M:%S')] 3/3 逐部 refresh" | tee -a "$LOG"
