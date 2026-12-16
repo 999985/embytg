@@ -5,8 +5,6 @@ from pathlib import Path
 import sqlite3
 import time
 
-import nfo_std
-
 
 STORE = Path(__file__).with_name('.catalog_controls.sqlite3')
 LIBRARY = Path('/opt/embytg/pipeline/tg.db')
@@ -87,10 +85,11 @@ def fill_item(connection, target):
         if int(match[2]) == episode and int(match[1]) != season and target_title:
             try:
                 nfo = (Path('/opt/embytg/mnt/embytg') / rel).with_suffix('.nfo')
-                found = nfo_std.title_of(nfo.read_text(encoding='utf-8', errors='ignore'))
+                text = nfo.read_text(encoding='utf-8', errors='ignore')
+                found = re.search(r'<title>\s*(.*?)\s*</title>', text, re.I | re.S)
             except (OSError, UnicodeError):
-                found = ''
-            if found and re.sub(r'\s+', '', found).casefold() == target_title:
+                found = None
+            if found and re.sub(r'\s+', '', found[1]).casefold() == target_title:
                 return None
         if int(match[1])==season:
             existing.add(int(match[2]))
@@ -112,41 +111,18 @@ def requested_fills(states):
         return [item for target in targets if (item:=fill_item(connection,target))]
 
 
-def request_priorities():
-    if not LIBRARY.exists():
-        return {}
-    try:
-        with contextlib.closing(sqlite3.connect(LIBRARY.as_uri()+'?mode=ro',uri=True,timeout=2)) as connection:
-            connection.row_factory = sqlite3.Row
-            if not connection.execute("select 1 from sqlite_master where name='cat_req'").fetchone():
-                return {}
-            if not connection.execute("select 1 from sqlite_master where name='cat_req_history'").fetchone():
-                return {row['tmdb_id']: 1 for row in connection.execute("select tmdb_id from cat_req")}
-            rows = connection.execute('''select p.tmdb_id,h.stage,h.priority from cat_req p
-                join cat_req_history h on h.tmdb_id=p.tmdb_id and h.kind=p.kind and h.created=p.ts
-                where h.revision=(select max(h2.revision) from cat_req_history h2
-                    where h2.tmdb_id=h.tmdb_id and h2.kind=h.kind and h2.created=h.created)
-                  and not exists (select 1 from resource_state r
-                    where r.tmdb=p.tmdb_id and r.kind=case p.kind when 'tv' then 'episode' else 'movie' end)''')
-            return {row['tmdb_id']: 2 if row['priority']=='high' else 1
-                    for row in rows if row['stage'] in ('pending','working')}
-    except (OSError, sqlite3.Error):
-        return {}
-
-
 def candidates(items, states):
     if not states:
         return items
     return [item for item in items if states.get(str(item.get('tmdb')),{}).get('action') != 'pause']
 
 
-def prioritize(items, states, eligible, request_states=None):
+def prioritize(items, states, eligible):
     targets = {key for key,state in states.items() if state['action']=='priority'}
     requested = {key for key,state in states.items() if state['action']=='fill'}
-    request_states = request_states or {}
-    if not targets and not requested and not request_states:
+    if not targets and not requested:
         return items
-    specific, requested_high, requested_normal, preferred, others = [], [], [], [], []
+    specific, preferred, others = [], [], []
     for item in items:
         episode = f"{item.get('tmdb')}:{item.get('season')}:{item.get('ep')}"
         if episode in targets and eligible(item):
@@ -155,9 +131,6 @@ def prioritize(items, states, eligible, request_states=None):
             specific.append(item)
         elif str(item.get('tmdb')) in targets and eligible(item):
             preferred.append(item)
-        elif request_states.get(int(item.get('tmdb') or 0)) and eligible(item):
-            request_priority = request_states[int(item.get('tmdb') or 0)]
-            (requested_high if request_priority == 2 else requested_normal).append(item)
         else:
             others.append(item)
-    return specific + requested_high + requested_normal + preferred + others
+    return specific + preferred + others

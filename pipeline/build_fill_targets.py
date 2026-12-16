@@ -64,6 +64,9 @@ def cfg(k):
 
 
 _CACHE = None
+_LOCAL_EP_INDEX = {}
+_LOCAL_SEASON_DATES = {}
+_LOCAL_EP_CONN = None
 _RETRY_STATE = None
 _RETRY_DIRTY = [False]
 _API_LEFT = [60]
@@ -90,6 +93,67 @@ def _cache_save():
     with tempfile.NamedTemporaryFile('w', dir=os.path.dirname(CACHE), delete=False) as stream:
         json.dump(_CACHE, stream, ensure_ascii=False)
     os.replace(stream.name, CACHE)
+
+
+def _local_episode_index(tmdb_id, season):
+    """按需读取一季的落盘索引，供 TMDB 缓存过期时做保守回退。"""
+    global _LOCAL_EP_INDEX, _LOCAL_EP_CONN
+    if _LOCAL_EP_INDEX is None:
+        _LOCAL_EP_INDEX = {}
+    key = (int(tmdb_id), int(season))
+    if key in _LOCAL_EP_INDEX:
+        return _LOCAL_EP_INDEX[key]
+    result = None
+    try:
+        if _LOCAL_EP_CONN is None:
+            _LOCAL_EP_CONN = sqlite3.connect(
+                "file:%s?mode=ro" % DB, uri=True, timeout=10)
+        state = _LOCAL_EP_CONN.execute(
+            "select s.eps,count(distinct e.ep),min(e.ep),max(e.ep), "
+            "sum(case when e.air_date is not null and trim(e.air_date)<>'' "
+            "then 1 else 0 end) from catalog_ep_state s "
+            "left join catalog_ep e on e.tmdb_id=s.tmdb_id and e.season=s.season "
+            "where s.tmdb_id=? and s.season=? group by s.eps",
+            key).fetchone()
+        if state and state[0] is not None:
+            expected = int(state[0] or 0)
+            count = int(state[1] or 0)
+            first = int(state[2] or 0)
+            last = int(state[3] or 0)
+            dated = int(state[4] or 0)
+            if (expected > 0 and count == expected and first == 1
+                    and last == expected and dated == expected):
+                rows = _LOCAL_EP_CONN.execute(
+                    "select ep,air_date from catalog_ep where tmdb_id=? "
+                    "and season=? order by ep", key).fetchall()
+                result = {"expected": expected,
+                          "dates": {int(ep): air_date for ep, air_date in rows}}
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        if _LOCAL_EP_CONN is not None:
+            _LOCAL_EP_CONN.close()
+            _LOCAL_EP_CONN = None
+        result = None
+    _LOCAL_EP_INDEX[key] = result
+    return result
+
+
+def _local_cached_season_counts(tmdb_id, season):
+    """仅接受完整、有播出日期的本地季索引，避免把部分库当成全集。"""
+    key = (int(tmdb_id), int(season))
+    row = _local_episode_index(tmdb_id, season)
+    if not row:
+        return None
+    expected = int(row.get("expected") or 0)
+    dates = row.get("dates") or {}
+    episodes = sorted(int(ep) for ep in dates)
+    if (expected <= 0 or len(episodes) != expected
+            or episodes != list(range(1, expected + 1))
+            or any(not str(dates[ep] or "").strip() for ep in episodes)):
+        return None
+    _LOCAL_SEASON_DATES["%d|%d" % key] = {
+        str(ep): dates[ep] for ep in episodes
+    }
+    return {int(season): expected}
 
 
 def _retry_state():
@@ -187,6 +251,11 @@ def tmdb_season_counts(tmdb_id, season=None):
         _clear_retry_success(key)
         return previous
 
+    local = _local_cached_season_counts(tmdb_id, season) if season is not None else None
+    if local:
+        _clear_retry_success(key)
+        return local
+
     if not _retry_due(key, now):
         return None
     if _API_LEFT[0] <= 0 or now > _DEADLINE[0]:
@@ -236,7 +305,9 @@ def tmdb_season_counts(tmdb_id, season=None):
 
 
 def missing_numbers(tmdb, season, total, existing, review):
-    dates = _cache_load().get('%d|%d' % (tmdb, season), {}).get('dates')
+    key = '%d|%d' % (tmdb, season)
+    dates = (_LOCAL_SEASON_DATES.get(key)
+             or _cache_load().get(key, {}).get('dates'))
     if total > 800:
         indexed = {}
         for number, day in (dates or {}).items():

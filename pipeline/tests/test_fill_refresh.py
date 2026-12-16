@@ -2,6 +2,7 @@ import unittest
 import contextlib
 import json
 import os
+import sqlite3
 import tempfile
 from unittest.mock import patch
 import build_fill_targets as fill
@@ -11,10 +12,18 @@ import build_three_queues as queues
 class FillRefresh(unittest.TestCase):
     def setUp(self):
         self.cache = {'12|1': {'counts': {'1': 2}, 'ts': 1}}
-        state = patch.multiple(fill, _CACHE=self.cache, _RETRY_STATE={}, _RETRY_DIRTY=[False],
+        state = patch.multiple(fill, _CACHE=self.cache, _LOCAL_EP_INDEX={},
+                               _LOCAL_SEASON_DATES={}, _LOCAL_EP_CONN=None,
+                               _RETRY_STATE={}, _RETRY_DIRTY=[False],
                                _API_LEFT=[2], _DEADLINE=[1e12])
         state.start()
         self.addCleanup(state.stop)
+        self.addCleanup(self._close_local_episode_connection)
+
+    def _close_local_episode_connection(self):
+        connection = fill._LOCAL_EP_CONN
+        if connection is not None:
+            connection.close()
 
     @patch('build_fill_targets.cfg', return_value='')
     @patch('urllib.request.urlopen')
@@ -27,14 +36,16 @@ class FillRefresh(unittest.TestCase):
 
     @patch('build_fill_targets.cfg', return_value='')
     @patch('urllib.request.urlopen', side_effect=TimeoutError)
-    def test_stale_cache_is_unknown_when_refresh_fails(self, request, config):
+    @patch('build_fill_targets._local_episode_index', return_value=None)
+    def test_stale_cache_is_unknown_when_refresh_fails(self, local_index, request, config):
         self.assertIsNone(fill.tmdb_season_counts(12, 1))
         self.assertEqual(self.cache['12|1']['ts'], 1)
         request.assert_called_once()
 
     @patch('build_fill_targets.cfg', return_value='')
     @patch('urllib.request.urlopen', side_effect=TimeoutError)
-    def test_unknown_without_cache_is_not_zero_count(self, request, config):
+    @patch('build_fill_targets._local_episode_index', return_value=None)
+    def test_unknown_without_cache_is_not_zero_count(self, local_index, request, config):
         self.cache.clear()
         self.assertIsNone(fill.tmdb_season_counts(99, 1))
         self.assertEqual(fill._RETRY_STATE["99|1"]["attempts"], 1)
@@ -44,6 +55,61 @@ class FillRefresh(unittest.TestCase):
         fill._API_LEFT[0] = 0
         self.assertIsNone(fill.tmdb_season_counts(12, 1))
         self.assertNotIn("12|1", fill._RETRY_STATE)
+
+    def test_expired_cache_uses_complete_local_episode_index(self):
+        self.cache['12|1'] = {'counts': {'1': 2}, 'ts': 1}
+        fill._LOCAL_EP_INDEX = {(12, 1): {
+            'expected': 2,
+            'dates': {1: '2000-01-01', 2: '2000-01-02'},
+        }}
+        fill._API_LEFT[0] = 0
+        self.assertEqual(fill.tmdb_season_counts(12, 1), {1: 2})
+        self.assertEqual(fill.missing_numbers(12, 1, 2, {1}, []), [2])
+
+    def test_incomplete_local_episode_index_stays_unknown(self):
+        fill._LOCAL_EP_INDEX = {(12, 1): {
+            'expected': 2,
+            'dates': {1: '2000-01-01'},
+        }}
+        fill._API_LEFT[0] = 0
+        self.assertIsNone(fill.tmdb_season_counts(12, 1))
+
+    def test_gapped_local_episode_index_stays_unknown(self):
+        fill._LOCAL_EP_INDEX = {(12, 1): {
+            'expected': 2,
+            'dates': {1: '2000-01-01', 3: '2000-01-03'},
+        }}
+        fill._API_LEFT[0] = 0
+        self.assertIsNone(fill.tmdb_season_counts(12, 1))
+
+    def test_local_index_cache_recovers_if_reset_to_none(self):
+        with tempfile.NamedTemporaryFile(suffix='.db') as database:
+            with sqlite3.connect(database.name) as connection:
+                connection.executescript('''
+                    create table catalog_ep_state(tmdb_id, season, eps);
+                    create table catalog_ep(tmdb_id, season, ep, air_date);
+                    insert into catalog_ep_state values(12, 1, 1);
+                    insert into catalog_ep values(12, 1, 1, '2000-01-01');
+                ''')
+            with patch.object(fill, 'DB', database.name):
+                fill._LOCAL_EP_INDEX = None
+                result = fill._local_episode_index(12, 1)
+            self.assertEqual(result['expected'], 1)
+
+    def test_local_episode_database_requires_complete_dated_index(self):
+        with tempfile.NamedTemporaryFile(suffix='.db') as database:
+            with sqlite3.connect(database.name) as connection:
+                connection.executescript('''
+                    create table catalog_ep_state(tmdb_id, season, eps);
+                    create table catalog_ep(tmdb_id, season, ep, air_date);
+                    insert into catalog_ep_state values(12, 1, 2);
+                    insert into catalog_ep values
+                        (12, 1, 1, '2000-01-01'), (12, 1, 2, '2000-01-02');
+                ''')
+            with patch.object(fill, 'DB', database.name):
+                result = fill._local_episode_index(12, 1)
+            self.assertEqual(result['expected'], 2)
+            self.assertEqual(fill._local_cached_season_counts(12, 1), {1: 2})
 
     @patch('build_fill_targets.cfg', return_value='')
     @patch('urllib.request.urlopen')

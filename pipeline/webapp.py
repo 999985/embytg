@@ -7,7 +7,7 @@
   /catalog               → /v2#library
   /coverage              → 库覆盖看板（缺集/队列未入库）
   /api/list?tab=&q=&page= → 卡片数据（tab: all/tv/movie/tmdb/todb/deleted/media）
-  /api/fav | /api/req     → POST {tmdb,kind} 收藏 / 求片（落 cat_fav / cat_req）
+  /api/fav               → POST {tmdb,kind} 收藏（落 cat_fav）
   /api/sync               → 触发一次 TMDB 目录同步（后台，60s 冷却）
 
 token：?t=xxx 或 cookie cvg_token（首次带 t 就种 cookie，方便点链接不乱跳）。
@@ -29,6 +29,7 @@ if _PIPE not in sys.path:
     sys.path.insert(0, _PIPE)
 from pathlib import Path
 import catalog_v2
+import catalog_controls
 import catalog_admin
 import catalog_tasks
 import catalog_repairs
@@ -167,7 +168,6 @@ def api_list(qs):
                        "coalesce(vote,0),coalesce(seasons,0),coalesce(eps_total,0),coalesce(genres,''),"
                        "coalesce(runtime,0),coalesce(todb_id,0) from catalog" + w, args).fetchall()
     favs = {(r[0], r[1]) for r in con.execute("select tmdb_id,kind from cat_fav")}
-    reqs = {(r[0], r[1]) for r in con.execute("select tmdb_id,kind from cat_req")}
     con.close()
     pool = []
     for tid, kind, title, date, poster, overview, src, vote, seasons, eps_total, genres, runtime, todb_id in rows:
@@ -198,7 +198,7 @@ def api_list(qs):
                       "poster": ("" if local else poster), "local": local, "have": n, "src": src,
                       "vote": round(vote, 1), "seasons": seasons, "eps_total": eps_total,
                       "genres": genres, "runtime": runtime,
-                      "todb": bool(todb_id), "landed": int(landed_ts or 0), "fav": (tid, kind) in favs, "req": (tid, kind) in reqs})
+                      "todb": bool(todb_id), "landed": int(landed_ts or 0), "fav": (tid, kind) in favs})
     return {"total": total, "have": have, "items": items, "page": page}
 
 
@@ -237,14 +237,17 @@ def api_title(qs):
     for (rel, size, dur, w, h) in con.execute(
             "select rel,size,dur_sec,width,height from resource_state where rel like ?", (like,)):
         hits.append({"rel": rel, "gb": round(size / 1e9, 2),
-                     # E673：档位只走统一入口（竖屏换边/1800 宽线/1440p/5:4 都在 tier_canon）
-                     "tier": QG.qual_from_dims(w, h),
+                     "tier": ("2160p" if (w or 0) >= 3000 or (h or 0) >= 1800 else
+                              "1080p" if (w or 0) >= 1700 or (h or 0) >= 1000 else
+                              "720p" if (w or 0) >= 1200 or (h or 0) >= 700 else "SD"),
                      "mbps": round((size * 8 / 1e6) / dur, 2) if dur else 0})
         m = re.search(r"S(\d+)E(\d+)", rel)
         if m:
             eps.append((int(m.group(1)), int(m.group(2))))
     fav = con.execute("select 1 from cat_fav where tmdb_id=? and kind=?", (tid, kind)).fetchone()
-    req = con.execute("select 1 from cat_req where tmdb_id=? and kind=?", (tid, kind)).fetchone()
+    new_rule = catalog_controls.snapshot('new')[0].get(str(tid))
+    new_rules = {key.split(':',1)[1]:value for key,value in catalog_controls.snapshot('new')[0].items()
+                 if key.startswith(f'{tid}:')}
     episodes = []
     try:                       # 单集元数据（catalog_ep_backfill.py 落的）；老库没表也不报错
         episodes = [{"season": s, "ep": e, "name": n or "", "air_date": a or ""}
@@ -265,7 +268,8 @@ def api_title(qs):
             "status": status or "", "have": idx.get((tid, kind), 0),
             "files": hits[:60], "season_map": {str(k): sorted(v) for k, v in seasons_map.items()},
             "episodes": episodes,
-            "backdrop": backdrop or "", "todb": bool(todb_id), "fav": bool(fav), "req": bool(req)}
+            "backdrop": backdrop or "", "todb": bool(todb_id), "todb_id": todb_id or 0,
+            "fav": bool(fav), "new_rule": new_rule, "new_rules": new_rules}
 
 
 _COV = {"ts": 0, "data": None}
@@ -359,9 +363,11 @@ def api_coverage(qs):
 
 
 def api_favlist(qs):
-    """收藏 / 求片清单：与 api_list 同一种 item 形状，前端复用同一套卡片。"""
+    """收藏清单：与 api_list 同一种 item 形状，前端复用同一套卡片。"""
     kind = (qs.get("kind") or ["fav"])[0]
-    table = "cat_fav" if kind == "fav" else "cat_req"
+    if kind != "fav":
+        raise ValueError("unknown personal list")
+    table = "cat_fav"
     idx = resource_index()
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
     try:
@@ -382,7 +388,7 @@ def api_favlist(qs):
                       "have": idx.get((tid, k), 0), "src": src,
                       "vote": round(vote, 1), "seasons": seasons, "eps_total": eps_total,
                       "genres": genres, "runtime": runtime, "todb": bool(todb_id),
-                      "fav": kind == "fav", "req": kind == "req", "ts": ts})
+                      "fav": True, "ts": ts})
     return {"total": len(items), "have": sum(1 for x in items if x["have"]), "items": items, "page": 0}
 
 
@@ -421,14 +427,16 @@ def api_deleted():
                       "date": "", "poster": "", "local": False, "have": 0,
                       "src": it["ch"], "vote": 0, "seasons": 0, "eps_total": 0,
                       "genres": "", "runtime": 0, "todb": False,
-                      "fav": False, "req": False, "deleted": True})
+                      "fav": False, "deleted": True})
     items.sort(key=lambda x: (x["title"] or ""))
     return {"total": len(items), "have": 0, "items": items, "page": 0}
 
 
 def api_toggle(kind, body):
+    if kind != "fav":
+        raise ValueError("unknown toggle")
     tid, k = int(body.get("tmdb")), body.get("kind") or "movie"
-    table = "cat_fav" if kind == "fav" else "cat_req"
+    table = "cat_fav"
     con = sqlite3.connect(DB, timeout=20)
     row = con.execute("select 1 from %s where tmdb_id=? and kind=?" % table, (tid, k)).fetchone()
     if row:
@@ -493,6 +501,8 @@ class H(http.server.SimpleHTTPRequestHandler):
                     section = path[8:]
                     if section=='infra' and not _cookie_auth(self.headers):
                         return self.send_error(403)
+                    if section == 'requests':
+                        return self.send_error(404)
                     if section == 'events':
                         return catalog_admin.stream(self, DB)
                     readers = {'task-center': lambda params: catalog_tasks.report(DB,params),
@@ -603,7 +613,7 @@ class H(http.server.SimpleHTTPRequestHandler):
         if not (_cookie_auth(self.headers) or self._tok_ok(qs, self.headers)):
             self.send_error(403)
             return
-        if u.path.startswith(('/api/v2/','/api/v3/')) or u.path in ('/api/fav','/api/req'):
+        if u.path.startswith(('/api/v2/','/api/v3/')) or u.path == '/api/fav':
             if self.headers.get('Sec-Fetch-Site') in ('cross-site','same-site'):
                 self.send_error(403)
                 return
@@ -615,14 +625,13 @@ class H(http.server.SimpleHTTPRequestHandler):
             body = json.loads(self.rfile.read(ln).decode() or "{}")
         except Exception:                                      # noqa: BLE001
             body = None
-        handlers = {'task-center':catalog_tasks.command,'health':catalog_health.launch,'requests':catalog_v2.edit_requests, 'controls':catalog_v2.control_action,
+        handlers = {'task-center':catalog_tasks.command,'health':catalog_health.launch,'controls':catalog_v2.control_action,
                     'repairs':catalog_repairs.launch,
                     'infra':catalog_infra.change,
                     'identity':catalog_v2.identity_action, 'maintenance':catalog_v2.catalog_maintenance.launch,
                     'watchlist':lambda database, data: catalog_v2.watchlist(data),
-                    'fav':lambda database, data: api_toggle('fav', data),
-                    'req':lambda database, data: api_toggle('req', data)}
-        area = u.path[8:] if u.path.startswith(('/api/v2/','/api/v3/')) else u.path[5:] if u.path in ('/api/fav','/api/req') else ''
+                    'fav':lambda database, data: api_toggle('fav', data)}
+        area = u.path[8:] if u.path.startswith(('/api/v2/','/api/v3/')) else 'fav' if u.path == '/api/fav' else ''
         if area in handlers:
             if area=='infra' and not _cookie_auth(self.headers):
                 return self.send_error(403)
