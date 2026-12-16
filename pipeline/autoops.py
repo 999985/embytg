@@ -323,6 +323,20 @@ def _cron_bookkeeping_err(err):
     return ("claim ownership lost" in t) or ("ownership was lost" in t)
 
 
+def _transient_cron_err(err):
+    """上游准入/限流类瞬时失败（HTTP 429/503）。
+
+    2026-12-17（E686，复盘官）：这类失败不是任务判据错，也不是代码错 ——
+    一次 429 后该任务的下一个排程会照常重跑并成功（实测 12-16 12:05–12:20
+    5 个 job 各失败 1 次，下一轮全部 completed）。把「单次瞬时失败」当 P1
+    会在每个排程点给用户发信（24h 里 4 条 cron P1 = 全部告警的一半）。
+    判据：单次瞬时失败只留审计，连续 ≥2 次失败（streak≥2）才升级为异常；
+    非瞬时错误（脚本异常/判据错）仍立即报。
+    """
+    import re as _re
+    return bool(_re.search(r"\bHTTP\s+(?:429|503)\b", str(err or "")))
+
+
 def hermes_cron_last_exec(job_id):
     """从 Hermes executions.db 取该 job 最近一次执行（只读）；读不到返回 {}。
     jobs.json 只保存调度计划（last_status/last_run_at 恒为 None），
@@ -344,19 +358,29 @@ def hermes_cron_last_exec(job_id):
     try:
         con = sqlite3.connect("file:%s?mode=ro" % HERMES_CRON_DB, uri=True, timeout=3)
         try:
-            row = con.execute(
+            rows = con.execute(
                 "select status, started_at, finished_at, error from executions "
                 "where job_id = ? and (error is null or (error not like ? and error not like ?)) "
-                "order by started_at desc limit 1",
-                (job_id, "%claim ownership lost%", "%ownership was lost%")).fetchone()
+                "order by started_at desc limit 5",
+                (job_id, "%claim ownership lost%", "%ownership was lost%")).fetchall()
         finally:
             con.close()
     except Exception as e:                                   # noqa: BLE001
         audit("sense_error", where="hermes_exec_db", err=str(e)[:120])
         return {}
-    if not row:
+    if not rows:
         return {}
-    return {"status": row[0], "started_at": row[1], "finished_at": row[2], "error": row[3]}
+    # E686：连续失败次数（从最近一次往回数，bookkeeping 已在 SQL 里排掉）。
+    # 「单次 429/503 会自动被下一轮排程重试」要靠它区分，见 _transient_cron_err。
+    streak = 0
+    for r in rows:
+        if r[0] in ("error", "failed", "timeout"):
+            streak += 1
+        else:
+            break
+    row = rows[0]
+    return {"status": row[0], "started_at": row[1], "finished_at": row[2],
+            "error": row[3], "streak": streak}
 
 
 def cron_all_finding(bad):
@@ -393,6 +417,11 @@ def sense_cron_all():
             continue
         ex = hermes_cron_last_exec(jid)
         if ex.get("status") in ("error", "failed", "timeout"):
+            # E686：单次 HTTP 429/503 由下一轮排程自动重试（实测 5/5 job 下一轮
+            # 均 completed）→ 不占 P1；连续 ≥2 次才升级（仍可覆盖 E641 那种
+            # 「同一 job 连续 503」）。
+            if _transient_cron_err(ex.get("error")) and int(ex.get("streak") or 0) < 2:
+                continue
             bad.append({"id": jid, "name": j.get("name"),
                         "why": "最近执行 %s：%s" % (ex.get("status"), str(ex.get("error"))[:120])})
     return bad
@@ -661,6 +690,12 @@ def sense_cron():
                 status, err = "running", None
         elif ex.get("status") in ("failed", "timeout"):
             status = "error"
+        # E686（2026-12-17 复盘官）：单次上游 429/503 不算任务异常 —— 下一个排程
+        # 会照常补跑（实测 12-16 12:05–12:20 5 个 job 各失败 1 次、下一轮全部
+        # completed）。只有连续 ≥2 次失败才维持 error；其它错误（脚本/判据）仍立即报。
+        if (status == "error" and _transient_cron_err(err)
+                and int(ex.get("streak") or 0) < 2):
+            status, err = None, None
     return {"status": status, "err": err,
             "enabled": bool(st.get("enabled")),
             "running": running,
