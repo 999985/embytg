@@ -67,6 +67,77 @@ def log(s):
     print("[%s] %s" % (time.strftime("%F %T"), s), flush=True)
 
 
+# E679：跳过行去重（与 E657/E667 同口径）
+# 实测 prewarm_daemon.log 10,632 行里 10,287 行（96.8%）是「本轮跳过」：
+# 上传在飞时 pc_upload/pc_worker 每 10 分钟都被 G2/busy 挡住，同一句重复 18h。
+# 同一 key(reason) 只在「首次 / 变因 / 每 SKIP_HEARTBEAT_SEC 心跳」打一行；
+# 成功过一轮（G1/G2 PASS）就清状态，下次跳过立刻可见。
+SKIP_STATE = os.path.join(ROOT, "pipeline", "cache", "prewarm_skip_seen.json")
+SKIP_STATE_ENV = "EMBYTG_PREWARM_SKIP_SEEN"
+SKIP_HEARTBEAT_SEC = float(os.environ.get("PREWARM_SKIP_HEARTBEAT_SEC", "21600"))
+
+
+def skip_state_path():
+    return os.environ.get(SKIP_STATE_ENV) or SKIP_STATE
+
+
+def _load_skip_stat():
+    try:
+        with open(skip_state_path(), encoding="utf-8") as fh:
+            d = json.load(fh)
+    except Exception:                                      # noqa: BLE001
+        return {}
+    k = d.get("k") if isinstance(d, dict) else None
+    return k if isinstance(k, dict) else {}
+
+
+def _save_skip_stat(keys):
+    p = skip_state_path()
+    try:
+        import quality_gate as QG
+        why = QG._blocked_in_test(SKIP_STATE_ENV, p)
+    except Exception:                                      # noqa: BLE001
+        why = None
+    if why:
+        sys.stderr.write("prewarm_daemon: " + why + "\n")
+        return
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        # 只保留最近 8 个原因，防止状态文件随变因无限长
+        keys = dict(sorted(keys.items(), key=lambda kv: kv[1].get("ts", 0))[-8:])
+        tmp = p + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"k": keys}, fh, ensure_ascii=False, sort_keys=True)
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def skip_log(key, msg, now=None):
+    """同一跳过原因只在首次/变因/心跳到期时 print；不同原因各自计时。"""
+    now = time.time() if now is None else now
+    keys = _load_skip_stat()
+    prev = keys.get(key) or {}
+    same = prev.get("msg") == msg
+    age = now - float(prev.get("ts") or 0)
+    if same and age < SKIP_HEARTBEAT_SEC:
+        return False
+    keys[key] = {"msg": msg, "ts": now}
+    _save_skip_stat(keys)
+    if same:
+        log("（已连续跳过 %.1fh，同一原因不重复打印）%s" % (age / 3600.0, msg))
+    else:
+        log(msg)
+    return True
+
+
+def skip_reset():
+    """成功通过闸门（真的动手/走到 G3）后清掉跳过记忆：下次被挡要立刻打出来。"""
+    if _load_skip_stat():
+        _save_skip_stat({})
+
+
+
 def cfg():
     return json.load(open(os.path.join(ROOT, "config.json"), encoding="utf-8"))
 
@@ -328,7 +399,7 @@ def main():
     a.concurrency = max(1, min(a.concurrency, 4))
     with background_io() as acquired:
         if not acquired or not disk_ready(a.concurrency * (64 << 20)):
-            log('后台读任务繁忙或磁盘空间不足，本轮跳过')
+            skip_log("io_busy", '后台读任务繁忙或磁盘空间不足，本轮跳过')
             return
         return run(a)
 
@@ -342,12 +413,13 @@ def run(a):
     # G1/G2
     st = emby_scan_state(tok)
     if st in ('Running', '?'):
-        log("G1 FAIL: Scan media library Running，本轮跳过（不抢 FUSE）")
+        skip_log("g1_scan", "G1 FAIL: Scan media library Running，本轮跳过（不抢 FUSE）")
         return
     busy = busy_agents()
     if busy:
-        log("G2 FAIL: 有 %d 个 apply/force-pack/prewarm 在跑，本轮跳过" % busy)
+        skip_log("g2_busy", "G2 FAIL: 有 %d 个 apply/force-pack/prewarm 在跑，本轮跳过" % busy)
         return
+    skip_reset()
     log("G1/G2 PASS: scan=%s busy=%d" % (st, busy))
 
     if a.scan:
