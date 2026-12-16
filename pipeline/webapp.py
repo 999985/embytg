@@ -3,8 +3,7 @@
 """webapp.py —— 片库管理控制台。
 
 路由：
-  /                      → /v2
-  /catalog               → /v2#library
+  /                      → 唯一管理后台入口
   /coverage              → 库覆盖看板（缺集/队列未入库）
   /api/list?tab=&q=&page= → 卡片数据（tab: all/tv/movie/tmdb/todb/deleted/media）
   /api/fav               → POST {tmdb,kind} 收藏（落 cat_fav）
@@ -465,19 +464,12 @@ class H(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
-        legacy = {'': 'home', '/catalog': 'coverage' if qs.get('view') == ['cov'] else 'library',
-                  '/coverage': 'coverage', '/idcheck': 'review'}
-        destination = legacy.get(u.path.rstrip('/'))
-        if destination:
-            self.send_response(302)
-            self.send_header('Location', '/v2?section=' + destination + '#' + destination)
-            self.end_headers()
+        if u.path not in ("/", "", "/poster") and not u.path.startswith(("/api/", "/fonts/")):
+            self.send_error(404)
             return
-        if u.path in ("/v2", "/v2/") and not _cookie_auth(self.headers):
+        if u.path in ("/", "") and not _cookie_auth(self.headers):
             login = LOGIN_HTML.replace("__ERR__", "")
-            section = qs.get('section', ['v2'])[0]
-            target = section if section in legacy.values() else 'v2'
-            login = login.replace('action="/login"', 'action="/login?next=' + target + '"')
+            login = login.replace('action="/login"', 'action="/login?next=home"')
             body = login.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -550,7 +542,7 @@ class H(http.server.SimpleHTTPRequestHandler):
                 return
             self.send_error(404)
             return
-        fname = {"v2": "v2.html"}.get(path.strip("/"))
+        fname = "v2.html" if path in ("/", "") else None
         if fname:
             fp = os.path.join(ROOT, fname)
             if not os.path.exists(fp):
@@ -587,8 +579,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             given = (form.get("p") or [""])[0].strip()
             if given == PASS_CODE:
                 self.send_response(302)
-                section = qs.get('next', ['v2'])[0]
-                self.send_header('Location', '/v2#' + section if section in ('library','coverage','review') else '/v2')
+                self.send_header('Location', '/')
                 # 30 天滑动：每次登录/访问都续期，超过 30 天不活动才失效
                 self.send_header("Set-Cookie",
                                  "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
@@ -597,9 +588,7 @@ class H(http.server.SimpleHTTPRequestHandler):
                 self.end_headers()
                 return
             login = LOGIN_HTML.replace("__ERR__", '<div class="err">密码不对</div>')
-            section = qs.get('next', ['v2'])[0]
-            if section in ('library','coverage','review','v2'):
-                login = login.replace('action="/login"', 'action="/login?next=' + section + '"')
+            login = login.replace('action="/login"', 'action="/login?next=home"')
             body = login.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -722,7 +711,7 @@ class H(http.server.SimpleHTTPRequestHandler):
 
 def main():
     socketserver.TCPServer.allow_reuse_address = True
-    with socketserver.ThreadingTCPServer(("0.0.0.0", PORT), H) as srv:
+    with socketserver.ThreadingTCPServer(("127.0.0.1", PORT), H) as srv:
         threading.Thread(target=catalog_repairs.automatic_loop,args=(DB,),daemon=True).start()
         print("  webapp on :%d" % PORT)
         sys.stdout.flush()

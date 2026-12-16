@@ -30,6 +30,81 @@ class WarmGuard(unittest.TestCase):
             self.assertFalse(marker.exists())
             self.assertIn('跳过', result.stdout)
 
+    def test_manual_ffprobe_clamps_parallelism_and_uses_budget(self):
+        script = Path(__file__).resolve().parents[1] / 'prewarm_ffprobe.sh'
+        with tempfile.TemporaryDirectory() as root:
+            xargs_workers = Path(root) / 'xargs-workers'
+            disk_budgets = Path(root) / 'disk-budgets'
+            bin_dir = Path(root) / 'bin'
+            bin_dir.mkdir()
+            python = bin_dir / 'python3'
+            python.write_text(
+                '#!/bin/sh\n'
+                'case "$2" in\n'
+                '  *prewarm_busy*) exit 0 ;;\n'
+                '  *disk_ready*) printf "%s\\n" "$3" >> "$FAKE_DISK_BUDGETS"; exit 0 ;;\n'
+                'esac\n'
+                'exit 0\n'
+            )
+            python.chmod(0o755)
+            find = bin_dir / 'find'
+            find.write_text('#!/bin/sh\nprintf "/media/movie.mp4\\0"\n')
+            find.chmod(0o755)
+            xargs = bin_dir / 'xargs'
+            xargs.write_text(
+                '#!/bin/sh\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  if [ "$1" = "-P" ]; then printf "%s" "$2" > "$FAKE_XARGS_WORKERS"; exit 0; fi\n'
+                '  shift\n'
+                'done\n'
+            )
+            xargs.chmod(0o755)
+            env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH'])
+            env['FAKE_XARGS_WORKERS'] = str(xargs_workers)
+            env['FAKE_DISK_BUDGETS'] = str(disk_budgets)
+            result = subprocess.run(['bash', str(script), '/media', '8'], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(xargs_workers.read_text(), '4')
+            self.assertEqual(disk_budgets.read_text().splitlines(),
+                             [str(4 * 64 * 1024 * 1024)])
+            result = subprocess.run(['bash', str(script), '/media', '2'], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(xargs_workers.read_text(), '2')
+            self.assertEqual(disk_budgets.read_text().splitlines(), [
+                str(4 * 64 * 1024 * 1024), str(2 * 64 * 1024 * 1024)])
+
+    def test_manual_ffprobe_fails_closed_before_find_and_xargs_on_low_disk(self):
+        script = Path(__file__).resolve().parents[1] / 'prewarm_ffprobe.sh'
+        with tempfile.TemporaryDirectory() as root:
+            find_marker = Path(root) / 'find-called'
+            xargs_marker = Path(root) / 'xargs-called'
+            bin_dir = Path(root) / 'bin'
+            bin_dir.mkdir()
+            python = bin_dir / 'python3'
+            python.write_text(
+                '#!/bin/sh\n'
+                'case "$2" in\n'
+                '  *prewarm_busy*) exit 0 ;;\n'
+                '  *disk_ready*) exit 1 ;;\n'
+                'esac\n'
+                'exit 0\n'
+            )
+            python.chmod(0o755)
+            find = bin_dir / 'find'
+            find.write_text(f'#!/bin/sh\ntouch "{find_marker}"\nexit 0\n')
+            find.chmod(0o755)
+            xargs = bin_dir / 'xargs'
+            xargs.write_text(f'#!/bin/sh\ntouch "{xargs_marker}"\nexit 0\n')
+            xargs.chmod(0o755)
+            env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH'])
+            result = subprocess.run(['bash', str(script), '/media', '8'], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 75)
+            self.assertFalse(find_marker.exists())
+            self.assertFalse(xargs_marker.exists())
+
     def test_manual_batch_stops_when_prewarm_fails(self):
         script = Path(__file__).resolve().parents[1] / 'fix_series_all.sh'
         text = script.read_text()
