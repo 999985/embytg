@@ -113,18 +113,41 @@ def requested_fills(states):
         return [item for target in targets if (item:=fill_item(connection,target))]
 
 
+def request_priorities():
+    if not LIBRARY.exists():
+        return {}
+    try:
+        with contextlib.closing(sqlite3.connect(LIBRARY.as_uri()+'?mode=ro',uri=True,timeout=2)) as connection:
+            connection.row_factory = sqlite3.Row
+            if not connection.execute("select 1 from sqlite_master where name='cat_req'").fetchone():
+                return {}
+            if not connection.execute("select 1 from sqlite_master where name='cat_req_history'").fetchone():
+                return {row['tmdb_id']: 1 for row in connection.execute("select tmdb_id from cat_req")}
+            rows = connection.execute('''select p.tmdb_id,h.stage,h.priority from cat_req p
+                join cat_req_history h on h.tmdb_id=p.tmdb_id and h.kind=p.kind and h.created=p.ts
+                where h.revision=(select max(h2.revision) from cat_req_history h2
+                    where h2.tmdb_id=h.tmdb_id and h2.kind=h.kind and h2.created=h.created)
+                  and not exists (select 1 from resource_state r
+                    where r.tmdb=p.tmdb_id and r.kind=case p.kind when 'tv' then 'episode' else 'movie' end)''')
+            return {row['tmdb_id']: 2 if row['priority']=='high' else 1
+                    for row in rows if row['stage'] in ('pending','working')}
+    except (OSError, sqlite3.Error):
+        return {}
+
+
 def candidates(items, states):
     if not states:
         return items
     return [item for item in items if states.get(str(item.get('tmdb')),{}).get('action') != 'pause']
 
 
-def prioritize(items, states, eligible):
+def prioritize(items, states, eligible, request_states=None):
     targets = {key for key,state in states.items() if state['action']=='priority'}
     requested = {key for key,state in states.items() if state['action']=='fill'}
-    if not targets and not requested:
+    request_states = request_states or {}
+    if not targets and not requested and not request_states:
         return items
-    specific, preferred, others = [], [], []
+    specific, requested_high, requested_normal, preferred, others = [], [], [], [], []
     for item in items:
         episode = f"{item.get('tmdb')}:{item.get('season')}:{item.get('ep')}"
         if episode in targets and eligible(item):
@@ -133,6 +156,9 @@ def prioritize(items, states, eligible):
             specific.append(item)
         elif str(item.get('tmdb')) in targets and eligible(item):
             preferred.append(item)
+        elif request_states.get(int(item.get('tmdb') or 0)) and eligible(item):
+            request_priority = request_states[int(item.get('tmdb') or 0)]
+            (requested_high if request_priority == 2 else requested_normal).append(item)
         else:
             others.append(item)
-    return specific + preferred + others
+    return specific + requested_high + requested_normal + preferred + others

@@ -4972,8 +4972,6 @@ def main():
     ap.add_argument("--max-attempts", type=int, default=10)
     ap.add_argument("--max-eps-scan", type=int, default=2)
     ap.add_argument("--lock-wait", type=int, default=900)
-    ap.add_argument("--claim-ttl", type=int, default=None,
-                    help="条目 claim 有效秒数；缺省使用控制面默认值")
     ap.add_argument("--source-allow", default=os.getenv("GHA_SOURCE_ALLOW", ""),
                     help="逗号分隔的源标签白名单；为空表示不限制")
     ap.add_argument("--keep-b64", default="",
@@ -4981,6 +4979,9 @@ def main():
                          "run_one 带入；控制面据此只给**字节确实在它机器上**的槽位发代传单（E612/E587）")
     ap.add_argument("--keep-list", default="",
                     help="同上，明文「文件名<TAB>字节」多行（手工调试用）")
+    ap.add_argument("--claim-ttl", type=int, default=None,
+                    help="E671：本单 claim 的 TTL（秒，写 job_claim 行）。慢号长单由 run_one"
+                         "按 systemd 墙钟+1800s 传入；不传=ITEM_TTL（默认 4h）")
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args()
     # 2026-12-14（E612）：领片任何一步用 `_keep` 之前先把清单落定 —— 台账优先级、
@@ -5613,8 +5614,10 @@ def main():
     # 排查时只能猜（cooldown？series_active？no_source？）。
     # 这里记一份直方图随 no_job 一起输出。
     skip_reasons = {}
+    request_states = catalog_controls.request_priorities() if _qkind == 'new' else None
     items = catalog_controls.prioritize(items, controls, lambda item:
-        not _aset or item.get('source_label') in _aset or item_keep_eps(item, _kall))
+        not _aset or item.get('source_label') in _aset or item_keep_eps(item, _kall),
+        request_states)
     for item in items:
         # 2026-11-14：已按"点名源是否可用"排序。撞到第一个不匹配的就停 ——
         # 继续往下试只会得到 hint_source_busy 或 no_source，前者白耗循环，

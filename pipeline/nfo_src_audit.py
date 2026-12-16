@@ -232,12 +232,17 @@ def main():
 
     wrote, failed = 0, 0
     _done_paths = set()
+    # 2026-12-16（E674）：推送目录必须在重算 detail 之前记下——apply 后 act/fb 归零，
+    # 用 detail 的 act 反推目录永远是空的（写了 18 条 NFO 却一行「推送目录」都不打印，
+    # Emby 侧 Name 停在旧占位，daily_ops 也看不到该刷哪里）。
+    _done_keys = set()
     if a.apply and todo:
         for j in todo:
             host = j["path"].replace(CTR, MNT)
             if nfo_std.write_episode_nfo_info(host, j["season"], j["ep"], j["info"]):
                 wrote += 1
                 _done_paths.add(j["path"])
+                _done_keys.add(j["key"])
             else:
                 failed += 1
     wrote_plot = 0
@@ -292,7 +297,7 @@ def main():
                                                           v["ph"], (v.get("fb_eps") or [])[:12]))
     if wrote or wrote_plot:
         print("  已写 NFO：标题 %d 条（失败 %d）｜简介 %d 条" % (wrote, failed, wrote_plot))
-        dirs = sorted({d for v in detail.values() if v.get("act") for d in v["dirs"]})
+        dirs = sorted({d for k in _done_keys for d in detail[k]["dirs"]})
         if dirs:
             print("  推送目录（nfo_name_to_emby.py --apply --series-dir）：")
             for d in dirs:
