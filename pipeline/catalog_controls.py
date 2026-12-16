@@ -5,6 +5,8 @@ from pathlib import Path
 import sqlite3
 import time
 
+import nfo_std
+
 
 STORE = Path(__file__).with_name('.catalog_controls.sqlite3')
 LIBRARY = Path('/opt/embytg/pipeline/tg.db')
@@ -70,6 +72,11 @@ def fill_item(connection, target):
                 return None
         except ValueError:
             return None
+    target_title = connection.execute('''select name from catalog_ep where tmdb_id=? and season=? and ep=?
+        union select e.title from todb_episode e join catalog c on c.todb_id=e.video_id
+        where c.tmdb_id=? and c.kind='tv' and e.season_number=? and e.episode_number=? limit 1''',
+        (tmdb, season, episode, tmdb, season, episode)).fetchone()
+    target_title = re.sub(r'\s+', '', str(target_title[0] if target_title else '')).casefold()
     folders = set()
     existing = set()
     for rel, lib, title in connection.execute("select rel,lib,title from resource_state where tmdb=? and kind='episode'",(tmdb,)):
@@ -77,6 +84,15 @@ def fill_item(connection, target):
         folder = re.search(r'/Season\s*(\d+)/',rel or '',re.I)
         if not match or (folder and int(folder[1])!=int(match[1])):
             return None
+        if int(match[2]) == episode and int(match[1]) != season and target_title:
+            try:
+                nfo = (Path('/opt/embytg/mnt/embytg') / rel).with_suffix('.nfo')
+                text = nfo.read_text(encoding='utf-8', errors='ignore')
+                found = nfo_std.title_of(text)
+            except (OSError, UnicodeError):
+                found = ''
+            if found and re.sub(r'\s+', '', found).casefold() == target_title:
+                return None
         if int(match[1])==season:
             existing.add(int(match[2]))
             folders.add((lib,title))

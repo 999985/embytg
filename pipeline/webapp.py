@@ -266,7 +266,8 @@ def api_title(qs):
             "status": status or "", "have": idx.get((tid, kind), 0),
             "files": hits[:60], "season_map": {str(k): sorted(v) for k, v in seasons_map.items()},
             "episodes": episodes,
-            "backdrop": backdrop or "", "todb": bool(todb_id), "fav": bool(fav), "req": bool(req)}
+            "backdrop": backdrop or "", "todb": bool(todb_id), "todb_id": todb_id or 0,
+            "fav": bool(fav), "req": bool(req)}
 
 
 _COV = {"ts": 0, "data": None}

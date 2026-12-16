@@ -15,6 +15,7 @@ import catalog_maintenance
 import hashlib
 import quality_gate
 import identity_notes as IDN
+import nfo_std
 
 
 _lock = threading.Lock()
@@ -363,11 +364,35 @@ def media(connection, params):
         s.ext,s.langs,quality(width,height) quality from resource_state r left join subs_emb s
         on s.item_id=r.emby_item and s.rel='/mnt/embytg/'||r.rel where tmdb=? and kind=? order by r.rel''', (ident, kind))
     for item in files:
-        item['name'] = item.pop('rel').split('/')[-1]
+        item['path'] = item.pop('rel')
+        item['name'] = item['path'].split('/')[-1]
         match = re.search(r'S(\d+)E(\d+)', item['name'], re.I)
         if match:
             item.update(season=int(match[1]), ep=int(match[2]))
     episodes = schedule(connection,'','9999-12-31',ident) if kind == 'episode' else []
+    if kind == 'episode':
+        def clean_episode_title(value):
+            return re.sub(r'\s+', '', str(value or '')).casefold()
+
+        def nfo_title(file):
+            try:
+                path = Path('/opt/embytg/mnt/embytg') / file['path']
+                text = path.with_suffix('.nfo').read_text(encoding='utf-8', errors='ignore')
+                return nfo_std.title_of(text)
+            except (OSError, UnicodeError):
+                return ''
+
+        exact = {(file.get('season'), file.get('ep')) for file in files}
+        for episode in episodes:
+            key = (episode['season'], episode['ep'])
+            if key in exact:
+                continue
+            candidates = [file for file in files if file.get('ep') == episode['ep']
+                          and file.get('season') != episode['season']
+                          and clean_episode_title(nfo_title(file)) == clean_episode_title(episode.get('name'))]
+            if len(candidates) == 1:
+                candidates[0]['catalog_season'] = episode['season']
+                candidates[0]['catalog_ep'] = episode['ep']
     attempts = rows(connection, '''select ts,season,ep,result,size,lane from source_stat
         where tmdb=? and (coalesce(season,0)>0)=? order by ts desc limit 30''',(ident,kind=='episode'))
     states = catalog_controls.snapshot('fill')[0] if kind=='episode' else {}
@@ -687,6 +712,8 @@ def personal(connection, params):
                 candidates[lane] = None
     pending = candidates.get('new') or {}
     active = {row[0] for row in connection.execute('select key from job_claim where ts+ttl>unixepoch()')}
+    has_video_table = connection.execute(
+        "select 1 from sqlite_master where type='table' and name='todb_video'").fetchone()
     for item in records:
         ident = item['tmdb']
         if action=='req':
@@ -703,15 +730,10 @@ def personal(connection, params):
                     if enabled or (item['stage'] in ('pending','working') and (count or lane=='new')):
                         item['dispatch'].append(dict(lane=lane,count=count,state=state,enabled=bool(enabled)))
             item['catalog_missing'] = not item['title']
-            try:
-                fallback = connection.execute('''select title,video_type,video_id,tmdb_id from todb_video
-                    where tmdb_id=? and title is not null and title!=''
-                    order by case when video_type=? then 0 else 1 end limit 1''',
-                    (str(ident), item['kind'])).fetchone()
-            except sqlite3.OperationalError as error:
-                if 'no such table' not in str(error).lower() or 'todb_video' not in str(error).lower():
-                    raise
-                fallback = None
+            fallback = connection.execute('''select title,video_type,video_id,tmdb_id from todb_video
+                where tmdb_id=? and title is not null and title!=''
+                order by case when video_type=? then 0 else 1 end limit 1''',
+                (str(ident), item['kind'])).fetchone() if has_video_table else None
             item['source_kind'] = fallback[1] if fallback else None
             item['source_title'] = fallback[0] if fallback else None
             item['kind_mismatch'] = bool(not item['catalog_missing'] and fallback and fallback[1] != item['kind'])

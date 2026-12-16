@@ -2317,9 +2317,12 @@ select count(*) from tree
                     continue
                 # 与 4.5 同一口径：只有「名 > 实」（虚高）才算不一致；名低实高是
                 # 保守标注，rename_by_measure 明确不改，检查也不该报 FAIL。
-                _act2 = ("2160p" if (_w2 >= 3000 or _h2 >= 1800)
-                         else "1080p" if (_w2 >= 1700 or _h2 >= 1000)
-                         else "720p" if (_w2 >= 1200 or _h2 >= 700) else "480p")
+                # E673：档位尺子只有一把（quality_gate.qual_from_dims → tier_canon，竖屏换边/
+                # 1800 宽线/1440p 行数档）。此前这里手抄 1700 宽线与 `h>=1800→2160p`，
+                # 把 1080x1920 竖屏 1080p 算成 2160p、1728x720 算成 1080p（面板与审计各一把尺子）。
+                _act2 = QG.qual_from_dims(_w2, _h2)
+                if _act2 == "SD":
+                    _act2 = "480p"
                 _m2 = re.search(r"- ?(2160p|1080p|720p|480p)\b", _it2.get("Path") or "", re.I)
                 if not _m2:
                     continue

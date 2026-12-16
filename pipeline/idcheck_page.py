@@ -25,6 +25,7 @@ DB = os.path.join(PIPE, "tg.db")
 OUT = "/opt/embytg/www/idcheck.html"
 
 import tgpipe as TP  # noqa: E402
+import quality_gate as QG  # noqa: E402  E673：档位唯一入口（tier_canon）
 
 
 def norm(s):
@@ -42,9 +43,7 @@ def movies():
         m = re.match(r"^(.+?) \((\d{4})\)", f)
         if not m:
             continue
-        tier = "2160p" if (w or 0) >= 3000 or (h or 0) >= 1800 else \
-               "1080p" if (w or 0) >= 1700 or (h or 0) >= 1000 else \
-               "720p" if (w or 0) >= 1200 or (h or 0) >= 700 else "SD"
+        tier = QG.qual_from_dims(w, h)     # E673：统一入口（竖屏换边 / 1800 宽线 / 1440p）
         out.append({"rel": rel, "title": m.group(1), "year": int(m.group(2)),
                     "min": round((dur or 0) / 60), "gb": round((size or 0) / 1e9, 2),
                     "tier": tier})
