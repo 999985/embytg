@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -88,6 +89,26 @@ def chunks(key, payload):
     return result
 
 
+def plan_totals(sizes, replacement, old_recovery_keys):
+    """返回 (peak_total, final_total) 字节数（E680 修正口径）。
+
+    peak  = 上传过程中桶的占用上限（旧 recovery 块还没删）= 现有全部 + 新块增量。
+    final = 轮转完成、删掉多余旧块之后的精确总量 = 非 recovery 对象 + 新集合。
+    旧口径把 old_recovery_keys 从基数里剔除后又按 replacement 加回来，同键
+    旧块被「既不减也不加」→ 少算 ~0.89GB（1.177GB 报成 0.344GB）：硬闸门
+    5GB 因此虚留 0.9GB，基准也会记错。
+    """
+    peak = sum(sizes.values())
+    for key, size in replacement.items():
+        if key in sizes:
+            peak += size - sizes[key]
+        else:
+            peak += size
+    final = sum(size for key, size in sizes.items() if key not in old_recovery_keys)
+    final += sum(replacement.values())
+    return peak, final
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry", action="store_true")
@@ -122,14 +143,13 @@ def main():
     replacement[MANIFEST_KEY] = 65536
     old_recovery_keys = {key for key in sizes if key == MANIFEST_KEY or
                          key.startswith(LATEST_KEY + "/") or key.startswith(PREVIOUS_KEY + "/")}
-    total = sum(size for key, size in sizes.items() if key not in old_recovery_keys)
-    for key, size in replacement.items():
-        total += size - sizes.get(key, 0)
+    peak_total, final_total = plan_totals(sizes, replacement, old_recovery_keys)
     plan = {"current": len(current), "previous": len(previous), "chunk_size": CHUNK_SIZE,
             "current_chunks": len(current_parts), "previous_chunks": len(previous_parts),
-            "planned_total_gb": total / 2**30, "hard_limit_gb": HARD_LIMIT_GB,
+            "planned_total_gb": final_total / 2**30,
+            "peak_total_gb": peak_total / 2**30, "hard_limit_gb": HARD_LIMIT_GB,
             "archive_sha256": latest["sha256"]}
-    if total / 2**30 > HARD_LIMIT_GB:
+    if peak_total / 2**30 > HARD_LIMIT_GB:
         raise RuntimeError("R2 hard limit would be exceeded: %s" % json.dumps(plan))
     if args.dry:
         print(json.dumps(plan, ensure_ascii=False, indent=2))
@@ -158,12 +178,33 @@ def main():
     stale = old_recovery_keys.difference(expected)
     for key in sorted(stale):
         delete(key)
+    # 有意新增数据集 = 基准跳变（E680）：成功且校验通过后把新总量写入配额账本，
+    # 之后 7 天涨幅从新基准起算，不再把这次扩容当成「爬升」天天报 P1。
+    baseline_gb = None
+    baseline_error = None
+    try:
+        try:
+            from . import r2_backup as _r2
+        except ImportError:
+            import r2_backup as _r2
+        baseline_gb = _r2.note_baseline(final_total / 2**30, why="recovery_r2_upload")
+        if baseline_gb is None:
+            baseline_error = "note_baseline returned None"
+    except Exception as exc:                                   # noqa: BLE001
+        baseline_error = str(exc)[:200]
     log_path = ROOT / "pipeline" / "logs" / "recovery_r2_upload.jsonl"
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "status": "uploaded", **plan}
+    if baseline_gb is not None:
+        record["baseline_gb"] = baseline_gb
+    else:
+        record["baseline_error"] = baseline_error or "unknown"
+        print("WARNING: R2 quota baseline not recorded: %s" % baseline_error,
+              file=sys.stderr)
     with log_path.open("a", encoding="utf-8") as log:
-        log.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                              "status": "uploaded", **plan}, ensure_ascii=False) + "\n")
-    print(json.dumps({"status": "uploaded", **plan}, ensure_ascii=False, indent=2))
+        log.write(json.dumps(record, ensure_ascii=False) + "\n")
+    print(json.dumps(record, ensure_ascii=False, indent=2))
     return 0
 
 

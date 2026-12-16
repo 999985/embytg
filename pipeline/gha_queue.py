@@ -70,15 +70,24 @@ def publish_auto():
     # 「随时有事可做」：一条 lane 没活就换下一条，别直接空手回去。
     # 顺序按欠活量（fill 补缺 → upgrade 洗版 → new 发现新剧）。
     job, out = None, ""
+    slow_sources = ("bangumi", "39.96.113.82", "ct.cdn.bgp")
+    source_allow = os.environ.get("GHA_SOURCE_ALLOW")
+    if not source_allow:
+        import src_guard as _SG
+        source_allow = ",".join(sorted(set(_SG.Guard(verbose=False).states) - set(slow_sources)))
     for lane in ("fill", "upgrade", "new"):
         try:
-            r = subprocess.run([sys.executable, os.path.join(HERE, "gha_next3.py"),
-                                "--lane", lane, "--run-id", rid,
-                                # 2026-11-22：--max-attempts 1 意味着「试一个系列就退出」。
-                                # 队列里有 393 部剧 / 6000 集缺口，但每次只试 1 部，
-                                # 那一部恰好无源就报 no_job —— 用户看到的「没活」就是这么来的。
-                                "--max-attempts", os.environ.get("GHA_MAX_ATTEMPTS", "8"),
-                                "--lock-wait", "120"],
+            # E681：参数表先构造再交给子进程启动，源码守卫（test_priority_sweep）要求
+            # --source-allow 与启动调用同处可见且在前——别再内联回 run([...])。
+            next_args = [sys.executable, os.path.join(HERE, "gha_next3.py"),
+                         "--lane", lane, "--run-id", rid,
+                         "--source-allow", source_allow,
+                         # 2026-11-22：--max-attempts 1 意味着「试一个系列就退出」。
+                         # 队列里有 393 部剧 / 6000 集缺口，但每次只试 1 部，
+                         # 那一部恰好无源就报 no_job —— 用户看到的「没活」就是这么来的。
+                         "--max-attempts", os.environ.get("GHA_MAX_ATTEMPTS", "8"),
+                         "--lock-wait", "120"]
+            r = subprocess.run(next_args,
                                capture_output=True, text=True, timeout=600, cwd=HERE,
                                env={**os.environ, "EMBYTG_EXTERNAL": "1",
                                     "EMBYTG_WORKER": "gha",
@@ -143,7 +152,7 @@ def publish_auto():
             # 按 GHA_PART_MB（默认1800）切片，逐段上传，teldrive 拼回整集。
             # 所以不再按体积过滤，只留一个防呆上限（默认 8GB）避免单 job 超窗口。
             _CAP = int(os.environ.get("GHA_MAX_FILE_MB", "8000")) * 1024 * 1024
-            _SLOW_SRC = ("bangumi", "39.96.113.82", "ct.cdn.bgp")
+            _SLOW_SRC = slow_sources
             if _sz > _CAP:
                 print("  跳过 %s（%.0fMB > %dMB 上限，非 Premium 号传不了）"
                       % (str(_j.get("series"))[:12], _sz / 1e6, _CAP // 1024 // 1024))

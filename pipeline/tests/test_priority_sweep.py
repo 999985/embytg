@@ -136,6 +136,16 @@ class PrioritySweep(unittest.TestCase):
             self.assertEqual(gha_queue.publish_auto(), 1)
             self.assertEqual(run.call_count, 1)
 
+    def test_publisher_filters_github_slow_sources_before_claim(self):
+        import re
+        source = Path(gha_queue.__file__).read_text(encoding='utf-8')
+        body = source[source.index('def publish_auto'):]
+        self.assertIn('slow_sources', source)
+        self.assertIn('"--source-allow", source_allow', body)
+        self.assertLess(body.index('"--source-allow", source_allow'),
+                        body.index('subprocess.run'))
+        self.assertTrue(all(name in source for name in ('bangumi', '39.96.113.82', 'ct.cdn.bgp')))
+
     def test_requested_fill_survives_empty_done_queue(self):
         request = dict(tmdb=123, series='Example', season=1, missing=[3])
         probe = Mock(return_value=dict(request, ep=3, source_label='local'))

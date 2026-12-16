@@ -5,6 +5,8 @@ from pathlib import Path
 import sqlite3
 import time
 
+import nfo_std
+
 
 STORE = Path(__file__).with_name('.catalog_controls.sqlite3')
 LIBRARY = Path('/opt/embytg/pipeline/tg.db')
@@ -86,10 +88,10 @@ def fill_item(connection, target):
             try:
                 nfo = (Path('/opt/embytg/mnt/embytg') / rel).with_suffix('.nfo')
                 text = nfo.read_text(encoding='utf-8', errors='ignore')
-                found = re.search(r'<title>\s*(.*?)\s*</title>', text, re.I | re.S)
+                found_title = nfo_std.title_of(text)
             except (OSError, UnicodeError):
-                found = None
-            if found and re.sub(r'\s+', '', found[1]).casefold() == target_title:
+                found_title = ''
+            if found_title and re.sub(r'\s+', '', found_title).casefold() == target_title:
                 return None
         if int(match[1])==season:
             existing.add(int(match[2]))

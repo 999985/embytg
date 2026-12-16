@@ -237,9 +237,7 @@ def api_title(qs):
     for (rel, size, dur, w, h) in con.execute(
             "select rel,size,dur_sec,width,height from resource_state where rel like ?", (like,)):
         hits.append({"rel": rel, "gb": round(size / 1e9, 2),
-                     "tier": ("2160p" if (w or 0) >= 3000 or (h or 0) >= 1800 else
-                              "1080p" if (w or 0) >= 1700 or (h or 0) >= 1000 else
-                              "720p" if (w or 0) >= 1200 or (h or 0) >= 700 else "SD"),
+                     "tier": QG.qual_from_dims(w, h),
                      "mbps": round((size * 8 / 1e6) / dur, 2) if dur else 0})
         m = re.search(r"S(\d+)E(\d+)", rel)
         if m:

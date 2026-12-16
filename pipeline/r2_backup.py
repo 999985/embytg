@@ -249,30 +249,65 @@ def record_peak(gb):
         pass
 
 
-def _growth_base(led, today):
-    """today 之前 GROWTH_WINDOW_DAYS 天内最早的账 → (date, peak_gb, span_days)。
+def note_baseline(gb, why=""):
+    """登记一次「有意新增数据集」后的容量新基准（E680）。
 
-    没有可比基期就返回 (None, 0.0, 0)。窗口外的老账不参与：账本保留 60 天，
-    拿 30 天前的数当「7 天涨幅」基期是另一类失真。
+    recovery v2 这类有意新增对象会让桶容量出现阶跃；把阶跃当成 7 天涨幅会
+    在旧基数滑出窗口前每天重复报 P1。新增路径在成功落地并校验后必须调用
+    本函数记下新总量，之后涨幅从最近基准起算。返回写入的基准值，失败 None。
+    """
+    try:
+        day = time.strftime("%Y-%m-%d")
+        led = load_ledger()
+        rec = led.setdefault(day, {"class_a": 0, "class_b": 0, "delete": 0,
+                                   "tick": 0, "peak_gb": 0.0})
+        rec["baseline_gb"] = round(float(gb), 4)
+        rec["baseline_why"] = str(why or "")[:120]
+        rec["peak_gb"] = max(float(rec.get("peak_gb") or 0), round(float(gb), 4))
+        led[day] = rec
+        save_ledger(led)
+        return rec["baseline_gb"]
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def _growth_base(led, today):
+    """返回 (date, peak_gb, span_days, is_baseline_reset)。
+
+    窗口内最近一次「基准重置」（baseline_gb，E680）优先：有意新增数据集后
+    的容量是阶跃不是爬升，旧基数不再充当涨幅基期。没有重置才退回窗口内
+    最早账。窗口外的老账不参与：账本保留 60 天，拿 30 天前的数当「7 天涨幅」
+    基期是另一类失真。
     """
     try:
         t0 = time.mktime(time.strptime(today, "%Y-%m-%d"))
     except Exception:                                          # noqa: BLE001
-        return None, 0.0, 0
+        return None, 0.0, 0, False
+    reset = None
     best = None
     for d, rec in led.items():
-        if not d or d >= today:
+        if not d or d > today:
             continue
         try:
             ts = time.mktime(time.strptime(d, "%Y-%m-%d"))
         except Exception:                                      # noqa: BLE001
             continue
         age = int(round((t0 - ts) / 86400.0))
-        if age < 1 or age > GROWTH_WINDOW_DAYS:
+        if age < 0 or age > GROWTH_WINDOW_DAYS:
+            continue
+        r = rec or {}
+        if r.get("baseline_gb"):
+            if reset is None or d > reset[0]:
+                reset = (d, float(r["baseline_gb"]), age)
+        if age < 1:
             continue
         if best is None or d < best[0]:
-            best = (d, float((rec or {}).get("peak_gb") or 0), age)
-    return best if best else (None, 0.0, 0)
+            best = (d, float(r.get("peak_gb") or 0), age)
+    if reset is not None:
+        return reset[0], reset[1], reset[2], True
+    if best:
+        return best[0], best[1], best[2], False
+    return None, 0.0, 0, False
 
 
 def _gb_month_estimate(led, today):
@@ -311,15 +346,16 @@ def _check_quota_health(now_gb):
             msgs.append("今日 Class A %d 次（阈值 %d）—— 疑似重试风暴或循环 bug"
                         % (ca, CLASS_A_DAILY_WARN))
 
-        base_date, base, span = _growth_base(led, today)
+        base_date, base, span, reset = _growth_base(led, today)
         if base > 0:
             abs_gb = now_gb - base
             pct = abs_gb / base * 100.0
             # 比例 + 绝对值双闸：小基数下比例天生放大，只有绝对量也上来才是真爬升。
             if pct >= GROWTH_WARN_PCT and abs_gb >= GROWTH_WARN_MIN_GB:
-                msgs.append("容量 %d 天涨 %.0f%%（%.3fGB@%s → %.3fGB@今天，+%.3fGB），"
+                head = ("容量 %d 天涨" % span) if span > 0 else "容量（基准当日）涨"
+                msgs.append("%s %.0f%%（%.3fGB@%s → %.3fGB@今天，+%.3fGB），"
                             "阈值 %d%% 且 +%.2fGB"
-                            % (span, pct, base, base_date, now_gb, abs_gb,
+                            % (head, pct, base, base_date, now_gb, abs_gb,
                                GROWTH_WARN_PCT, GROWTH_WARN_MIN_GB))
 
         est = _gb_month_estimate(led, today)
