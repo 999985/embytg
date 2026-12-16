@@ -138,7 +138,15 @@ class TestSlotReservationOwnership(unittest.TestCase):
 
     def test_run_one_releases_fill_priority_before_fallback(self):
         from pathlib import Path
-        source = Path("/opt/embytg-runner/run_one.sh").read_text(encoding="utf-8")
+        # 2026-12-16 10:37Z 起 GitHub check 每轮失败：本用例硬编码生产机路径
+        # /opt/embytg-runner/run_one.sh，CI checkout 里它在 <repo>/runner/run_one.sh。
+        # 先认仓内 runner/（生产不收这份镜像目录，自然退回本机路径）。
+        cands = [Path(__file__).resolve().parents[2] / "runner" / "run_one.sh",
+                 Path("/opt/embytg-runner/run_one.sh")]
+        run_one = next((c for c in cands if c.exists()), None)
+        if run_one is None:
+            self.skipTest("run_one.sh 既不在仓内 runner/ 也不在 /opt/embytg-runner/")
+        source = run_one.read_text(encoding="utf-8")
         fill_acquire = source.index("if ! lease_acquire fill-first; then")
         lanes_loop = source.index("for L in $LANES_ORDER; do")
         fallback = source.index('if [ "$L" = "fill" ] && [ "$SELECTED" != "1" ]; then')

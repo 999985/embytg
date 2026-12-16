@@ -54,6 +54,8 @@ def candidates(database):
     for item in failures:
         if item.get('reconciled'):
             continue
+        if (item['state'] or {}).get('action') == 'checked':
+            continue
         ident,season,episode = (item[key] for key in ('tmdb','season','ep'))
         title = f"{item['title'] or ident} S{season}E{episode}"
         lane = 'upgrade' if item.get('upgradeKey') else 'fill'

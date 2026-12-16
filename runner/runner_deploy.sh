@@ -31,13 +31,15 @@ set -euo pipefail
 
 CHECK_ONLY=0
 LOCAL_ONLY=0
+ALLOW_HEAD_DROP=0
 ARGS=()
 for a in "$@"; do
     case "$a" in
         --check|-c) CHECK_ONLY=1 ;;
         --local|-l) LOCAL_ONLY=1 ;;
+        --allow-head-drop) ALLOW_HEAD_DROP=1 ;;
         --) shift; break ;;
-        -*) echo "未知选项：$a（用法: runner_deploy.sh FILE [--local|--check] [NODE...]）" >&2; exit 2 ;;
+        -*) echo "未知选项：$a（用法: runner_deploy.sh FILE [--local|--check|--allow-head-drop] [NODE...]）" >&2; exit 2 ;;
         *) ARGS+=("$a") ;;
     esac
 done
@@ -73,8 +75,12 @@ if [ "$CHECK_ONLY" = "1" ]; then
 fi
 
 # ── 本机部署（2026-12-10 E450 复发补齐）：同目录临时名 → mv 换 inode ──────────
+# E677（E676 后续）：目标在 git 工作树且被 HEAD 跟踪时，先过基线守卫 ——
+# 待部署内容少了 HEAD 的任何一行 = 旧快照整包覆盖，默认拒绝（rc=3），
+# 显式 --allow-head-drop / DEPLOY_ALLOW_HEAD_DROP=1 才放行。
+GUARD="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/deploy_head_guard.py"
 deploy_local() {
-    local src="$1" dest="$2" d old_inode tmp new_inode
+    local src="$1" dest="$2" d old_inode tmp new_inode guard_args
     d="$(dirname "$dest")"
     if [ ! -d "$d" ]; then
         echo "本地部署失败：目标目录不存在 $d" >&2
@@ -83,6 +89,18 @@ deploy_local() {
     if [ "$(readlink -f "$src")" = "$(readlink -f "$dest" 2>/dev/null || echo "")" ]; then
         echo "本地部署跳过：源即目标（$dest）"
         return 0
+    fi
+    guard_args=("$src" "$dest")
+    if [ "$ALLOW_HEAD_DROP" = "1" ]; then
+        guard_args+=(--allow-head-drop)
+    fi
+    if [ -f "$GUARD" ]; then
+        if ! python3 "$GUARD" "${guard_args[@]}"; then
+            echo "本地部署失败：基线守卫拒绝（目标未动）$dest" >&2
+            return 1
+        fi
+    else
+        echo "警告：基线守卫缺失 $GUARD（继续，但旧快照覆盖无门禁）" >&2
     fi
     old_inode=$(stat -c %i "$dest" 2>/dev/null || echo none)
     tmp="$d/.$(basename "$dest").new.$$"
