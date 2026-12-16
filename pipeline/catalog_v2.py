@@ -396,7 +396,16 @@ def tasks(connection, now):
 
 
 def resource_token(rel, size, landed):
-    return hashlib.sha256(f'{rel}\0{size}\0{landed}'.encode()).hexdigest()
+    """Stable version key across SQLite int/real coercion and JSON numbers."""
+    try:
+        size_key = str(int(size)) if float(size).is_integer() else str(float(size))
+    except (TypeError, ValueError):
+        size_key = str(size or 0)
+    try:
+        landed_key = str(int(landed)) if float(landed).is_integer() else str(float(landed))
+    except (TypeError, ValueError):
+        landed_key = str(landed or 0)
+    return hashlib.sha256(f'{rel}\0{size_key}\0{landed_key}'.encode()).hexdigest()
 
 
 def media(connection, params):
@@ -456,7 +465,7 @@ def resource_action(database, body):
         raise LookupError('resource changed')
     with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=3)) as connection:
         connection.row_factory = sqlite3.Row
-        row = connection.execute('''select rel,size,landed_at,tmdb,kind,title,emby_at
+        row = connection.execute('''select rel,size,landed_at,tmdb,kind,title,emby_at,emby_item
             from resource_state where rel=? and size=? and landed_at=?''', (rel, size, landed)).fetchone()
     if row is None or resource_token(row['rel'], row['size'] or 0, row['landed_at'] or 0) != target:
         raise LookupError('resource changed')
@@ -470,8 +479,22 @@ def resource_action(database, body):
         passed = catalog_health.probe(files[0][1])
         return dict(ok=True, action='verify', target=target, passed=bool(passed), status='读回通过' if passed else '读回失败')
     import emby_scan
-    result = emby_scan.scan_paths(['/mnt/embytg/'+rel], timeout=60)
-    accepted = bool(result.get('Created') or result.get('Refreshed'))
+    result = {}
+    if body['action'] == 'sync':
+        result = emby_scan.scan_paths(['/mnt/embytg/'+rel], timeout=60)
+    elif body['action'] == 'metadata':
+        if not row['emby_item']:
+            raise LookupError('resource is not indexed')
+        import post_ingest
+        post_ingest.emby('/Items/%s/Refresh?Recursive=false&MetadataRefreshMode=Default' % row['emby_item'], 'POST', timeout=60)
+        result = {'Refreshed': 1, 'mode': 'episode-refresh'}
+    elif body['action'] == 'identify':
+        result = emby_scan.scan_paths(['/mnt/embytg/'+rel], timeout=60)
+        if row['emby_item']:
+            import post_ingest
+            post_ingest.emby('/Items/%s/Refresh?Recursive=false&MetadataRefreshMode=Default' % row['emby_item'], 'POST', timeout=60)
+            result['Refreshed'] = result.get('Refreshed', 0) + 1
+    accepted = body['action'] == 'metadata' or bool(result.get('Created') or result.get('Refreshed'))
     labels = {'sync':'重新同步','metadata':'刷新元数据','identify':'重新识别'}
     return dict(ok=accepted, action=body['action'], target=target, status=labels[body['action']] + ('已提交' if accepted else '未确认'), result=result,
                 scope=dict(title=row['title'] or '', path=rel, size=row['size'] or 0, kind=row['kind'], tmdb=row['tmdb'] or 0))
