@@ -464,12 +464,12 @@ class H(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
-        if u.path not in ("/", "", "/poster") and not u.path.startswith(("/api/", "/fonts/")):
+        if u.path not in ("/", "", "/v2", "/v2/", "/poster") and not u.path.startswith(("/api/", "/fonts/")):
             self.send_error(404)
             return
-        if u.path in ("/", "") and not _cookie_auth(self.headers):
+        if u.path in ("/", "", "/v2", "/v2/") and not _cookie_auth(self.headers):
             login = LOGIN_HTML.replace("__ERR__", "")
-            login = login.replace('action="/login"', 'action="/login?next=home"')
+            login = login.replace('action="/login"', 'action="/login?next=v2"')
             body = login.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -542,7 +542,7 @@ class H(http.server.SimpleHTTPRequestHandler):
                 return
             self.send_error(404)
             return
-        fname = "v2.html" if path in ("/", "") else None
+        fname = "v2.html" if path in ("/", "", "/v2", "/v2/") else None
         if fname:
             fp = os.path.join(ROOT, fname)
             if not os.path.exists(fp):
@@ -573,13 +573,14 @@ class H(http.server.SimpleHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
         if u.path == "/login":
+            next_path = (qs.get("next") or ["home"])[0]
             ln = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(ln).decode("utf-8", "ignore") if ln else ""
             form = urllib.parse.parse_qs(raw)
             given = (form.get("p") or [""])[0].strip()
             if given == PASS_CODE:
                 self.send_response(302)
-                self.send_header('Location', '/')
+                self.send_header('Location', '/v2' if next_path == 'v2' else '/')
                 # 30 天滑动：每次登录/访问都续期，超过 30 天不活动才失效
                 self.send_header("Set-Cookie",
                                  "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
@@ -588,7 +589,7 @@ class H(http.server.SimpleHTTPRequestHandler):
                 self.end_headers()
                 return
             login = LOGIN_HTML.replace("__ERR__", '<div class="err">密码不对</div>')
-            login = login.replace('action="/login"', 'action="/login?next=home"')
+            login = login.replace('action="/login"', 'action="/login?next=v2"' if next_path == 'v2' else 'action="/login?next=home"')
             body = login.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
