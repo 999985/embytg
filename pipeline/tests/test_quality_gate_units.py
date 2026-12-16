@@ -53,6 +53,26 @@ def emby_episode(size, ticks, w=3840, h=2160):
 
 
 class TestRuntimeUnitIsSeconds(unittest.TestCase):
+    def test_multi_source_selection_is_shared_and_quality_first(self):
+        low = {"Id": "low", "Bitrate": 8_000_000, "Size": 800,
+               "MediaStreams": [{"Type": "Video", "Width": 1920, "Height": 1080,
+                                  "BitRate": 8_000_000}]}
+        high = {"Id": "high", "Bitrate": 3_000_000, "Size": 300,
+                "MediaStreams": [{"Type": "Video", "Width": 3840, "Height": 1600,
+                                   "BitRate": 3_000_000}]}
+        item = {"MediaSources": [low, high], "RunTimeTicks": 9000000000}
+        self.assertEqual(QG.select_media_source(item)["Id"], "high")
+        self.assertEqual(SP.best_ms(item)["Id"], "high")
+        self.assertEqual(QG.judge_emby_item(item)["tier"], "2160p")
+
+    def test_multi_source_selection_is_stable_on_equal_scores(self):
+        first = {"Id": "first", "Bitrate": 3_000_000,
+                 "MediaStreams": [{"Type": "Video", "Width": 1920, "Height": 1080,
+                                    "BitRate": 3_000_000}]}
+        second = dict(first, Id="second")
+        item = {"MediaSources": [first, second]}
+        self.assertEqual(QG.select_media_source(item)["Id"], "first")
+
     def test_quality_of_converts_ticks_to_seconds(self):
         """RunTimeTicks=1.44e10（40 分钟）→ runtime 必须是 1440 秒。"""
         q = SP.quality_of(emby_episode(3455800482, 14400000000))

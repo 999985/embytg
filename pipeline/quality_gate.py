@@ -104,6 +104,46 @@ def first_video_stream(streams, required=()):
                  and all(stream.get(field) for field in required)), {})
 
 
+def select_media_source(item):
+    """Choose a stable authoritative source by admit status, tier, then bitrate."""
+    if isinstance(item, dict):
+        sources = item.get("MediaSources") or [{}]
+        parent_ticks = item.get("RunTimeTicks") or 0
+    else:
+        sources = item or [{}]
+        parent_ticks = 0
+    if len(sources) <= 1:
+        return sources[0] or {}
+
+    def rate(source):
+        stream = first_video_stream(source.get("MediaStreams"))
+        try:
+            bitrate = int(stream.get("BitRate") or source.get("Bitrate") or 0)
+        except (TypeError, ValueError):
+            bitrate = 0
+        if bitrate:
+            return bitrate
+        try:
+            size = int(source.get("Size") or 0)
+            ticks = int(source.get("RunTimeTicks") or parent_ticks or 0)
+        except (TypeError, ValueError):
+            size, ticks = 0, 0
+        return int(size * 8 / (ticks / 1e7)) if size and ticks else 0
+
+    def score(source):
+        stream = first_video_stream(source.get("MediaStreams"))
+        try:
+            width = int(stream.get("Width") or source.get("Width") or 0)
+            height = int(stream.get("Height") or source.get("Height") or 0)
+        except (TypeError, ValueError):
+            width, height = 0, 0
+        bitrate = rate(source)
+        verdict = judge(width, height, bitrate / 1e6 if bitrate else None)
+        return int(verdict["ok"]), int(verdict["rank"]), bitrate
+
+    return max(sources, key=score)
+
+
 # ── 分辨率判档（OR 逻辑）──────────────────────────────────────────────────
 def tier(width, height):
     """按 OR 逻辑判档 → 2160p / 1440p / 1080p / 720p / sd。
@@ -236,8 +276,7 @@ def bitrate_of_emby_item(item, probe=None, retries=2, delay=2.0):
     source ∈ {'emby','size/runtime','size/est','unknown'}
     """
     def _src():
-        ms = item.get("MediaSources") or [{}]
-        return ms[0] or {}
+        return select_media_source(item)
 
     ms = _src()
     br = ms.get("Bitrate") or item.get("Bitrate") or 0
@@ -308,9 +347,10 @@ def judge(width, height, mbps_val, line="admit"):
 
 
 def judge_emby_item(item, line="admit", probe=None, retries=2):
-    ms = (item.get("MediaSources") or [{}])[0] or {}
-    w = item.get("Width") or ms.get("Width") or 0
-    h = item.get("Height") or ms.get("Height") or 0
+    ms = select_media_source(item)
+    video = first_video_stream(ms.get("MediaStreams"))
+    w = video.get("Width") or ms.get("Width") or item.get("Width") or 0
+    h = video.get("Height") or ms.get("Height") or item.get("Height") or 0
     m, src = bitrate_of_emby_item(item, probe=probe, retries=retries)
     res = judge(w, h, m, line=line)
     res["bitrate_source"] = src
