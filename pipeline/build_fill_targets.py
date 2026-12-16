@@ -14,7 +14,7 @@
 
 - 只处理「库里已有 ≥1 集」的剧（全新剧走 new 车道，不归 fill）。
 - 跳过 Season 00（特别篇）：编号体系不同，补了会污染正片。
-- 单季集数 > 800 进入复核列表，避免凭总数推断编号。
+- 单季集数 > 800 不凭总数推断编号；只有 TMDB 集号索引完整时才算已播差集，缺索引或缺日期集继续复核。
 - `--limit-series` / `--limit-missing-per-series` 控制单轮规模，长连载剧分多轮推进。
 
 ## 用法
@@ -97,7 +97,9 @@ def _retry_state():
     if _RETRY_STATE is None:
         data = load_json(RETRY_STATE, {})
         rows = data.get("entries") if isinstance(data, dict) else {}
-        _RETRY_STATE = {str(key): dict(value) for key, value in (rows or {}).items()
+        if not isinstance(rows, dict):
+            rows = {}
+        _RETRY_STATE = {str(key): dict(value) for key, value in rows.items()
                         if isinstance(value, dict)}
     return _RETRY_STATE
 
@@ -155,10 +157,10 @@ def _retry_scan_key(tmdb_id, season, now=None):
     cached = _cache_load().get(key, {})
     cache_ts = float(cached.get("ts") or 0)
     if not row:
-        return (0, 0, cache_ts, int(tmdb_id), int(season))
+        return (0, 1, cache_ts, int(tmdb_id), int(season))
     next_retry = float(row.get("next_retry") or 0)
     if next_retry <= now:
-        return (0, 1, float(row.get("last_attempt") or 0), cache_ts,
+        return (0, 0, float(row.get("last_attempt") or 0), cache_ts,
                 int(tmdb_id), int(season))
     return (1, next_retry, int(row.get("attempts") or 0),
             int(tmdb_id), int(season))
@@ -234,10 +236,30 @@ def tmdb_season_counts(tmdb_id, season=None):
 
 
 def missing_numbers(tmdb, season, total, existing, review):
-    if total > 800:
-        review.append(dict(tmdb=tmdb, season=season, total=total))
-        return []
     dates = _cache_load().get('%d|%d' % (tmdb, season), {}).get('dates')
+    if total > 800:
+        indexed = {}
+        for number, day in (dates or {}).items():
+            try:
+                episode = int(number)
+            except (TypeError, ValueError):
+                continue
+            if episode > 0:
+                indexed[episode] = day
+        if len(indexed) != total:
+            review.append(dict(tmdb=tmdb, season=season, total=total,
+                               reason="incomplete_episode_index", indexed=len(indexed)))
+            return []
+        today = datetime.date.today().isoformat()
+        missing = sorted(episode for episode, day in indexed.items()
+                         if day and day <= today and episode not in existing)
+        undated = sorted(episode for episode, day in indexed.items()
+                         if not day and episode not in existing)
+        if undated:
+            review.append(dict(tmdb=tmdb, season=season, total=total,
+                               reason="missing_air_dates", unresolved=len(undated),
+                               sample=undated[:20]))
+        return missing
     if dates:
         today = datetime.date.today().isoformat()
         return sorted(int(number) for number, day in dates.items()
@@ -258,6 +280,8 @@ def load_have():
             continue
         sm = re.search(r"/Season\s*(\d+)", rel or "", re.I)
         season = int(sm.group(1)) if sm else int(m.group(1))
+        if season == 0:
+            continue
         ep = int(m.group(2))
         key = int(tmdb)
         s = have.setdefault(key, {"lib": (lib or "").split("/")[-1], "title": title,

@@ -1,5 +1,4 @@
 import unittest
-import unittest
 from unittest.mock import patch
 import build_fill_targets as fill
 
@@ -82,8 +81,8 @@ class FillRefresh(unittest.TestCase):
             "12|1": {"attempts": 1, "last_attempt": int(now - 100), "next_retry": int(now + 500)},
             "13|1": {"attempts": 2, "last_attempt": int(now - 200), "next_retry": int(now - 1)},
         })
-        self.assertLess(fill._retry_scan_key(14, 1, now), fill._retry_scan_key(13, 1, now))
-        self.assertLess(fill._retry_scan_key(13, 1, now), fill._retry_scan_key(12, 1, now))
+        self.assertLess(fill._retry_scan_key(13, 1, now), fill._retry_scan_key(14, 1, now))
+        self.assertLess(fill._retry_scan_key(14, 1, now), fill._retry_scan_key(12, 1, now))
 
     def test_retry_success_clears_entry(self):
         fill._mark_retry_failure("12|1", 1000)
@@ -103,7 +102,54 @@ class FillRefresh(unittest.TestCase):
         self.assertEqual(selected[0], unknown[0])
         self.assertEqual(len(selected), 5)
 
-    def test_long_review(self):
+    def test_long_review_without_complete_episode_index(self):
         review = []
+        self.cache['12|1']['dates'] = {'1': '2000-01-01'}
         self.assertEqual(fill.missing_numbers(12, 1, 820, set(), review), [])
-        self.assertEqual(review, [dict(tmdb=12, season=1, total=820)])
+        self.assertEqual(review, [dict(tmdb=12, season=1, total=820,
+                                       reason='incomplete_episode_index', indexed=1)])
+
+    def test_long_season_fills_only_confirmed_aired_episode_numbers(self):
+        self.cache['12|1'] = {'counts': {'1': 801},
+                              'dates': {str(number): '2000-01-01' for number in range(1, 802)}}
+        review = []
+        missing = fill.missing_numbers(12, 1, 801, {1, 4, 800}, review)
+        self.assertEqual(missing[:3], [2, 3, 5])
+        self.assertNotIn(801, {1, 4, 800})
+        self.assertEqual(len(missing), 798)
+        self.assertEqual(review, [])
+
+    def test_long_season_keeps_missing_undated_episodes_in_review(self):
+        dates = {str(number): '2000-01-01' for number in range(1, 802)}
+        dates['801'] = None
+        self.cache['12|1'] = {'counts': {'1': 801}, 'dates': dates}
+        review = []
+        missing = fill.missing_numbers(12, 1, 801, set(), review)
+        self.assertEqual(len(missing), 800)
+        self.assertNotIn(801, missing)
+        self.assertEqual(review, [dict(tmdb=12, season=1, total=801,
+                                       reason='missing_air_dates', unresolved=1, sample=[801])])
+
+    def test_load_have_excludes_season_zero_specials(self):
+        from unittest.mock import patch
+        class Connection:
+            def execute(self, query):
+                class Cursor:
+                    def fetchall(self):
+                        return [(12, 'TV', 'Example', 'TV/Example/Season 00/Example S00E01.mp4'),
+                                (12, 'TV', 'Example', 'TV/Example/Season 01/Example S01E01.mp4')]
+                return Cursor()
+            def close(self):
+                pass
+        with patch.object(fill.sqlite3, 'connect', return_value=Connection()):
+            got = fill.load_have()
+        self.assertEqual(got[12]['eps'], {1: {1}})
+        self.assertNotIn(0, got[12]['eps'])
+
+    def test_long_season_does_not_guess_when_index_has_duplicate_episode_numbers(self):
+        self.cache['12|1'] = {'counts': {'1': 801},
+                              'dates': {str(number): '2000-01-01' for number in range(1, 801)}}
+        review = []
+        self.assertEqual(fill.missing_numbers(12, 1, 801, set(), review), [])
+        self.assertEqual(review[0]['reason'], 'incomplete_episode_index')
+        self.assertEqual(review[0]['indexed'], 800)
