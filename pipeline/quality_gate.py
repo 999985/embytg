@@ -36,7 +36,7 @@
 ## 码率来源
 
 台账 `resource_state.dur_sec` 全库 0 行有值（实测），不走台账。
-优先级：Emby `MediaSources[0].Bitrate`（实测）> Size/RunTimeTicks > Size/估算时长。
+优先级：选中 MediaSource 的 `Bitrate`（实测）> Size/RunTimeTicks > Size/估算时长。
 Emby 对新入库文件的 Bitrate 有延迟：空值时**不要直接否决**，先触发探测重试，
 仍无值再降级 Size ÷ 时长估算。
 
@@ -132,6 +132,7 @@ def select_media_source(item):
 
     def score(source):
         stream = first_video_stream(source.get("MediaStreams"))
+        has_video = bool(stream)
         try:
             width = int(stream.get("Width") or source.get("Width") or 0)
             height = int(stream.get("Height") or source.get("Height") or 0)
@@ -139,7 +140,7 @@ def select_media_source(item):
             width, height = 0, 0
         bitrate = rate(source)
         verdict = judge(width, height, bitrate / 1e6 if bitrate else None)
-        return int(verdict["ok"]), int(verdict["rank"]), bitrate
+        return int(has_video), int(verdict["ok"]), int(verdict["rank"]), bitrate
 
     return max(sources, key=score)
 

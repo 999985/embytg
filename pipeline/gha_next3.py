@@ -1107,7 +1107,7 @@ def strip_lib(lib):
 
 
 def ext_of(episode):
-    c = str(((episode.get("MediaSources") or [{}])[0]).get("Container")
+    c = str(SP.best_ms(episode).get("Container")
             or episode.get("Container") or "").lower()
     if "mkv" in c:
         return ".mkv"

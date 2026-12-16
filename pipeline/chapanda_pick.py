@@ -65,7 +65,7 @@ def probe(item):
             return None
         target = arr[0]
     d = C.api("/Items/%s/PlaybackInfo" % target["Id"], UserId=C.UID)
-    m = (d.get("MediaSources") or [None])[0]
+    m = QG.select_media_source(d)
     if not m:
         return None
     video = QG.first_video_stream(m.get("MediaStreams"))

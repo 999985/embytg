@@ -66,7 +66,7 @@ def pick(n, kind=""):
 
 
 def probe_item(base, tok, it):
-    ms = (it.get("MediaSources") or [{}])[0]
+    ms = QG.select_media_source(it)
     url = "%s/Videos/%s/stream?static=true&api_key=%s&MediaSourceId=%s" % (
         base, it["Id"], tok, ms.get("Id") or "")
     req = urllib.request.Request(url, headers={
@@ -239,7 +239,7 @@ def run(a):
     for it in pick(a.n, a.kind):
         if not disk_ready(64 << 20):
             break
-        source = (it.get('MediaSources') or [{}])[0]
+        source = QG.select_media_source(it)
         video = QG.first_video_stream(source.get('MediaStreams'))
         tier = tier_canon(video['Width'], video['Height']) if video.get('Width') and video.get('Height') else 'unknown'
         x = probe_item(base, tok, it)

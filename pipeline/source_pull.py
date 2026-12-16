@@ -1577,7 +1577,7 @@ def resolve_all(g, series, season, ep, host_pref=None, tmdb=0, year=0):
         if not hit:
             continue
         e = _best_episode_version(hit, tmdb, season, ep, label=st.label)
-        ms = (e.get("MediaSources") or [{}])[0]
+        ms = best_ms(e)
         size = ms.get("Size") or 0
         print("  ✓ %-24s 命中 E%d  %s  %s" % (st.label, ep, human(size), e.get("Name")))
         out.append((st, e, size))
@@ -1742,7 +1742,7 @@ def resolve_series_season(g, series, season, exclude=None, max_hosts=0, year=0,
                 continue
             rows.append({
                 "ep": int(ep), "episode": e, "size": int(
-                    ((e.get("MediaSources") or [{}])[0].get("Size") or 0)),
+                    (best_ms(e).get("Size") or 0)),
                 "quality": quality_of(e),
             })
         if rows:
@@ -1857,7 +1857,7 @@ def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
                 continue
             rows.append({
                 "season": int(season), "ep": int(ep), "episode": e,
-                "size": int(((e.get("MediaSources") or [{}])[0].get("Size") or 0)),
+                "size": int(best_ms(e).get("Size") or 0),
                 "quality": quality_of(e),
             })
         if rows:
@@ -1914,7 +1914,7 @@ def resolve(g, series, season, ep, host_pref=None, exclude=None, notes=None,
                 notes.append((st.label, "ep_missing"))
             continue
         e = _best_episode_version(hit, tmdb, season, ep, label=st.label)
-        ms = (e.get("MediaSources") or [{}])[0]
+        ms = best_ms(e)
         size = ms.get("Size") or 0
         print("  ✓ %-24s 命中 E%d  %s  %s" % (st.label, ep, human(size), e.get("Name")))
         return st, e, size

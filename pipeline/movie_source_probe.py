@@ -7,7 +7,7 @@
     有没有更好的拷贝**。没有这个测量就动手建自动洗版通道，可能是空转。
 
 判据（与剧集同一套）：
-    码率 = MediaSources[0].Size / RunTimeTicks；档位按宽度优先（tgpipe.parse_quality）
+    码率 = 选中 MediaSource 的 Size / RunTimeTicks；档位按宽度优先（tgpipe.parse_quality）
     只有 新码率 ≥ 旧码率 × 1.3（同/优编码）或 × 1.8（编码不占优）才算「值得换」
 
 用法：
@@ -289,7 +289,8 @@ def search_movie(src, title, year):
         py = int(it.get("ProductionYear") or 0)
         if year and py and abs(py - int(year)) > 1:
             continue
-        ms = (it.get("MediaSources") or [{}])[0]
+        import quality_gate as QG
+        ms = QG.select_media_source(it)
         size = int(ms.get("Size") or 0)
         ticks = int(it.get("RunTimeTicks") or ms.get("RunTimeTicks") or 0)
         dur = ticks / 1e7 if ticks else 0
@@ -297,7 +298,6 @@ def search_movie(src, title, year):
         # 分辨率在 MediaStreams 里的视频流上，不在 MediaSources 顶层
         # （实测 aaa.yusen6 的列表只给 Size/RunTimeTicks，Width/Height 全空，
         #  于是 34Mbps 的 1080p Remux 被当成 SD）。
-        import quality_gate as QG
         _vs = QG.first_video_stream(ms.get("MediaStreams"))
         w = int(ms.get("Width") or it.get("Width") or _vs.get("Width") or 0)
         h = int(ms.get("Height") or it.get("Height") or _vs.get("Height") or 0)
@@ -332,7 +332,8 @@ def detail_of(src, item_id):
         d = json.loads(raw)
     except Exception:                                      # noqa: BLE001
         return {}
-    ms = (d.get("MediaSources") or [{}])[0]
+    import quality_gate as QG
+    ms = QG.select_media_source(d)
     return {"width": int(ms.get("Width") or d.get("Width") or 0),
             "height": int(ms.get("Height") or d.get("Height") or 0),
             "container": (d.get("Container") or ms.get("Container") or "").lower(),

@@ -369,7 +369,7 @@ PLAYABLE_TYPES = ("Movie", "Episode", "Video")
 def _media_ready(items):
     """把条目分成「有媒体信息」和「空壳」两组。
 
-    空壳 = MediaSources[0].Size==0 或 MediaStreams 为空。Emby 会给它一个 ItemId、
+    空壳 = 选中 MediaSource 的 Size==0 或 MediaStreams 为空。Emby 会给它一个 ItemId、
     库里也看得见，但播不了、没有宽高/时长 —— 下游 A1/A2/片长校验全部跳过它。
 
     只判可播放条目（Movie/Episode/Video）。Series/Season/BoxSet 这类容器条目
@@ -381,7 +381,8 @@ def _media_ready(items):
         itype = (it.get("Type") or "").strip()
         if itype and itype not in PLAYABLE_TYPES:
             continue
-        ms = (it.get("MediaSources") or [{}])[0]
+        import quality_gate as QG
+        ms = QG.select_media_source(it)
         if int(ms.get("Size") or 0) > 0 and (ms.get("MediaStreams") or []):
             ready.append(it.get("Id"))
         else:

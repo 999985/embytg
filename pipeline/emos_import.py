@@ -7,7 +7,7 @@
   · `/Items?SearchTerm=` 直接 502，但 `/Users/{uid}/Items?searchTerm=` 正常；
   · 条目 id 是虚拟 id（`vl-` / `ve-`），`/Videos/{id}/stream` 全 404；
   · 真正可下载的地址只在 `POST /Items/{id}/PlaybackInfo` 返回的
-    `MediaSources[0].DirectStreamUrl`（`/emya/video?server=emos&media_id=…`）。
+    选中 MediaSource 的 `DirectStreamUrl`（`/emya/video?server=emos&media_id=…`）。
 实测该地址支持 Range（206），4MB/0.58s ≈ 7.2 MB/s。
 
 内容质量（航海王 E01 实测）：2880x2160 HEVC 7.5Mbps 1.40GB，
@@ -118,7 +118,7 @@ class Emos:
     def direct_url(self, item_id):
         d = self._req("/Items/%s/PlaybackInfo" % item_id, {"UserId": self.uid},
                       data={}, method="POST")
-        ms = (d.get("MediaSources") or [{}])[0]
+        ms = QG.select_media_source(d)
         path = ms.get("DirectStreamUrl") or ""
         return (BASE + path) if path else "", ms
 
@@ -732,7 +732,7 @@ def main():
 
     if a.list:
         for it in eps_list[:5] + eps_list[-2:]:
-            ms = (it.get("MediaSources") or [{}])[0]
+            ms = QG.select_media_source(it)
             q, w, h = quality_of(ms)
             print("   E%-4s %-22s %-6s %sx%s %.2fGB" % (
                 it.get("IndexNumber"), (it.get("Name") or "")[:22], q, w, h,
@@ -745,17 +745,17 @@ def main():
     # 后者每集 13GB，1342 集要 17TB，本机只剩 35GB 磁盘 —— 全量洗版必须设体积上限。
     # 默认 6GB：能容纳 2-4GB 的高码率 4K，挡住 remux。
     _cap = float(os.environ.get("EMOS_MAX_GB", "6"))
-    _over = [it for it in todo if ((it.get("MediaSources") or [{}])[0].get("Size") or 0) / 1e9 > _cap]
+    _over = [it for it in todo if (QG.select_media_source(it).get("Size") or 0) / 1e9 > _cap]
     if _over:
         print("  超过 %.0fGB 上限的 %d 集已跳过（remux 不参与洗版）" % (_cap, len(_over)))
     todo = [it for it in todo
-            if ((it.get("MediaSources") or [{}])[0].get("Size") or 0) / 1e9 <= _cap]
+            if (QG.select_media_source(it).get("Size") or 0) / 1e9 <= _cap]
     todo = todo[: a.limit]
     print("  本次处理 %d 集" % len(todo))
 
     if not a.apply:
         for it in todo:
-            ms = (it.get("MediaSources") or [{}])[0]
+            ms = QG.select_media_source(it)
             q, w, h = quality_of(ms)
             print("   [dry] E%s %s %s %.2fGB" % (it.get("IndexNumber"), q, h, (ms.get("Size") or 0)/1e9))
         return 0

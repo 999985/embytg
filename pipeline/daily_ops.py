@@ -987,7 +987,7 @@ def main():
             with _ur.urlopen("%s/Items?%s&api_key=%s" % (_b, _q, _tk), timeout=120) as _f:
                 _items = (json.loads(_f.read()) or {}).get("Items") or []
             for _it in _items:
-                _ms = (_it.get("MediaSources") or [{}])[0]
+                _ms = QG.select_media_source(_it)
                 _d3 = (_it.get("RunTimeTicks") or 0) / 1e7
                 _sz3 = _ms.get("Size") or 0
                 if not _d3 or not _sz3:
@@ -1064,7 +1064,7 @@ def main():
             EMBY + "/Items?" + _q2 + "&api_key=" + TOKEN, timeout=60).read())
         _low, _fresh = [], []
         for _it in _d2.get("Items") or []:
-            _ms = (_it.get("MediaSources") or [{}])[0]
+            _ms = QG.select_media_source(_it)
             _dur = (_it.get("RunTimeTicks") or 0) / 1e7
             _sz = _ms.get("Size") or 0
             if not _dur or not _sz:
@@ -2309,7 +2309,7 @@ select count(*) from tree
                 break
             for _it2 in _its2:
                 _tot2 += 1
-                _ms2 = (_it2.get("MediaSources") or [{}])[0]
+                _ms2 = QG.select_media_source(_it2)
                 video = QG.first_video_stream(_ms2.get("MediaStreams"))
                 _w2 = video.get("Width") or 0
                 _h2 = video.get("Height") or 0
