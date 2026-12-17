@@ -170,17 +170,11 @@ def library(connection, params, now, section):
     search = params.get('q',[''])[0].casefold()
     records = index['items']
     facets = {field:Counter(value for item in records for value in item[field]) for field in ('qualities','codecs','flags','libs')}
-    # State totals are calculated from the complete index before tab, search,
-    # sort, or state filters are applied.  The UI uses these values for the
-    # filter pills, so they must remain stable while the selected result set
-    # changes.
-    states=dict(has_resource=sum(bool(item['have']) for item in records),
-                no_resource=sum(not item['have'] for item in records),
+    states=dict(no_resource=sum(not item['have'] for item in records),
                 missing=sum(item['kind']=='tv' and item['eps_total']>0 and item['missing_eps']>0 for item in records),
                 unsynced=sum(item['have']>item.get('synced',0) for item in records),
                 low_quality=sum('低码率' in item['flags'] for item in records),
-                multi_version=sum('多版本' in item['flags'] for item in records),
-                mixed_quality=sum('画质混合' in item['flags'] for item in records),
+                multi_version=sum(bool({'多版本','画质混合'}&set(item['flags'])) for item in records),
                 probe=sum('探测不全' in item['flags'] for item in records),
                 complete=sum(bool(item['have']) and item.get('synced')==item['have'] and
                               (item['kind']!='tv' or not item['eps_total'] or not item['missing_eps']) for item in records))
@@ -206,13 +200,11 @@ def library(connection, params, now, section):
     if state:
         def matches_state(item):
             flags=set(item['flags'])
-            return {'has_resource':bool(item['have']),
-                    'no_resource':not item['have'],
+            return {'no_resource':not item['have'],
                     'missing':item['kind']=='tv' and item['eps_total']>0 and item['missing_eps']>0,
                     'unsynced':item['have']>item.get('synced',0),
                     'low_quality':'低码率' in flags,
-                    'multi_version':'多版本' in flags,
-                    'mixed_quality':'画质混合' in flags,
+                    'multi_version':bool({'多版本','画质混合'}&flags),
                     'probe':'探测不全' in flags,
                     'complete':bool(item['have']) and item.get('synced')==item['have'] and (item['kind']!='tv' or not item['eps_total'] or not item['missing_eps'])}.get(state,True)
         records=[item for item in records if matches_state(item)]
@@ -479,6 +471,13 @@ def media(connection, params):
                 if str(candidate.get('tmdb')) == str(ident):
                     key = episode_key(candidate)
                     upgrades[key] = dict(upgrade=rules.get(key),quality=candidate.get('target_quality'))
+            # Keep the latest revision visible even when a target is currently
+            # reset and therefore absent from the automatic candidate list.
+            # The detail action must submit that revision or a valid manual
+            # click would be rejected as a stale write (409).
+            for key, state in rules.items():
+                if key.startswith(f'{ident}:') and key not in upgrades:
+                    upgrades[key] = dict(upgrade=state, quality='2160p')
         except (OSError,ValueError,KeyError):
             upgrades = None
     return dict(files=files, episodes=sorted(episodes,key=lambda row:(row['season'],row['ep'])),attempts=attempts,fills=fills,upgrades=upgrades)
@@ -689,6 +688,10 @@ def control_action(database, body):
             title = catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
         else:
             title = next((item.get('series') or target for item in queue_data(lane)['items'] if str(item.get('tmdb'))==target),None)
+            if not title and database and lane in ('new','fill'):
+                with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
+                    row = connection.execute("select title from catalog where tmdb_id=? and kind='tv'",(int(target),)).fetchone()
+                title = row[0] if row else None
     if not title:
         raise LookupError
     return catalog_controls.record(lane,target,title,action,note.strip(),revision)
@@ -748,13 +751,22 @@ def queue_page(params, connection=None):
         if source:
             reasons.append('来源 '+source+(' · 冷却或停用' if source in cooled else ''))
         rule=row_rule(row) or {}
-        if rule.get('action') in ('pause','priority','fill'):
-                reasons.append({'pause':'已暂停','priority':'优先','fill':'指定补集'}[rule['action']])
+        # The card already renders the active rule as a compact tag. Keep the
+        # explanatory line for source/cooldown/claim context so the same rule
+        # is not printed twice in the queue center.
+        forced_fill = rule.get('action') == 'fill' and ':' in str(rule.get('target') or '')
+        if forced_fill:
+            reasons.insert(0, '指定补集将优先尝试')
+        series_priority = rule.get('action') == 'priority' and ':' not in str(rule.get('target') or '')
+        if series_priority:
+            reasons.insert(0, '整剧候补将优先尝试')
         for identity,worker in claims:
             if identity and identity[0]==ident and (not season or identity[1]==season and identity[2] in episodes):
                 reasons.append(f'S{identity[1]}E{identity[2]} 已由 {worker} 领取')
         delays = blocked.get((ident,season),{})
         for episode in [number for number in episodes if number in delays][:3]:
+            if forced_fill and f'{ident}:{season}:{episode}' == str(rule.get('target')):
+                continue
             seconds = float(delays[episode]['next_check'])-time.time()
             reasons.append(f'E{episode} 冷却剩余 {max(1,int(seconds/60)+1)} 分钟')
         return ' · '.join(reasons) or '候选中，领取时核对来源和节点额度'

@@ -1383,6 +1383,8 @@ def emby_effective_episodes(item):
                 ep = int(episode.get("IndexNumber"))
             except (TypeError, ValueError):
                 continue
+            # Season 0 is the official specials season and follows the same
+            # claim, path and finish protocol as regular seasons.
             if season < 0 or ep <= 0:
                 continue
             local = os.path.normpath(P.emby_path_to_local(episode.get("Path") or ""))
@@ -5665,9 +5667,10 @@ def main():
         else:
             items = [item for item in items if upgrade_cool_key(item) not in _hot]
         sweep_path = priority_path(a.lane, _rid)
-        forced_items = [item for item in items if any(
-            f"{item.get('tmdb')}:{item.get('season')}:{ep}" in _forced_fill_keys
-            for ep in item.get('missing') or [])]
+        forced_items = [item for item in items
+                        if str(item.get('tmdb')) in _series_priority_targets
+                        or any(f"{item.get('tmdb')}:{item.get('season')}:{ep}" in _forced_fill_keys
+                               for ep in item.get('missing') or [])]
         items, sweep_keys, seen = sweep_pending(items, sweep_path, max_bytes)
         if forced_items:
             forced_ids = {id(item) for item in forced_items}

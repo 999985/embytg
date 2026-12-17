@@ -118,7 +118,7 @@ def plan(limit_series=60):
         except Exception:                                          # noqa: BLE001
             continue
         want = {s["season_number"]: s["episode_count"] for s in meta.get("seasons", [])
-                if (s.get("season_number") or 0) > 0}
+                if (s.get("season_number") or 0) >= 0}
         for sn, eps in ds.items():
             if sn not in want or not want[sn]:
                 continue

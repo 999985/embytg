@@ -82,7 +82,7 @@ def _tmdb(path, **q):
 
 
 def fetch_show(tid, seasons):
-    """抓一部剧的全部正季（1..seasons，跳过 0 特别篇）。返回 (rows, states)。"""
+    """抓完整正季（1..seasons）；特别篇由 TODB 权威表提供。"""
     rows, states = [], []
     for n in range(1, seasons + 1):
         try:

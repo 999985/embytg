@@ -1853,7 +1853,8 @@ def resolve_series_all(g, series, exclude=None, max_hosts=0, year=0,
             season = e.get("ParentIndexNumber")
             if ep is None or season is None:
                 continue
-            if int(season) <= 0 or int(ep) <= 0:
+            # Season 0 is the official specials season.
+            if int(season) < 0 or int(ep) <= 0:
                 continue
             rows.append({
                 "season": int(season), "ep": int(ep), "episode": e,
