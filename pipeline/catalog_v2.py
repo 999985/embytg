@@ -621,9 +621,10 @@ def control_action(database, body):
             title = catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
         elif action=='priority' and re.fullmatch(r'[1-9]\d*:[1-9]\d*:[1-9]\d*',target):
             tmdb,season,episode = target.split(':')
-            if not database:
-                name = next((row.get('series') or tmdb for row in queue_data(lane)['items'] if episode_key(row)==target),None)
-            elif body.get('failure'):
+            if body.get('failure'):
+                if not database:
+                    raise LookupError
+
                 with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
                     connection.row_factory = sqlite3.Row
                     name = next((row['title'] or tmdb for row in recent_failures(connection,int(time.time()))
@@ -632,6 +633,13 @@ def control_action(database, body):
                 name = next((row.get('series') or tmdb for row in
                              (queue_data(lane)['items'] + catalog_controls.requested_upgrades(catalog_controls.snapshot(lane)[0]))
                              if episode_key(row)==target),None)
+            if not name:
+                if database:
+                    with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
+                        row=connection.execute("select title from catalog where tmdb_id=? and kind='tv'",(tmdb,)).fetchone()
+                        name=row[0] if row else None
+                if not name:
+                    raise LookupError
             title = f'{name} S{season}E{episode}' if name else None
         else:
             raise ValueError
@@ -1068,3 +1076,5 @@ def query(database, section, params):
                 connection.execute('begin')
                 _snapshot.update(overview(connection, now))
             return _snapshot.copy()
+
+

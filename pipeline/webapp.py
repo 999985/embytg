@@ -505,7 +505,9 @@ class H(http.server.SimpleHTTPRequestHandler):
                                'control-tower': lambda params: catalog_control_tower.collect(DB)}
                     if section == 'library' and (qs.get('state') or [''])[0] == 'has_resource':
                         qs = dict(qs)
-                        qs['tab'] = ['media']
+                        current_tab = (qs.get('tab') or ['all'])[0]
+                        if current_tab not in ('movie','tv'):
+                            qs['tab'] = ['media']
                     payload = readers[section](qs) if section in readers else catalog_v2.query(DB, section, qs)
                 except (ValueError, KeyError, OverflowError):
                     self.send_error(400)

@@ -156,13 +156,6 @@ def report(database,params):
     with store(database) as connection:
         with reader(database) as source:
             claims = source.execute('select worker,run_id,ts+ttl from job_claim where ts+ttl>unixepoch()').fetchall()
-        try:
-            stage_map = catalog_v2.job_stages([dict(run_id=run_id) for worker,run_id,expires in claims], detailed=False)
-            terminal = {'indexed','download_stage_failed','upload_failed','closed','cancelled'}
-            stage_map = {run: [dict(x, stage=x.get('stage')) for x in values] for run,values in stage_map.items()}
-            claims = [claim for claim in claims if not stage_map.get(claim[1]) or stage_map[claim[1]][-1].get('stage') not in terminal]
-        except Exception:
-            pass
         gates = {}
         for worker,ident,expires in claims:
             row = connection.execute('select * from gates where run=?',(ident,)).fetchone()
@@ -197,3 +190,4 @@ def report(database,params):
 
 if __name__=='__main__':
     print(checkpoint(Path(__file__).with_name('tg.db'),*sys.argv[1:]))
+

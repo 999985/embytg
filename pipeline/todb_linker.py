@@ -6,7 +6,8 @@ import unicodedata
 def _norm(value):
     value = unicodedata.normalize("NFKC", str(value or ""))
     value = re.sub(r"\s*\((?:\d{4}|未知|unknown)\)\s*$", "", value, flags=re.I)
-    return re.sub(r"\s+", "", value).casefold()
+    value = re.sub(r"[\s\-_·:：,.，。！？!?“”\"'’()（）\[\]【】]", "", value)
+    return value.casefold()
 
 
 def _year(value):
@@ -60,6 +61,15 @@ def _candidate_rows(connection, catalog):
     if candidates:
         return candidates
     year = _year(catalog["date"])
+    # A library catalog title can contain a year while its original title is
+    # blank. Try normalized title candidates before requiring the year.
+    title_targets = {_norm(catalog.get("title")), _norm(catalog.get("orig_title"))}
+    title_targets.discard("")
+    if title_targets:
+        rows = _rows(connection, "select video_id,video_type,title,origin_title,year,date_air,tmdb_id from todb_video where lower(video_type)=?", (kind,))
+        title_matches = [row for row in rows if _norm(row.get("title")) in title_targets or _norm(row.get("origin_title")) in title_targets]
+        if title_matches:
+            return title_matches
     if not year:
         return []
     values = [str(catalog.get(field) or "").strip() for field in ("orig_title", "title")]
