@@ -471,6 +471,13 @@ def media(connection, params):
                 if str(candidate.get('tmdb')) == str(ident):
                     key = episode_key(candidate)
                     upgrades[key] = dict(upgrade=rules.get(key),quality=candidate.get('target_quality'))
+            # Keep the latest revision visible even when a target is currently
+            # reset and therefore absent from the automatic candidate list.
+            # The detail action must submit that revision or a valid manual
+            # click would be rejected as a stale write (409).
+            for key, state in rules.items():
+                if key.startswith(f'{ident}:') and key not in upgrades:
+                    upgrades[key] = dict(upgrade=state, quality='2160p')
         except (OSError,ValueError,KeyError):
             upgrades = None
     return dict(files=files, episodes=sorted(episodes,key=lambda row:(row['season'],row['ep'])),attempts=attempts,fills=fills,upgrades=upgrades)
@@ -740,8 +747,9 @@ def queue_page(params, connection=None):
         if source:
             reasons.append('来源 '+source+(' · 冷却或停用' if source in cooled else ''))
         rule=row_rule(row) or {}
-        if rule.get('action') in ('pause','priority','fill'):
-                reasons.append({'pause':'已暂停','priority':'优先','fill':'指定补集'}[rule['action']])
+        # The card already renders the active rule as a compact tag. Keep the
+        # explanatory line for source/cooldown/claim context so the same rule
+        # is not printed twice in the queue center.
         for identity,worker in claims:
             if identity and identity[0]==ident and (not season or identity[1]==season and identity[2] in episodes):
                 reasons.append(f'S{identity[1]}E{identity[2]} 已由 {worker} 领取')
