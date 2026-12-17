@@ -35,6 +35,7 @@ import catalog_repairs
 import catalog_infra
 import catalog_health
 import catalog_control_tower
+import catalog_todb_library
 import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
 
 PORT = 8899
@@ -494,6 +495,9 @@ class H(http.server.SimpleHTTPRequestHandler):
                         return self.send_error(403)
                     if section == 'requests':
                         return self.send_error(404)
+                    if section == 'todb-library':
+                        self._json(catalog_todb_library.query(DB, qs))
+                        return
                     if section == 'events':
                         return catalog_admin.stream(self, DB)
                     readers = {'task-center': lambda params: catalog_tasks.report(DB,params),
@@ -503,12 +507,21 @@ class H(http.server.SimpleHTTPRequestHandler):
                                'health': lambda params: catalog_health.report(DB, params),
                                'audit': lambda params: catalog_admin.audit(DB, params),
                                'control-tower': lambda params: catalog_control_tower.collect(DB)}
-                    if section == 'library' and (qs.get('state') or [''])[0] == 'has_resource':
+                    if section == 'library':
                         qs = dict(qs)
+                        state = (qs.get('state') or [''])[0]
                         current_tab = (qs.get('tab') or ['all'])[0]
-                        if current_tab not in ('movie','tv'):
+                        if state == 'has_resource' and current_tab not in ('movie','tv'):
                             qs['tab'] = ['media']
+                            qs.pop('state', None)
+                        elif state in ('multi_version','mixed_quality'):
+                            qs['flags'] = ['多版本' if state == 'multi_version' else '画质混合']
+                            qs.pop('state', None)
                     payload = readers[section](qs) if section in readers else catalog_v2.query(DB, section, qs)
+                    if section == 'library' and isinstance(payload, dict) and isinstance(payload.get('states'), dict):
+                        flags = (payload.get('facets') or {}).get('flags') or {}
+                        payload['states']['multi_version'] = flags.get('多版本', 0)
+                        payload['states']['mixed_quality'] = flags.get('画质混合', 0)
                 except (ValueError, KeyError, OverflowError):
                     self.send_error(400)
                     return

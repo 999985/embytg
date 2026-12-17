@@ -241,7 +241,11 @@ def prioritize(items, states, eligible):
         episode = f"{item.get('tmdb')}:{item.get('season')}:{item.get('ep')}"
         if episode in targets and eligible(item):
             specific.append(item)
-        elif requested and any(f"{item.get('tmdb')}:{item.get('season')}:{number}" in requested for number in item.get('missing') or []) and eligible(item):
+        # A targeted fill must be placed ahead of automatic candidates even
+        # when the queue item has no source label yet.  Source availability is
+        # checked again by the claimant; using the source filter here made a
+        # valid S/E rule appear active while it stayed behind auto work.
+        elif requested and any(f"{item.get('tmdb')}:{item.get('season')}:{number}" in requested for number in item.get('missing') or []):
             specific.append(item)
         elif str(item.get('tmdb')) in targets and eligible(item):
             preferred.append(item)
