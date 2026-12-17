@@ -22,6 +22,8 @@ import time
 ENV = "/opt/embytg-runner/runner.env"
 SEALED = "/opt/embytg-runner/runner.env.sealed"
 LOG = "/opt/embytg/pipeline/logs/session_guard.log"
+PROD_LOG = LOG                      # 生产默认路径（E675/E692 测试进程守卫比较用）
+LOG_ENV = "TG_SESSION_GUARD_LOG"    # 用例/排查把日志指到临时文件
 SKIP_HEARTBEAT_SEC = float(os.environ.get("SESSION_GUARD_SKIP_HEARTBEAT_SEC", "21600"))
 
 
@@ -51,8 +53,15 @@ def allowed_slots(sealed_keys, remote):
 
 
 def log(msg):
-    os.makedirs(os.path.dirname(LOG), exist_ok=True)
-    with open(LOG, "a", encoding="utf-8") as f:
+    p = os.environ.get(LOG_ENV) or LOG
+    try:
+        import quality_gate as _QG
+        if _QG.refuse_prod_log("session_guard", LOG_ENV, PROD_LOG, p):
+            return
+    except Exception:                                  # noqa: BLE001
+        pass                                           # 守卫故障不改记账行为
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "a", encoding="utf-8") as f:
         f.write("%s %s\n" % (time.strftime("%F %T"), msg))
 
 

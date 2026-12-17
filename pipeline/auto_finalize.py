@@ -71,6 +71,8 @@ BK = os.path.join(ROOT, "backup")
 STATE_F = os.path.join(BK, "finalize_state.json")
 LATEST = os.path.join(BK, "LATEST.json")
 LOG = os.path.join(BK, "auto_finalize.log")
+PROD_LOG = LOG                      # 生产默认路径（E675/E692 测试进程守卫比较用）
+LOG_ENV = "TG_AUTO_FINALIZE_LOG"    # 用例/排查把日志指到临时文件
 LOCK = os.path.join(BK, ".auto_finalize.lock")
 
 EMBY = cfg("emby_url")
@@ -222,8 +224,15 @@ BACKUP_FILES.append((ROOT + "/AgentCommunication.log", "docs/AgentCommunication.
 def log(msg):
     line = "[%s] %s" % (datetime.now().strftime("%F %T"), msg)
     print(line, flush=True)
+    p = os.environ.get(LOG_ENV) or LOG
     try:
-        with open(LOG, "a", encoding="utf-8") as f:
+        import quality_gate as _QG
+        if _QG.refuse_prod_log("auto_finalize", LOG_ENV, PROD_LOG, p):
+            return
+    except Exception:                                  # noqa: BLE001
+        pass                                           # 守卫故障不改记账行为
+    try:
+        with open(p, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception:
         pass

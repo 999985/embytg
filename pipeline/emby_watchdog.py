@@ -36,6 +36,8 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.environ.get("EMBYTG_CONFIG") or "/opt/embytg/config.json"
 LOG = os.path.join(HERE, "logs", "emby_watchdog.jsonl")
+PROD_LOG = LOG                      # 生产默认路径（E675/E692 测试进程守卫比较用）
+LOG_ENV = "TG_EMBY_WATCHDOG_LOG"    # 用例/排查把日志指到临时文件
 RECHECK_S = int(os.environ.get("EMBY_WATCHDOG_RECHECK_S", "20"))
 WAIT_S = int(os.environ.get("EMBY_WATCHDOG_WAIT_S", "120"))
 LOCK_OWNER = "emby-watchdog"
@@ -88,8 +90,15 @@ def _cfg():
 
 def log(**kw):
     kw["ts"] = time.strftime("%F %T")
-    os.makedirs(os.path.dirname(LOG), exist_ok=True)
-    with open(LOG, "a", encoding="utf-8") as f:
+    p = os.environ.get(LOG_ENV) or LOG
+    try:
+        import quality_gate as _QG
+        if _QG.refuse_prod_log("emby_watchdog", LOG_ENV, PROD_LOG, p):
+            return
+    except Exception:                                  # noqa: BLE001
+        pass                                           # 守卫故障不改记账行为
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "a", encoding="utf-8") as f:
         f.write(json.dumps(kw, ensure_ascii=False) + "\n")
 
 

@@ -43,6 +43,8 @@ sys.path.insert(0, HERE)
 MNT = "/opt/embytg/mnt/embytg"
 STATE_F = os.path.join(HERE, ".series_nfo_heal.json")
 LOG_F = os.path.join(HERE, "logs", "series_nfo_heal.log")
+PROD_LOG = LOG_F                      # 生产默认路径（E675/E692 测试进程守卫比较用；LOG_F 可被用例改属性）
+LOG_ENV = "TG_SERIES_NFO_HEAL_LOG"    # 用例/排查把日志指到临时文件
 HEAL_COOLDOWN_H = float(os.getenv("SERIES_NFO_COOLDOWN_H", "6"))
 PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql",
         "-U", "teldrive", "-d", "teldrive", "-Atq", "-F", "|"]
@@ -63,16 +65,23 @@ select lv2.lib||'|'||lv2.n2 from lv2
 
 def log(msg):
     line = "%s %s" % (time.strftime("%F %T"), msg)
-    os.makedirs(os.path.dirname(LOG_F), exist_ok=True)
+    p = os.environ.get(LOG_ENV) or LOG_F
+    try:
+        import quality_gate as _QG
+        if _QG.refuse_prod_log("series_nfo_heal", LOG_ENV, PROD_LOG, p):
+            return
+    except Exception:                                  # noqa: BLE001
+        pass                                           # 守卫故障不改记账行为
+    os.makedirs(os.path.dirname(p), exist_ok=True)
     # 2026-12-12：stdout 已是这份日志时不要写第二遍（单元 StandardOutput=append 同一路径）。
     # 实测同一秒同一行出现 2 遍（49.9% 的行），判据同 stall_watch.py。
     try:
-        if os.stat(LOG_F).st_ino == os.fstat(sys.stdout.fileno()).st_ino:
+        if os.stat(p).st_ino == os.fstat(sys.stdout.fileno()).st_ino:
             print(line, flush=True)
             return
     except Exception:                                      # noqa: BLE001
         pass
-    with open(LOG_F, "a", encoding="utf-8") as fh:
+    with open(p, "a", encoding="utf-8") as fh:
         fh.write(line + "\n")
     print(line, flush=True)
 

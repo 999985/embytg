@@ -13,6 +13,7 @@
 import argparse
 import datetime
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -21,12 +22,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cspt_watch as W  # noqa: E402
 
 LOG = Path(__file__).resolve().parent / "logs" / "cspt_sign.log"
+PROD_LOG = LOG                      # 生产默认路径（E675/E692 测试进程守卫比较用）
+LOG_ENV = "TG_CSPT_SIGN_LOG"        # 用例/排查把日志指到临时文件
 STATE = Path(__file__).resolve().parent / ".cspt_sign_state.json"
 
 
 def log(msg):
     line = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
-    with LOG.open("a", encoding="utf-8") as f:
+    p = os.environ.get(LOG_ENV) or LOG
+    try:
+        import quality_gate as _QG
+        if _QG.refuse_prod_log("cspt_sign", LOG_ENV, PROD_LOG, p):
+            return
+    except Exception:                                  # noqa: BLE001
+        pass                                           # 守卫故障不改记账行为
+    with open(p, "a", encoding="utf-8") as f:
         f.write(line + "\n")
     print(line)
 

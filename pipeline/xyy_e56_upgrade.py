@@ -23,6 +23,8 @@ sys.path.insert(0, "/opt/embytg-runner")
 HERE = "/opt/embytg/pipeline"
 RUNNER = "/opt/embytg-runner"
 LOG = os.path.join(HERE, "logs", "xyy_e56_upgrade.log")
+PROD_LOG = LOG                      # 生产默认路径（E675/E692 测试进程守卫比较用）
+LOG_ENV = "TG_XY_E56_UPGRADE_LOG"   # 用例/排查把日志指到临时文件
 NAME = "喜羊羊与灰太狼之羊羊小心愿 S01E56 - 1080p.mp4"
 FOLDER = "TV/国产剧/喜羊羊与灰太狼之羊羊小心愿 (2014) {tmdb=121084}/Season 01"
 REL = FOLDER + "/" + NAME
@@ -38,7 +40,14 @@ WORK = os.path.join(RUNNER, "work", "xyy_e56")
 def log(msg):
     line = "[%s] %s" % (time.strftime("%F %T"), msg)
     print(line, flush=True)
-    with open(LOG, "a", encoding="utf-8") as f:
+    p = os.environ.get(LOG_ENV) or LOG
+    try:
+        import quality_gate as _QG
+        if _QG.refuse_prod_log("xyy_e56_upgrade", LOG_ENV, PROD_LOG, p):
+            return
+    except Exception:                                  # noqa: BLE001
+        pass                                           # 守卫故障不改记账行为
+    with open(p, "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
 

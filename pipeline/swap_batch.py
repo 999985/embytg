@@ -63,6 +63,8 @@ def _logdir():
 
 
 LOG = os.environ.get("SWAP_BATCH_LOG") or os.path.join(HERE, "logs", "swap_batch.log")
+PROD_LOG = os.path.join(HERE, "logs", "swap_batch.log")   # 生产默认路径（E692 守卫比较用）
+LOG_ENV = "SWAP_BATCH_LOG"   # 已有 env：用例/排查把日志指到临时文件
 STATE = os.environ.get("SWAP_BATCH_STATE") or os.path.join(
     HERE, "state", "swap_batch_result_%s.json" % time.strftime("%Y%m%d_%H%M"))
 
@@ -73,9 +75,16 @@ RATIO = 1.3
 def log(msg):
     line = "[%s] %s" % (time.strftime("%H:%M:%S"), msg)
     print(line, flush=True)
+    p = os.environ.get(LOG_ENV) or LOG
     try:
-        os.makedirs(os.path.dirname(LOG), exist_ok=True)
-        with open(LOG, "a", encoding="utf-8") as f:
+        import quality_gate as _QG
+        if _QG.refuse_prod_log("swap_batch", LOG_ENV, PROD_LOG, p):
+            return
+    except Exception:                                  # noqa: BLE001
+        pass                                           # 守卫故障不改记账行为
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except OSError:
         pass

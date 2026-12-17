@@ -33,6 +33,8 @@ import quality_gate as QG
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "tg.db")
 LOG = os.path.join(HERE, "logs", "lowq_replace.log")
+PROD_LOG = LOG                      # 生产默认路径（E675/E692 测试进程守卫比较用）
+LOG_ENV = "TG_LOWQ_REPLACE_LOG"     # 用例/排查把日志指到临时文件
 OUT = os.path.join(HERE, "logs", "lowq_replace_result_%s.json" % time.strftime("%Y%m%d_%H%M"))
 FLOOR = QG.STOCK_MIN_MBPS   # E592：达标线唯一真源
 
@@ -80,8 +82,11 @@ def low_movies():
 def log(msg):
     line = "%s %s" % (time.strftime("%H:%M:%S"), msg)
     print(line, flush=True)
-    os.makedirs(os.path.dirname(LOG), exist_ok=True)
-    with open(LOG, "a", encoding="utf-8") as f:
+    p = os.environ.get(LOG_ENV) or LOG
+    if QG.refuse_prod_log("lowq_replace_batch", LOG_ENV, PROD_LOG, p):
+        return
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
 

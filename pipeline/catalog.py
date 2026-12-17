@@ -11,7 +11,7 @@ EMOS /video 的模型其实很简单：
 我们照这个模型做：
   catalog  表：tmdb_id + type + 标题 + 日期 + 海报 + 简介 + 来源
   资源数   ：拿 resource_state 里的 {tmdb=N} 直接数（电影=文件数，剧=集数）
-  收藏/求片：fav / request 两张小表，点一下就落库
+  收藏：fav 表，点一下就落库
 
 用法：
   python3 catalog.py --sync            # 从 TMDB 拉热门/即将上映/在播 + 补库里已有的元数据
@@ -41,7 +41,6 @@ create table if not exists catalog(
   primary key(tmdb_id, kind));
 create index if not exists idx_catalog_kind on catalog(kind);
 create table if not exists cat_fav(tmdb_id integer, kind text, ts real, primary key(tmdb_id,kind));
-create table if not exists cat_req(tmdb_id integer, kind text, ts real, note text, primary key(tmdb_id,kind));
 """
 
 
@@ -200,9 +199,7 @@ def stats():
     print("  catalog: %d" % c.execute("select count(*) from catalog").fetchone()[0])
     for k in ("movie", "tv"):
         print("   %-5s %d" % (k, c.execute("select count(*) from catalog where kind=?", (k,)).fetchone()[0]))
-    print("  收藏 %d / 求片 %d" % (
-        c.execute("select count(*) from cat_fav").fetchone()[0],
-        c.execute("select count(*) from cat_req").fetchone()[0]))
+    print("  收藏 %d" % c.execute("select count(*) from cat_fav").fetchone()[0])
     c.close()
 
 

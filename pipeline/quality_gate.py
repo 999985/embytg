@@ -429,6 +429,29 @@ def _blocked_in_test(env_key, default_path):
     return None
 
 
+def refuse_prod_log(name, env_key, prod_path, path):
+    """E675/E692（2026-12-16/17）：测试进程不许把假现场写进生产日志。
+
+    判据（E675 四模块同口径，唯一实现）：解析后的路径 == 生产默认路径 且
+    unittest/pytest 在跑 → 返回拒绝说明（同时写 stderr）；其余返回 None。
+    env/模块属性 显式指到临时文件的用例照常写（E505 依赖这点）。
+    """
+    try:
+        if os.path.abspath(str(path)) != os.path.abspath(str(prod_path)):
+            return None
+        if not in_test_process():
+            return None
+    except Exception:                                      # noqa: BLE001
+        return None
+    msg = ("%s: 测试进程拒绝写生产日志 %s（%s 未设置；用例请把 %s 指到临时文件）"
+           % (name, path, env_key, env_key))
+    try:
+        sys.stderr.write(msg + "\n")
+    except Exception:                                      # noqa: BLE001
+        pass
+    return msg
+
+
 def log_reject(kind, name, size, dur, qual, mbps_val, extra=""):
     """被闸门拦下的都留痕，方便事后看「是不是误杀」。"""
     p = os.environ.get("QG_REJECT_LOG") or "/opt/embytg/pipeline/logs/quality_gate.jsonl"

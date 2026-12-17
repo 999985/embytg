@@ -33,6 +33,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 AUTOFIX = os.path.join(HERE, "autofix.py")
 LOCK = os.path.join(HERE, "ops_lock.py")
 LOG = os.path.join(HERE, "logs", "autofix_watch.log")
+PROD_LOG = LOG                      # 生产默认路径（E675/E692 测试进程守卫比较用）
+LOG_ENV = "TG_AUTOFIX_WATCH_LOG"    # 用例/排查把日志指到临时文件
 OWNER = "autofix-watch"
 
 # 白名单**不再手抄**：直接取 autofix.CHECKS 的键。
@@ -70,9 +72,16 @@ LABEL = {
 
 
 def log(rec):
-    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    p = os.environ.get(LOG_ENV) or LOG
+    try:
+        import quality_gate as _QG
+        if _QG.refuse_prod_log("autofix_watch", LOG_ENV, PROD_LOG, p):
+            return
+    except Exception:                                  # noqa: BLE001
+        pass                                           # 守卫故障不改记账行为
+    os.makedirs(os.path.dirname(p), exist_ok=True)
     rec["ts"] = time.strftime("%F %T")
-    with open(LOG, "a", encoding="utf-8") as f:
+    with open(p, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 

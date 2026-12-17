@@ -24,6 +24,8 @@ import urllib.error
 HERE = "/opt/embytg/pipeline"
 RUNNER = "/opt/embytg-runner"
 LOG = os.path.join(HERE, "logs", "venom3_ingest.log")
+PROD_LOG = LOG                      # 生产默认路径（E675/E692 测试进程守卫比较用）
+LOG_ENV = "TG_VENOM3_INGEST_LOG"    # 用例/排查把日志指到临时文件
 NAME = "毒液：最后一舞 (2024) {tmdb=912649} - 2160p.mp4"
 FOLDER = "Movies/动作片/毒液：最后一舞 (2024) {tmdb=912649}"
 REL = FOLDER + "/" + NAME
@@ -38,7 +40,14 @@ SID = [""]
 def log(msg):
     line = "[%s] %s" % (time.strftime("%F %T"), msg)
     print(line, flush=True)
-    with open(LOG, "a", encoding="utf-8") as f:
+    p = os.environ.get(LOG_ENV) or LOG
+    try:
+        import quality_gate as _QG
+        if _QG.refuse_prod_log("venom3_ingest", LOG_ENV, PROD_LOG, p):
+            return
+    except Exception:                                  # noqa: BLE001
+        pass                                           # 守卫故障不改记账行为
+    with open(p, "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
 
