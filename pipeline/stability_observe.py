@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import datetime as dt
 import json
 import os
 import shutil
@@ -83,12 +84,12 @@ def hermes_state() -> dict:
             with sqlite3.connect(uri, uri=True, timeout=5) as connection:
                 rows = connection.execute(
                     "select status,coalesce(delivery_outcome,'none'),count(*) "
-                    "from executions where started_at>=datetime('now','-1 day') group by 1,2"
+                    "from executions where julianday(started_at)>=julianday('now')-1 group by 1,2"
                 ).fetchall()
                 result["runs_24h"] = {"|".join((str(a), str(b))): count for a, b, count in rows}
                 result["failures_24h"] = connection.execute(
                     "select count(*) from executions where status='failed' "
-                    "and started_at>=datetime('now','-1 day')"
+                    "and julianday(started_at)>=julianday('now')-1"
                 ).fetchone()[0]
         except Exception as error:  # noqa: BLE001
             result["db_error"] = type(error).__name__
@@ -109,6 +110,7 @@ def sample() -> dict:
     hermes = hermes_state()
     return {
         "ts": int(time.time()),
+        "ts_iso": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "units": {unit: service_state(unit) for unit in UNITS},
         "failed_units": [line.split()[0].lstrip("●") for line in failed.splitlines() if line.split()],
         "disk_root": disk.splitlines()[-1] if disk else "unknown",

@@ -26,6 +26,7 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+from todb_linker import link_catalog_todb
 DB = os.path.join(HERE, "tg.db")
 
 COLS = {
@@ -257,6 +258,7 @@ def run_parallel(workers=8, batch=200):
                     fail += 1
         c.commit()
         print("  ok=%d fail=%d (%.1fs)" % (done, fail, time.time() - t0))
+    link_catalog_todb(c, verbose=True)
     print("  done: ok=%d fail=%d" % (done, fail))
     c.close()
 
@@ -289,6 +291,7 @@ def run(limit, loop):
         if not loop:
             break
     print("  完成：补 %d 条、失败 %d 条" % (done, fail))
+    link_catalog_todb(c, verbose=True)
     print("  剩余未补 %d" % c.execute("select count(*) from catalog where enriched is null").fetchone()[0])
     c.close()
 

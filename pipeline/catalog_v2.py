@@ -325,8 +325,12 @@ def followup(connection, now):
                     if pattern.search(Path(row[0] or '').name)]
         copies = [sync for rel,sync,landed in versions]
         item.update(copies=len(copies),synced=sum(bool(sync) for sync in copies),state=states.get(item['target']))
-        item['reconciled'] = bool(copies and all(copies) and item['category'] in ('媒体库同步','入库登记')
-                                  and max(landed or 0 for rel,sync,landed in versions)>=item['ts']-1800)
+        # A failure can be logged while post-ingest is still finalizing the
+        # same episode. Once a matching version is registered and synced, it is
+        # resolved regardless of the failure category or exact timestamp gap.
+        item['reconciled'] = bool(copies and all(copies))
+        if item['reconciled']:
+            item['reconciled_note'] = '已检测到登记并同步的资源，失败记录自动核销'
         if item['queue']=='upgrade' and re.fullmatch(r'[1-9]\d*:[1-9]\d*:[1-9]\d*',key):
             item.update(upgradeKey=key,upgrade=upgrades.get(key),paused=upgrades.get(str(item['tmdb']),{}).get('action')=='pause')
         elif not copies and item['queue']!='upgrade' and catalog_controls.fill_item(connection,key):
@@ -367,6 +371,10 @@ def active_jobs(connection, now):
     stages = job_stages(entries, detailed=True)
     for entry in entries:
         entry['stages'] = stages[entry['run_id']]
+        terminal={'索引完成','获取失败','上传失败','登记收尾中','已取消'}
+        last_stage=entry['stages'][-1]['label'] if entry['stages'] else ''
+        if last_stage in terminal:
+            continue
         run = entry.pop('run_id')
         entry.update(transfer(run, entry['worker'], entry['ts'], now))
         key = entry.pop('key')
@@ -389,7 +397,16 @@ def tasks(connection, now):
     names = {row['worker'] for row in workers}
     active = {job['worker'] for job in jobs}
     paused = {key for key,state in states.items() if state['action']=='pause'}
-    channels = [dict(name=name,state=states.get(name),busy=name in active,paused=name in paused)
+    slots={}
+    try:
+        import node_registry
+        for node in node_registry.nodes():
+            for slot in node.get('lanes',[]):
+                slots['slot'+str(slot)]=node.get('name')
+    except Exception:
+        pass
+    channels = [dict(name=name,state=states.get(name),busy=name in active,paused=name in paused,
+                     node=slots.get(name))
                 for name in sorted((names | active | paused) - {None,''}, key=lambda name:(name not in paused,name not in active,name))]
     failures, resolutions = followup(connection, now)
     return dict(jobs=jobs, workers=workers, channels=channels, changes=changes, timestamp=now, history=history(),failures=failures,resolutions=resolutions)
@@ -585,7 +602,9 @@ def control_action(database, body):
                 tmdb, season, episode = map(int,target.split(':'))
                 with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
                     row = connection.execute('select title from catalog where tmdb_id=? and kind=\'tv\'',(tmdb,)).fetchone()
-                title = f'{row[0] if row else tmdb} S{season}E{episode}'
+                    episode_row = connection.execute('select name from catalog_ep where tmdb_id=? and season=? and ep=?',(tmdb,season,episode)).fetchone()
+                ep_name = episode_row[0] if episode_row and episode_row[0] else ''
+                title = f'{row[0] if row else tmdb} S{season}E{episode}'+(f' · {ep_name}' if ep_name else '')
         elif action=='fill':
             with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
                 item = catalog_controls.fill_item(connection,target)
