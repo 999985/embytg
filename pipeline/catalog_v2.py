@@ -170,7 +170,8 @@ def library(connection, params, now, section):
     search = params.get('q',[''])[0].casefold()
     records = index['items']
     facets = {field:Counter(value for item in records for value in item[field]) for field in ('qualities','codecs','flags','libs')}
-    states=dict(no_resource=sum(not item['have'] for item in records),
+    states=dict(has_resource=sum(bool(item['have']) for item in records),
+                no_resource=sum(not item['have'] for item in records),
                 missing=sum(item['kind']=='tv' and item['eps_total']>0 and item['missing_eps']>0 for item in records),
                 unsynced=sum(item['have']>item.get('synced',0) for item in records),
                 low_quality=sum('低码率' in item['flags'] for item in records),
@@ -200,7 +201,8 @@ def library(connection, params, now, section):
     if state:
         def matches_state(item):
             flags=set(item['flags'])
-            return {'no_resource':not item['have'],
+            return {'has_resource':bool(item['have']),
+                    'no_resource':not item['have'],
                     'missing':item['kind']=='tv' and item['eps_total']>0 and item['missing_eps']>0,
                     'unsynced':item['have']>item.get('synced',0),
                     'low_quality':'低码率' in flags,

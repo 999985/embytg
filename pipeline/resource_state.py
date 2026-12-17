@@ -381,8 +381,21 @@ def _stage_swap(c):
         old_notes = {p: n for p, n in cc.execute(
             "SELECT path, note FROM resource_state WHERE coalesce(note,'')<>''").fetchall()}
         cc.execute("DROP TABLE IF EXISTS resource_state_old")
+        # SQLite revalidates every trigger when ALTER TABLE renames a table.
+        # Legacy catalog-link triggers can contain references to catalog columns
+        # absent from the active catalog schema, so a valid resource_state swap
+        # would fail before touching the replacement table. Preserve and restore
+        # those triggers in the same transaction around the rename.
+        catalog_triggers = cc.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL "
+            "AND (sql LIKE '%catalog.eps_total%' OR sql LIKE '%catalog.seasons%')"
+        ).fetchall()
+        for trigger_name, _ in catalog_triggers:
+            cc.execute("DROP TRIGGER IF EXISTS %s" % trigger_name)
         cc.execute("ALTER TABLE resource_state RENAME TO resource_state_old")
         cc.execute("ALTER TABLE resource_state_new RENAME TO resource_state")
+        for _, trigger_sql in catalog_triggers:
+            cc.execute(trigger_sql)
         cc.execute("DROP TABLE resource_state_old")
         # 把换表前抓到的 note 还回去（新表里为空才写，避免覆盖本次扫描新写的）
         if old_notes:
