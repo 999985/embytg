@@ -203,11 +203,6 @@ def main():
         if w:
             print("  [%d/%d] %s (%s) +%d 集 (跳过 %d)"
                   % (i, len(vids), str(title)[:24], year, w, s), flush=True)
-    try:
-        import todb_linker
-        todb_linker.link_catalog_todb(con, verbose=True)
-    except Exception as exc:
-        print("关联收尾失败：%s" % exc, file=sys.stderr)
     con.close()
     print("完成：写入 %d 集，跳过 %d 集，用时 %.0fs"
           % (total_w, total_s, time.time() - t0))

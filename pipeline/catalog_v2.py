@@ -356,7 +356,7 @@ def job_stages(entries, detailed=False):
             placeholders = ','.join('?' for run in runs)
             for run,stage,stamp in ledger.execute(f'select run_id,stage,ts from events where run_id in ({placeholders}) order by ts,rowid',tuple(runs)):
                 if stage in STAGES:
-                    event = dict(label=STAGES[stage],ts=stamp)
+                    event = dict(label=STAGES[stage],ts=stamp,stage=stage)
                     if detailed:
                         event.update(taskId=run,stage=stage)
                     result[run].append(event)
@@ -371,8 +371,8 @@ def active_jobs(connection, now):
     stages = job_stages(entries, detailed=True)
     for entry in entries:
         entry['stages'] = stages[entry['run_id']]
-        terminal={'索引完成','获取失败','上传失败','登记收尾中','已取消'}
-        last_stage=entry['stages'][-1]['label'] if entry['stages'] else ''
+        terminal={'indexed','download_stage_failed','upload_failed','closed','cancelled'}
+        last_stage=entry['stages'][-1].get('stage') if entry['stages'] else ''
         if last_stage in terminal:
             continue
         run = entry.pop('run_id')
@@ -466,7 +466,8 @@ def media(connection, params):
     if kind=='episode':
         try:
             rules = catalog_controls.snapshot('upgrade')[0]
-            for candidate in queue_data('upgrade')['items']:
+            candidates=queue_data('upgrade')['items']+catalog_controls.requested_upgrades(rules)
+            for candidate in candidates:
                 if str(candidate.get('tmdb')) == str(ident):
                     key = episode_key(candidate)
                     upgrades[key] = dict(upgrade=rules.get(key),quality=candidate.get('target_quality'))
@@ -615,6 +616,13 @@ def control_action(database, body):
             title = catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
         else:
             raise ValueError
+    elif lane=='upgrade' and ':' in target and action in ('priority','reset'):
+        if action=='reset': title=catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
+        else:
+            tmdb,season,ep=map(int,target.split(':'))
+            with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as c:
+                row=c.execute("select title from catalog where tmdb_id=? and kind='tv'",(tmdb,)).fetchone()
+            title=f'{row[0] if row else tmdb} S{season}E{ep}'
     elif lane=='upgrade' and ':' in target:
         if action=='reset':
             title = catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
@@ -699,6 +707,11 @@ def queue_page(params, connection=None):
         return None
     if lane == 'new':
         for item in catalog_controls.requested_priorities(states):
+            if search in str(item.get('series')).casefold() or search in str(item.get('tmdb')):
+                if not any(episode_key(row) == episode_key(item) for row in matches):
+                    matches.insert(0,item)
+    if lane == 'upgrade':
+        for item in catalog_controls.requested_upgrades(states):
             if search in str(item.get('series')).casefold() or search in str(item.get('tmdb')):
                 if not any(episode_key(row) == episode_key(item) for row in matches):
                     matches.insert(0,item)

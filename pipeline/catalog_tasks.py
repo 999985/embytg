@@ -158,8 +158,9 @@ def report(database,params):
             claims = source.execute('select worker,run_id,ts+ttl from job_claim where ts+ttl>unixepoch()').fetchall()
         try:
             stage_map = catalog_v2.job_stages([dict(run_id=run_id) for worker,run_id,expires in claims], detailed=False)
-            terminal = {'索引完成','获取失败','上传失败','登记收尾中','已取消'}
-            claims = [claim for claim in claims if not stage_map.get(claim[1]) or stage_map[claim[1]][-1]['label'] not in terminal]
+            terminal = {'indexed','download_stage_failed','upload_failed','closed','cancelled'}
+            stage_map = {run: [dict(x, stage=x.get('stage')) for x in values] for run,values in stage_map.items()}
+            claims = [claim for claim in claims if not stage_map.get(claim[1]) or stage_map[claim[1]][-1].get('stage') not in terminal]
         except Exception:
             pass
         gates = {}

@@ -89,8 +89,13 @@ def link_catalog_todb(connection, tmdb_ids=None, verbose=False):
     catalogs = _rows(connection,
         "select tmdb_id,kind,title,orig_title,date,seasons,eps_total,todb_id from catalog " + where,
         args)
+    if not catalogs:
+        return {"catalog_links": 0, "todb_tmdb_links": 0}
     linked_catalog = 0
     linked_todb = 0
+    affected_tmdb = {int(row["tmdb_id"]) for row in catalogs}
+    # Update only catalog rows associated with these affected ids; daily sync
+    # must not rescan the full local cache of ~380k TODB entries.
     for catalog in catalogs:
         kind = str(catalog["kind"] or "").lower()
         tmdb = int(catalog["tmdb_id"])

@@ -6,7 +6,6 @@ import fcntl
 import datetime as dt
 import json
 import os
-import shutil
 import sqlite3
 import subprocess
 import time
@@ -17,6 +16,7 @@ PIPELINE = Path(os.environ.get("EMBYTG_PIPELINE", "/opt/embytg/pipeline"))
 HERMES_DB = Path(os.environ.get("HERMES_EXECUTIONS_DB", "/root/.hermes/cron/executions.db"))
 HERMES_JOBS = Path(os.environ.get("HERMES_JOBS_JSON", "/root/.hermes/cron/jobs.json"))
 OUTPUT = Path(os.environ.get("STABILITY_OBSERVE_LOG", str(PIPELINE / "logs/stability_observe.jsonl")))
+START_FILE = Path(os.environ.get("STABILITY_OBSERVE_START", str(PIPELINE / "state/stability_observe_started_at")))
 UNITS = (
     "embytg-autoops.service", "embytg-finalize.service", "embytg-runner.service",
     "embytg-runner@2.service", "embytg-web.service", "embytg-rsscan.timer",
@@ -78,18 +78,41 @@ def hermes_state() -> dict:
         result["jobs_paused"] = sum(not bool(row.get("enabled")) for row in rows)
     except Exception as error:  # noqa: BLE001
         result["jobs_error"] = type(error).__name__
+    try:
+        START_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if not START_FILE.exists():
+            first_sample = None
+            if OUTPUT.is_file():
+                try:
+                    for line in OUTPUT.open(encoding="utf-8"):
+                        if line.strip():
+                            first_sample = int(json.loads(line).get("ts") or 0)
+                            break
+                except Exception:  # noqa: BLE001
+                    first_sample = None
+            START_FILE.write_text(str(first_sample or int(time.time())), encoding="ascii")
+        observer_start = int(START_FILE.read_text(encoding="ascii").strip())
+        result["observer_started_at"] = observer_start
+    except Exception as error:  # noqa: BLE001
+        result["observer_start_error"] = type(error).__name__
+        observer_start = int(time.time())
     if HERMES_DB.is_file():
         try:
             uri = HERMES_DB.resolve().as_uri() + "?mode=ro"
             with sqlite3.connect(uri, uri=True, timeout=5) as connection:
                 rows = connection.execute(
                     "select status,coalesce(delivery_outcome,'none'),count(*) "
-                    "from executions where julianday(started_at)>=julianday('now')-1 group by 1,2"
+                    "from executions where started_at>=datetime('now','-1 day') group by 1,2"
                 ).fetchall()
                 result["runs_24h"] = {"|".join((str(a), str(b))): count for a, b, count in rows}
                 result["failures_24h"] = connection.execute(
                     "select count(*) from executions where status='failed' "
                     "and julianday(started_at)>=julianday('now')-1"
+                ).fetchone()[0]
+                result["failures_since_observer"] = connection.execute(
+                    "select count(*) from executions where status='failed' "
+                    "and julianday(started_at)>=julianday(?)",
+                    (dt.datetime.fromtimestamp(observer_start).astimezone().isoformat(timespec="seconds"),)
                 ).fetchone()[0]
         except Exception as error:  # noqa: BLE001
             result["db_error"] = type(error).__name__
@@ -110,7 +133,6 @@ def sample() -> dict:
     hermes = hermes_state()
     return {
         "ts": int(time.time()),
-        "ts_iso": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "units": {unit: service_state(unit) for unit in UNITS},
         "failed_units": [line.split()[0].lstrip("●") for line in failed.splitlines() if line.split()],
         "disk_root": disk.splitlines()[-1] if disk else "unknown",

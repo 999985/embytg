@@ -26,7 +26,6 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from todb_linker import link_catalog_todb
 DB = os.path.join(HERE, "tg.db")
 
 COLS = {
@@ -175,6 +174,7 @@ def _fetch(tid, kind, d=None):
         date = d.get("first_air_date") or ""
     return dict(tid=tid, kind=kind, genres=genres, vote=float(d.get("vote_average") or 0),
                 runtime=runtime, seasons=seasons, eps=eps, status=d.get("status") or "",
+                orig_title=d.get("original_name") or d.get("original_title") or "",
                 lang=d.get("original_language") or "", tagline=(d.get("tagline") or "")[:200],
                 backdrop=d.get("backdrop_path") or "", over=(d.get("overview") or "")[:1200],
                 poster=d.get("poster_path") or "", date=date)
@@ -183,10 +183,11 @@ def _fetch(tid, kind, d=None):
 def _write(c, r):
     c.execute("update catalog set genres=?, vote=?, runtime=?, seasons=?, eps_total=?, status=?, "
               "lang=?, tagline=?, backdrop=?, overview=coalesce(nullif(overview,''),?), "
+              "orig_title=coalesce(nullif(orig_title,''),?), "
               "poster=case when poster like 'local:%%' then poster else coalesce(nullif(?,''),poster) end, "
               "date=coalesce(nullif(date,''),?), enriched=? where tmdb_id=? and kind=?",
               (r["genres"], r["vote"], r["runtime"], r["seasons"], r["eps"], r["status"],
-               r["lang"], r["tagline"], r["backdrop"], r["over"], r["poster"],
+               r["lang"], r["tagline"], r["backdrop"], r["over"], r.get("orig_title") or "", r["poster"],
                r["date"], time.time(), r["tid"], r["kind"]))
 
 
@@ -258,7 +259,6 @@ def run_parallel(workers=8, batch=200):
                     fail += 1
         c.commit()
         print("  ok=%d fail=%d (%.1fs)" % (done, fail, time.time() - t0))
-    link_catalog_todb(c, verbose=True)
     print("  done: ok=%d fail=%d" % (done, fail))
     c.close()
 
@@ -291,7 +291,6 @@ def run(limit, loop):
         if not loop:
             break
     print("  完成：补 %d 条、失败 %d 条" % (done, fail))
-    link_catalog_todb(c, verbose=True)
     print("  剩余未补 %d" % c.execute("select count(*) from catalog where enriched is null").fetchone()[0])
     c.close()
 

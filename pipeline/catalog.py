@@ -29,7 +29,6 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from todb_linker import link_catalog_todb
 DB = os.path.join(HERE, "tg.db")
 LANGS = ("zh-CN", "en-US")
 
@@ -139,7 +138,6 @@ def sync(pages=3):
             pass
         time.sleep(0.05)
     c.commit()
-    link_catalog_todb(c, verbose=True)
     tot = c.execute("select count(*) from catalog").fetchone()[0]
     print("  目录合计 %d 条" % tot)
     c.close()

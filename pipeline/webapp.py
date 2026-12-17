@@ -503,6 +503,9 @@ class H(http.server.SimpleHTTPRequestHandler):
                                'health': lambda params: catalog_health.report(DB, params),
                                'audit': lambda params: catalog_admin.audit(DB, params),
                                'control-tower': lambda params: catalog_control_tower.collect(DB)}
+                    if section == 'library' and (qs.get('state') or [''])[0] == 'has_resource':
+                        qs = dict(qs)
+                        qs['tab'] = ['media']
                     payload = readers[section](qs) if section in readers else catalog_v2.query(DB, section, qs)
                 except (ValueError, KeyError, OverflowError):
                     self.send_error(400)
