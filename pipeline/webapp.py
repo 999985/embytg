@@ -660,11 +660,15 @@ class H(http.server.SimpleHTTPRequestHandler):
         try:
             tid = int((qs.get("tmdb") or ["0"])[0])
             kind = (qs.get("kind") or ["movie"])[0]
+            todb_id = int((qs.get("todb") or ["0"])[0])
         except ValueError:
             self.send_error(400)
             return
         con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=10)
-        row = con.execute("select poster from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone()
+        row = con.execute("select poster from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone() if tid else None
+        if todb_id and (not row or not row[0]):
+            row = con.execute("select poster from catalog where todb_id=? and kind=? order by tmdb_id limit 1",
+                              (todb_id,kind)).fetchone()
         con.close()
         rel = (row[0] or "") if row else ""
         if not rel.startswith(("local:", "/")) and tid > 0:
@@ -677,12 +681,12 @@ class H(http.server.SimpleHTTPRequestHandler):
                 rel = (row[0] or "") if row else ""
             except sqlite3.Error:
                 rel = ""
-        if not rel and tid > 0:
+        if not rel and (tid > 0 or todb_id > 0):
             # Recover mapped TODB-only entries through the local catalog bridge.
             try:
                 con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=10)
-                row = con.execute("select todb_id from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone()
-                todb_id = int(row[0] or 0) if row else 0
+                row = con.execute("select todb_id from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone() if tid else None
+                todb_id = todb_id or (int(row[0] or 0) if row else 0)
                 con.close()
             except sqlite3.Error:
                 todb_id = 0
