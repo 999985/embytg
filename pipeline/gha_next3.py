@@ -5202,6 +5202,15 @@ def main():
         if os.path.exists(qpath):
             data = json.load(open(qpath, encoding="utf-8"))
             items = [GS.norm_job(x) for x in (data.get("items") or [])]
+    if _qkind == "new":
+        # Single-episode priority rules are stored in the existing control DB.
+        # Materialize them beside the normal queue so the regular claim/source
+        # safeguards apply; they are removed by the normal reset/expiry path.
+        try:
+            _priority_items = catalog_controls.requested_priorities(catalog_controls.snapshot('new')[0])
+            items = A.dedupe_items(items + [GS.norm_job(item) for item in _priority_items])
+        except Exception as _priority_error:
+            print('priority rules unavailable: %s' % _priority_error, file=sys.stderr, flush=True)
     controls, _control_history = catalog_controls.snapshot(LANE_MODE[a.lane])
     if _qkind == "fill":
         requested = catalog_controls.requested_fills(controls)

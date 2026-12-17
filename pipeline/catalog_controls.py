@@ -77,13 +77,18 @@ def fill_item(connection, target):
         where c.tmdb_id=? and c.kind='tv' and e.season_number=? and e.episode_number=? limit 1''',
         (tmdb, season, episode, tmdb, season, episode)).fetchone()
     target_title = re.sub(r'\s+', '', str(target_title[0] if target_title else '')).casefold()
+    # A long-running show may keep every file in one physical Season 01 folder
+    # while catalog_ep partitions absolute episode numbers into TMDB seasons.
+    # Use the existing library/title as the destination template without
+    # requiring the physical folder number to equal the metadata season.
     folders = set()
     existing = set()
     for rel, lib, title in connection.execute("select rel,lib,title from resource_state where tmdb=? and kind='episode'",(tmdb,)):
         match = re.search(r'S(\d+)E(\d+)',Path(rel or '').name,re.I)
-        folder = re.search(r'/Season\s*(\d+)/',rel or '',re.I)
-        if not match or (folder and int(folder[1])!=int(match[1])):
+        if not match:
             return None
+        folder = re.search(r'/Season\s*([^/]+)/',rel or '',re.I)
+        physical_season = int(folder[1]) if folder and folder[1].isdigit() else int(match[1])
         if int(match[2]) == episode and int(match[1]) != season and target_title:
             try:
                 nfo = (Path('/opt/embytg/mnt/embytg') / rel).with_suffix('.nfo')
@@ -93,9 +98,9 @@ def fill_item(connection, target):
                 found_title = ''
             if found_title and re.sub(r'\s+', '', found_title).casefold() == target_title:
                 return None
-        if int(match[1])==season:
-            existing.add(int(match[2]))
-            folders.add((lib,title))
+        folders.add((lib,title))
+        if int(match[2]) == episode and (int(match[1]) == season or physical_season == season):
+            existing.add(episode)
     if len(folders)!=1 or episode in existing:
         return None
     lib, title = folders.pop()
@@ -111,6 +116,42 @@ def requested_fills(states):
         return []
     with contextlib.closing(sqlite3.connect(LIBRARY.as_uri()+'?mode=ro',uri=True,timeout=2)) as connection:
         return [item for target in targets if (item:=fill_item(connection,target))]
+
+
+def requested_priorities(states):
+    """Return concrete single-episode new-lane items for active priority rules."""
+    targets = [key for key,state in states.items()
+               if state.get('action') == 'priority' and ':' in key]
+    if not targets:
+        return []
+    out = []
+    with contextlib.closing(sqlite3.connect(LIBRARY.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+        connection.row_factory = sqlite3.Row
+        for target in targets:
+            try:
+                tmdb, season, episode = map(int, target.split(':'))
+            except (TypeError, ValueError):
+                continue
+            meta = connection.execute('''select c.title,c.date,e.name,e.air_date
+                from catalog c left join catalog_ep e
+                  on e.tmdb_id=c.tmdb_id and e.season=? and e.ep=?
+                where c.tmdb_id=? and c.kind='tv' ''', (season,episode,tmdb)).fetchone()
+            template = connection.execute('''select rel,lib,title from resource_state
+                where tmdb=? and kind='episode' order by rel limit 1''', (tmdb,)).fetchone()
+            if not meta or not template:
+                continue
+            rel = template['rel'] or ''
+            match = re.search(r'/Season\s*[^/]+/', rel, re.I)
+            directory = template['title'] or ''
+            if not directory or not template['lib']:
+                continue
+            out.append(dict(lane='new',tmdb=tmdb,season=season,ep=episode,
+                            missing=[episode],total_missing=1,
+                            lib=str(template['lib']).split('/')[-1],dir=directory,
+                            series=(meta['title'] or str(tmdb)).split(' (')[0],
+                            title=meta['name'] or meta['title'] or str(tmdb),
+                            air_date=meta['air_date'] or '',priority_target=target))
+    return out
 
 
 def candidates(items, states):

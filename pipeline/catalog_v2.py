@@ -574,8 +574,18 @@ def control_action(database, body):
     note, revision = body.get('note',''), body.get('revision')
     if not isinstance(note,str) or len(note)>300 or type(revision) is not int or not isinstance(target,str):
         raise ValueError
-    if lane=='fill' and ':' in target:
-        if action=='fill':
+    if lane in ('new','fill') and ':' in target:
+        if lane=='new':
+            if not re.fullmatch(r'[1-9]\d*:[1-9]\d*:[1-9]\d*',target) or action not in ('priority','reset'):
+                raise ValueError
+            if action=='reset':
+                title = catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
+            else:
+                tmdb, season, episode = map(int,target.split(':'))
+                with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
+                    row = connection.execute('select title from catalog where tmdb_id=? and kind=\'tv\'',(tmdb,)).fetchone()
+                title = f'{row[0] if row else tmdb} S{season}E{episode}'
+        elif action=='fill':
             with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
                 item = catalog_controls.fill_item(connection,target)
             if not item:
@@ -656,6 +666,11 @@ def queue_page(params, connection=None):
     start = max(0, int(params.get('page', [0])[0])) * 40
     fields = ('series','tmdb','lib','season','ep','missing','current_quality','target_quality')
     states, history = catalog_controls.snapshot(lane)
+    if lane == 'new':
+        for item in catalog_controls.requested_priorities(states):
+            if search in str(item.get('series')).casefold() or search in str(item.get('tmdb')):
+                if not any(episode_key(row) == episode_key(item) for row in matches):
+                    matches.insert(0,item)
     if lane=='fill':
         for item in catalog_controls.requested_fills(states):
             if not any(row['tmdb']==item['tmdb'] and row['season']==item['season'] and item['missing'][0] in row['missing'] for row in matches):
@@ -690,7 +705,7 @@ def queue_page(params, connection=None):
 
     return dict(total=len(matches), generated=data['generated_at'],history=history,
                 active=[state for state in states.values() if state['action']!='reset'],
-                items=[dict({key:row.get(key) for key in fields},state=states.get(str(row.get('tmdb'))),
+                items=[dict({key:row.get(key) for key in fields},state=states.get(episode_key(row)) or states.get(str(row.get('tmdb'))),
                             reason=explain(row),upgrade=states.get(episode_key(row))) for row in page])
 
 
