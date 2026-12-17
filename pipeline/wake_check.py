@@ -83,6 +83,29 @@ def unhandled_alerts():
     return sorted(ids)
 
 
+def urgent_alerts():
+    """Return new P0/P1 alert ids; lower-priority history stays with autoops."""
+    p = os.path.join(LOGS, "alerts_agent_queue.jsonl")
+    h = os.path.join(LOGS, "alerts_handled.json")
+    try:
+        handled = json.load(open(h, encoding="utf-8")) or {}
+    except Exception:
+        handled = {}
+    import hashlib
+    ids = []
+    try:
+        for line in open(p, encoding="utf-8", errors="ignore"):
+            try: r = json.loads(line.strip())
+            except Exception: continue
+            key = "%s|%s|%s" % (r.get("ts"), r.get("code"), r.get("msg"))
+            i = hashlib.sha1(key.encode("utf-8", "ignore")).hexdigest()[:12]
+            if i not in handled and str(r.get("level", "")).upper() in ("P0", "P1"):
+                ids.append(i)
+    except Exception:
+        pass
+    return sorted(ids)
+def should_wake(urgent, failed, mount, disk, claims):
+    return bool(urgent or failed or mount == "down" or disk in ("low", "critical") or claims == "stale")
 def parse_failed(raw):
     """`systemctl --failed` 输出 → 单元名列表（**每行只取第一个**单元名）。
 
@@ -248,16 +271,22 @@ def note_benign(benign, state=None, log=None):
 
 
 def main(state=None, log=None):
-    a = unhandled_alerts()
-    u, benign = real_failed()
-    note_benign(benign, state, log)     # 只留痕，不进输出
+    a = unhandled_alerts(); urgent = urgent_alerts()
+    u, benign = real_failed(); note_benign(benign, state, log)
+    mount = mount_state(); disk = disk_state(); claims = stale_claims()
+    wake = should_wake(urgent, u, mount, disk, claims)
     print("alerts=%s" % (",".join(a) if a else "-"))
+    print("urgent=%s" % (",".join(urgent) if urgent else "-"))
     print("failed=%s" % (",".join(u) if u else "-"))
-    print("mount=%s" % mount_state())
-    print("disk=%s" % disk_state())
-    print("claims=%s" % stale_claims())
+    print("mount=%s" % mount); print("disk=%s" % disk); print("claims=%s" % claims)
+    reason = []
+    if urgent: reason.append("urgent_alert")
+    if u: reason.append("failed_unit")
+    if mount == "down": reason.append("mount_down")
+    if disk in ("low", "critical"): reason.append("disk_" + disk)
+    if claims == "stale": reason.append("stale_claim")
+    print(json.dumps({"wakeAgent": wake, "reason": ",".join(reason) if reason else "healthy"}, ensure_ascii=False, sort_keys=True))
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

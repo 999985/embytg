@@ -29,6 +29,19 @@ import urllib.request as ur
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIPE = HERE
 HEAD_MB = 32
+# E695(2026-12-17)：非 faststart 的 mp4 索引(moov)在文件尾 —— 播放器起播必须先读尾块，
+# 只预热头部对它们无效（实测尾 1MB 冷读 0.83MB/s、头 40MB/s）。故对这类片补预热尾部。
+MP4_EXTS = ('.mp4', '.mov', '.m4v')
+def tail_mb():
+    try:
+        return max(0, int(os.environ.get('EMBYTG_PREWARM_TAIL_MB', '8')))
+    except ValueError:
+        return 8
+def landing_head_mb():
+    try:
+        return max(1, int(os.environ.get('EMBYTG_PREWARM_LANDING_HEAD_MB', '8')))
+    except ValueError:
+        return 8
 API = "http://127.0.0.1:8080"
 RESERVE = 8 * 1024 ** 3
 WARM_COOLDOWN = 90 * 60
@@ -158,6 +171,63 @@ def warm(fid, mb=HEAD_MB):
         return False, str(e)[:70]
 
 
+def _range_bytes(fid, start, length, timeout=90):
+    """读 [start,start+length) 并返回字节串（同时进 teldrive 稀疏缓存）；失败返回 None。"""
+    if length <= 0:
+        return None
+    tok = api_token()
+    if not tok:
+        return None
+    end = start + length - 1
+    req = ur.Request("%s/v1/files/%s/content" % (API, fid),
+                     headers={"Authorization": "Bearer " + tok, "Range": "bytes=%d-%d" % (start, end)})
+    try:
+        with ur.urlopen(req, timeout=timeout) as r:
+            buf = b''
+            while len(buf) < length:
+                b = r.read(min(1 << 20, length - len(buf)))
+                if not b:
+                    break
+                buf += b
+        return buf
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+def layout_of(fid, size, name):
+    """mp4 索引位置：'faststart'(moov 在头) / 'tail'(moov 只在尾) / 'none' / 'unknown' / 'n/a'(非 mp4)。
+    读头 2MiB，若见 moov 即 faststart；否则读尾 4MiB 找 moov（与 container_probe 同判据）。"""
+    if os.path.splitext(name)[1].lower() not in MP4_EXTS:
+        return 'n/a'
+    head = _range_bytes(fid, 0, min(2 * 1024 * 1024, size))
+    if head is None:
+        return 'unknown'
+    if b'moov' in head:
+        return 'faststart'
+    tail = _range_bytes(fid, max(0, size - 4 * 1024 * 1024), min(4 * 1024 * 1024, size))
+    if tail is None:
+        return 'unknown'
+    return 'tail' if b'moov' in tail else 'none'
+
+
+def warm_tail(fid, size, mb=None):
+    """把文件尾部 mb MB 读进 teldrive 稀疏缓存（moov 在尾的 mp4 起播靠它）。"""
+    mb = tail_mb() if mb is None else mb
+    if mb <= 0 or not size:
+        return False, 'skip tail'
+    length = min(mb * 1024 ** 2, size)
+    start = max(0, size - length)
+    if not disk_ready(length):
+        return False, 'disk guard'
+    t0 = time.time()
+    buf = _range_bytes(fid, start, length)
+    if buf is None:
+        return False, 'tail read fail'
+    if len(buf) != length:
+        return False, 'tail short %d/%d' % (len(buf), length)
+    return True, "tail %.1fMB %.1fs" % (len(buf) / 1e6, time.time() - t0)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--hours", type=int, default=72)
@@ -178,21 +248,26 @@ def main():
 
 
 def run(a):
-    if not a.dry and prewarm_busy():
+    landing = getattr(a, 'landing', None)
+    # E695：--landing 是「单集刚落盘、随即预热」的专用通道，必须绕开上传/扫描/读回验证闸门
+    # （此前它和批量闸门共用 prewarm_busy，导致近 24h 每条 landing 预热都被「上传中」挡掉、100% 空转）。
+    # 代价受控：landing 头部封顶 8MB、尾部 8MB，且 background_io 单实例，~16MB/集远小于一集上传量。
+    if not a.dry and not landing and prewarm_busy():
         print('预热暂停，上传或媒体库扫描正在运行，稍后重试')
         return 0
-    landing = getattr(a, 'landing', None)
     if landing:
         from contextlib import closing
         with closing(sqlite3.connect('file:%s?mode=ro' % os.path.join(PIPE, 'tg.db'), uri=True, timeout=2)) as db:
             rows = db.execute('SELECT rel,size,landed_at FROM resource_state WHERE rel=?', (landing[1],)).fetchall()
     else:
         rows = recent_items(a.hours, a.limit)
-    print("  最近 %dh 入库 %d 条，开始预热头部 %dMB" % (a.hours, len(rows), a.mb))
-    ok = fail = skip = recent = 0
+    head_mb = landing_head_mb() if landing else a.mb
+    print("  最近 %dh 入库 %d 条，开始预热头部 %dMB（landing 另补尾 %dMB）" % (
+        a.hours, len(rows), head_mb, tail_mb() if landing else 0))
+    ok = fail = skip = recent = tail_warmed = 0
     state = load_warm_state()
     for rel, size, ts in rows:
-        if not a.dry:
+        if not a.dry and not landing:
             # 2026-12-16（E664）：闸门原来只在 run() 开头判一次，上传/扫描在批量中途开始后
             # 剩余条仍继续冷读（最多 11×32MB）。每条读取前复判，开始即停。
             if prewarm_busy():
@@ -213,16 +288,32 @@ def run(a):
             continue
         fid, generation = identity
         key = f'{fid}:{generation}:{size}:{ts}'
-        if state.get(key, (0, 0))[1] >= a.mb:
+        if state.get(key, (0, 0))[1] >= head_mb and not landing:
             recent += 1
             continue
         if a.dry:
             print("   [dry] %s" % name[:60])
             continue
-        good, detail = warm(fid, a.mb)
+        if not disk_ready(head_mb * 1024 ** 2):
+            print('预热暂停，无法确认预热后仍有 8 GiB 可用空间')
+            break
+        good, detail = warm(fid, head_mb)
         if good:
             ok += 1
-            state[key] = (int(time.time()), a.mb)
+            # E695：moov 在尾的 mp4，起播要先读索引。只暖头无效，补暖尾部。
+            try:
+                lay = layout_of(fid, size, name)
+            except Exception as error:                     # noqa: BLE001
+                lay = 'unknown'
+                print('布局判定失败', error, file=sys.stderr)
+            if lay == 'tail':
+                tg, tdet = warm_tail(fid, size)
+                if tg:
+                    tail_warmed += 1
+                    detail = detail + ' + ' + tdet
+                else:
+                    print('   ! 尾部预热失败 %-40s %s' % (name[:40], tdet))
+            state[key] = (int(time.time()), head_mb)
             try:
                 if disk_ready(1 << 20):
                     save_warm_state(state)
@@ -232,7 +323,8 @@ def run(a):
         else:
             fail += 1
             print("   ✘ %-46s %s" % (name[:46], detail))
-    print("  预热完成：成功 %d / 失败 %d / 未匹配 %d / 近期已读 %d" % (ok, fail, skip, recent))
+    print("  预热完成：成功 %d（含尾部 %d）/ 失败 %d / 未匹配 %d / 近期已读 %d" % (
+        ok, tail_warmed, fail, skip, recent))
     return 0
 
 
