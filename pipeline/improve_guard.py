@@ -162,8 +162,31 @@ def check():
             rec = {"ts": time.strftime("%F %T"), "commit": base.get("head"),
                    "note": base.get("note", ""), "episodes_delta": (cur.get("episodes") or 0) - (base.get("episodes") or 0),
                    "converged": cur["converged"], "verdict": "no_regression"}
-            with open(led, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            # E693：同一基线（commit 未变）的重复 --check 不再追加新行，就地更新末行。
+            # 基线通过后按 E162 故意保留，于是每次 --check 都在重验同一个 commit；
+            # 旧代码每次都 append，同一提交被刷成十几行（3cac843×16、e0caa5c×9），
+            # 台账表面「每轮都改了一条」的假活跃感即由此而来。真实改进仍按提交计一行。
+            rows = None
+            try:
+                with open(led, encoding="utf-8") as f:
+                    rows = [json.loads(x) for x in f if x.strip()]   # 全解析成功才重写
+            except FileNotFoundError:
+                rows = []
+            except json.JSONDecodeError:
+                rows = None                                        # 坏行→退化为纯追加，绝不截断历史
+            if rows is None:
+                with open(led, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            else:
+                if rows and rows[-1].get("commit") == rec["commit"] and rows[-1].get("verdict") == rec["verdict"]:
+                    rows[-1] = rec
+                else:
+                    rows.append(rec)
+                tmp = led + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    for r in rows:
+                        f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                os.replace(tmp, led)
         except Exception:                                          # noqa: BLE001
             pass
         print("✅ 无回归：%s" % json.dumps({k: cur[k] for k in ("py_compile_ok", "cron_lint_ok", "converged", "episodes")},
