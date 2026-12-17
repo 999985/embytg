@@ -90,11 +90,11 @@ def sync_pages(c, max_pages):
         c.execute("INSERT INTO todb_meta(k,v) VALUES('list_page',?) "
                   "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(p),))
         c.commit()
-        link_catalog_todb(c, verbose=(p % 50 == 0 or p == pages))
         n += len(rows)
         if p % 50 == 0 or p == pages:
             el = time.time() - t0
             print(f"page {p}/{pages} rows={n} {el:.0f}s eta={((pages-p)*el/max(p-done,1)):.0f}s", flush=True)
+    link_catalog_todb(c, verbose=True)
     print(f"DONE rows={n} total_in_db={c.execute('SELECT count(*) FROM todb_video').fetchone()[0]}")
 
 
@@ -114,7 +114,7 @@ def sync_detail(c, vid):
                       (e["episode_id"], vid, s["season_number"], e["episode_number"],
                        e.get("date_air"), e.get("episode_title"), e.get("parts_count")))
     c.commit()
-    link_catalog_todb(c, tmdb_ids=[r[0] for r in c.execute("select tmdb_id from catalog where todb_id=?", (vid,)).fetchall()], verbose=True)
+    link_catalog_todb(c, verbose=True)
     n = c.execute("SELECT count(*) FROM todb_episode WHERE video_id=?", (vid,)).fetchone()[0]
     print(f"video {vid}: {len(sa)} seasons, {n} episodes synced")
 
