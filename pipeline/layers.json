@@ -150,6 +150,7 @@
   "bytes_alive_full.py",
   "catalog.py",
   "catalog_admin.py",
+  "catalog_control_tower.py",
   "catalog_controls.py",
   "catalog_enrich.py",
   "catalog_ep_backfill.py",

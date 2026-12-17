@@ -1,0 +1,240 @@
+"""Read-only control-tower snapshot built from existing EmbyTG reports.
+
+The aggregation layer never creates tables and never submits work. Collection
+is deliberately shallow: it reuses the overview cache, reads active claims,
+and samples existing status files/tables without invoking repair candidates or
+the health report (which has a schema preparation side effect).
+"""
+import contextlib
+import datetime
+import json
+import os
+import sqlite3
+import time
+from pathlib import Path
+
+STALE_AFTER = 300
+CORE_SERVICES = {
+    'embytg-web.service': '管理后台',
+    'embytg-mount.service': '媒体挂载',
+}
+SECTIONS = ('overview', 'tasks', 'infra', 'review', 'health', 'queue')
+
+
+def _timestamp(payload, key):
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get(key)
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value) if value > 0 else None
+    # Queue snapshots use ISO-8601 strings while the database reports use
+    # epoch seconds. Normalize both forms so a fresh queue is not mislabeled
+    # as stale merely because its producer chose a different representation.
+    if isinstance(value, str) and value.strip():
+        try:
+            stamp = value.strip().replace('Z', '+00:00')
+            parsed = datetime.datetime.fromisoformat(stamp)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+            return int(parsed.timestamp())
+        except ValueError:
+            return None
+    return None
+
+
+def _source(key, payload, generated_at, now, stale_after, error=None):
+    stamp = _timestamp(payload, generated_at) if generated_at else None
+    if error:
+        return dict(key=key, generated_at=None, stale_after=stale_after, stale=True,
+                    available=False, error=str(error)[:180])
+    # A sampled status payload without its own timestamp is available but has
+    # unknown age. Mark it stale so consumers never mistake it for fresh data.
+    return dict(key=key, generated_at=stamp, stale_after=stale_after,
+                stale=stamp is None or now - stamp > stale_after,
+                available=isinstance(payload, dict),
+                error=None if isinstance(payload, dict) else '数据不可用')
+
+
+def _job_projection(job, now):
+    updated = job.get('updated')
+    age = max(0, int(now - updated)) if isinstance(updated, (int, float)) else None
+    stages = job.get('stages') or []
+    latest = max((stage for stage in stages if isinstance(stage, dict)),
+                 key=lambda stage: stage.get('ts') or 0, default={})
+    result = {key: job.get(key) for key in ('taskId', 'title', 'worker', 'episode', 'tmdb', 'kind',
+                                             'done', 'total', 'eta')}
+    result.update(stage=latest.get('label'), updated=updated, age_seconds=age,
+                  progress_stale=age is None or age > STALE_AFTER)
+    return result
+
+
+def aggregate(snapshots, now=None, stale_after=STALE_AFTER):
+    """Purely combine existing read-model payloads into a stable UI contract.
+
+    `snapshots` maps section names to payload dictionaries. An unavailable
+    section can be represented as ``None`` or ``{"_error": "..."}``.
+    """
+    now = int(time.time() if now is None else now)
+    sections = {}
+    sources = []
+    for key in SECTIONS:
+        payload = snapshots.get(key)
+        error = payload.get('_error') if isinstance(payload, dict) else None
+        if error:
+            payload = None
+        stamp_field = {'overview': 'timestamp', 'tasks': 'timestamp', 'infra': 'ts',
+                       'review': 'timestamp', 'health': 'generated_at', 'queue': 'generated'}[key]
+        status = _source(key, payload, stamp_field, now, stale_after, error)
+        sources.append(status)
+        sections[key] = status
+
+    task_data = snapshots.get('tasks') or {}
+    jobs = [_job_projection(item, now) for item in task_data.get('jobs', [])
+            if isinstance(item, dict)]
+    blockers = []
+    actions = []
+
+    def blocker(ident, severity, title, detail, count, section, href):
+        item = dict(id=ident, severity=severity, title=title, detail=detail,
+                    count=count, section=section, generated_at=now)
+        blockers.append(item)
+        actions.append(dict(id='open-' + ident, label='查看详情', href=href,
+                            reason=detail, priority=severity))
+
+    stale_jobs = [job for job in jobs if job['progress_stale']]
+    if stale_jobs:
+        blocker('stale-task-progress', 'warning', '任务进度未更新',
+                '活跃任务缺少进度时间或进度超过 5 分钟未更新，请核对任务状态。',
+                len(stale_jobs), 'tasks', '#upload')
+
+    for channel in task_data.get('channels', []):
+        if isinstance(channel, dict) and channel.get('paused'):
+            name = str(channel.get('name') or '执行节点')
+            blocker('paused-' + name, 'warning', '执行节点已暂停',
+                    f'{name} 当前暂停接收新任务。', 1, 'tasks', '#upload?panel=nodes')
+
+    infra = snapshots.get('infra') or {}
+    if infra.get('mounted') is False:
+        blocker('media-mount-unavailable', 'critical', '媒体挂载不可用',
+                '系统状态报告显示媒体挂载未就绪。', 1, 'infra', '#ops?panel=services')
+    for service in infra.get('services', []):
+        if not isinstance(service, dict) or service.get('name') not in CORE_SERVICES:
+            continue
+        if service.get('state') != 'active':
+            title = CORE_SERVICES[service['name']]
+            blocker('service-' + service['name'], 'critical', f'{title}未运行',
+                    f"系统状态报告显示服务状态为 {service.get('state') or '未知'}。",
+                    1, 'infra', '#ops?panel=services')
+
+    repairs = snapshots.get('repairs') or {}
+    if repairs.get('busy'):
+        blocker('repair-running', 'info', '资源修复正在执行',
+                '已有修复或巡检任务正在运行，请查看处理进度。', 1, 'repairs', '#review?panel=repair')
+    health = snapshots.get('health') or {}
+    if health.get('busy'):
+        blocker('health-running', 'info', '资源健康任务正在执行',
+                '已有资源健康任务正在运行。', 1, 'health', '#health')
+
+    # Navigation-only suggestions. No action here writes a rule or launches a
+    # task; an administrator must review and confirm on the destination page.
+    if not blockers:
+        actions.append(dict(id='review-issues', label='查看异常', href='#review',
+                            reason='检查待处理异常和当前资源状态。', priority='normal'))
+        actions.append(dict(id='review-health', label='查看资源健康', href='#health',
+                            reason='核对最近的资源读回和媒体库对账结果。', priority='normal'))
+
+    return dict(generated_at=now, stale_after=stale_after, sources=sources,
+                sections=sections, jobs=jobs, active_jobs=jobs,
+                blockers=blockers, actions=actions)
+
+
+def _read_health(database, now):
+    sidecar = Path(str(database) + '.admin.sqlite3')
+    if not sidecar.exists():
+        return dict(_error='健康状态数据库尚未创建')
+    try:
+        with contextlib.closing(sqlite3.connect(f'file:{sidecar}?mode=ro', uri=True, timeout=0.5)) as connection:
+            tables = {row[0] for row in connection.execute(
+                "select name from sqlite_master where type='table'")}
+            if 'health_runs' not in tables:
+                return dict(_error='尚无资源健康任务记录')
+            row = connection.execute('''select started,finished,status from health_runs
+                where action='compare' order by id desc limit 1''').fetchone()
+        return dict(generated_at=row[0] if row else None,
+                    busy=bool(row and row[1] is None), status=row[2] if row else None)
+    except sqlite3.Error:
+        return dict(_error='无法读取健康状态')
+
+
+def _read_repairs(database, now):
+    sidecar = Path(str(database) + '.admin.sqlite3')
+    if not sidecar.exists():
+        return dict(_error='修复状态数据库尚未创建')
+    try:
+        with contextlib.closing(sqlite3.connect(f'file:{sidecar}?mode=ro', uri=True, timeout=0.5)) as connection:
+            tables = {row[0] for row in connection.execute(
+                "select name from sqlite_master where type='table'")}
+            if 'repairs' not in tables:
+                return dict(_error='尚无修复任务记录')
+            row = connection.execute('''select max(updated),sum(result in ('排队中','执行中','等待重试'))
+                from repairs''').fetchone()
+        return dict(generated_at=row[0] if row and row[0] else None,
+                    busy=bool(row and row[1]))
+    except sqlite3.Error:
+        return dict(_error='无法读取修复状态')
+
+
+def collect(database, now=None):
+    """Read a low-cost snapshot using existing APIs and read-only sidecar SQL."""
+    now = int(time.time() if now is None else now)
+    import catalog_controls
+    import catalog_infra
+    import catalog_v2
+
+    snapshots = {}
+    def capture(key, fn):
+        try:
+            snapshots[key] = fn()
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
+            snapshots[key] = {'_error': type(error).__name__ + ': ' + str(error)[:120]}
+
+    capture('overview', lambda: catalog_v2.query(database, 'overview', {}))
+
+    def task_summary():
+        with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=1)) as connection:
+            connection.row_factory = sqlite3.Row
+            jobs = catalog_v2.active_jobs(connection, now)
+            workers = catalog_v2.rows(connection, '''select worker from worker_stat
+                union select worker from job_claim where ts+ttl>?''', (now,))
+        states = catalog_controls.snapshot('worker')[0]
+        active = {job.get('worker') for job in jobs}
+        names = {row['worker'] for row in workers if row['worker']}
+        names.update(active)
+        names.update(states)
+        channels = [dict(name=name, busy=name in active,
+                         paused=states.get(name, {}).get('action') == 'pause')
+                    for name in sorted(names)]
+        return dict(jobs=jobs, channels=channels, timestamp=now)
+    capture('tasks', task_summary)
+    capture('infra', lambda: dict(catalog_infra.report(database, {'summary': ['1']}), ts=now))
+
+    def review_summary():
+        with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=1)) as connection:
+            rows = connection.execute('''select kind,count(*) from resource_state
+                where kind in ('movie','episode') and coalesce(tmdb,0)<=0 group by kind''').fetchall()
+        counts = {kind: count for kind, count in rows}
+        return dict(timestamp=now, movies=counts.get('movie', 0), episodes=counts.get('episode', 0))
+    capture('review', review_summary)
+
+    snapshots['health'] = _read_health(database, now)
+    snapshots['repairs'] = _read_repairs(database, now)
+    try:
+        queue_file = Path(database).parent / '.gha_queue_new.json'
+        data = json.loads(queue_file.read_text(encoding='utf-8'))
+        snapshots['queue'] = {'generated': data.get('generated_at')}
+    except (OSError, ValueError, TypeError):
+        snapshots['queue'] = {'_error': '无法读取候选队列生成时间'}
+    return aggregate(snapshots, now)
+

@@ -34,6 +34,7 @@ import catalog_tasks
 import catalog_repairs
 import catalog_infra
 import catalog_health
+import catalog_control_tower
 import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
 
 PORT = 8899
@@ -500,7 +501,8 @@ class H(http.server.SimpleHTTPRequestHandler):
                                'infra': lambda params: catalog_infra.report(DB,params),
                                'title': api_title, 'meta': lambda params: api_meta(), 'coverage': api_coverage,
                                'health': lambda params: catalog_health.report(DB, params),
-                               'audit': lambda params: catalog_admin.audit(DB, params)}
+                               'audit': lambda params: catalog_admin.audit(DB, params),
+                               'control-tower': lambda params: catalog_control_tower.collect(DB)}
                     payload = readers[section](qs) if section in readers else catalog_v2.query(DB, section, qs)
                 except (ValueError, KeyError, OverflowError):
                     self.send_error(400)
