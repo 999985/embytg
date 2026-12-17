@@ -128,14 +128,23 @@ def aggregate(snapshots, now=None, stale_after=STALE_AFTER):
                     f"系统状态报告显示服务状态为 {service.get('state') or '未知'}。",
                     1, 'infra', '#ops?panel=services')
 
-    repairs = snapshots.get('repairs') or {}
-    if repairs.get('busy'):
-        blocker('repair-running', 'info', '资源修复正在执行',
-                '已有修复或巡检任务正在运行，请查看处理进度。', 1, 'repairs', '#review?panel=repair')
     health = snapshots.get('health') or {}
     if health.get('busy'):
         blocker('health-running', 'info', '资源健康任务正在执行',
                 '已有资源健康任务正在运行。', 1, 'health', '#health')
+    failed_health = health.get('failed')
+    if isinstance(failed_health, int) and failed_health > 0:
+        blocker('health-failed', 'warning', '资源健康存在失败项',
+                f'最近一次资源健康任务有 {failed_health} 项失败，请查看逐项结果。',
+                failed_health, 'health', '#health?tab=failed')
+
+    review = snapshots.get('review') or {}
+    review_total = sum(value for value in (review.get('movies'), review.get('episodes'))
+                       if isinstance(value, int) and value > 0)
+    if review_total:
+        blocker('identity-review', 'warning', '资源等待认片核验',
+                f'有 {review_total} 项资源缺少可确认的 TMDB 编号。',
+                review_total, 'review', '#review?panel=identity')
 
     # Navigation-only suggestions. No action here writes a rule or launches a
     # task; an administrator must review and confirm on the destination page.
@@ -160,10 +169,13 @@ def _read_health(database, now):
                 "select name from sqlite_master where type='table'")}
             if 'health_runs' not in tables:
                 return dict(_error='尚无资源健康任务记录')
-            row = connection.execute('''select started,finished,status from health_runs
-                where action='compare' order by id desc limit 1''').fetchone()
-        return dict(generated_at=row[0] if row else None,
-                    busy=bool(row and row[1] is None), status=row[2] if row else None)
+            details = connection.execute('''select started,finished,status,total,done,failed
+                from health_runs where action='compare' order by id desc limit 1''').fetchone()
+        if details:
+            return dict(generated_at=details[1] or details[0], busy=details[1] is None,
+                        status=details[2], total=details[3] or 0,
+                        done=details[4] or 0, failed=details[5] or 0)
+        return dict(generated_at=None, busy=False, status=None, total=0, done=0, failed=0)
     except sqlite3.Error:
         return dict(_error='无法读取健康状态')
 
@@ -229,7 +241,6 @@ def collect(database, now=None):
     capture('review', review_summary)
 
     snapshots['health'] = _read_health(database, now)
-    snapshots['repairs'] = _read_repairs(database, now)
     try:
         queue_file = Path(database).parent / '.gha_queue_new.json'
         data = json.loads(queue_file.read_text(encoding='utf-8'))

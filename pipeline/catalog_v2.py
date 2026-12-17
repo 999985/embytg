@@ -414,6 +414,16 @@ def media(connection, params):
     files = rows(connection, '''select r.rel,size,landed_at,emby_at,width,height,vcodec,acodec,subs,dur_sec,
         s.ext,s.langs,quality(width,height) quality from resource_state r left join subs_emb s
         on s.item_id=r.emby_item and s.rel='/mnt/embytg/'||r.rel where tmdb=? and kind=? order by r.rel''', (ident, kind))
+    episodes = schedule(connection,'','9999-12-31',ident) if kind == 'episode' else []
+    # Emby libraries sometimes keep a long-running show in one physical
+    # Season 01 folder while catalog_ep follows TMDB's season partition.
+    # Match resources to the complete episode metadata before the frontend
+    # groups cards by season. Exact S/E wins; a unique episode number is the
+    # safe fallback for global-numbered shows such as One Piece.
+    exact_episode = {(row['season'], row['ep']): row for row in episodes}
+    by_episode = defaultdict(list)
+    for row in episodes:
+        by_episode[row['ep']].append(row)
     for item in files:
         rel = item['rel']
         item['path'] = rel
@@ -422,8 +432,14 @@ def media(connection, params):
         item.pop('rel', None)
         match = re.search(r'S(\d+)E(\d+)', item['name'], re.I)
         if match:
-            item.update(season=int(match[1]), ep=int(match[2]))
-    episodes = schedule(connection,'','9999-12-31',ident) if kind == 'episode' else []
+            file_season, file_ep = int(match[1]), int(match[2])
+            logical = exact_episode.get((file_season, file_ep))
+            if logical is None and len(by_episode.get(file_ep, ())) == 1:
+                logical = by_episode[file_ep][0]
+            item.update(season=logical['season'] if logical else file_season,
+                        ep=file_ep,
+                        catalog_season=logical['season'] if logical else file_season,
+                        catalog_ep=file_ep)
     attempts = rows(connection, '''select ts,season,ep,result,size,lane from source_stat
         where tmdb=? and (coalesce(season,0)>0)=? order by ts desc limit 30''',(ident,kind=='episode'))
     states = catalog_controls.snapshot('fill')[0] if kind=='episode' else {}
