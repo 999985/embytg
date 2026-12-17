@@ -5003,6 +5003,11 @@ def main():
                          "按 systemd 墙钟+1800s 传入；不传=ITEM_TTL（默认 4h）")
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args()
+    # 2026-12-17（E691）：源可用性按「源 × 出口」判。本进程的出口 = sshd 给的
+    # 对端 IP（node2 经 ssh 调本脚本 → 47.84.122.196），本机跑 = local。
+    # 之后所有 eligible_sources()/cooled_sources() 自动按这个出口过滤 →
+    # node2 不再被派 emos（该出口对它 403），oracle 仍照常用 emos。
+    GS.set_egress(GS.caller_egress())
     # 2026-12-14（E612）：领片任何一步用 `_keep` 之前先把清单落定 —— 台账优先级、
     # 停泊豁免、按集冷却豁免、make_keep_job 的 size 全部只认这一份。
     if a.keep_b64:

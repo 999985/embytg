@@ -1315,7 +1315,8 @@ def main():
                              mp4_layout=manifest.get("mp4_layout", "unknown")))
             warm_landing(fid, rel)
             try:
-                GS.record_source_success(job.get("source_label"))
+                GS.record_source_success(job.get("source_label"),
+                                         egress=GS.egress_id(job))
             except Exception as error:
                 print('source metrics unavailable', error, file=sys.stderr)
             queue_state = None

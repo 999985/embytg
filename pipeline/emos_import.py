@@ -614,7 +614,11 @@ def acquire_slot(run_id, jobs):
             # 被别人（如 tgpipe）持有的有效旗不碰，只在名下无有效旗时重立。
             try:
                 if not GS._reserve_active(n) and _remaining() > 600:
-                    GS.slot_reserve(n, run_id, ttl=int(min(_remaining(), 10800)))
+                    # 2026-12-17（E690）：被 fill 抢走之后重立的旗带 hard（fill 也不许
+                    # 再抢，否则整夜反复抢占永远拿不到号）；TTL 取短（900s），等待
+                    # 循环每 20s 会续，进程崩了最多 15 分钟自动失效，不会长期挡 fill。
+                    GS.slot_reserve(n, run_id, ttl=int(min(_remaining(), 900)),
+                                    hard=True)
             except Exception:                                  # noqa: BLE001
                 pass
             _now = time.time()

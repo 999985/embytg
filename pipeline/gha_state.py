@@ -44,6 +44,44 @@ DEFAULT_BUDGET = {
     "fail_cooldown_sec": int(os.getenv("GHA_SRC_FAIL_COOLDOWN", "600")),
 }
 
+# 2026-12-17（E691）：**源可不可用是「源 × 出口」的属性，不是源的属性。**
+# 实测：同一个 emos 直链在甲骨文 206；在 node2 出口（47.84.122.196）403，
+# 而两边 PlaybackInfo 都 200（元数据能查、字节被拒）。只按源记冷却时，
+# oracle 的成功不断把 emos 连败清零，node2 每次领到 emos 仍白跑一单 403。
+# 这里按出口分别记连续 download_throttled 与冷却；其它失败仍走原源级判据。
+EGRESS_SRC_STREAK = max(1, int(os.environ.get("EMBYTG_EGRESS_SRC_STREAK") or 2))
+EGRESS_SRC_COOLDOWN = max(60, int(os.environ.get("EMBYTG_EGRESS_SRC_COOLDOWN") or 1800))
+EGRESS_FAIL_PREFIXES = ("download_throttled",)
+_LOCAL_IPS = ("", "127.0.0.1", "::1")
+_CURRENT_EGRESS = ""
+
+
+def caller_egress():
+    """当前进程的出口身份：sshd 给的对端 IP（SSH_CLIENT 第一段），本机跑=local。"""
+    parts = (os.environ.get("SSH_CLIENT") or "").split()
+    ip = parts[0] if parts else ""
+    return "local" if ip in _LOCAL_IPS else ip
+
+
+def egress_id(job):
+    """job → 出口身份键：claim 时记下的 ext_ip（远端调用方）；没有 → local。"""
+    ip = str((job or {}).get("ext_ip") or "").strip()
+    return "local" if ip in _LOCAL_IPS else ip
+
+
+def set_egress(egress):
+    """gha_next3 main 每次开工设一次 → 本进程 eligible/cooled 自动按出口过滤。"""
+    global _CURRENT_EGRESS
+    _CURRENT_EGRESS = str(egress or "").strip()
+
+
+def current_egress():
+    return _CURRENT_EGRESS
+
+
+def _egress_key(egress=None):
+    return str(egress or _CURRENT_EGRESS or "").strip()
+
 
 def _read_json(path, default):
     try:
@@ -823,7 +861,7 @@ STATIC_CONF = os.path.join(os.path.dirname(HERE), "config", "sources_static.json
 _DAILY_REC_KEYS = frozenset((
     "day", "events", "fails", "cooldown_until", "download_fails",
     "download_cooldown_until", "download_streak", "last", "ok", "budget_clip",
-    "last_download_error", "ok_at",
+    "last_download_error", "ok_at", "egress",
 ))
 # 跨日重建时显式写回的零值，保证下游（runner_report / quota_history 等直接读文件的地方）
 # 拿到的形状与 `_source_record()` 一致，不用各自写 `.get() or 0`。
@@ -831,7 +869,7 @@ _DAILY_REC_KEYS = frozenset((
 def _daily_reset():
     return {"day": 0, "events": [], "fails": 0, "cooldown_until": 0,
             "download_fails": 0, "download_cooldown_until": 0,
-            "download_streak": 0, "last": 0, "ok": 0}
+            "download_streak": 0, "last": 0, "ok": 0, "egress": {}}
 
 
 def static_source_conf():
@@ -907,6 +945,11 @@ def _source_record(d, label, now):
     rec.setdefault("cooldown_until", 0)
     rec.setdefault("download_fails", 0)
     rec.setdefault("download_cooldown_until", 0)
+    # 2026-12-17（E691）：按出口（egress IP / local）的下载限流健康。
+    # 结构：{egress: {"streak": 连续 download_throttled, "cooldown_until": epoch,
+    #                 "last": ts, "last_error": str}}；按出口分别冷却，互不影响。
+    if not isinstance(rec.get("egress"), dict):
+        rec["egress"] = {}
     # 2026-12-17（E688）：`download_streak` 故意不在这里 setdefault ——
     # record_source_failure 要能区分「旧记录（没有该字段）弹首次失败」与
     # 「成功后连败从 0 起算」，用 `"download_streak" in rec` 作判据。
@@ -1086,7 +1129,7 @@ def _source_yield_tier(rec):
     return 2
 
 
-def cooled_sources(labels):
+def cooled_sources(labels, egress=None):
     """返回处于「冷却中 / 永久 disabled」的源 label 集合（一次加锁读完）。
 
     2026-12-14（B-03）：fill 的候选链 `make_job → fill_target → valid_candidates`
@@ -1094,11 +1137,15 @@ def cooled_sources(labels):
     于是 goemby/lite 冷却期间仍被逐候选 probe（实测 goemby 16 分钟 778 次、
     lite 17 分钟 3350 次）。这里给出与 `eligible_sources()` 完全同口径的判据
     （同一份账、同一个 now），供候选层剔除，不再另立一套。
+
+    2026-12-17（E691）：`egress`（默认取 `set_egress` 设的当前出口）在冷却中
+    的源同样算冷却 —— 与 `eligible_sources()` 同一判据。
     """
     labels = [str(x) for x in (labels or []) if x]
     if not labels:
         return set()
     now = time.time()
+    _ek = _egress_key(egress)
     out = set()
     with _budget_lock():
         d = _load_budget_unlocked()
@@ -1108,20 +1155,28 @@ def cooled_sources(labels):
                     or float(rec.get("cooldown_until") or 0) > now
                     or float(rec.get("download_cooldown_until") or 0) > now):
                 out.add(label)
+                continue
+            if _ek:
+                _er = (rec.get("egress") or {}).get(_ek) or {}
+                if float(_er.get("cooldown_until") or 0) > now:
+                    out.add(label)
     return out
 
 
-def eligible_sources(labels, leased=None, load=None):
+def eligible_sources(labels, leased=None, load=None, egress=None):
     """Return a rotated, least-used source order allowed by the shared budget.
 
     ``leased`` 参数保留兼容：传进来的源视为「已被占用」，不再直接排除，
     而是排在最后（软租约）。见 leased_source_load() 的说明。
     ``load`` 是 {source: 当前占用数}，占用越多排越后。
+    ``egress`` 是出口身份（默认取 `set_egress` 设的当前出口）：该出口对某源
+    处于冷却中时，这个出口不选它 —— 别的出口（如 oracle 用 emos）不受影响。
     """
     labels = [str(x) for x in labels if x]
     leased = {str(x) for x in (leased or set()) if x}
     load = {str(k): int(v or 0) for k, v in (load or {}).items()}
     now = time.time()
+    _ek = _egress_key(egress)
     with _budget_lock():
         d = _load_budget_unlocked()
         limits = d["limits"]
@@ -1138,6 +1193,10 @@ def eligible_sources(labels, leased=None, load=None):
                 continue
             if rec["cooldown_until"] > now or rec["download_cooldown_until"] > now:
                 continue
+            if _ek:
+                _er = (rec.get("egress") or {}).get(_ek) or {}
+                if float(_er.get("cooldown_until") or 0) > now:
+                    continue
             # 按下载失败率动态收紧该源今日允许的上限（配额硬顶别浪费在零产出源上）
             # 硬顶：加成后不超过 400/天。
             # 300 是"礼貌值"（实测全天零 429），但礼貌值上加倍
@@ -1395,10 +1454,11 @@ def charge_guard(guard):
         _write_budget_guarded(d)
 
 
-def record_source_failure(label, reason=""):
+def record_source_failure(label, reason="", egress=None):
     if not label:
         return
     now = time.time()
+    _ek = _egress_key(egress)
     with _budget_lock():
         d = _load_budget_unlocked()
         rec = _source_record(d, str(label), now)
@@ -1425,6 +1485,22 @@ def record_source_failure(label, reason=""):
             rec["download_cooldown_until"] = max(
                 float(rec.get("download_cooldown_until") or 0),
                 now + int(d["limits"]["fail_cooldown_sec"]))
+        # 2026-12-17（E691）：**出口级连败/冷却**。同一个 403 在 oracle 上是
+        # 「源限流」，在 node2 上是「这个出口被源站拒」——两者必须分开记，
+        # 否则一边的成功会把另一边的失效洗白（node2 连续 403 仍被派 emos）。
+        if _ek and str(reason or "").startswith(EGRESS_FAIL_PREFIXES):
+            em = rec.setdefault("egress", {})
+            if not isinstance(em, dict):
+                em = rec["egress"] = {}
+            er = em.setdefault(_ek, {})
+            est = int(er.get("streak") or 0) + 1
+            er["streak"] = est
+            er["last"] = now
+            er["last_error"] = str(reason or "")[:120]
+            if est >= EGRESS_SRC_STREAK:
+                er["cooldown_until"] = max(
+                    float(er.get("cooldown_until") or 0),
+                    now + EGRESS_SRC_COOLDOWN)
         _write_budget_guarded(d)
 
 
@@ -1845,8 +1921,13 @@ def _slot_reserve_path(n):
     return _slot_path(n) + RESERVE_SUFFIX
 
 
-def slot_reserve(n, holder, ttl=300):
+def slot_reserve(n, holder, ttl=300, hard=False):
     """给第 n 个 slot 立「预约旗」：在旗有效期内，别人不再领这一 slot。
+
+    ``hard=True``（2026-12-17，E690）：连 fill 也不许抢占。只用在一面已经被
+    fill 抢走过一次、又由还活着的 emos-night 等待循环重立的旗上 —— 否则
+    fill 可以整夜反复抢占 → 夜窗 5.5h 一集都跑不了（12-16/12-17 连续两夜 0/12）。
+    首次立的旗仍是软旗（fill 可抢），fill 优先政策不变。
 
     为什么需要（2026-11-15）：tgpipe 的零流量转存要和上传 lane 共用账号池，
     而 lane 是「收尾立刻领下一集」，释放到再次 claim 之间只有亚秒级间隙。
@@ -1858,7 +1939,8 @@ def slot_reserve(n, holder, ttl=300):
     try:
         os.makedirs(SLOT_DIR, exist_ok=True)
         with open(_slot_reserve_path(n), "w", encoding="utf-8") as f:
-            json.dump({"holder": str(holder), "ts": int(time.time()), "ttl": int(ttl)}, f)
+            json.dump({"holder": str(holder), "ts": int(time.time()), "ttl": int(ttl),
+                       "hard": bool(hard)}, f)
         return True
     except Exception:                                  # noqa: BLE001
         return False
@@ -1976,13 +2058,19 @@ def release_slot_by_run(run_id):
     return n
 
 
-def _reservation_allows_run(holder, run_id):
+def _reservation_allows_run(holder, run_id, reserve=None):
     """fill 可抢占 emos-night 的等待预约，其他车道继续让行。
 
     夜窗预约是「当前集传完后优先交班」的软预约；fill 是用户要求的最高
     生产优先级，不能被一个尚未开始使用账号的预约旗挡住。这里只放行
     emos-night 预约与明确 fill run 的组合，tgpipe 等其他预约仍保持硬互斥。
+
+    2026-12-17（E690）：``reserve`` 里带 ``hard`` 的旗是等待者被抢过一次之后
+    重立的（见 emos_import._wait_reserved）→ fill 也不再放行，否则 fill
+    整夜反复抢占，夜窗永远拿不到号。
     """
+    if (reserve or {}).get("hard"):
+        return False
     return (str(holder or "").startswith("emos-night-") and
             re.search(r"(?:^|-)fill(?:-|$)", str(run_id or "")) is not None)
 
@@ -2003,11 +2091,12 @@ def slot_lease(n, run_id, ttl=SLOT_TTL):
     if not str(run_id).startswith("tgpipe") and _reserve_active(n):
         try:
             with open(_slot_reserve_path(n), encoding="utf-8") as _f:
-                _holder = str((json.load(_f) or {}).get("holder") or "")
+                _res = json.load(_f) or {}
         except Exception:                                  # noqa: BLE001
-            _holder = ""
+            _res = {}
+        _holder = str(_res.get("holder") or "")
         if _holder != str(run_id):
-            if not _reservation_allows_run(_holder, run_id):
+            if not _reservation_allows_run(_holder, run_id, _res):
                 return False
             _preempted_reservation = _holder
     pth = _slot_path(n)
@@ -2223,9 +2312,10 @@ def clear_episode_failure(video_id):
         os.replace(tmp, EP_FAIL)
 
 
-def record_source_success(label):
+def record_source_success(label, egress=None):
     if not label:
         return
+    _ek = _egress_key(egress)
     with _budget_lock():
         d = _load_budget_unlocked()
         rec = _source_record(d, str(label), time.time())
@@ -2236,6 +2326,13 @@ def record_source_success(label):
         # 限流证据全部抹掉（emos 9 次 403 / ok=6 被判成 0 失败 → 不限量）。
         rec["download_streak"] = 0
         rec["download_cooldown_until"] = 0
+        # 2026-12-17（E691）：成功只证明「这个出口能从这个源取字节」——
+        # 只清该出口自己的连败/冷却，别的出口（被源站拒的那个 IP）照旧。
+        if _ek:
+            em = rec.get("egress")
+            if isinstance(em, dict) and isinstance(em.get(_ek), dict):
+                em[_ek]["streak"] = 0
+                em[_ek]["cooldown_until"] = 0
         # 2026-12-10：一次成功下载就是「这个源是好的」的证据 —— 预检连败计数清零，
         # 并刷新 ok_at（record_preflight_failure 用它判断「多久没成功了」）。
         rec["preflight_consec"] = 0

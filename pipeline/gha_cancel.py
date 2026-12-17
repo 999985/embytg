@@ -288,7 +288,9 @@ def main():
                 pass
 
         if a.source_failed:
-            GS.record_source_failure(job.get("source_label"), a.reason)
+            # E691：带上出口（job 的 ext_ip / local）→ 源级照旧记账，同时按出口记连败
+            GS.record_source_failure(job.get("source_label"), a.reason,
+                                     egress=GS.egress_id(job))
 
         # 2026-11-16（E152）：**按集退避不能只看 source_failed。**
         #
