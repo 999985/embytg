@@ -83,6 +83,24 @@ def query(database, params):
     con = sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=5)
     con.row_factory = sqlite3.Row
     try:
+        extra_candidates = con.execute('''select c.tmdb_id tmdb,c.kind,c.title,c.orig_title,c.date,c.poster,
+                    coalesce(c.vote,0) vote,count(r.tmdb) have
+                from catalog c join resource_state r on r.tmdb=c.tmdb_id
+                  and r.kind=case c.kind when 'tv' then 'episode' else 'movie' end
+                where c.tmdb_id>0
+                  and not exists(select 1 from todb_video t where t.video_id=c.todb_id)
+                  and not exists(select 1 from todb_video t where t.tmdb_id=cast(c.tmdb_id as text)
+                    and ((c.kind='movie' and lower(t.video_type)='movie')
+                      or (c.kind='tv' and lower(t.video_type) in ('tv','series'))))
+                group by c.tmdb_id,c.kind,c.title,c.orig_title,c.date,c.poster,c.vote''').fetchall()
+        if tab in ('movie','tv'):
+            extra_candidates = [row for row in extra_candidates if row['kind'] == tab]
+        if q:
+            lq = q.casefold()
+            extra_candidates = [row for row in extra_candidates if lq in (row['title'] or '').casefold() or
+                                lq in (row['orig_title'] or '').casefold() or lq == str(row['tmdb'])]
+        local_resource_total = len(extra_candidates)
+        extra_rows = extra_candidates if state in ('all','has_resource') else []
         local_rows = []
         local_count = con.execute(f'''select count(*) from catalog c left join (
                     select tmdb,case kind when 'episode' then 'tv' else 'movie' end k,count(*) n
@@ -111,7 +129,12 @@ def query(database, params):
         states = dict(summary)
         states['no_resource'] += local_count
         states['all'] += local_count
+        states['has_resource'] += local_resource_total
+        states['all'] += local_resource_total
+        total += len(extra_rows)
         todb_total = total - len(local_rows)
+        if state in ('all','has_resource'):
+            todb_total -= local_resource_total
         todb_limit = max(0, min(size, todb_total - page * size))
         rows = con.execute(f'''select t.video_id,t.video_type,t.title,t.origin_title,t.date_air,t.year,
                 cast(coalesce(t.tmdb_id,0) as integer) tmdb,t.todb_status,
@@ -148,6 +171,8 @@ def query(database, params):
             items.append(item)
         local_offset = max(0, page * size - todb_total)
         local_limit = local_offset + max(0, size - len(rows))
+        resource_rows = []
+        local_rows.extend(extra_rows)
         for row in local_rows[local_offset:local_limit]:
             item = dict(row)
             local_have = int(item.get('have') or 0)

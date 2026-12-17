@@ -90,7 +90,7 @@ def schedule(connection, start, end, ident=None):
         for item in rows(connection, f'''select catalog.tmdb_id tmdb,catalog.title,catalog.kind,
                 e.{season} season,e.{episode} ep,e.{date} air_date,e.{name} name from {table} e
                 join catalog on {join} and catalog.kind='tv' where e.{date} between ? and ?
-                and e.{season}>0 and e.{episode}>0 {extra}''', args):
+                and e.{season}>=0 and e.{episode}>0 {extra}''', args):
             entries[item['tmdb'], item['season'], item['ep']] = item
     return list(entries.values())
 
@@ -458,7 +458,7 @@ def media(connection, params):
                         catalog_season=logical['season'] if logical else file_season,
                         catalog_ep=file_ep)
     attempts = rows(connection, '''select ts,season,ep,result,size,lane from source_stat
-        where tmdb=? and (coalesce(season,0)>0)=? order by ts desc limit 30''',(ident,kind=='episode'))
+        where tmdb=? and ((?=1 and coalesce(season,0)>=0) or (?=0 and season is null)) order by ts desc limit 30''',(ident,kind=='episode',kind=='episode'))
     states = catalog_controls.snapshot('fill')[0] if kind=='episode' else {}
     fills = {key:state for key,state in states.items()
              if key.startswith(f'{ident}:') and not catalog_controls.episode_present(connection,key)}
@@ -732,7 +732,7 @@ def queue_page(params, connection=None):
                 if not any(episode_key(row) == episode_key(item) for row in matches):
                     matches.insert(0,item)
     if lane=='fill':
-        for item in catalog_controls.requested_fills(states):
+        for item in catalog_controls.requested_fills(states) + catalog_controls.requested_series_priorities(states):
             if not any(row['tmdb']==item['tmdb'] and row['season']==item['season'] and item['missing'][0] in row['missing'] for row in matches):
                 if search in item['series'].casefold() or search==str(item['tmdb']):
                     matches.insert(0,item)

@@ -56,7 +56,8 @@ def record(lane, target, title, action, note, revision):
 
 
 def fill_item(connection, target):
-    if not re.fullmatch(r'[1-9]\d{0,9}:[1-9]\d{0,2}:[1-9]\d{0,2}',target):
+    # Season 0 is the official specials season and uses Season 00 / S00E##.
+    if not re.fullmatch(r'[1-9]\d{0,9}:(?:0|[1-9]\d{0,2}):[1-9]\d{0,2}',target):
         raise ValueError
     tmdb, season, episode = map(int,target.split(':'))
     dates = connection.execute('''select air_date from catalog_ep where tmdb_id=? and season=? and ep=?
@@ -122,9 +123,47 @@ def requested_fills(states):
         return [item for target in targets if (item:=fill_item(connection,target))]
 
 
+def requested_series_priorities(states):
+    """Materialize missing episodes for series-wide fill priorities."""
+    targets = [int(key) for key, state in states.items()
+               if state.get('action') == 'priority' and str(key).isdecimal()]
+    if not targets:
+        return []
+    with contextlib.closing(sqlite3.connect(LIBRARY.as_uri()+'?mode=ro', uri=True, timeout=3)) as connection:
+        connection.row_factory = sqlite3.Row
+        out = []
+        for tmdb in targets:
+            seasons = connection.execute(
+                'select distinct season from catalog_ep where tmdb_id=? and season>0 order by season',
+                (tmdb,)).fetchall()
+            for season_row in seasons:
+                season = int(season_row[0])
+                missing = []
+                for row in connection.execute(
+                    'select ep from catalog_ep where tmdb_id=? and season=? and ep>0 order by ep',
+                    (tmdb, season)):
+                    target = f'{tmdb}:{season}:{int(row[0])}'
+                    try:
+                        item = fill_item(connection, target)
+                    except ValueError:
+                        item = None
+                    if item:
+                        missing.extend(item['missing'])
+                if missing:
+                    try:
+                        sample = fill_item(connection, f'{tmdb}:{season}:{missing[0]}')
+                    except ValueError:
+                        sample = None
+                    if sample:
+                        sample['missing'] = sorted(set(missing), reverse=True)
+                        sample['total_missing'] = len(sample['missing'])
+                        out.append(sample)
+        return out
+
+
 def episode_present(connection, target):
     """Whether a targeted episode is already registered in the local ledger."""
-    if not re.fullmatch(r'[1-9]\d{0,9}:[1-9]\d{0,2}:[1-9]\d{0,2}', target):
+    if not re.fullmatch(r'[1-9]\d{0,9}:(?:0|[1-9]\d{0,2}):[1-9]\d{0,2}', target):
         return False
     tmdb, season, episode = map(int, target.split(':'))
     try:

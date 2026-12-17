@@ -5224,7 +5224,8 @@ def main():
     controls, _control_history = catalog_controls.snapshot(LANE_MODE[a.lane])
     if _qkind == "fill":
         requested = catalog_controls.requested_fills(controls)
-        items = A.dedupe_items(items + [GS.norm_job(item) for item in requested])
+        requested_series = catalog_controls.requested_series_priorities(controls)
+        items = A.dedupe_items(items + [GS.norm_job(item) for item in requested + requested_series])
         if not os.path.exists(qpath) and not requested:
             emit({"ok": False, "reason": "no_queue", "lane": a.lane})
             return 0
