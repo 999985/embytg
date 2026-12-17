@@ -24,7 +24,8 @@ def query(database, params):
     if q:
         where.append("(t.title like ? or t.origin_title like ? or cast(t.video_id as text)=?)")
         args.extend([f'%{q}%', f'%{q}%', q])
-    have_sql = "(select count(*) from resource_state r where r.tmdb=cast(coalesce(t.tmdb_id,0) as integer) and r.kind=case when lower(t.video_type)='movie' then 'movie' else 'episode' end)"
+    have_sql = "coalesce(rc.n,0)"
+    resource_join = "left join (select tmdb,case when kind='episode' then 'tv' else 'movie' end k,count(*) n from resource_state where tmdb>0 group by tmdb,k) rc on rc.tmdb=cast(coalesce(t.tmdb_id,0) as integer) and rc.k=case when lower(t.video_type)='movie' then 'movie' else 'tv' end"
     if state == 'has_resource':
         where.append(have_sql + '>0')
     elif state == 'no_resource':
@@ -52,7 +53,7 @@ def query(database, params):
     con = sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=5)
     con.row_factory = sqlite3.Row
     try:
-        todb_total = con.execute(f'select count(*) from todb_video t where {condition}', args).fetchone()[0]
+        todb_total = con.execute(f'select count(*) from todb_video t {resource_join} where {condition}', args).fetchone()[0]
         base_condition = "lower(t.video_type) in ('movie','tv','series')"
         base_args = []
         if tab in ('movie', 'tv'):
@@ -60,8 +61,8 @@ def query(database, params):
         if q:
             base_condition += " and (t.title like ? or t.origin_title like ? or cast(t.video_id as text)=?)"
             base_args.extend([f'%{q}%', f'%{q}%', q])
-        todb_all_total = con.execute(f'select count(*) from todb_video t where {base_condition}', base_args).fetchone()[0]
-        todb_has_total = con.execute(f'select count(*) from todb_video t where {base_condition} and {have_sql}>0', base_args).fetchone()[0]
+        todb_all_total = con.execute(f'select count(*) from todb_video t {resource_join} where {base_condition}', base_args).fetchone()[0]
+        todb_has_total = con.execute(f'select count(*) from todb_video t {resource_join} where {base_condition} and {have_sql}>0', base_args).fetchone()[0]
         todb_no_total = todb_all_total - todb_has_total
         local_rows = []
         if state in ('all','no_resource'):
@@ -71,9 +72,9 @@ def query(database, params):
                   from resource_state where tmdb>0 group by tmdb,k) r
                   on r.tmdb=c.tmdb_id and r.k=c.kind
                 where {catalog_condition}
-                  and not exists(select 1 from todb_video t where t.video_id=c.todb_id
-                    or (cast(coalesce(t.tmdb_id,0) as integer)=c.tmdb_id
-                        and case when lower(t.video_type)='movie' then 'movie' else 'tv' end=c.kind))''', catalog_args).fetchall()
+                  and not exists(select 1 from todb_video t where t.video_id=c.todb_id)
+                  and not exists(select 1 from todb_video t where cast(coalesce(t.tmdb_id,0) as integer)=c.tmdb_id
+                    and case when lower(t.video_type)='movie' then 'movie' else 'tv' end=c.kind)''', catalog_args).fetchall()
         total = todb_total + len(local_rows)
         state_args = args[:]
         base = "lower(t.video_type) in ('movie','tv','series')"
@@ -83,7 +84,7 @@ def query(database, params):
             base += " and (t.title like ? or t.origin_title like ? or cast(t.video_id as text)=?)"
         states = {}
         for key, extra in (('has_resource', have_sql + '>0'), ('no_resource', have_sql + '=0')):
-            states[key] = con.execute(f'select count(*) from todb_video t where {base} and {extra}', state_args).fetchone()[0]
+            states[key] = con.execute(f'select count(*) from todb_video t {resource_join} where {base} and {extra}', state_args).fetchone()[0]
         states['has_resource'] = todb_has_total
         states['no_resource'] = todb_no_total + len(local_rows)
         states['all'] = todb_all_total + len(local_rows)
@@ -92,7 +93,7 @@ def query(database, params):
                 cast(coalesce(t.tmdb_id,0) as integer) tmdb,t.todb_status,
                 coalesce(c.poster,'') poster,coalesce(c.vote,0) vote,
                 {have_sql} have
-            from todb_video t left join catalog c
+            from todb_video t {resource_join} left join catalog c
               on c.tmdb_id=cast(coalesce(t.tmdb_id,0) as integer)
              and c.kind=case when lower(t.video_type)='movie' then 'movie' else 'tv' end
             where {condition} order by {order} limit ? offset ?''', args + [todb_limit, page * size]).fetchall() if todb_limit else []
