@@ -443,7 +443,8 @@ def media(connection, params):
     attempts = rows(connection, '''select ts,season,ep,result,size,lane from source_stat
         where tmdb=? and (coalesce(season,0)>0)=? order by ts desc limit 30''',(ident,kind=='episode'))
     states = catalog_controls.snapshot('fill')[0] if kind=='episode' else {}
-    fills = {key:state for key,state in states.items() if key.startswith(f'{ident}:')}
+    fills = {key:state for key,state in states.items()
+             if key.startswith(f'{ident}:') and not catalog_controls.episode_present(connection,key)}
     upgrades = {}
     if kind=='episode':
         try:
@@ -703,8 +704,17 @@ def queue_page(params, connection=None):
             reasons.append(f'E{episode} 冷却剩余 {max(1,int(seconds/60)+1)} 分钟')
         return ' · '.join(reasons) or '候选中，领取时核对来源和节点额度'
 
+    active=[]
+    for state in states.values():
+        if state['action']=='reset':
+            continue
+        if lane=='fill' and ':' in str(state.get('target','')):
+            with contextlib.closing(sqlite3.connect(f'file:{catalog_controls.LIBRARY}?mode=ro',uri=True)) as check_db:
+                if catalog_controls.episode_present(check_db, state['target']):
+                    continue
+        active.append(state)
     return dict(total=len(matches), generated=data['generated_at'],history=history,
-                active=[state for state in states.values() if state['action']!='reset'],
+                active=active,
                 items=[dict({key:row.get(key) for key in fields},state=states.get(episode_key(row)) or states.get(str(row.get('tmdb'))),
                             reason=explain(row),upgrade=states.get(episode_key(row))) for row in page])
 

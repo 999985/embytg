@@ -89,17 +89,8 @@ def fill_item(connection, target):
             return None
         folder = re.search(r'/Season\s*([^/]+)/',rel or '',re.I)
         physical_season = int(folder[1]) if folder and folder[1].isdigit() else int(match[1])
-        if int(match[2]) == episode and int(match[1]) != season and target_title:
-            try:
-                nfo = (Path('/opt/embytg/mnt/embytg') / rel).with_suffix('.nfo')
-                text = nfo.read_text(encoding='utf-8', errors='ignore')
-                found_title = nfo_std.title_of(text)
-            except (OSError, UnicodeError):
-                found_title = ''
-            if found_title and re.sub(r'\s+', '', found_title).casefold() == target_title:
-                return None
         folders.add((lib,title))
-        if int(match[2]) == episode and (int(match[1]) == season or physical_season == season):
+        if int(match[2]) == episode:
             existing.add(episode)
     if len(folders)!=1 or episode in existing:
         return None
@@ -116,6 +107,38 @@ def requested_fills(states):
         return []
     with contextlib.closing(sqlite3.connect(LIBRARY.as_uri()+'?mode=ro',uri=True,timeout=2)) as connection:
         return [item for target in targets if (item:=fill_item(connection,target))]
+
+
+def episode_present(connection, target):
+    """Whether a targeted episode is already registered in the local ledger."""
+    if not re.fullmatch(r'[1-9]\d{0,9}:[1-9]\d{0,2}:[1-9]\d{0,2}', target):
+        return False
+    tmdb, season, episode = map(int, target.split(':'))
+    try:
+        prefix = f'tv|id:{tmdb}|('
+        hi = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        for (key,) in connection.execute('select k from state_key where k>=? and k<?', (prefix,hi)):
+            if f'({season}, {episode})' in str(key):
+                return True
+    except sqlite3.Error:
+        pass
+    metadata = connection.execute('select 1 from catalog_ep where tmdb_id=? and season=? and ep=?',
+                                  (tmdb,season,episode)).fetchone()
+    distinct_seasons = connection.execute('select count(distinct season) from catalog_ep where tmdb_id=? and ep=?',
+                                          (tmdb,episode)).fetchone()[0]
+    wanted = re.compile(rf'S(\d+)E0*{episode}(?!\d)', re.I)
+    for item in connection.execute("select rel from resource_state where tmdb=? and kind='episode'", (tmdb,)):
+        rel = str(item[0] or '')
+        match = wanted.search(Path(rel).name)
+        if not match:
+            continue
+        folder = re.search(r'/Season\s*(\d+)/',rel,re.I)
+        physical_season = int(folder[1]) if folder else int(match[1])
+        if int(match[1]) == season or physical_season == season:
+            return True
+        if metadata and distinct_seasons == 1:
+            return True
+    return False
 
 
 def requested_priorities(states):

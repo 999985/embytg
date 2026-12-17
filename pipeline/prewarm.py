@@ -261,7 +261,7 @@ def run(a):
             rows = db.execute('SELECT rel,size,landed_at FROM resource_state WHERE rel=?', (landing[1],)).fetchall()
     else:
         rows = recent_items(a.hours, a.limit)
-    head_mb = landing_head_mb() if landing else a.mb
+    head_mb = min(a.mb, landing_head_mb()) if landing else a.mb
     print("  最近 %dh 入库 %d 条，开始预热头部 %dMB（landing 另补尾 %dMB）" % (
         a.hours, len(rows), head_mb, tail_mb() if landing else 0))
     ok = fail = skip = recent = tail_warmed = 0
@@ -288,7 +288,7 @@ def run(a):
             continue
         fid, generation = identity
         key = f'{fid}:{generation}:{size}:{ts}'
-        if state.get(key, (0, 0))[1] >= head_mb and not landing:
+        if state.get(key, (0, 0))[1] >= head_mb:
             recent += 1
             continue
         if a.dry:

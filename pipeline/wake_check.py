@@ -84,7 +84,7 @@ def unhandled_alerts():
 
 
 def urgent_alerts():
-    """Return new P0/P1 alert ids; lower-priority history stays with autoops."""
+    """Return stable P0/P1 event keys; legacy ids remain only for handled lookup."""
     p = os.path.join(LOGS, "alerts_agent_queue.jsonl")
     h = os.path.join(LOGS, "alerts_handled.json")
     try:
@@ -92,18 +92,68 @@ def urgent_alerts():
     except Exception:
         handled = {}
     import hashlib
-    ids = []
+    identity_fields = ("unit", "service", "systemd_unit", "slot", "lane", "node", "worker", "job_id", "task_key", "tmdb", "asset_id", "path", "rel")
+    keys = set()
     try:
         for line in open(p, encoding="utf-8", errors="ignore"):
-            try: r = json.loads(line.strip())
-            except Exception: continue
-            key = "%s|%s|%s" % (r.get("ts"), r.get("code"), r.get("msg"))
-            i = hashlib.sha1(key.encode("utf-8", "ignore")).hexdigest()[:12]
-            if i not in handled and str(r.get("level", "")).upper() in ("P0", "P1"):
-                ids.append(i)
+            try:
+                r = json.loads(line.strip())
+            except Exception:
+                continue
+            if str(r.get("level", "")).upper() not in ("P0", "P1"):
+                continue
+            legacy = "%s|%s|%s" % (r.get("ts"), r.get("code"), r.get("msg"))
+            legacy_id = hashlib.sha1(legacy.encode("utf-8", "ignore")).hexdigest()[:12]
+            if legacy_id in handled:
+                continue
+            extra = r.get("extra") if isinstance(r.get("extra"), dict) else {}
+            subject = next((f"{k}={str(extra[k]).strip().casefold()}" for k in identity_fields if extra.get(k) is not None and str(extra[k]).strip()), None)
+            if subject is None:
+                msg = re.sub(r"\s+", " ", str(r.get("msg") or "").strip()).casefold()
+                subject = "message=" + msg
+            code = str(r.get("code") or "unknown").strip().casefold()
+            keys.add(hashlib.sha256((code + "\x1f" + subject).encode("utf-8", "ignore")).hexdigest()[:24])
     except Exception:
         pass
-    return sorted(ids)
+    return sorted(keys)
+
+COOLDOWN_SECONDS = int(os.environ.get("WAKE_COOLDOWN_SECONDS", "1800"))
+COOLDOWN_STATE = os.environ.get("WAKE_COOLDOWN_STATE", os.path.join(HERE, "state", "wake_cooldown.json"))
+
+def _cooldown_load(path=None):
+    try:
+        with open(path or COOLDOWN_STATE, encoding="utf-8") as f:
+            value = json.load(f)
+        return value if isinstance(value, dict) else {}
+    except Exception:
+        return {}
+
+def _cooldown_save(value, path=None):
+    path = path or COOLDOWN_STATE
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(value, f, ensure_ascii=False, sort_keys=True)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+def _cooldown_filter(urgent, now=None, state_path=None):
+    now = now or time.time()
+    old = _cooldown_load(state_path)
+    active = {}
+    fresh = []
+    for event_id in sorted(set(urgent or [])):
+        until = float(old.get(event_id, 0) or 0)
+        if now >= until:
+            fresh.append(event_id)
+            active[event_id] = now + COOLDOWN_SECONDS
+        else:
+            active[event_id] = until
+    _cooldown_save(active, state_path)
+    return fresh
+
 def should_wake(urgent, failed, mount, disk, claims):
     return bool(urgent or failed or mount == "down" or disk in ("low", "critical") or claims == "stale")
 def parse_failed(raw):
@@ -271,7 +321,7 @@ def note_benign(benign, state=None, log=None):
 
 
 def main(state=None, log=None):
-    a = unhandled_alerts(); urgent = urgent_alerts()
+    a = unhandled_alerts(); urgent = _cooldown_filter(urgent_alerts())
     u, benign = real_failed(); note_benign(benign, state, log)
     mount = mount_state(); disk = disk_state(); claims = stale_claims()
     wake = should_wake(urgent, u, mount, disk, claims)
