@@ -202,6 +202,29 @@ def requested_priorities(states):
     return out
 
 
+def requested_upgrades(states):
+    """Materialize manual upgrade targets from real resource_state rows."""
+    targets=[key for key,state in states.items() if state.get('action')=='priority' and ':' in key]
+    if not targets:return []
+    out=[]
+    with contextlib.closing(sqlite3.connect(LIBRARY.as_uri()+'?mode=ro',uri=True,timeout=2)) as c:
+        c.row_factory=sqlite3.Row
+        for target in targets:
+            try: tmdb,season,ep=map(int,target.split(':'))
+            except (TypeError,ValueError): continue
+            row=c.execute('''select c.title,c.date,r.rel,r.lib,r.title as dirname,r.size,r.width,r.height,r.dur_sec,r.landed_at
+                from resource_state r join catalog c on c.tmdb_id=r.tmdb and c.kind='tv'
+                where r.tmdb=? and r.kind='episode' order by r.landed_at desc''', (tmdb,)).fetchall()
+            row=next((candidate for candidate in row
+                      if re.search(rf'S\d+E0*{ep}(?!\d)', Path(candidate['rel'] or '').name, re.I)), None)
+            if not row: continue
+            q='2160p' if int(row['width'] or 0)>=3000 or int(row['height'] or 0)>=1800 else '1080p'
+            out.append(dict(lane='upgrade',tmdb=tmdb,season=season,ep=ep,lib=str(row['lib'] or '').split('/')[-1],dir=row['dirname'] or '',series=(row['title'] or str(tmdb)).split(' (')[0],
+                            current_quality=q,current_rel=row['rel'],current_size=row['size'],target_quality='2160p',
+                            reason='manual_priority',mbps=(8*row['size']/row['dur_sec']/1e6 if row['dur_sec'] else 0),manual=True))
+    return out
+
+
 def candidates(items, states):
     if not states:
         return items

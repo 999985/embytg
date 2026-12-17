@@ -356,7 +356,7 @@ def job_stages(entries, detailed=False):
             placeholders = ','.join('?' for run in runs)
             for run,stage,stamp in ledger.execute(f'select run_id,stage,ts from events where run_id in ({placeholders}) order by ts,rowid',tuple(runs)):
                 if stage in STAGES:
-                    event = dict(label=STAGES[stage],ts=stamp,stage=stage)
+                    event = dict(label=STAGES[stage],ts=stamp)
                     if detailed:
                         event.update(taskId=run,stage=stage)
                     result[run].append(event)
@@ -371,8 +371,8 @@ def active_jobs(connection, now):
     stages = job_stages(entries, detailed=True)
     for entry in entries:
         entry['stages'] = stages[entry['run_id']]
-        terminal={'indexed','download_stage_failed','upload_failed','closed','cancelled'}
-        last_stage=entry['stages'][-1].get('stage') if entry['stages'] else ''
+        terminal={'索引完成','获取失败','上传失败','登记收尾中','已取消'}
+        last_stage=entry['stages'][-1].get('label') if entry['stages'] else ''
         if last_stage in terminal:
             continue
         run = entry.pop('run_id')
@@ -616,25 +616,22 @@ def control_action(database, body):
             title = catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
         else:
             raise ValueError
-    elif lane=='upgrade' and ':' in target and action in ('priority','reset'):
-        if action=='reset': title=catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
-        else:
-            tmdb,season,ep=map(int,target.split(':'))
-            with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as c:
-                row=c.execute("select title from catalog where tmdb_id=? and kind='tv'",(tmdb,)).fetchone()
-            title=f'{row[0] if row else tmdb} S{season}E{ep}'
     elif lane=='upgrade' and ':' in target:
         if action=='reset':
             title = catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
         elif action=='priority' and re.fullmatch(r'[1-9]\d*:[1-9]\d*:[1-9]\d*',target):
             tmdb,season,episode = target.split(':')
-            if body.get('failure'):
+            if not database:
+                name = next((row.get('series') or tmdb for row in queue_data(lane)['items'] if episode_key(row)==target),None)
+            elif body.get('failure'):
                 with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
                     connection.row_factory = sqlite3.Row
                     name = next((row['title'] or tmdb for row in recent_failures(connection,int(time.time()))
                                  if row['target']==body['failure'] and row['queue']=='upgrade' and episode_key(row)==target),None)
             else:
-                name = next((row.get('series') or tmdb for row in queue_data(lane)['items'] if episode_key(row)==target),None)
+                name = next((row.get('series') or tmdb for row in
+                             (queue_data(lane)['items'] + catalog_controls.requested_upgrades(catalog_controls.snapshot(lane)[0]))
+                             if episode_key(row)==target),None)
             title = f'{name} S{season}E{episode}' if name else None
         else:
             raise ValueError

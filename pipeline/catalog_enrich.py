@@ -149,13 +149,14 @@ def one(c, tid, kind):
         date = d.get("first_air_date") or ""
     c.execute("update catalog set genres=?, vote=?, runtime=?, seasons=?, eps_total=?, status=?, "
               "lang=?, tagline=?, backdrop=?, overview=coalesce(nullif(overview,''),?), "
+              "orig_title=coalesce(nullif(orig_title,''),?), "
               "poster=case when poster like 'local:%%' then poster else coalesce(nullif(?,''),poster) end, "
               "date=coalesce(nullif(date,''),?), enriched=? "
               "where tmdb_id=? and kind=?",
               (genres, float(d.get("vote_average") or 0), runtime, seasons, eps,
                d.get("status") or "", d.get("original_language") or "",
                (d.get("tagline") or "")[:200], d.get("backdrop_path") or "",
-               (d.get("overview") or "")[:1200], d.get("poster_path") or "", date,
+               (d.get("overview") or "")[:1200], d.get("original_name") or d.get("original_title") or "", d.get("poster_path") or "", date,
                time.time(), tid, kind))
 
 

@@ -2065,7 +2065,7 @@ def upgrade_target(item, cands, min_bytes, max_bytes):
     # 新片验证通过后 drop_old 删旧 → Emby 始终只有一条路径（不产生重复条目）。
     _lowq_same = []
     _cur_mbps, _cur_codec = _current_mbps(item)
-    if str(item.get("reason") or "") == "low_bitrate":
+    if str(item.get("reason") or "") in ("low_bitrate", "manual_priority"):
         try:
             _lowq_ratio = float(os.environ.get("UPGRADE_LOWQ_RATIO", "1.3"))
         except (TypeError, ValueError):
@@ -5211,6 +5211,11 @@ def main():
             items = A.dedupe_items(items + [GS.norm_job(item) for item in _priority_items])
         except Exception as _priority_error:
             print('priority rules unavailable: %s' % _priority_error, file=sys.stderr, flush=True)
+    if _qkind == 'upgrade':
+        try:
+            items = A.dedupe_items(items + [GS.norm_job(x) for x in catalog_controls.requested_upgrades(catalog_controls.snapshot('upgrade')[0])])
+        except Exception as _upgrade_error:
+            print('manual upgrades unavailable: %s' % _upgrade_error, file=sys.stderr, flush=True)
     controls, _control_history = catalog_controls.snapshot(LANE_MODE[a.lane])
     if _qkind == "fill":
         requested = catalog_controls.requested_fills(controls)
