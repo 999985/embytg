@@ -6,7 +6,11 @@ import unicodedata
 def _norm(value):
     value = unicodedata.normalize("NFKC", str(value or ""))
     value = re.sub(r"\s*\((?:\d{4}|未知|unknown)\)\s*$", "", value, flags=re.I)
-    return re.sub(r"\s+", "", value).casefold()
+    # Titles often differ only by translated punctuation or a trailing
+    # exclamation mark (e.g. “今天开始做魔王 (2004)” vs “今天开始做魔王！”).
+    # Removing punctuation is safe only after kind/year filtering; it must
+    # never be used as a prefix or fuzzy match.
+    return re.sub(r"[^\w\u3400-\u9fff]+", "", value, flags=re.UNICODE).casefold()
 
 
 def _year(value):

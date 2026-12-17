@@ -64,9 +64,7 @@ def query(database, params):
         todb_all_total = con.execute(f'select count(*) from todb_video t {resource_join} where {base_condition}', base_args).fetchone()[0]
         todb_has_total = con.execute(f'select count(*) from todb_video t {resource_join} where {base_condition} and {have_sql}>0', base_args).fetchone()[0]
         todb_no_total = todb_all_total - todb_has_total
-        local_rows = []
-        if state in ('all','no_resource'):
-            local_rows = con.execute(f'''select c.tmdb_id tmdb,c.kind,c.title,c.orig_title,c.date,c.poster,
+        local_candidates = con.execute(f'''select c.tmdb_id tmdb,c.kind,c.title,c.orig_title,c.date,c.poster,
                     coalesce(c.vote,0) vote,coalesce(r.n,0) have
                 from catalog c left join (select tmdb,case kind when 'episode' then 'tv' else 'movie' end k,count(*) n
                   from resource_state where tmdb>0 group by tmdb,k) r
@@ -75,6 +73,8 @@ def query(database, params):
                   and not exists(select 1 from todb_video t where t.video_id=c.todb_id)
                   and not exists(select 1 from todb_video t where cast(coalesce(t.tmdb_id,0) as integer)=c.tmdb_id
                     and case when lower(t.video_type)='movie' then 'movie' else 'tv' end=c.kind)''', catalog_args).fetchall()
+        local_count = len(local_candidates)
+        local_rows = local_candidates if state in ('all','no_resource') else []
         total = todb_total + len(local_rows)
         state_args = args[:]
         base = "lower(t.video_type) in ('movie','tv','series')"
@@ -86,8 +86,8 @@ def query(database, params):
         for key, extra in (('has_resource', have_sql + '>0'), ('no_resource', have_sql + '=0')):
             states[key] = con.execute(f'select count(*) from todb_video t {resource_join} where {base} and {extra}', state_args).fetchone()[0]
         states['has_resource'] = todb_has_total
-        states['no_resource'] = todb_no_total + len(local_rows)
-        states['all'] = todb_all_total + len(local_rows)
+        states['no_resource'] = todb_no_total + local_count
+        states['all'] = todb_all_total + local_count
         todb_limit = max(0, min(size, todb_total - page * size))
         rows = con.execute(f'''select t.video_id,t.video_type,t.title,t.origin_title,t.date_air,t.year,
                 cast(coalesce(t.tmdb_id,0) as integer) tmdb,t.todb_status,
