@@ -753,6 +753,9 @@ def queue_page(params, connection=None):
         forced_fill = rule.get('action') == 'fill' and ':' in str(rule.get('target') or '')
         if forced_fill:
             reasons.insert(0, '指定补集将优先尝试')
+        series_priority = rule.get('action') == 'priority' and ':' not in str(rule.get('target') or '')
+        if series_priority:
+            reasons.insert(0, '整剧候补将优先尝试')
         for identity,worker in claims:
             if identity and identity[0]==ident and (not season or identity[1]==season and identity[2] in episodes):
                 reasons.append(f'S{identity[1]}E{identity[2]} 已由 {worker} 领取')

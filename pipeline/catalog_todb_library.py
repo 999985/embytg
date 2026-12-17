@@ -20,8 +20,7 @@ def query(database, params):
     where = ["lower(t.video_type) in ('movie','tv','series')"]
     args = []
     if tab in ('movie', 'tv'):
-        where.append("lower(t.video_type)=?")
-        args.append(tab)
+        where.append("lower(t.video_type)='movie'" if tab == 'movie' else "lower(t.video_type) in ('tv','series')")
     if q:
         where.append("(t.title like ? or t.origin_title like ? or cast(t.video_id as text)=?)")
         args.extend([f'%{q}%', f'%{q}%', q])
@@ -31,6 +30,18 @@ def query(database, params):
     elif state == 'no_resource':
         where.append(have_sql + '=0')
     condition = ' and '.join(where)
+    # A small set of local TMDB-only titles has no TODB row. Include those
+    # catalog records in the no-resource universe so the complete view does
+    # not hide works merely because their external mapping is absent.
+    catalog_where = ["coalesce(r.n,0)=0"]
+    catalog_args = []
+    if tab in ('movie', 'tv'):
+        catalog_where.append('c.kind=?')
+        catalog_args.append(tab)
+    if q:
+        catalog_where.append('(c.title like ? or c.orig_title like ? or cast(c.tmdb_id as text)=?)')
+        catalog_args.extend([f'%{q}%', f'%{q}%', q])
+    catalog_condition = ' and '.join(catalog_where)
     order = 't.year desc, t.video_id desc'
     if sort == 'new':
         order = 't.date_air desc, t.video_id desc'
@@ -41,16 +52,42 @@ def query(database, params):
     con = sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=5)
     con.row_factory = sqlite3.Row
     try:
-        total = con.execute(f'select count(*) from todb_video t where {condition}', args).fetchone()[0]
+        todb_total = con.execute(f'select count(*) from todb_video t where {condition}', args).fetchone()[0]
+        base_condition = "lower(t.video_type) in ('movie','tv','series')"
+        base_args = []
+        if tab in ('movie', 'tv'):
+            base_condition += " and lower(t.video_type)='movie'" if tab == 'movie' else " and lower(t.video_type) in ('tv','series')"
+        if q:
+            base_condition += " and (t.title like ? or t.origin_title like ? or cast(t.video_id as text)=?)"
+            base_args.extend([f'%{q}%', f'%{q}%', q])
+        todb_all_total = con.execute(f'select count(*) from todb_video t where {base_condition}', base_args).fetchone()[0]
+        todb_has_total = con.execute(f'select count(*) from todb_video t where {base_condition} and {have_sql}>0', base_args).fetchone()[0]
+        todb_no_total = todb_all_total - todb_has_total
+        local_rows = []
+        if state in ('all','no_resource'):
+            local_rows = con.execute(f'''select c.tmdb_id tmdb,c.kind,c.title,c.orig_title,c.date,c.poster,
+                    coalesce(c.vote,0) vote,coalesce(r.n,0) have
+                from catalog c left join (select tmdb,case kind when 'episode' then 'tv' else 'movie' end k,count(*) n
+                  from resource_state where tmdb>0 group by tmdb,k) r
+                  on r.tmdb=c.tmdb_id and r.k=c.kind
+                where {catalog_condition}
+                  and not exists(select 1 from todb_video t where t.video_id=c.todb_id
+                    or (cast(coalesce(t.tmdb_id,0) as integer)=c.tmdb_id
+                        and case when lower(t.video_type)='movie' then 'movie' else 'tv' end=c.kind))''', catalog_args).fetchall()
+        total = todb_total + len(local_rows)
         state_args = args[:]
         base = "lower(t.video_type) in ('movie','tv','series')"
         if tab in ('movie','tv'):
-            base += " and lower(t.video_type)=?"
+            base += " and lower(t.video_type)='movie'" if tab == 'movie' else " and lower(t.video_type) in ('tv','series')"
         if q:
             base += " and (t.title like ? or t.origin_title like ? or cast(t.video_id as text)=?)"
         states = {}
         for key, extra in (('has_resource', have_sql + '>0'), ('no_resource', have_sql + '=0')):
             states[key] = con.execute(f'select count(*) from todb_video t where {base} and {extra}', state_args).fetchone()[0]
+        states['has_resource'] = todb_has_total
+        states['no_resource'] = todb_no_total + len(local_rows)
+        states['all'] = todb_all_total + len(local_rows)
+        todb_limit = max(0, min(size, todb_total - page * size))
         rows = con.execute(f'''select t.video_id,t.video_type,t.title,t.origin_title,t.date_air,t.year,
                 cast(coalesce(t.tmdb_id,0) as integer) tmdb,t.todb_status,
                 coalesce(c.poster,'') poster,coalesce(c.vote,0) vote,
@@ -58,7 +95,7 @@ def query(database, params):
             from todb_video t left join catalog c
               on c.tmdb_id=cast(coalesce(t.tmdb_id,0) as integer)
              and c.kind=case when lower(t.video_type)='movie' then 'movie' else 'tv' end
-            where {condition} order by {order} limit ? offset ?''', args + [size, page * size]).fetchall()
+            where {condition} order by {order} limit ? offset ?''', args + [todb_limit, page * size]).fetchall() if todb_limit else []
         items = []
         for row in rows:
             item = dict(row)
@@ -76,6 +113,15 @@ def query(database, params):
             item['external_url'] = f'https://theotherdb.org/video/{item["todb_id"]}' if not item['tmdb'] else ''
             item['vote'] = float(item.pop('vote') or 0)
             item['todb'] = True
+            items.append(item)
+        local_offset = max(0, page * size - todb_total)
+        local_limit = local_offset + max(0, size - len(rows))
+        for row in local_rows[local_offset:local_limit]:
+            item = dict(row)
+            item.update(todb_id=0, orig_title=item.get('orig_title') or '',
+                       date=item.get('date') or '', poster=item.get('poster') or '', local=False,
+                       have=0, state='无资源', tmdb=int(item.get('tmdb') or 0),
+                       external_url='', vote=float(item.get('vote') or 0), todb=False)
             items.append(item)
         return {'items': items, 'total': total, 'page': page, 'states': states, 'facets': {}}
     finally:

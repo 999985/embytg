@@ -5233,6 +5233,8 @@ def main():
     elif not os.path.exists(qpath) and a.lane != "new":
         emit({"ok": False, "reason": "no_queue", "lane": a.lane})
         return 0
+    _series_priority_targets = {str(key) for key, state in controls.items()
+                                if state.get('action') == 'priority' and ':' not in str(key)}
     items = catalog_controls.candidates(items, controls)
     if _qkind == "new":
         if os.path.exists(os.path.join(HERE, ".gha_new5_enabled")):
@@ -5270,7 +5272,11 @@ def main():
         # 分片只带来“饿死”，不带来安全。
         if shards > 1 and not os.path.exists(os.path.join(HERE, ".gha_no_shard")):
             full_items = len(items)
+            _priority_series_items = [x for x in _unsharded
+                                      if str(x.get('tmdb')) in _series_priority_targets]
             items = [x for x in items if new_shard(x, shards) == shard]
+            _seen_ids = {id(x) for x in items}
+            items.extend(x for x in _priority_series_items if id(x) not in _seen_ids)
             if not items:
                 emit({"ok": False, "reason": "no_job", "lane": a.lane,
                       "detail": "new_shard_empty", "queue_remaining": full_items})
@@ -5672,7 +5678,8 @@ def main():
     # 这里记一份直方图随 no_job 一起输出。
     skip_reasons = {}
     items = catalog_controls.prioritize(items, controls, lambda item:
-        not _aset or item.get('source_label') in _aset or item_keep_eps(item, _kall))
+        (str(item.get('tmdb')) in _series_priority_targets
+         or not _aset or item.get('source_label') in _aset or item_keep_eps(item, _kall)))
     for item in items:
         # 2026-11-14：已按"点名源是否可用"排序。撞到第一个不匹配的就停 ——
         # 继续往下试只会得到 hint_source_busy 或 no_source，前者白耗循环，
