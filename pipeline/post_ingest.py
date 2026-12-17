@@ -30,6 +30,7 @@ import html
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -107,6 +108,34 @@ def emby(path, method="GET", body=None, timeout=120):
 def run(cmd, timeout=1800):
     r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
     return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
+
+
+def backfill_catalog_episodes(series_list):
+    """Write the complete TMDB episode map after a TV ingest closeout.
+
+    The resource ledger only contains files that have arrived.  The catalog
+    episode map is maintained by catalog_ep_backfill.py and must be refreshed
+    here so an eight-file partial ingest still exposes the full season.
+    """
+    tids=[]
+    for _lib, sdir in series_list:
+        match=re.search(r"\{tmdb=(\d+)\}", sdir)
+        if match and int(match.group(1)) not in tids:
+            tids.append(int(match.group(1)))
+    if not tids:
+        return 0, []
+    cmd=[sys.executable, os.path.join(HERE, 'catalog_ep_backfill.py'),
+         '--only-tmdb', ','.join(map(str,tids)), '--parallel', '1']
+    rc,out=run(shlex.join(cmd), timeout=1800)
+    log_path=os.path.join(HERE,'logs','catalog_ep_backfill.jsonl')
+    try:
+        os.makedirs(os.path.dirname(log_path),exist_ok=True)
+        with open(log_path,'a',encoding='utf-8') as stream:
+            stream.write(json.dumps({'ts':time.time(),'tmdb':tids,'rc':rc,
+                                     'tail':(out.splitlines() or [''])[-1][:240]},ensure_ascii=False)+'\n')
+    except OSError:
+        pass
+    return rc,tids
 
 
 def _landed_in_tgdb(rel, _cache={}):
@@ -1178,6 +1207,19 @@ def main():
             out = ((r.stdout or "") + (r.stderr or "")).strip()
             print("  ③ Emby Name %-10s rc=%d %s" % (
                 lib, r.returncode, (out.splitlines() or [""])[-1][:90]))
+
+        # The resource ledger only contains episodes that arrived in this batch.
+        # Backfill the complete TMDB season map before reporting closeout so a
+        # partial ingest still exposes every known episode and its missing gaps.
+        ep_rc, ep_tids = backfill_catalog_episodes(series)
+        if ep_tids:
+            if ep_rc == 0:
+                print("  ④ 集元数据回填：%s 完成（TMDB 全季）" % ",".join(map(str, ep_tids)))
+            else:
+                # Do not redownload an already landed file because TMDB is
+                # temporarily unavailable; the JSONL log makes the retry
+                # visible to the next closeout/inspection.
+                print("  ⚠ 集元数据回填失败 rc=%d：%s" % (ep_rc, ",".join(map(str, ep_tids))))
 
     checked, bad = verify(series, a.sample, a.strict_emby, a.verify_file)
     # 先处置再报告：占位且数据源已有真名 → 巡检也补（见 repair_placeholders 注释）

@@ -29,6 +29,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LOGS = os.path.join(HERE, "logs")
 OUT_MD = os.path.join(LOGS, "self_review_%s.md" % time.strftime("%Y%m%d"))
 BACKLOG = os.path.join(HERE, ".self_backlog.json")
+# 单槽多久没产出算「空转」（小时）。env 可覆盖，不写死。
+IDLE_LANE_H = float(os.environ.get("SELF_IDLE_LANE_H", "6"))
 
 
 def tail_jsonl(name, n=5000):
@@ -247,6 +249,58 @@ def src_latency_ordering_present(src=None):
     return ("lat_ms" in src) and ("slow" in src)
 
 
+def lane_util(window_days=7, idle_h=None):
+    """每槽产出与空转（2026-12-17 自省加）。
+
+    旧版 self_audit 完全没有「按槽」视角：2026-12-16~17 slot4 的账号实测
+    0.05MB/s 被 SLOW_SLOT_SKIP 让路、slot5 被「双 IP 闸」拒绝，整槽 0 产出
+    连续 1~2 天，而自审仍报「一切正常」——只有人去翻 node2 的 runner.log /
+    slow_slot.err 才发现。丢的不是一集，是一整条车道。
+
+    这里用 upload_health.jsonl 的 (slot, ts) 算每槽最后一次成功落盘；声明
+    车道来自 config/nodes.json（唯一真源，加机器自动出现）。超过 idle_h
+    小时无产出即标空转，让「丢失的产能」变成机器报的增量违例。只读，不改状态。
+    """
+    ilh = IDLE_LANE_H if idle_h is None else idle_h
+    cutoff = time.time() - window_days * 86400
+    agg = {}                       # slot -> [ok, last_ts, bytes]
+    for r in tail_jsonl("upload_health.jsonl", 20000):
+        if r.get("result") != "ok":
+            continue
+        try:
+            slot = int(r.get("slot") or 0)
+            ts = float(r.get("ts") or 0)
+        except Exception:                                      # noqa: BLE001
+            continue
+        if slot <= 0 or ts < cutoff:
+            continue
+        a = agg.setdefault(slot, [0, 0.0, 0])
+        a[0] += 1
+        a[1] = max(a[1], ts)
+        a[2] += int(r.get("bytes") or 0)
+    declared = []
+    try:
+        nd = json.load(open(os.path.join(HERE, "config", "nodes.json"), encoding="utf-8"))
+        for n in nd.get("nodes", []):
+            if n.get("offline") or n.get("retired"):
+                continue
+            if isinstance(n.get("lanes"), list):
+                declared.extend(int(x) for x in n["lanes"])
+    except Exception:                                          # noqa: BLE001
+        declared = sorted(agg)
+    declared = sorted(set(declared) | set(agg))
+    now = time.time()
+    out = []
+    for slot in declared:
+        ok, last, b = agg.get(slot, [0, 0.0, 0])
+        ago_h = round((now - last) / 3600.0, 1) if last else None
+        idle = (last == 0.0) or ((now - last) / 3600.0 > ilh)
+        out.append({"slot": slot, "ok": ok, "bytes_gb": round(b / 1e9, 1),
+                    "last_ago_h": ago_h, "idle": bool(idle)})
+    out.sort(key=lambda x: x["slot"])
+    return out
+
+
 def failure_reasons_line(e):
     """失败原因正文行：今日窗 + 累计窗同源并排，历史窗不许冒充当日判断（E633）。
 
@@ -336,6 +390,9 @@ def main():
     # ---- 2) 源服健康 ----
     reqs = [r for r in tail_jsonl("source_requests.log", 20000) if ts2epoch(r.get("ts", "")) >= cutoff]
     rep["sources"] = source_health(reqs)
+
+    # ---- 2b) 每槽产出 / 空转（2026-12-17 自省加，补上「按槽」盲区） ----
+    rep["lanes"] = lane_util(a.window_days)
 
     # ---- 3) 巡检/自愈 ----
     cycles = [r for r in tail_jsonl("autoops_audit.jsonl", 20000)
@@ -489,6 +546,23 @@ def main():
                    "why": "剔除 404 缺片后仍低于 50%（鉴权/限流/路径）",
                    "fix": "逐个确认 401 换 token；连续失败加长熔断",
                    "cost": "中"})
+    # 2026-12-17（自省）：**按槽空转必须进清单**。以前自审只有「整体产能」，
+    # 一整条车道停摆（慢号让路 / 双 IP 闸 / 掉线）会被其它槽的平均数盖住。
+    # 空转 >24h 记 P1（丢整槽产能），6~24h 记 P2；声明自 config/nodes.json。
+    _idle = [x for x in rep.get("lanes", []) if x.get("idle")]
+    if _idle:
+        _idle.sort(key=lambda x: (x.get("last_ago_h") is not None, x.get("last_ago_h") or 0))
+        _worst = _idle[0]
+        _names = "、".join("slot%d(%s)" % (x["slot"],
+                          ("%.1fh" % x["last_ago_h"]) if x["last_ago_h"] is not None else "0 产出")
+                          for x in _idle)
+        bl.append({"p": 1 if (_worst["last_ago_h"] is None or _worst["last_ago_h"] > 24) else 2,
+                   "item": "车道空转：%s（最后一次成功落盘距今已超 %.0fh）" % (_names, IDLE_LANE_H),
+                   "why": "整槽 0 产出被其它槽的平均数掩盖。常见原因：慢号让路(SLOW_SLOT_SKIP)、"
+                          "双 IP 闸(GUARD_BLOCK)、lane 掉线。丢的是一整条车道不是一集",
+                   "fix": "去该 node 看 logs/runner.log、slow_slot.err、start_lane.out：慢号换号或持续让路、"
+                          "guard 复位/确认租约归属、掉线用 lane_keeper 拉起；慢号属账号资产问题需换号或补号",
+                   "cost": "小"})
     if not bl:
         bl.append({"p": 3, "item": "本轮无高优先级问题",
                    "why": "成功率与源健康都在阈值内",
@@ -556,6 +630,17 @@ def main():
                          "（lat_ms 第三顺位，%s）"
                          % ("、".join(_sl[:4]),
                             "实现已确认" if src_latency_ordering_present() else "实现缺失→见改进清单"))
+    lines.append("")
+    lines.append("## 车道产能（按槽，近 %d 天）" % a.window_days)
+    _ln = rep.get("lanes") or []
+    for x in _ln:
+        _ago = ("%.1fh 前" % x["last_ago_h"]) if x.get("last_ago_h") is not None else "0 产出"
+        lines.append("- slot%-2d %s %4d 集 %6.1f GB，最后一次 %s%s"
+                     % (x["slot"], "⚠空转" if x.get("idle") else "  ok ", x.get("ok", 0),
+                        x.get("bytes_gb", 0), _ago, ""))
+    _idle_n = len([x for x in _ln if x.get("idle")])
+    if _idle_n:
+        lines.append("- **%d 条车道空转**（>%.0fh 无产出）→ 见改进清单「车道空转」" % (_idle_n, IDLE_LANE_H))
     lines.append("")
     lines.append("## 巡检/自愈")
     o = rep["ops"]
