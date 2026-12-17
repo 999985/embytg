@@ -91,7 +91,20 @@ def fill_item(connection, target):
         physical_season = int(folder[1]) if folder and folder[1].isdigit() else int(match[1])
         folders.add((lib,title))
         if int(match[2]) == episode:
-            existing.add(episode)
+            same_season = int(match[1]) == season or physical_season == season
+            if same_season:
+                existing.add(episode)
+            elif target_title:
+                # Absolute-numbered legacy libraries can have filename season
+                # S01 for an episode catalogued in a later TMDB season. Treat
+                # it as present only when its NFO title confirms the same episode.
+                try:
+                    nfo = (Path('/opt/embytg/mnt/embytg') / rel).with_suffix('.nfo')
+                    found_title = nfo_std.title_of(nfo.read_text(encoding='utf-8', errors='ignore'))
+                except (OSError, UnicodeError):
+                    found_title = ''
+                if found_title and re.sub(r'\s+', '', found_title).casefold() == target_title:
+                    existing.add(episode)
     if len(folders)!=1 or episode in existing:
         return None
     lib, title = folders.pop()
@@ -138,6 +151,18 @@ def episode_present(connection, target):
             return True
         if metadata and distinct_seasons == 1:
             return True
+        if metadata:
+            title_row = connection.execute('select name from catalog_ep where tmdb_id=? and season=? and ep=?',
+                                           (tmdb,season,episode)).fetchone()
+            expected = re.sub(r'\s+', '', str(title_row[0] if title_row else '')).casefold()
+            if expected:
+                try:
+                    nfo = (Path('/opt/embytg/mnt/embytg') / rel).with_suffix('.nfo')
+                    found = nfo_std.title_of(nfo.read_text(encoding='utf-8', errors='ignore'))
+                except (OSError, UnicodeError):
+                    found = ''
+                if found and re.sub(r'\s+', '', found).casefold() == expected:
+                    return True
     return False
 
 

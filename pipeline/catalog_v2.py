@@ -170,8 +170,7 @@ def library(connection, params, now, section):
     search = params.get('q',[''])[0].casefold()
     records = index['items']
     facets = {field:Counter(value for item in records for value in item[field]) for field in ('qualities','codecs','flags','libs')}
-    states=dict(has_resource=sum(bool(item['have']) for item in records),
-                no_resource=sum(not item['have'] for item in records),
+    states=dict(no_resource=sum(not item['have'] for item in records),
                 missing=sum(item['kind']=='tv' and item['eps_total']>0 and item['missing_eps']>0 for item in records),
                 unsynced=sum(item['have']>item.get('synced',0) for item in records),
                 low_quality=sum('低码率' in item['flags'] for item in records),
@@ -201,8 +200,7 @@ def library(connection, params, now, section):
     if state:
         def matches_state(item):
             flags=set(item['flags'])
-            return {'has_resource':bool(item['have']),
-                    'no_resource':not item['have'],
+            return {'no_resource':not item['have'],
                     'missing':item['kind']=='tv' and item['eps_total']>0 and item['missing_eps']>0,
                     'unsynced':item['have']>item.get('synced',0),
                     'low_quality':'低码率' in flags,
@@ -669,6 +667,17 @@ def queue_page(params, connection=None):
     start = max(0, int(params.get('page', [0])[0])) * 40
     fields = ('series','tmdb','lib','season','ep','missing','current_quality','target_quality')
     states, history = catalog_controls.snapshot(lane)
+    def row_rule(row):
+        ident = row.get('tmdb')
+        direct = states.get(episode_key(row)) or states.get(str(ident))
+        if direct and direct.get('action') != 'reset':
+            return direct
+        if lane == 'fill':
+            for number in row.get('missing') or []:
+                state = states.get(f'{ident}:{row.get("season")}:{number}')
+                if state and state.get('action') != 'reset':
+                    return state
+        return None
     if lane == 'new':
         for item in catalog_controls.requested_priorities(states):
             if search in str(item.get('series')).casefold() or search in str(item.get('tmdb')):
@@ -693,9 +702,8 @@ def queue_page(params, connection=None):
         source = row.get('source_label')
         if source:
             reasons.append('来源 '+source+(' · 冷却或停用' if source in cooled else ''))
-        for key in (str(ident),episode_key(row)):
-            rule = states.get(key,{})
-            if rule.get('action') in ('pause','priority','fill'):
+        rule=row_rule(row) or {}
+        if rule.get('action') in ('pause','priority','fill'):
                 reasons.append({'pause':'已暂停','priority':'优先','fill':'指定补集'}[rule['action']])
         for identity,worker in claims:
             if identity and identity[0]==ident and (not season or identity[1]==season and identity[2] in episodes):
@@ -710,6 +718,8 @@ def queue_page(params, connection=None):
     for state in states.values():
         if state['action']=='reset':
             continue
+        if search and search not in str(state.get('title') or '').casefold() and search not in str(state.get('target') or '').casefold():
+            continue
         if lane=='fill' and ':' in str(state.get('target','')):
             with contextlib.closing(sqlite3.connect(f'file:{catalog_controls.LIBRARY}?mode=ro',uri=True)) as check_db:
                 if catalog_controls.episode_present(check_db, state['target']):
@@ -717,7 +727,7 @@ def queue_page(params, connection=None):
         active.append(state)
     return dict(total=len(matches), generated=data['generated_at'],history=history,
                 active=active,
-                items=[dict({key:row.get(key) for key in fields},state=states.get(episode_key(row)) or states.get(str(row.get('tmdb'))),
+                items=[dict({key:row.get(key) for key in fields},state=row_rule(row),
                             reason=explain(row),upgrade=states.get(episode_key(row))) for row in page])
 
 

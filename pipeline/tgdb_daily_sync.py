@@ -42,6 +42,9 @@ import sys
 import time
 import urllib.request
 
+sys.path.insert(0, "/opt/embytg/pipeline")
+from todb_linker import link_catalog_todb
+
 DB = "/opt/embytg/pipeline/tg.db"
 BACKUP_DIR = "/opt/embytg/backup"
 B = "https://theotherdb.org/api"
@@ -240,6 +243,7 @@ def run(apply, max_pages):
             c.executemany("INSERT INTO todb_meta(k,v) VALUES(?,?) "
                           "ON CONFLICT(k) DO UPDATE SET v=excluded.v", meta)
             c.commit()
+            link_catalog_todb(c, verbose=True)
             print("# 水位已写入 todb_meta", flush=True)
         else:
             print("# DRY：未写库、未写水位、未生成快照", flush=True)

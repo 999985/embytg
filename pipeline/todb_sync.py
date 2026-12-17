@@ -23,6 +23,9 @@ import sys
 import time
 import urllib.request
 
+sys.path.insert(0, "/opt/embytg/pipeline")
+from todb_linker import link_catalog_todb
+
 DB = "/opt/embytg/pipeline/tg.db"
 B = "https://theotherdb.org/api"
 
@@ -79,11 +82,15 @@ def sync_pages(c, max_pages):
         c.executemany("""INSERT INTO todb_video(video_id,video_type,title,origin_title,
             date_air,year,countrys,languages,synced_at)
             VALUES(?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(video_id) DO UPDATE SET title=excluded.title,
-            date_air=excluded.date_air, synced_at=excluded.synced_at""", rows)
+            ON CONFLICT(video_id) DO UPDATE SET video_type=excluded.video_type,
+            title=excluded.title, origin_title=excluded.origin_title,
+            date_air=excluded.date_air, year=excluded.year,
+            countrys=excluded.countrys, languages=excluded.languages,
+            synced_at=excluded.synced_at""", rows)
         c.execute("INSERT INTO todb_meta(k,v) VALUES('list_page',?) "
                   "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(p),))
         c.commit()
+        link_catalog_todb(c, verbose=(p % 50 == 0 or p == pages))
         n += len(rows)
         if p % 50 == 0 or p == pages:
             el = time.time() - t0
@@ -107,6 +114,7 @@ def sync_detail(c, vid):
                       (e["episode_id"], vid, s["season_number"], e["episode_number"],
                        e.get("date_air"), e.get("episode_title"), e.get("parts_count")))
     c.commit()
+    link_catalog_todb(c, tmdb_ids=[r[0] for r in c.execute("select tmdb_id from catalog where todb_id=?", (vid,)).fetchall()], verbose=True)
     n = c.execute("SELECT count(*) FROM todb_episode WHERE video_id=?", (vid,)).fetchone()[0]
     print(f"video {vid}: {len(sa)} seasons, {n} episodes synced")
 
