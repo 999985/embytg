@@ -67,6 +67,11 @@ AUDIT = os.path.join(LOGDIR, "ops1_audit.jsonl")
 HLOG = os.path.join(LOGDIR, "ops1_autopilot.log")
 STATE = os.path.join(PIPE, ".ops1_autopilot_state.json")
 CFG = os.path.join(ROOT, "config.json")
+# E694：人读日志 HLOG 的稳态抑制。稳态（决策/闸门/执行结果与上轮完全相同）时
+# 只写机器审计 AUDIT，HLOG 只保留「感知」（含实时计数）+ 每 HLOG_HEARTBEAT_SEC 一行心跳。
+# 机器审计（last_l3_from_audit 等）始终每轮完整，不受抑制影响。
+HLOG_HEARTBEAT_ENV = "OPS1_HLOG_HEARTBEAT_SEC"
+HLOG_HEARTBEAT_DEFAULT = 21600.0  # 6h
 
 MAX_ITEMS = 30
 COOLDOWN_H = 20
@@ -149,23 +154,83 @@ def _stdout_is_tty():
         return False
 
 
-def audit(phase, observe, decision, action="", result="", t0=None):
+def _hlog_state_path():
+    """E694 抑制状态文件：跟随 HLOG 派生（测试把 HLOG 指到 tmp 时状态也进 tmp）。"""
+    return os.environ.get("OPS1_HLOG_STATE") or (HLOG + ".throttle")
+
+
+def _hlog_heartbeat():
+    try:
+        v = float(os.environ.get(HLOG_HEARTBEAT_ENV, HLOG_HEARTBEAT_DEFAULT))
+        return v if v >= 0 else HLOG_HEARTBEAT_DEFAULT
+    except Exception:
+        return HLOG_HEARTBEAT_DEFAULT
+
+
+def _load_hlog_state(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_hlog_state(path, st):
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def audit(phase, observe, decision, action="", result="", t0=None, dedup=None, dedup_key=None):
     rec = {"ts": now(), "phase": phase, "observe": observe,
            "decision": decision, "action": action, "result": result,
            "elapsed_s": round(time.time() - t0, 2) if t0 else None}
     os.makedirs(LOGDIR, exist_ok=True)
+    # 机器审计始终每轮完整写入（不受 HLOG 抑制影响，last_l3_from_audit 依赖它）
     with open(AUDIT, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     line = "[%s] %-6s | %s | -> %s | %s" % (
         rec["ts"], phase, str(observe)[:110], str(decision)[:90], str(result)[:90])
-    with open(HLOG, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    # E694：dedup 给定时按「phase×签名」抑制 HLOG 稳态重复。
+    # 同一 phase 的签名与上轮相同且未到心跳 → 只更审计、不写 HLOG（计 skipped 计数）；
+    # 签名变化或心跳到期 → 写 HLOG（心跳行带「已连续 N 轮相同」）。
+    write_hlog = True
+    if dedup is not None:
+        skey = dedup_key if dedup_key is not None else phase
+        path = _hlog_state_path()
+        hst = _load_hlog_state(path)
+        prev = hst.get(skey) or {}
+        n_ts = time.time()
+        if prev.get("sig") == dedup and (n_ts - float(prev.get("ts") or 0)) < _hlog_heartbeat():
+            write_hlog = False
+            prev["n"] = int(prev.get("n") or 0) + 1
+            hst[skey] = prev
+            _save_hlog_state(path, hst)
+            suppressed_n = prev["n"]
+        else:
+            n = int(prev.get("n") or 0)
+            if n > 0:
+                line = line + "（已连续 %d 轮相同）" % n
+            hst[skey] = {"sig": dedup, "ts": n_ts, "n": 0}
+            _save_hlog_state(path, hst)
+            suppressed_n = 0
+    else:
+        suppressed_n = 0
+    if write_hlog:
+        with open(HLOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
     # E585（2026-12-13）：单写者。audit 既写 HLOG 又 print，而 cron 把 stdout 重定向到
     # ops1_autopilot.cron.log —— 每条日志在盘上两份（实测 3.28MB 与 3.25MB 同内容），
     # 且两份会分叉：traceback 只进 cron.log，人读的 HLOG 里看不到崩在哪。
     # cron 已改成 `>/dev/null 2>> cron.log`，只有 stdout 是 tty（人工跑）才回显。
     if _stdout_is_tty():
-        print(line, flush=True)
+        tail = "" if write_hlog else ("（HLOG 已抑制：与上轮相同，已连续 %d 轮）" % suppressed_n)
+        print(line + tail, flush=True)
     return rec
 
 
@@ -594,12 +659,19 @@ def main():
                           "gates=%s" % {k: v[0] for k, v in gate.items()}))
     else:
         decisions.append(("L3", "跳过自动入库", "未过=%s" % [k for k, v in gate.items() if not v[0]]))
+    # E694：分析签名（含闸门布尔/决策 lvl+what+why/dry/源状态，排除 cooldown_h 漂移）——
+    # 决策不变时 HLOG 抑制，闸门或决策一变立即打印
+    _analysis_sig = json.dumps(
+        [[[k, bool(v[0])] for k, v in gate.items()],
+         [[str(d[0]), str(d[1]), str(d[2])] for d in decisions],
+         [bool(dry_all), bool(dry_l1), bool(dry_l2), bool(dry_l3)], pulls[:2]],
+        ensure_ascii=False, default=str)
     audit("分析", {"gate": {k: v[0] for k, v in gate.items()},
                   "gate_detail": {k: v[1] for k, v in gate.items()},
                   "cooldown_h": (round(hours_since, 1) if hours_since is not None else None),
                   "dry": {"all": dry_all, "l1": dry_l1, "l2": dry_l2, "l3": dry_l3},
                   "pulls": pulls[:2]},
-          decisions, t0=t0)
+          decisions, t0=t0, dedup=_analysis_sig)
 
     # ---------------- 执行 ----------------
     executed = []
@@ -719,7 +791,9 @@ def main():
             res = "跳过（闸门未过或 DRY）"
         executed.append({"level": lvl, "what": what, "why": why, "result": res,
                          "elapsed_s": round(time.time() - t1, 2)})
-        audit("执行", why, what, action=lvl, result=res, t0=t1)
+        _exec_sig = json.dumps([str(lvl), str(what), str(why), str(res)], ensure_ascii=False)
+        audit("执行", why, what, action=lvl, result=res, t0=t1, dedup=_exec_sig,
+              dedup_key="执行|%s|%s" % (lvl, what))
 
     # ---------------- 留痕 / 收口 ----------------
     save_state(st)
@@ -728,10 +802,14 @@ def main():
                "decisions": len(decisions),
                "executed": executed, "gate_all": gate_all,
                "cooldown_h": (round(hours_since, 1) if hours_since is not None else None)}
+    # E694：留痕签名排除 cycle 计数器（每轮必变）；gate_all/dry 不变则抑制 HLOG
+    _ledger_sig = json.dumps([bool(gate_all), bool(dry_all), bool(dry_l1), bool(dry_l2), bool(dry_l3)],
+                             ensure_ascii=False)
     audit("留痕", {"audit_file": AUDIT, "state": STATE},
           "本轮闭环完成",
           result="cycles=%d gate_all=%s dry(all/l1/l2/l3)=%s/%s/%s/%s"
-                 % (st["cycles"], gate_all, dry_all, dry_l1, dry_l2, dry_l3), t0=t0)
+                 % (st["cycles"], gate_all, dry_all, dry_l1, dry_l2, dry_l3), t0=t0,
+          dedup=_ledger_sig)
     if "--json" in sys.argv:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
