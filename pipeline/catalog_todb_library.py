@@ -205,6 +205,21 @@ def detail(database, video_id):
         item['date'] = item.pop('date_air') or (f'{item.pop("year")}-01-01' if item.get('year') else '')
         item.pop('year', None)
         item['poster'] = ''
+        linked = con.execute('''select tmdb_id,title,date,poster,overview,vote,genres,status
+            from catalog where todb_id=? and kind=? order by tmdb_id limit 1''',
+                             (item['todb_id'],item['kind'])).fetchone()
+        if linked:
+            item['tmdb']=int(linked['tmdb_id'] or 0)
+            item['title']=linked['title'] or item['title']
+            item['date']=linked['date'] or item['date']
+            item['poster']=linked['poster'] or ''
+            item['overview']=linked['overview'] or ''
+            item['vote']=linked['vote'] or 0
+            item['genres']=linked['genres'] or ''
+            item['status']=linked['status'] or ''
+            item['local']=item['poster'].startswith('local:')
+            if item['local']:
+                item['poster']=''
         if item['tmdb']:
             catalog = con.execute('select poster,overview,vote,genres,status from catalog where tmdb_id=? and kind=?',
                                   (item['tmdb'], item['kind'])).fetchone()
@@ -231,7 +246,12 @@ def detail(database, video_id):
                                                     (item['todb_id'],))]
         item['seasons'] = len(item['season_stats'])
         item['eps_total'] = sum(s['episodes'] for s in item['season_stats'])
-        item.update(have=0, local=bool(item.get('local')), attempts=[], fills={}, upgrades={}, new_rules={})
+        if not item['tmdb']:
+            item['tmdb']=0
+        resource_kind='episode' if item['kind']=='tv' else 'movie'
+        item['have']=con.execute('select count(*) from resource_state where tmdb=? and kind=?',
+                                 (item['tmdb'],resource_kind)).fetchone()[0] if item['tmdb'] else 0
+        item.update(local=bool(item.get('local')), attempts=[], fills={}, upgrades={}, new_rules={})
         return item
     finally:
         con.close()
