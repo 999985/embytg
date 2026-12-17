@@ -750,11 +750,16 @@ def queue_page(params, connection=None):
         # The card already renders the active rule as a compact tag. Keep the
         # explanatory line for source/cooldown/claim context so the same rule
         # is not printed twice in the queue center.
+        forced_fill = rule.get('action') == 'fill' and ':' in str(rule.get('target') or '')
+        if forced_fill:
+            reasons.insert(0, '指定补集将优先尝试')
         for identity,worker in claims:
             if identity and identity[0]==ident and (not season or identity[1]==season and identity[2] in episodes):
                 reasons.append(f'S{identity[1]}E{identity[2]} 已由 {worker} 领取')
         delays = blocked.get((ident,season),{})
         for episode in [number for number in episodes if number in delays][:3]:
+            if forced_fill and f'{ident}:{season}:{episode}' == str(rule.get('target')):
+                continue
             seconds = float(delays[episode]['next_check'])-time.time()
             reasons.append(f'E{episode} 冷却剩余 {max(1,int(seconds/60)+1)} 分钟')
         return ' · '.join(reasons) or '候选中，领取时核对来源和节点额度'

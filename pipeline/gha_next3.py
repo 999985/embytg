@@ -651,16 +651,18 @@ def sweep_key(item):
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
-def fill_batches(items, limit, hot, resident):
+def fill_batches(items, limit, hot, resident, forced=()):
     limit = max(1, limit)
+    forced = set(forced or ())
     for item in items:
         kept = item_keep_eps(item, resident)
         episodes = sorted({int(ep) for ep in item.get('missing') or []}, reverse=True)
-        pending = [ep for ep in episodes if ep in kept or not ep_cooled(hot, item, item['season'], ep)]
+        pending = [ep for ep in episodes if ep in kept or f"{item.get('tmdb')}:{item.get('season')}:{ep}" in forced or not ep_cooled(hot, item, item['season'], ep)]
         pending.sort(key=lambda ep: ep not in kept)
         for offset in range(0, len(pending), limit):
             batch = pending[offset:offset + limit]
-            yield dict(item, missing=batch, _partial_season=len(batch) < len(episodes))
+            yield dict(item, missing=batch, _partial_season=len(batch) < len(episodes),
+                       _forced_fill=any(f"{item.get('tmdb')}:{item.get('season')}:{ep}" in forced for ep in batch))
 
 
 def remember_retry_size(item, size):
@@ -3838,7 +3840,8 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
     _hot = new_done_hot_set()
     _season = int(item["season"])
     _before = len(missing)
-    missing = [e for e in missing if not ep_cooled(_hot, item, _season, e)]
+    if not item.get('_forced_fill'):
+        missing = [e for e in missing if not ep_cooled(_hot, item, _season, e)]
     if missing and len(missing) < _before:
         print("fill: 跳过 %d 集已确认在库（按集冷却中）"
               % (_before - len(missing)), file=sys.stderr, flush=True)
@@ -3854,7 +3857,7 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
         _tmdb_i = 0
     if _tmdb_i:
         _blk = GS.episode_blocked_index().get((_tmdb_i, _season), {})
-        if _blk:
+        if _blk and not item.get('_forced_fill'):
             _bskip = sorted(int(e) for e in missing if int(e) in _blk)
             if _bskip:
                 missing = [int(e) for e in missing if int(e) not in _blk]
@@ -5496,10 +5499,14 @@ def main():
     # 等于用 30 次机会去证明"这一段都在冷却"。直接过滤掉。
     # 2026-11-14（E074）：按集失败退避 —— 下不动的集别反复喂给 lane。
     _epbad = GS.episode_blocked_set()
+    _forced_fill_keys = {key for key, state in controls.items()
+                         if state.get('action') == 'fill' and ':' in str(key)} if _qkind == 'fill' else set()
     if _epbad:
         _before = len(items)
         items = [x for x in items
-                 if str(x.get("key") or x.get("video_id")) not in _epbad]
+                 if str(x.get("key") or x.get("video_id")) not in _epbad
+                 or any(f"{x.get('tmdb')}:{x.get('season')}:{ep}" in _forced_fill_keys
+                        for ep in x.get('missing') or [])]
         if len(items) != _before and os.environ.get("GHA_DEBUG"):
             print("[ep_backoff] 过滤 %d 条长冷却集" % (_before - len(items)))
     # 2026-11-23：**先打好源。** 队列里 emos 1050 条（今日 2/300）、
@@ -5556,7 +5563,10 @@ def main():
             # 大多已经被失败冷却了（正是失败才留下字节），但它们不需要源站，
             # 只需要一次上传。否则刚下好的 4GB 永远送不上去。
             items = [x for x in items
-                     if not item_all_eps_cooled(x, _hot) or item_keep_eps(x, _kall)]
+                     if (not item_all_eps_cooled(x, _hot)
+                         or item_keep_eps(x, _kall)
+                         or any(f"{x.get('tmdb')}:{x.get('season')}:{ep}" in _forced_fill_keys
+                                for ep in x.get('missing') or []))]
             if len(items) < _before:
                 print("fill: 跳过 %d 条全集冷却的条目（剩 %d 条可尝试）"
                       % (_before - len(items), len(items)), file=sys.stderr, flush=True)
@@ -5645,11 +5655,17 @@ def main():
     partial = False
     if a.lane in ('fill', 'upgrade', 'upgrade2'):
         if a.lane == 'fill':
-            items = list(fill_batches(items, a.max_eps_scan, _hot, _kall))
+            items = list(fill_batches(items, a.max_eps_scan, _hot, _kall, _forced_fill_keys))
         else:
             items = [item for item in items if upgrade_cool_key(item) not in _hot]
         sweep_path = priority_path(a.lane, _rid)
+        forced_items = [item for item in items if any(
+            f"{item.get('tmdb')}:{item.get('season')}:{ep}" in _forced_fill_keys
+            for ep in item.get('missing') or [])]
         items, sweep_keys, seen = sweep_pending(items, sweep_path, max_bytes)
+        if forced_items:
+            forced_ids = {id(item) for item in forced_items}
+            items = forced_items + [item for item in items if id(item) not in forced_ids]
     attempts = 0
     # 2026-11-14：no_job 只告诉我们“试了 N 条都跳过”，不告诉为什么。
     # 排查时只能猜（cooldown？series_active？no_source？）。
@@ -5799,7 +5815,9 @@ def main():
         # 2026-12-12（E516）：按集冷却的键有两种历史格式（state_key / fill-ep），
         # 原始字符串比对只认「写它的人用的那一种」——fill 写的 206 条在 new 车道上
         # 永远匹配不到，同一集照样被领走。先按原文精确判，再按 (tmdb,s,e) 归一判。
-        if _jk in GS.episode_blocked_set() or GS.episode_blocked_canonical(_jk):
+        _manual_fill = (a.lane == 'fill' and
+                        f"{job.get('tmdb')}:{job.get('season')}:{job.get('ep')}" in _forced_fill_keys)
+        if not _manual_fill and (_jk in GS.episode_blocked_set() or GS.episode_blocked_canonical(_jk)):
             skip_reasons["ep_backoff"] = skip_reasons.get("ep_backoff", 0) + 1
             continue
         # 2026-11-15：**落 claim 前最后一道闸 —— TMDB 锚点必须真实存在。**
