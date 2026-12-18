@@ -689,16 +689,45 @@ class H(http.server.SimpleHTTPRequestHandler):
             tid = int((qs.get("tmdb") or ["0"])[0])
             kind = (qs.get("kind") or ["movie"])[0]
             todb_id = int((qs.get("todb") or ["0"])[0])
+            work_id = int((qs.get("work") or ["0"])[0])
         except ValueError:
             self.send_error(400)
             return
         con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=10)
         row = con.execute("select poster from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone() if tid else None
+        if work_id and (not row or not row[0]):
+            row = con.execute("select poster,poster_key from work_catalog where work_id=?", (work_id,)).fetchone()
         if todb_id and (not row or not row[0]):
             row = con.execute("select poster from catalog where todb_id=? and kind=? order by tmdb_id limit 1",
                               (todb_id,kind)).fetchone()
         con.close()
         rel = (row[0] or "") if row else ""
+        if work_id and row and len(row)>1 and row[1]:
+            self.send_response(302)
+            self.send_header("Location", "https://image.theotherdb.org/w500/" + row[1])
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if work_id:
+            try:
+                from urllib.request import Request, urlopen
+                req = Request("https://theotherdb.org/api/video/%d" % work_id,
+                              headers={"accept":"application/json","user-agent":"Mozilla/5.0"})
+                with urlopen(req, timeout=8) as response:
+                    metadata = json.loads(response.read().decode("utf-8", "replace"))
+                poster_key = str(metadata.get("image_poster") or "")
+                if poster_key:
+                    con = sqlite3.connect(DB, timeout=10)
+                    con.execute("update work_catalog set poster_key=? where work_id=?", (poster_key, work_id))
+                    con.commit(); con.close()
+                    self.send_response(302)
+                    self.send_header("Location", "https://image.theotherdb.org/w500/" + poster_key)
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers(); return
+            except (OSError, ValueError, KeyError, sqlite3.Error):
+                pass
         if not rel.startswith(("local:", "/")) and tid > 0:
             # Records only in the preloaded TODB catalogue can still reuse a
             # poster already present in the local TMDB metadata index.

@@ -613,13 +613,15 @@ def priority_path(lane, run_id):
     return os.path.join(HERE, 'logs', '.priority-%s-%s.json' % (lane, sweep_owner(run_id)))
 
 
-def pending_higher_lane(lane, run_id):
+def pending_higher_lane(lane, run_id, skip=()):
     higher = []
     if lane != 'fill':
         higher.append('fill')
     if lane.startswith('new'):
         higher.extend(name for name in ('upgrade', 'upgrade2') if name in LANES)
     for name in higher:
+        if name in skip:
+            continue  # E696：该车道本轮已先扫过且空手，本轮不再让路
         marker = priority_path(name, run_id)
         if not os.path.exists(marker):
             continue
@@ -5057,7 +5059,8 @@ def main():
 
     stage("lock_acquired")
     _start_lock_watchdog(a.lane)
-    higher = pending_higher_lane(a.lane, a.run_id)
+    _skip_higher = {x for x in (os.environ.get('EMBYTG_SKIP_HIGHER') or '').split(',') if x}
+    higher = pending_higher_lane(a.lane, a.run_id, skip=_skip_higher)
     if higher:
         emit({'ok': False, 'reason': 'scan_pending', 'lane': higher, 'requested': a.lane})
         return 0

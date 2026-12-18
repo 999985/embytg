@@ -1094,6 +1094,7 @@ if [ "${TG_UPLOAD_BREAKER:-1}" != "0" ] && ub_available; then
     exit 0
   fi
 fi
+SKIP_HIGHER=""
 for L in $LANES_ORDER; do
   RUN_KEY="$(date -u +%Y%m%d_%H%M%S)-slot${SLOT}-${L}-$(openssl rand -hex 3)"
   RUN_KEYS+=("$RUN_KEY")
@@ -1225,7 +1226,7 @@ for L in $LANES_ORDER; do
   # worker，worker_stat 的成功率/连续失败就分不清是哪条 lane，
   # 不健康剔除也就无从谈起（PC 之所以能看到 slot5，是因为它另外传了）。
   sweep_owner=$(printf '%s' "${EMBYTG_SWEEP_OWNER:-$HOSTNAME}" | sha256sum | cut -c1-16)
-  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_SWEEP_OWNER=$sweep_owner EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $CLAIM_TTL_ARG $SOURCE_ARG $SIZE_ARG $DISK_ARG $BUDGET_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
+  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_SWEEP_OWNER=$sweep_owner EMBYTG_SKIP_HIGHER=$SKIP_HIGHER EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 1800 $CLAIM_TTL_ARG $SOURCE_ARG $SIZE_ARG $DISK_ARG $BUDGET_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
     log "CLAIM_TRANSPORT_FAILED lane=$L"
     sleep 2
     if ! ssh_o "pgrep -af 'gha_next3.py.*$RUN_KEY' >/dev/null 2>&1"; then
@@ -1302,7 +1303,20 @@ for L in $LANES_ORDER; do
     scan_pending)
       log "SCAN_PENDING lane=$L $JOB_JSON"
       ROUND_REASON=scan_pending
-      exit 0
+      # E696：scan_pending 有两种，必须分开对待：
+      #  ① 带 "requested" 字段 = 更高优先级车道还有没扫完的条目，本车道让路 → 退出本轮；
+      #  ② 不带 requested = 本车道这轮扫了 attempts 条都没找到可领的（sweep 未完成，partial）。
+      #     旧代码这里一律 exit 0：慢号（cap≤0.6GB）在 fill 上每 20~40s 空转一轮 0 字节，
+      #     而 upgrade(2000 条)/new(1473 条) 永远轮不到 —— 实测 12-18 14:45 slot2 近 1h
+      #     113 轮全 idle、slot3/4 各 82 轮，四槽合计 0 字节。
+      #     现在按 no_job 处理：落到 case 后面（fill 交还 fill-first lease 后试 upgrade/new）。
+      if printf '%s' "$JOB_JSON" | grep -q '"requested"'; then
+        exit 0
+      fi
+      case "$L" in
+        fill|upgrade|upgrade2) SKIP_HIGHER="${SKIP_HIGHER:+$SKIP_HIGHER,}$L" ;;
+        *) exit 0 ;;
+      esac
       ;;
     no_job)
       SKIPS=$($VENV -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]).get("skip_reasons") or {},separators=(",",":"),sort_keys=True))' "$JOB_JSON" 2>/dev/null || echo unknown)
