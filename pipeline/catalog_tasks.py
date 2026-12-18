@@ -153,9 +153,12 @@ def unresolved(database):
 
 def report(database,params):
     run = params.get('id',[''])[0][:150]
+    jobs_by_run = {}
     with store(database) as connection:
         with reader(database) as source:
+            source.row_factory = sqlite3.Row
             claims = source.execute('select worker,run_id,ts+ttl from job_claim where ts+ttl>unixepoch()').fetchall()
+            jobs_by_run = {job['taskId']: job for job in catalog_v2.active_jobs(source, int(time.time()))}
         try:
             stage_map = catalog_v2.job_stages([dict(run_id=run_id) for worker,run_id,expires in claims], detailed=True)
             terminal = {'indexed','download_stage_failed','upload_failed','closed','cancelled'}
@@ -176,6 +179,46 @@ def report(database,params):
         jobs = [ident for worker,ident,expires in claims if worker in slots]
         beats = [gha_state.hb_state(ident) for ident in jobs]
         nodes.append(dict(name=node['name'],slots=slots,jobs=jobs,fresh=beats.count('fresh'),stale=beats.count('stale')))
+    # A node summary is useful for capacity, but it cannot answer the
+    # operator's actual question: what is slot1..slot7 doing right now?
+    # Build a slot-level snapshot from the same claim/stage/heartbeat records
+    # used by the task list.  Keep every configured slot in the response,
+    # including idle slots, so a missing row never looks like a missing slot.
+    slot_nodes = {}
+    for node in node_registry.nodes():
+        for number in node.get('lanes', []):
+            slot_nodes['slot'+str(number)] = node.get('name') or '未知节点'
+    slot_claims = {worker: (ident, expires) for worker, ident, expires in claims
+                   if re.fullmatch(r'slot[1-7]', str(worker or ''))}
+    slots = []
+    now = int(time.time())
+    for number in range(1, 8):
+        worker = 'slot'+str(number)
+        claim = slot_claims.get(worker)
+        item = dict(slot=number, worker=worker, node=slot_nodes.get(worker, '未登记节点'),
+                    state='idle', state_label='空闲，等待领取', phase='—', phase_code='',
+                    run='', title='', episode='', heartbeat='missing', heartbeat_label='无心跳',
+                    lease_expires=0, lease_seconds=0, done=0, total=0, updated=0,
+                    stages=[], evidence='当前没有有效 job_claim')
+        if claim:
+            ident, expires = claim
+            job = jobs_by_run.get(ident) or {}
+            stages = job.get('stages') or []
+            last = stages[-1] if stages else {}
+            heartbeat = gha_state.hb_state(ident)
+            labels = {'fresh':'心跳正常','stale':'心跳过期','missing':'心跳缺失'}
+            remaining = max(0, int(expires-now))
+            item.update(state='running' if heartbeat == 'fresh' else 'attention',
+                        state_label='执行中' if heartbeat == 'fresh' else '任务异常待核对',
+                        phase=last.get('label') or '已领取，尚未上报阶段',
+                        phase_code=last.get('stage') or 'claimed', run=ident,
+                        title=job.get('title') or '', episode=job.get('episode') or '',
+                        heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
+                        lease_expires=int(expires), lease_seconds=remaining,
+                        done=job.get('done') or 0, total=job.get('total') or 0,
+                        updated=job.get('updated') or 0, stages=stages,
+                        evidence='有效 job_claim · '+labels.get(heartbeat, heartbeat))
+        slots.append(item)
     entries = events(run) if run else []
     target = pending(database,run,entries) if entries else None
     for entry in entries:
@@ -191,7 +234,7 @@ def report(database,params):
         budget = {key:recent.get(key) for key in ('ts','daily_gb','remaining_eff_gb','reason','wait_sec')}
     except (OSError,ValueError):
         pass
-    return dict(nodes=nodes,budget=budget,gates=gates,pending=unresolved(database),lines=sorted(lines,key=lambda line:line['ts']),scan=target and target[1])
+    return dict(nodes=nodes,slots=slots,budget=budget,gates=gates,pending=unresolved(database),lines=sorted(lines,key=lambda line:line['ts']),scan=target and target[1])
 
 
 if __name__=='__main__':

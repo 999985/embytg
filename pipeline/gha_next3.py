@@ -5225,6 +5225,11 @@ def main():
         except Exception as _upgrade_error:
             print('manual upgrades unavailable: %s' % _upgrade_error, file=sys.stderr, flush=True)
     controls, _control_history = catalog_controls.snapshot(LANE_MODE[a.lane])
+    # Capture the active series gate before source/cooldown filtering. If every
+    # target batch is filtered later, ordinary fill must not become a fallback.
+    _series_priority_targets = {str(key) for key, state in controls.items()
+                                if state.get('action') == 'priority' and ':' not in str(key)}
+    _series_priority_requested = bool(_series_priority_targets and _qkind == 'fill')
     if _qkind == "fill":
         requested = catalog_controls.requested_fills(controls)
         requested_series = catalog_controls.requested_series_priorities(controls)
@@ -5239,8 +5244,6 @@ def main():
     elif not os.path.exists(qpath) and a.lane != "new":
         emit({"ok": False, "reason": "no_queue", "lane": a.lane})
         return 0
-    _series_priority_targets = {str(key) for key, state in controls.items()
-                                if state.get('action') == 'priority' and ':' not in str(key)}
     items = catalog_controls.candidates(items, controls)
     if _qkind == "new":
         if os.path.exists(os.path.join(HERE, ".gha_new5_enabled")):
@@ -5590,6 +5593,13 @@ def main():
             emit({"ok": False, "reason": "no_job", "lane": a.lane,
                   "detail": "all_cooldown:%d" % len(_hot)})
             return 0
+    if _series_priority_requested and not any(
+            str(x.get('tmdb')) in _series_priority_targets for x in items):
+        save_sweep(priority_path(a.lane, a.run_id), set())
+        emit({"ok": False, "reason": "no_job", "lane": a.lane,
+              "detail": "priority_series_blocked",
+              "priority_series": sorted(_series_priority_targets)})
+        return 0
     _qsrc = sorted({x.get("source_label") for x in items
                     if x.get("source_label")
                     and not item_parked(x, _hot)})
@@ -5687,6 +5697,19 @@ def main():
     items = catalog_controls.prioritize(items, controls, lambda item:
         (str(item.get('tmdb')) in _series_priority_targets
          or not _aset or item.get('source_label') in _aset or item_keep_eps(item, _kall)))
+    # 2026-12-18：整剧优先是硬门控，不是把目标剧排到队首后继续跑普通 fill。
+    # 旧行为：目标剧的源/集级冷却一旦跳过，items 仍包含普通队列，六个 slot
+    # 会悄悄领取别的剧；用户看到“整剧优先失效”。只要当前仍有可尝试的
+    # 目标剧批次，本轮就只遍历这些批次；目标剧全部暂不可用时返回 no_job，
+    # 留给下一轮重试，不降级到普通任务。
+    if _series_priority_targets:
+        _priority_items = [item for item in items
+                           if str(item.get('tmdb')) in _series_priority_targets]
+        if _priority_items:
+            items = _priority_items
+            print("priority series gate: %s (%d batches)" % (
+                ",".join(sorted(_series_priority_targets)), len(items)),
+                file=sys.stderr, flush=True)
     for item in items:
         # 2026-11-14：已按"点名源是否可用"排序。撞到第一个不匹配的就停 ——
         # 继续往下试只会得到 hint_source_busy 或 no_source，前者白耗循环，
