@@ -10,9 +10,34 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from contextlib import contextmanager
 
 PIPE = Path('/opt/embytg/pipeline')
 ROOT = Path('/opt/embytg-runner')
+
+
+@contextmanager
+def hold_reservation(run, worker):
+    import gha_state
+    key = None
+    claim_path = None
+    try:
+        with sqlite3.connect(PIPE / 'tg.db', timeout=10) as db:
+            db.row_factory = sqlite3.Row
+            claim_path, claim = gha_state.find_claim(run)
+            if not claim or claim.get('worker') != worker:
+                raise RuntimeError('reservation_missing')
+            key = gha_state.item_key(claim)
+            yield claim
+    finally:
+        if key:
+            with sqlite3.connect(PIPE / 'tg.db', timeout=10) as db:
+                db.execute('begin immediate')
+                gha_state.release_item(key, worker)
+                if claim_path and os.path.exists(claim_path):
+                    current_path, current = gha_state.find_claim(run)
+                    if current_path == claim_path and current.get('worker') == worker:
+                        gha_state.release_claim(current_path)
 
 
 def release(run):
@@ -45,57 +70,82 @@ def prepare(number):
     base = Path(f'{ROOT}-{number}') if remote else ROOT
     keep = base / '_keep'
     keep.mkdir(exist_ok=True)
-    cap = {1:1.2, 2:0.45, 3:0.5, 4:0.2, 5:0.45, 6:1.6, 7:0.8}[number]
-    if any(entry.is_file() and 0 < entry.stat().st_size <= cap*1e9 for entry in keep.iterdir()):
+    ready_files = [entry for entry in keep.iterdir() if entry.is_file()]
+    if ready_files:
         return 'stocked'
-    if shutil.disk_usage(base).free < 10*2**30 + 2*cap*1e9:
+    speed_line = subprocess.check_output(
+        [base/'venv/bin/python', base/'slow_slot.py', str(number)],
+        text=True, stderr=subprocess.DEVNULL, timeout=30).strip().splitlines()[-1]
+    if speed_line.startswith('skip'):
+        return 'slow_slot'
+    cap = min(float(speed_line.split()[1]), 8.0) if speed_line.startswith('go ') else 8.0
+    if shutil.disk_usage(base).free < 15*2**30 + cap*2**30:
         return 'disk'
     if os.getenv('TG_BUDGET_GATE','1') != '0':
         budget = json.loads(subprocess.check_output([base/'venv/bin/python',base/'budget_gate.py','--lane','fill'],timeout=45))
-        if not budget.get('ok') or float(budget.get('claim_cap_gb') or 0) < cap:
+        if not budget.get('ok') or float(budget.get('claim_cap_gb') or 0) <= 0:
             return 'budget'
     run = f'ready-{number}-{secrets.token_hex(8)}'
-    command = ['env','EMBYTG_EXTERNAL=1',f'EMBYTG_WORKER={run}',f'EMBYTG_SWEEP_OWNER=ready-{number}',
-               'python3','gha_next3.py','--run-id',run,'--lane','fill','--max-size-gb',str(cap),
-               '--lock-wait','2','--max-attempts','5','--claim-ttl','3600']
-    if os.getenv('GHA_SOURCE_ALLOW'):
-        command.extend(['--source-allow',os.environ['GHA_SOURCE_ALLOW']])
+    command = ['env', 'EMBYTG_EXTERNAL=1', f'EMBYTG_WORKER={run}',
+               f'EMBYTG_RUN_SLOT={number}', f'EMBYTG_SWEEP_OWNER={run}',
+               'EMBYTG_IGNORE_HEALTH=1', 'EMBYTG_SKIP_HIGHER=fill,upgrade,upgrade2',
+               'python3', 'gha_next3.py', '--run-id', run, '--lane', 'fill',
+               '--lock-wait', '2', '--max-attempts', '120', '--claim-ttl', '3600',
+               '--max-size-gb', f'{cap:.3f}']
+    payload = {}
     try:
         payload = json.loads(control(command, remote).splitlines()[-1])
         if not payload.get('job'):
-            return payload.get('reason','empty')
-        job = payload['job']
-        name = job['name']
-        if job['run_id'] != run or Path(name).name != name or not 0 < job['size'] <= cap*1e9:
-            return 'invalid'
-        with tempfile.TemporaryDirectory(dir=base, prefix='.ready-') as directory:
-            folder = Path(directory)
-            spec = folder/'job.json'
-            spec.write_text(json.dumps(payload))
-            env = dict(os.environ,TG_PARTIAL_DIR=str(folder/'partial'),TG_MANIFEST_DIR=str(folder/'manifest'))
-            result = subprocess.run([base/'venv/bin/python',base/'gha_download.py','--job',spec,'--out-dir',folder],
-                                    env=env,timeout=900,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            if result.returncode:
-                return f'download_rc_{result.returncode}'
-            actual = json.loads(spec.read_text())['job']
-            media = folder/name
-            if actual['name'] != name or not actual.get('actual_quality') or media.stat().st_size != job['size']:
-                return 'mismatch'
-            os.link(media, keep/name)
-            return 'ready'
+            return payload.get('reason', 'empty')
+        worker = payload['job'].get('worker')
+        with hold_reservation(run, worker) as claimed:
+            job = payload['job']
+            name = job.get('name') or ''
+            if not name or Path(name).name != name or int(job.get('size') or 0) <= 0:
+                return 'invalid'
+            if any(entry.name == name for entry in keep.iterdir()):
+                return 'already_stocked'
+            with tempfile.TemporaryDirectory(dir=base, prefix='.ready-') as directory:
+                folder = Path(directory)
+                spec = folder / 'job.json'
+                spec.write_text(json.dumps(payload))
+                env = dict(os.environ, TG_PARTIAL_DIR=str(folder / 'partial'),
+                           TG_MANIFEST_DIR=str(folder / 'manifest'))
+                result = subprocess.run(
+                    [base / 'venv/bin/python', base / 'gha_download.py', '--job', spec,
+                     '--out-dir', folder, '--resume', '--skip-resume-scan', '--chunk-mib', '128'],
+                    env=env, timeout=1800, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if result.returncode:
+                    return f'download_rc_{result.returncode}'
+                actual = json.loads(spec.read_text())['job']
+                media = folder / actual['name']
+                if not actual.get('actual_quality') or media.stat().st_size != int(job['size']):
+                    return 'mismatch'
+                os.link(media, keep / actual['name'])
+                return 'ready'
     finally:
-        control(['python3','ready_fill.py','--release',run], remote)
+        if payload.get('job'):
+            control(['python3', 'ready_fill.py', '--release', run], remote)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--release')
-    parser.add_argument('--slot',type=int,choices=range(1,8))
+    parser.add_argument('--slot', type=int, choices=range(1, 8))
     options = parser.parse_args()
     if options.release:
         release(options.release)
     elif options.slot:
         os.umask(0o077)
-        with (ROOT/'run-ready.lock').open('a') as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
-            print(time.strftime('%F %T'), options.slot, prepare(options.slot))
+        while True:
+            try:
+                with (ROOT / 'run-ready.lock').open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    result = prepare(options.slot)
+            except BlockingIOError:
+                time.sleep(10)
+                continue
+            except Exception as error:
+                result = 'error:'+str(error)[:160]
+            print(time.strftime('%F %T'), options.slot, result, flush=True)
+            time.sleep(30 if result == 'ready' else 120)
