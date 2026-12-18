@@ -35,8 +35,6 @@ import catalog_repairs
 import catalog_infra
 import catalog_health
 import catalog_control_tower
-import catalog_todb_library
-import catalog_library
 import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
 
 PORT = 8899
@@ -222,13 +220,6 @@ def api_meta():
 
 
 def api_title(qs):
-    work_id = int((qs.get("work") or ["0"])[0] or 0)
-    if work_id:
-        return catalog_library.detail(DB, work_id)
-    todb_id = int((qs.get("todb") or ["0"])[0] or 0)
-    work_id = int((qs.get("work") or ["0"])[0] or 0)
-    if todb_id:
-        return catalog_todb_library.detail(DB, todb_id)
     tid = int((qs.get("tmdb") or ["0"])[0])
     kind = (qs.get("kind") or ["movie"])[0]
     idx = resource_index()
@@ -255,31 +246,14 @@ def api_title(qs):
     new_rule = catalog_controls.snapshot('new')[0].get(str(tid))
     new_rules = {key.split(':',1)[1]:value for key,value in catalog_controls.snapshot('new')[0].items()
                  if key.startswith(f'{tid}:')}
-    fill_rule = catalog_controls.snapshot('fill')[0].get(str(tid))
-    # TODB is authoritative. Fall back to catalog_ep so season 0 specials
-    # remain visible when only one metadata source has the row.
-    episode_map = {}
-    try:
-        for s, e, n, a in con.execute(
-                "select e.season_number,e.episode_number,e.title,e.date_air "
-                "from todb_episode e join catalog c on c.todb_id=e.video_id "
-                "where c.tmdb_id=? and c.kind='tv' and e.season_number>=0 "
-                "and e.episode_number>0 order by e.season_number,e.episode_number",
-                (tid,)):
-            episode_map[(int(s), int(e))] = {"season": int(s), "ep": int(e),
-                                              "name": n or "", "air_date": a or ""}
+    episodes = []
+    try:                       # 单集元数据（catalog_ep_backfill.py 落的）；老库没表也不报错
+        episodes = [{"season": s, "ep": e, "name": n or "", "air_date": a or ""}
+                    for s, e, n, a in con.execute(
+                        "select season,ep,name,air_date from catalog_ep where tmdb_id=? "
+                        "order by season,ep limit 300", (tid,))]
     except sqlite3.OperationalError:
         pass
-    try:
-        for s, e, n, a in con.execute(
-                "select season,ep,name,air_date from catalog_ep where tmdb_id=? "
-                "and season>=0 and ep>0 order by season,ep", (tid,)):
-            episode_map.setdefault((int(s), int(e)),
-                                   {"season": int(s), "ep": int(e),
-                                    "name": n or "", "air_date": a or ""})
-    except sqlite3.OperationalError:
-        pass
-    episodes = list(episode_map.values())[:1000]
     con.close()
     seasons_map = {}
     for s_, e_ in eps:
@@ -293,7 +267,7 @@ def api_title(qs):
             "files": hits[:60], "season_map": {str(k): sorted(v) for k, v in seasons_map.items()},
             "episodes": episodes,
             "backdrop": backdrop or "", "todb": bool(todb_id), "todb_id": todb_id or 0,
-            "fav": bool(fav), "new_rule": new_rule, "new_rules": new_rules, "fill_rule": fill_rule}
+            "fav": bool(fav), "new_rule": new_rule, "new_rules": new_rules}
 
 
 _COV = {"ts": 0, "data": None}
@@ -491,7 +465,7 @@ class H(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
-        if u.path not in ("/", "", "/poster") and not u.path.startswith(("/api/", "/fonts/")):
+        if u.path not in ("/", "", "/v2", "/v2/", "/poster") and not u.path.startswith(("/api/", "/fonts/")):
             self.send_error(404)
             return
         if u.path in ("/", "") and not _cookie_auth(self.headers):
@@ -512,46 +486,30 @@ class H(http.server.SimpleHTTPRequestHandler):
         if path == "/poster":
             self._poster(qs)
             return
-        # Keep the complete preloaded catalogue on an explicit route.  This
-        # bypasses the legacy section dispatcher, whose broad 400 handler can
-        # turn a valid TODB query into a generic Bad Request page.
-        if path in ("/api/v3/todb-library", "/api/v2/todb-library"):
-            try:
-                self._json(catalog_todb_library.query(DB, qs))
-            except (ValueError, KeyError, OverflowError) as exc:
-                self.send_error(400, "invalid todb-library query: %s" % exc)
-            except (sqlite3.Error, OSError) as exc:
-                self.send_error(503, "todb-library unavailable: %s" % exc)
-            return
-        if path in ("/api/v3/work-library", "/api/v2/work-library"):
-            try:
-                self._json(catalog_library.query(DB, qs))
-            except (ValueError, KeyError, OverflowError) as exc:
-                self.send_error(400, "invalid work-library query: %s" % exc)
-            except (sqlite3.Error, OSError) as exc:
-                self.send_error(503, "work-library unavailable: %s" % exc)
-            return
         if path.startswith("/api/"):
-            if path.startswith(("/api/v2/", "/api/v3/")):
+            if path.startswith("/api/"):
                 try:
-                    section = path[8:]
+                    section = path[5:]
+                    # Keep old clients working internally while the public
+                    # contract remains the single unversioned /api/ route.
+                    if section.startswith(('v2/','v3/')):
+                        section = section[3:]
                     if section=='infra' and not _cookie_auth(self.headers):
                         return self.send_error(403)
                     if section == 'requests':
                         return self.send_error(404)
                     if section == 'events':
                         return catalog_admin.stream(self, DB)
-                    if section == 'todb-library':
-                        return self._json(catalog_todb_library.query(DB, qs))
-                    if section == 'todb-title':
-                        return self._json(catalog_todb_library.detail(DB, (qs.get('id') or ['0'])[0]))
                     readers = {'task-center': lambda params: catalog_tasks.report(DB,params),
                                'repairs': lambda params: catalog_repairs.report(DB,params),
                                'infra': lambda params: catalog_infra.report(DB,params),
-                               'title': api_title, 'meta': lambda params: api_meta(), 'coverage': api_coverage,
+                               'title': (lambda params: catalog_todb_library.detail(DB, (params.get('work') or ['0'])[0]) if params.get('work') else api_title(params)), 'meta': lambda params: api_meta(), 'coverage': api_coverage,
                                'health': lambda params: catalog_health.report(DB, params),
-                               'control-tower': lambda params: catalog_control_tower.collect(DB),
-                               'audit': lambda params: catalog_admin.audit(DB, params)}
+                               'audit': lambda params: catalog_admin.audit(DB, params),
+                               'control-tower': lambda params: catalog_control_tower.collect(DB)}
+                    if section == 'library' and (qs.get('state') or [''])[0] == 'has_resource':
+                        qs = dict(qs)
+                        qs['tab'] = ['media']
                     payload = readers[section](qs) if section in readers else catalog_v2.query(DB, section, qs)
                 except (ValueError, KeyError, OverflowError):
                     self.send_error(400)
@@ -624,6 +582,7 @@ class H(http.server.SimpleHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
         if u.path == "/login":
+            next_path = (qs.get("next") or ["home"])[0]
             ln = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(ln).decode("utf-8", "ignore") if ln else ""
             form = urllib.parse.parse_qs(raw)
@@ -651,25 +610,27 @@ class H(http.server.SimpleHTTPRequestHandler):
         if not (_cookie_auth(self.headers) or self._tok_ok(qs, self.headers)):
             self.send_error(403)
             return
-        if u.path.startswith(('/api/v2/','/api/v3/')) or u.path == '/api/fav':
+        if u.path.startswith('/api/') or u.path == '/api/fav':
             if self.headers.get('Sec-Fetch-Site') in ('cross-site','same-site'):
                 self.send_error(403)
                 return
-            if u.path.startswith(('/api/v2/','/api/v3/')) and self.headers.get_content_type() != 'application/json':
-                self.send_error(415)
-                return
+            # Older same-origin clients omitted Content-Type for JSON bodies;
+            # decode the body below and let the handler validate its shape.
         ln = int(self.headers.get("Content-Length") or 0)
         try:
             body = json.loads(self.rfile.read(ln).decode() or "{}")
         except Exception:                                      # noqa: BLE001
             body = None
         handlers = {'task-center':catalog_tasks.command,'health':catalog_health.launch,'controls':catalog_v2.control_action,
+                    'resources':catalog_v2.resource_action,
                     'repairs':catalog_repairs.launch,
                     'infra':catalog_infra.change,
                     'identity':catalog_v2.identity_action, 'maintenance':catalog_v2.catalog_maintenance.launch,
                     'watchlist':lambda database, data: catalog_v2.watchlist(data),
                     'fav':lambda database, data: api_toggle('fav', data)}
-        area = u.path[8:] if u.path.startswith(('/api/v2/','/api/v3/')) else 'fav' if u.path == '/api/fav' else ''
+        area = u.path[5:] if u.path.startswith('/api/') else 'fav' if u.path == '/api/fav' else ''
+        if area.startswith(('v2/','v3/')):
+            area=area[3:]
         if area in handlers:
             if area=='infra' and not _cookie_auth(self.headers):
                 return self.send_error(403)
@@ -689,86 +650,13 @@ class H(http.server.SimpleHTTPRequestHandler):
         try:
             tid = int((qs.get("tmdb") or ["0"])[0])
             kind = (qs.get("kind") or ["movie"])[0]
-            todb_id = int((qs.get("todb") or ["0"])[0])
-            work_id = int((qs.get("work") or ["0"])[0])
         except ValueError:
             self.send_error(400)
             return
         con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=10)
-        row = con.execute("select poster from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone() if tid else None
-        if work_id and (not row or not row[0]):
-            row = con.execute("select poster,poster_key from work_catalog where work_id=?", (work_id,)).fetchone()
-        if work_id and (not row or not row[0]):
-            row = con.execute("select poster from catalog where tmdb_id=(select tmdb_id from work_catalog where work_id=?) and kind=?", (work_id,kind)).fetchone()
-        if todb_id and (not row or not row[0]):
-            row = con.execute("select poster from catalog where todb_id=? and kind=? order by tmdb_id limit 1",
-                              (todb_id,kind)).fetchone()
+        row = con.execute("select poster from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone()
         con.close()
         rel = (row[0] or "") if row else ""
-        if work_id and row and len(row)>1 and row[1]:
-            self.send_response(302)
-            self.send_header("Location", "https://image.theotherdb.org/w500/" + row[1])
-            self.send_header("Cache-Control", "public, max-age=86400")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        if work_id:
-            try:
-                from urllib.request import Request, urlopen
-                req = Request("https://theotherdb.org/api/video/%d" % work_id,
-                              headers={"accept":"application/json","user-agent":"Mozilla/5.0"})
-                with urlopen(req, timeout=8) as response:
-                    metadata = json.loads(response.read().decode("utf-8", "replace"))
-                poster_key = str(metadata.get("image_poster") or "")
-                if poster_key:
-                    con = sqlite3.connect(DB, timeout=10)
-                    con.execute("update work_catalog set poster_key=? where work_id=?", (poster_key, work_id))
-                    con.commit(); con.close()
-                    self.send_response(302)
-                    self.send_header("Location", "https://image.theotherdb.org/w500/" + poster_key)
-                    self.send_header("Cache-Control", "public, max-age=86400")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers(); return
-            except (OSError, ValueError, KeyError, sqlite3.Error):
-                pass
-        if not rel.startswith(("local:", "/")) and tid > 0:
-            # Records only in the preloaded TODB catalogue can still reuse a
-            # poster already present in the local TMDB metadata index.
-            try:
-                con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=10)
-                row = con.execute("select poster from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone()
-                con.close()
-                rel = (row[0] or "") if row else ""
-            except sqlite3.Error:
-                rel = ""
-        if not rel and (tid > 0 or todb_id > 0 or work_id > 0):
-            # Recover mapped TODB-only entries through the local catalog bridge.
-            try:
-                con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=10)
-                row = con.execute("select todb_id from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone() if tid else None
-                todb_id = todb_id or (int(row[0] or 0) if row else 0)
-                if work_id and not todb_id:
-                    row=con.execute("select tmdb_id from work_catalog where work_id=?",(work_id,)).fetchone(); tid=int(row[0] or 0) if row else tid
-                con.close()
-            except sqlite3.Error:
-                todb_id = 0
-            if todb_id:
-                from urllib.request import Request, urlopen
-                try:
-                    req = Request("https://theotherdb.org/api/video/%d" % todb_id,
-                                  headers={"accept":"application/json","user-agent":"Mozilla/5.0"})
-                    with urlopen(req, timeout=8) as response:
-                        metadata = json.loads(response.read().decode("utf-8", "replace"))
-                    poster_key = str(metadata.get("image_poster") or "")
-                    if poster_key:
-                        self.send_response(302)
-                        self.send_header("Location", "https://image.theotherdb.org/w500/" + poster_key)
-                        self.send_header("Cache-Control", "public, max-age=86400")
-                        self.send_header("Content-Length", "0")
-                        self.end_headers()
-                        return
-                except (OSError, ValueError, KeyError):
-                    pass
         # 2026-12-09：三种情况都要能出图
         #   ① local: 且文件在 → 直接吐（最快）
         #   ② local: 但文件名变了（改名批次后 catalog 里的路径是旧的）→ 同目录按 tmdb 找一次

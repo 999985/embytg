@@ -201,6 +201,7 @@ def report(database,params):
         claim = slot_claims.get(worker)
         item = dict(slot=number, worker=worker, node=slot_nodes.get(worker, '未登记节点'),
                     state='idle', state_label='空闲，等待领取', phase='—', phase_code='',
+                    phase_source='',
                     run='', title='', episode='', heartbeat='missing', heartbeat_label='无心跳',
                     lease_expires=0, lease_seconds=0, done=0, total=0, updated=0,
                     stages=[], evidence='当前没有有效 job_claim')
@@ -226,9 +227,20 @@ def report(database,params):
                 except sqlite3.Error:
                     pass
             episode_match = re.search(r'S\d+E\d+', key, re.I)
+            inferred_phase = last.get('label') or ''
+            phase_source = '事件账本'
+            if not inferred_phase or last.get('stage') == 'claimed':
+                if job.get('total') and job.get('done', 0) < job.get('total', 0):
+                    inferred_phase, phase_source = '上传中（分片进度）', '上传清单'
+                elif job.get('total') and job.get('done', 0) >= job.get('total', 0):
+                    inferred_phase, phase_source = '上传完成，等待核验/登记', '上传清单'
+                elif heartbeat == 'fresh':
+                    inferred_phase, phase_source = '已领取，等待获取来源', '心跳与领取记录'
+                else:
+                    inferred_phase, phase_source = '已领取，阶段未上报', '领取记录'
             item.update(state=state,
                         state_label='已完成，领取记录待清理' if terminal else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'),
-                        phase=last.get('label') or '已领取，尚未上报阶段',
+                        phase=inferred_phase or '已领取，尚未上报阶段', phase_source=phase_source,
                         phase_code=last.get('stage') or 'claimed', run=ident,
                         title=title or (f'TMDB {ident_tmdb}' if ident_tmdb else '任务'), episode=job.get('episode') or (episode_match[0] if episode_match else ''),
                         heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
