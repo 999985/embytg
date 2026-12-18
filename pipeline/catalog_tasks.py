@@ -193,7 +193,7 @@ def report(database,params):
         for number in node.get('lanes', []):
             slot_nodes['slot'+str(number)] = node.get('name') or '未知节点'
     slot_claims = {row['worker']: row for row in slot_claim_rows
-                   if re.fullmatch(r'slot[1-7]', str(row['worker'] or ''))}
+                   if re.fullmatch(r'slot[1-7]|pc-bot', str(row['worker'] or ''))}
     slots = []
     now = int(time.time())
     for number in range(1, 8):
@@ -249,6 +249,34 @@ def report(database,params):
                         updated=job.get('updated') or 0, stages=stages,
                         evidence=('领取仍有效 · 阶段已到终态，需清理' if terminal else '有效 job_claim · '+labels.get(heartbeat, heartbeat)))
         slots.append(item)
+    # PC bot is an extra upload channel. It has its own bot session and must
+    # be visible beside slot1..slot7 without consuming slot5's account.
+    pc_claim = slot_claims.get('pc-bot')
+    pc_item = dict(slot=0, worker='pc-bot', node='PC bot（独立通道）',
+                   state='idle', state_label='空闲，等待领取', phase='—', phase_code='',
+                   phase_source='', run='', title='', episode='', heartbeat='missing',
+                   heartbeat_label='无心跳', lease_expires=0, lease_seconds=0,
+                   done=0, total=0, updated=0, stages=[],
+                   evidence='当前没有有效 pc-bot job_claim')
+    if pc_claim:
+        ident, expires = pc_claim['run_id'], pc_claim['ts'] + pc_claim['ttl']
+        job = jobs_by_run.get(ident) or {}
+        stages = slot_stage_map.get(ident) or []
+        last = stages[-1] if stages else {}
+        heartbeat = gha_state.hb_state(ident)
+        labels = {'fresh':'心跳正常','stale':'心跳过期','missing':'心跳缺失'}
+        remaining = max(0, int(expires-now))
+        done, total = job.get('done') or 0, job.get('total') or 0
+        pc_item.update(state='running' if heartbeat == 'fresh' else 'attention',
+                       state_label='上传中' if heartbeat == 'fresh' and total else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'),
+                       phase=('上传中（分片进度）' if total and done < total else last.get('label') or '已领取，等待上传'),
+                       phase_code=last.get('stage') or 'claimed', phase_source='上传清单' if total else '心跳与领取记录',
+                       run=ident, title=job.get('title') or 'PC bot 任务', episode=job.get('episode') or '',
+                       heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
+                       lease_expires=int(expires), lease_seconds=remaining, done=done, total=total,
+                       updated=job.get('updated') or 0, stages=stages,
+                       evidence='独立 pc-bot claim · '+labels.get(heartbeat, heartbeat))
+    slots.append(pc_item)
     entries = events(run) if run else []
     target = pending(database,run,entries) if entries else None
     for entry in entries:
