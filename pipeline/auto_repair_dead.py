@@ -67,7 +67,13 @@ def main():
         print("  从 read_verify 取失败 %d 条" % len(files))
     else:
         rep = json.load(open(REPORT, encoding="utf-8"))
-    idx = json.load(open(INDEX, encoding="utf-8")).get("channels", {})
+    try:
+        idx = json.load(open(INDEX, encoding="utf-8")).get("channels", {})
+    except FileNotFoundError:
+        # 2026-12-18：logs/ 会被 prune_noise.sh 按 14 天清理，索引属于状态不是日志。
+        # 缺失时按「无源」处理（全部进 no_source 清单），不能让整个单元失败。
+        print("  ⚠ 源大小索引缺失（%s），本轮按无源处理" % INDEX)
+        idx = {}
     # size -> (channel, msg_id, name)，多个源取第一个
     by_size = {}
     for ch, m in idx.items():
