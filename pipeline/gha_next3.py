@@ -5311,7 +5311,12 @@ def main():
                       "detail": "upgrade_shard_empty",
                       "queue_remaining": full_items})
                 return 0
-    start = 0 if a.lane in ('fill', 'upgrade', 'upgrade2') else load_cursor(a.lane) % len(items)
+    # Every active uploader used to start fill/upgrade at item 0. With seven
+    # workers that made all lanes probe the same handful of no_candidate rows
+    # and leave the rest of the queue untouched. The per-lane lock makes this
+    # cursor safe: each consumer gets a different slice, then save_cursor()
+    # advances it for the next round.
+    start = load_cursor(a.lane) % len(items)
     items = items[start:] + items[:start]
 
     # 2026-11-13：源站日配额全满时，不要拿 1900 部的 `new` 队列逐条空转
