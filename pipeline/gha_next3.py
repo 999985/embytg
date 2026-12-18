@@ -5234,7 +5234,7 @@ def main():
         requested = catalog_controls.requested_fills(controls)
         requested_series = catalog_controls.requested_series_priorities(controls)
         items = A.dedupe_items(items + [GS.norm_job(item) for item in requested + requested_series])
-        if not os.path.exists(qpath) and not requested:
+        if not os.path.exists(qpath) and not requested and not requested_series:
             emit({"ok": False, "reason": "no_queue", "lane": a.lane})
             return 0
         if lane_done and not items:
@@ -5591,7 +5591,9 @@ def main():
         if not items:
             save_sweep(priority_path(a.lane, a.run_id), set())
             emit({"ok": False, "reason": "no_job", "lane": a.lane,
-                  "detail": "all_cooldown:%d" % len(_hot)})
+                  "detail": ("priority_series_blocked" if _series_priority_requested
+                             else "all_cooldown:%d" % len(_hot)),
+                  "priority_series": sorted(_series_priority_targets) if _series_priority_requested else []})
             return 0
     if _series_priority_requested and not any(
             str(x.get('tmdb')) in _series_priority_targets for x in items):
@@ -5639,8 +5641,12 @@ def main():
                 resident_items.append(dict(item, missing=sorted(episodes)))
         items = resident_items
         if not items:
-            emit({"ok": False, "reason": "source_budget", "lane": a.lane,
-                  "detail": "queue_sources_throttled:%d" % len(_qsrc)})
+            emit({"ok": False,
+                  "reason": "no_job" if _series_priority_requested else "source_budget",
+                  "lane": a.lane,
+                  "detail": ("priority_series_blocked" if _series_priority_requested
+                             else "queue_sources_throttled:%d" % len(_qsrc)),
+                  "priority_series": sorted(_series_priority_targets) if _series_priority_requested else []})
             return 0
         available_labels = []
     _aset = set(_allowed_now)
@@ -5931,8 +5937,11 @@ def main():
     elif items:
         save_cursor(a.lane, (start + attempts) % len(items))
     reason = "scan_pending" if partial else "source_budget" if sources_throttled else "no_job"
+    detail = "priority_series_blocked" if _series_priority_requested and not partial else None
     emit({"ok": False, "reason": reason, "lane": a.lane,
-          "attempts": attempts, "skip_reasons": skip_reasons})
+          "attempts": attempts, "skip_reasons": skip_reasons,
+          "detail": detail,
+          "priority_series": sorted(_series_priority_targets) if detail else []})
     return 0
 
 
