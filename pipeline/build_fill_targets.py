@@ -391,6 +391,12 @@ def preserve_unknown_targets(items, unknown_keys, previous_items, current_items=
             if not missing:
                 continue
             restored = dict(item)
+            # 归一化类型：旧快照里 tmdb 可能是字符串，混排 sorted() 会 TypeError
+            try:
+                restored["tmdb"] = int(item.get("tmdb"))
+            except (TypeError, ValueError):
+                restored["tmdb"] = str(item.get("tmdb") or "")
+            restored["season"] = int(item.get("season") or 0)
             restored["missing"] = missing
             restored["total_missing"] = max(int(item.get("total_missing") or 0), len(missing))
             restored["fill_unknown"] = True
@@ -527,10 +533,13 @@ def main():
             })
     current_fill_items = load_json(os.path.join(HERE, ".gha_queue_fill.json"), {}).get("items") or []
     items = preserve_unknown_targets(items, unknown, output_snapshot.get("items") or [], current_fill_items)
+    def _target_sort_key(row):
+        return (str(row.get("tmdb") or ""), int(row.get("season") or 0))
+
     unknown_items = sorted((item for item in items if item.get("fill_unknown")),
-                           key=lambda row: (row['tmdb'], row['season']))
+                           key=_target_sort_key)
     known_items = sorted((item for item in items if not item.get("fill_unknown")),
-                         key=lambda row: (row['tmdb'], row['season']))
+                         key=_target_sort_key)
     items, publish_limit = select_fill_items(
         focus_items, unknown_items, known_items, a.limit_series)
     preserved_unknown = sum(1 for item in items if item.get("fill_unknown"))
