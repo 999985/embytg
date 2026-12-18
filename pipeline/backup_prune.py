@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""backup/ 下 tg.db 全量快照保留策略（防磁盘被回滚快照吃满）。
+
+背景：改库/改 UI 的 dev 流程每次在 /opt/embytg/backup/<label>-<ts>/ 留一份
+tg.db.before（~300MB+），无保留策略 → 一天 10GB+，两天三次 wake disk_low。
+本脚本只动「含 tg.db.before / tg.db 的快照目录」，其它 backup 产物不碰。
+
+策略（三者取并集为保留）：
+  1. 最新 KEEP_NEWEST 个（按 mtime）
+  2. mtime 在 RECENT_H 小时内的全部
+  3. 按前缀（label）各留最新 1 个
+  4. 上述之外，若保留集合总大小 > CAP_GB，从最旧的开始删直到 <= CAP_GB（但至少留 KEEP_MIN 个）
+"""
+import os
+import sys
+import time
+import shutil
+
+BASE = os.environ.get("EMBYTG_BACKUP_DIR", "/opt/embytg/backup")
+LOG = os.environ.get("EMBYTG_BACKUP_PRUNE_LOG",
+                     "/opt/embytg/pipeline/logs/backup_prune.log")
+KEEP_NEWEST = int(os.environ.get("BACKUP_PRUNE_KEEP_NEWEST", "6"))
+KEEP_MIN = int(os.environ.get("BACKUP_PRUNE_KEEP_MIN", "3"))
+RECENT_H = float(os.environ.get("BACKUP_PRUNE_RECENT_H", "2"))
+CAP_GB = float(os.environ.get("BACKUP_PRUNE_CAP_GB", "4.0"))
+SNAP_FILES = ("tg.db.before", "tg.db")
+APPLY = "--apply" in sys.argv
+
+
+def snap_dirs():
+    out = []
+    for n in os.listdir(BASE):
+        p = os.path.join(BASE, n)
+        if not os.path.isdir(p):
+            continue
+        if not any(os.path.exists(os.path.join(p, f)) for f in SNAP_FILES):
+            continue
+        sz = 0
+        for f in os.listdir(p):
+            fp = os.path.join(p, f)
+            if os.path.isfile(fp):
+                sz += os.path.getsize(fp)
+        out.append({"name": n, "path": p, "mtime": os.path.getmtime(p),
+                    "size": sz})
+    out.sort(key=lambda x: x["mtime"])
+    return out
+
+
+def main():
+    items = snap_dirs()
+    now = time.time()
+    keep = set()
+    keep |= {x["name"] for x in items[-KEEP_NEWEST:]}
+    keep |= {x["name"] for x in items if x["mtime"] > now - RECENT_H * 3600}
+    bypre = {}
+    for x in items:
+        pre = x["name"].rsplit("-2026", 1)[0]
+        if pre not in bypre or x["mtime"] > bypre[pre]["mtime"]:
+            bypre[pre] = x
+    keep |= {x["name"] for x in bypre.values()}
+
+    kept = [x for x in items if x["name"] in keep]
+    rest = [x for x in items if x["name"] not in keep]
+    # 前缀各留 1 条可能把 cap 撑破：从「保留集合里最旧的、且不是最新 KEEP_MIN 个」开始让位
+    cap = CAP_GB * 2 ** 30
+    total = sum(x["size"] for x in kept)
+    newest_names = {x["name"] for x in items[-KEEP_MIN:]}
+    evict = []
+    for x in kept:
+        if total <= cap:
+            break
+        if x["name"] in newest_names:
+            continue
+        evict.append(x)
+        total -= x["size"]
+    keep -= {x["name"] for x in evict}
+    dele = rest + evict
+    dele.sort(key=lambda x: x["mtime"])
+
+    freed = 0
+    if APPLY:
+        for x in dele:
+            try:
+                shutil.rmtree(x["path"])
+                freed += x["size"]
+            except OSError as e:
+                print("ERR rm %s: %s" % (x["path"], e), file=sys.stderr)
+    msg = "snap=%d keep=%d delete=%d delete_GB=%.2f freed_GB=%.2f cap_GB=%.1f" % (
+        len(items), len(keep), len(dele), sum(x["size"] for x in dele) / 2 ** 30,
+        freed / 2 ** 30, CAP_GB)
+    line = "%s %s%s" % (time.strftime("%F %T"), "APPLY " if APPLY else "DRY ",
+                        msg)
+    print(line)
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    main()
