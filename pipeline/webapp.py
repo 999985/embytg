@@ -699,18 +699,26 @@ class H(http.server.SimpleHTTPRequestHandler):
                         metadata = json.loads(response.read().decode("utf-8", "replace"))
                     poster_key = str(metadata.get("image_poster") or "")
                     if poster_key:
-                        req = Request("https://theotherdb.org/image/%s" % poster_key,
-                                      headers={"user-agent":"Mozilla/5.0","referer":"https://theotherdb.org/"})
+                        req = Request("https://theotherdb.org/api/image?type=poster&relation_type=video_list&relation_id=%d&page=1&page_size=20" % todb_id,
+                                      headers={"accept":"application/json","user-agent":"Mozilla/5.0"})
                         with urlopen(req, timeout=8) as response:
-                            body = response.read(4 * 1024 * 1024 + 1)
-                            if len(body) <= 4 * 1024 * 1024 and response.headers.get_content_type().startswith("image/"):
-                                self.send_response(200)
-                                self.send_header("Content-Type", response.headers.get_content_type())
-                                self.send_header("Content-Length", str(len(body)))
-                                self.send_header("Cache-Control", "public, max-age=86400")
-                                self.end_headers()
-                                self.wfile.write(body)
-                                return
+                            images = json.loads(response.read().decode("utf-8", "replace")).get("items") or []
+                        image_id = next((image.get("image_id") for image in images if image.get("image_path") == poster_key), None)
+                        if image_id:
+                            # The public frontend serves the image through its
+                            # same-origin asset route; keep this request bounded.
+                            req = Request("https://theotherdb.org/image/%s" % image_id,
+                                          headers={"user-agent":"Mozilla/5.0","referer":"https://theotherdb.org/"})
+                            with urlopen(req, timeout=8) as response:
+                                body = response.read(4 * 1024 * 1024 + 1)
+                                if len(body) <= 4 * 1024 * 1024 and response.headers.get_content_type().startswith("image/"):
+                                    self.send_response(200)
+                                    self.send_header("Content-Type", response.headers.get_content_type())
+                                    self.send_header("Content-Length", str(len(body)))
+                                    self.send_header("Cache-Control", "public, max-age=86400")
+                                    self.end_headers()
+                                    self.wfile.write(body)
+                                    return
                 except (OSError, ValueError, KeyError):
                     pass
         # 2026-12-09：三种情况都要能出图
