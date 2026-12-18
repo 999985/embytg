@@ -505,14 +505,20 @@ class H(http.server.SimpleHTTPRequestHandler):
                     readers = {'task-center': lambda params: catalog_tasks.report(DB,params),
                                'repairs': lambda params: catalog_repairs.report(DB,params),
                                'infra': lambda params: catalog_infra.report(DB,params),
-                               'title': (lambda params: catalog_todb_library.detail(DB, (params.get('work') or ['0'])[0]) if params.get('work') else api_title(params)), 'meta': lambda params: api_meta(), 'coverage': api_coverage,
+                               'title': (lambda params: catalog_library.detail(DB, (params.get('work') or ['0'])[0]) if params.get('work') else api_title(params)), 'meta': lambda params: api_meta(), 'coverage': api_coverage,
                                'health': lambda params: catalog_health.report(DB, params),
                                'audit': lambda params: catalog_admin.audit(DB, params),
                                'control-tower': lambda params: catalog_control_tower.collect(DB)}
-                    if section == 'library' and (qs.get('state') or [''])[0] == 'has_resource':
+                    if section == 'work-library':
+                        payload = catalog_library.query(DB, qs)
+                    elif section == 'todb-library':
+                        payload = catalog_todb_library.query(DB, qs)
+                    elif section == 'library' and (qs.get('state') or [''])[0] == 'has_resource':
                         qs = dict(qs)
                         qs['tab'] = ['media']
-                    payload = readers[section](qs) if section in readers else catalog_v2.query(DB, section, qs)
+                        payload = catalog_v2.query(DB, section, qs)
+                    else:
+                        payload = readers[section](qs) if section in readers else catalog_v2.query(DB, section, qs)
                 except (ValueError, KeyError, OverflowError):
                     self.send_error(400)
                     return
