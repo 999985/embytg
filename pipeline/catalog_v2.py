@@ -90,7 +90,7 @@ def schedule(connection, start, end, ident=None):
         for item in rows(connection, f'''select catalog.tmdb_id tmdb,catalog.title,catalog.kind,
                 e.{season} season,e.{episode} ep,e.{date} air_date,e.{name} name from {table} e
                 join catalog on {join} and catalog.kind='tv' where e.{date} between ? and ?
-                and e.{season}>=0 and e.{episode}>0 {extra}''', args):
+                and e.{season}>0 and e.{episode}>0 {extra}''', args):
             entries[item['tmdb'], item['season'], item['ep']] = item
     return list(entries.values())
 
@@ -458,7 +458,7 @@ def media(connection, params):
                         catalog_season=logical['season'] if logical else file_season,
                         catalog_ep=file_ep)
     attempts = rows(connection, '''select ts,season,ep,result,size,lane from source_stat
-        where tmdb=? and ((?=1 and coalesce(season,0)>=0) or (?=0 and season is null)) order by ts desc limit 30''',(ident,kind=='episode',kind=='episode'))
+        where tmdb=? and (coalesce(season,0)>0)=? order by ts desc limit 30''',(ident,kind=='episode'))
     states = catalog_controls.snapshot('fill')[0] if kind=='episode' else {}
     fills = {key:state for key,state in states.items()
              if key.startswith(f'{ident}:') and not catalog_controls.episode_present(connection,key)}
@@ -732,10 +732,23 @@ def queue_page(params, connection=None):
                 if not any(episode_key(row) == episode_key(item) for row in matches):
                     matches.insert(0,item)
     if lane=='fill':
-        for item in catalog_controls.requested_fills(states) + catalog_controls.requested_series_priorities(states):
+        requested_fill_items = catalog_controls.requested_fills(states)
+        requested_series_items = catalog_controls.requested_series_priorities(states)
+        for item in requested_fill_items + requested_series_items:
             if not any(row['tmdb']==item['tmdb'] and row['season']==item['season'] and item['missing'][0] in row['missing'] for row in matches):
                 if search in item['series'].casefold() or search==str(item['tmdb']):
                     matches.insert(0,item)
+        if requested_series_items:
+            priorities = {str(key):state for key,state in states.items()
+                          if state.get('action')=='priority' and str(key).isdecimal()}
+            priority_order = {target:index for index,target in enumerate(
+                sorted(priorities,key=lambda target:priorities[target].get('revision',0),reverse=True))}
+            series_matches = [row for row in matches if str(row.get('tmdb')) in priorities]
+            other_matches = [row for row in matches if str(row.get('tmdb')) not in priorities]
+            series_matches.sort(key=lambda row:(priority_order.get(str(row.get('tmdb')),len(priority_order)),
+                                                -int(row.get('season') or 0),
+                                                -max([int(ep) for ep in row.get('missing') or []] or [int(row.get('ep') or 0)])))
+            matches = series_matches + other_matches
     page = matches[start:start+40]
     import gha_state
     blocked = gha_state.episode_blocked_index()

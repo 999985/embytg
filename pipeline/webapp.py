@@ -503,6 +503,17 @@ class H(http.server.SimpleHTTPRequestHandler):
         if path == "/poster":
             self._poster(qs)
             return
+        # Keep the complete preloaded catalogue on an explicit route.  This
+        # bypasses the legacy section dispatcher, whose broad 400 handler can
+        # turn a valid TODB query into a generic Bad Request page.
+        if path in ("/api/v3/todb-library", "/api/v2/todb-library"):
+            try:
+                self._json(catalog_todb_library.query(DB, qs))
+            except (ValueError, KeyError, OverflowError) as exc:
+                self.send_error(400, "invalid todb-library query: %s" % exc)
+            except (sqlite3.Error, OSError) as exc:
+                self.send_error(503, "todb-library unavailable: %s" % exc)
+            return
         if path.startswith("/api/"):
             if path.startswith(("/api/v2/", "/api/v3/")):
                 try:

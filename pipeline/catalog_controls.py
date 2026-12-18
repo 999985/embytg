@@ -56,8 +56,7 @@ def record(lane, target, title, action, note, revision):
 
 
 def fill_item(connection, target):
-    # Season 0 is the official specials season and uses Season 00 / S00E##.
-    if not re.fullmatch(r'[1-9]\d{0,9}:(?:0|[1-9]\d{0,2}):[1-9]\d{0,2}',target):
+    if not re.fullmatch(r'[1-9]\d{0,9}:[1-9]\d{0,2}:[1-9]\d{0,2}',target):
         raise ValueError
     tmdb, season, episode = map(int,target.split(':'))
     dates = connection.execute('''select air_date from catalog_ep where tmdb_id=? and season=? and ep=?
@@ -134,13 +133,13 @@ def requested_series_priorities(states):
         out = []
         for tmdb in targets:
             seasons = connection.execute(
-                'select distinct season from catalog_ep where tmdb_id=? and season>0 order by season',
+                'select distinct season from catalog_ep where tmdb_id=? and season>0 order by season desc',
                 (tmdb,)).fetchall()
             for season_row in seasons:
                 season = int(season_row[0])
                 missing = []
                 for row in connection.execute(
-                    'select ep from catalog_ep where tmdb_id=? and season=? and ep>0 order by ep',
+                    'select ep from catalog_ep where tmdb_id=? and season=? and ep>0 order by ep desc',
                     (tmdb, season)):
                     target = f'{tmdb}:{season}:{int(row[0])}'
                     try:
@@ -151,7 +150,7 @@ def requested_series_priorities(states):
                         missing.extend(item['missing'])
                 if missing:
                     try:
-                        sample = fill_item(connection, f'{tmdb}:{season}:{missing[0]}')
+                        sample = fill_item(connection, f'{tmdb}:{season}:{max(missing)}')
                     except ValueError:
                         sample = None
                     if sample:
@@ -163,7 +162,7 @@ def requested_series_priorities(states):
 
 def episode_present(connection, target):
     """Whether a targeted episode is already registered in the local ledger."""
-    if not re.fullmatch(r'[1-9]\d{0,9}:(?:0|[1-9]\d{0,2}):[1-9]\d{0,2}', target):
+    if not re.fullmatch(r'[1-9]\d{0,9}:[1-9]\d{0,2}:[1-9]\d{0,2}', target):
         return False
     tmdb, season, episode = map(int, target.split(':'))
     try:
@@ -290,4 +289,14 @@ def prioritize(items, states, eligible):
             preferred.append(item)
         else:
             others.append(item)
+    # For a series-wide fill priority, walk the newest metadata season and
+    # episode first. Automatic queue order may be stale or grouped oldest-first.
+    series_targets = {str(key) for key,state in states.items()
+                      if state.get('action')=='priority' and str(key).isdecimal()}
+    if series_targets:
+        order = {target:index for index,target in enumerate(
+            sorted(series_targets,key=lambda target:states[target].get('revision',0),reverse=True))}
+        preferred.sort(key=lambda item:(order.get(str(item.get('tmdb')),len(order)),
+                                        -int(item.get('season') or 0),
+                                        -max([int(ep) for ep in item.get('missing') or []] or [int(item.get('ep') or 0)])))
     return specific + preferred + others
