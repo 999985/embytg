@@ -1323,10 +1323,13 @@ for L in $LANES_ORDER; do
       SKIPS=$($VENV -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]).get("skip_reasons") or {},separators=(",",":"),sort_keys=True))' "$JOB_JSON" 2>/dev/null || echo unknown)
       log "NOJOB lane=$L reason=$REASON skip_reasons=$SKIPS"
       if [ "$L" = "fill" ] && printf '%s' "$JOB_JSON" | grep -q "priority_series_blocked"; then
+        # fill 的优先级规则只表示「本轮 fill 候选被挡住」，不代表整个
+        # runner 无事可做。继续尝试后面的 upgrade/new，避免 slot1/2
+        # 每次都在这里睡 300 秒而闲置账号。
         PRIORITY_BLOCKED=1
         ROUND_REASON=priority_series_blocked
-        log "PRIORITY_SERIES_BLOCKED lane=fill; hold auto lane before upgrade/new"
-        break
+        log "PRIORITY_SERIES_BLOCKED lane=fill; continue upgrade/new"
+        continue
       fi
       ;;
     source_budget)
