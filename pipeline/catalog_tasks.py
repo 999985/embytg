@@ -154,10 +154,14 @@ def unresolved(database):
 def report(database,params):
     run = params.get('id',[''])[0][:150]
     jobs_by_run = {}
+    slot_stage_map = {}
+    slot_claim_rows = []
     with store(database) as connection:
         with reader(database) as source:
             source.row_factory = sqlite3.Row
             claims = source.execute('select worker,run_id,ts+ttl from job_claim where ts+ttl>unixepoch()').fetchall()
+            slot_claim_rows = [dict(row) for row in source.execute('select worker,run_id,ts,ttl,key from job_claim where ts+ttl>unixepoch()')]
+            slot_stage_map = catalog_v2.job_stages([dict(run_id=row['run_id']) for row in claims], detailed=True)
             jobs_by_run = {job['taskId']: job for job in catalog_v2.active_jobs(source, int(time.time()))}
         try:
             stage_map = catalog_v2.job_stages([dict(run_id=run_id) for worker,run_id,expires in claims], detailed=True)
@@ -188,8 +192,8 @@ def report(database,params):
     for node in node_registry.nodes():
         for number in node.get('lanes', []):
             slot_nodes['slot'+str(number)] = node.get('name') or '未知节点'
-    slot_claims = {worker: (ident, expires) for worker, ident, expires in claims
-                   if re.fullmatch(r'slot[1-7]', str(worker or ''))}
+    slot_claims = {row['worker']: row for row in slot_claim_rows
+                   if re.fullmatch(r'slot[1-7]', str(row['worker'] or ''))}
     slots = []
     now = int(time.time())
     for number in range(1, 8):
@@ -201,23 +205,37 @@ def report(database,params):
                     lease_expires=0, lease_seconds=0, done=0, total=0, updated=0,
                     stages=[], evidence='当前没有有效 job_claim')
         if claim:
-            ident, expires = claim
+            ident, expires = claim['run_id'], claim['ts'] + claim['ttl']
             job = jobs_by_run.get(ident) or {}
-            stages = job.get('stages') or []
+            stages = slot_stage_map.get(ident) or []
             last = stages[-1] if stages else {}
             heartbeat = gha_state.hb_state(ident)
             labels = {'fresh':'心跳正常','stale':'心跳过期','missing':'心跳缺失'}
             remaining = max(0, int(expires-now))
-            item.update(state='running' if heartbeat == 'fresh' else 'attention',
-                        state_label='执行中' if heartbeat == 'fresh' else '任务异常待核对',
+            terminal = last.get('stage') in {'indexed','download_stage_failed','upload_failed','closed','cancelled'}
+            state = 'cleanup' if terminal else ('running' if heartbeat == 'fresh' else 'attention')
+            key = claim.get('key') or ''
+            match = re.search(r'id:(\d+)', key)
+            ident_tmdb = int(match[1]) if match else 0
+            kind = 'tv' if key.startswith('tv|') else 'movie'
+            title = job.get('title') or ''
+            if not title and ident_tmdb:
+                try:
+                    title_row = connection.execute('select title from catalog where tmdb_id=? and kind=?',(ident_tmdb,kind)).fetchone()
+                    title = title_row['title'] if title_row else ''
+                except sqlite3.Error:
+                    pass
+            episode_match = re.search(r'S\d+E\d+', key, re.I)
+            item.update(state=state,
+                        state_label='已完成，领取记录待清理' if terminal else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'),
                         phase=last.get('label') or '已领取，尚未上报阶段',
                         phase_code=last.get('stage') or 'claimed', run=ident,
-                        title=job.get('title') or '', episode=job.get('episode') or '',
+                        title=title or (f'TMDB {ident_tmdb}' if ident_tmdb else '任务'), episode=job.get('episode') or (episode_match[0] if episode_match else ''),
                         heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
                         lease_expires=int(expires), lease_seconds=remaining,
                         done=job.get('done') or 0, total=job.get('total') or 0,
                         updated=job.get('updated') or 0, stages=stages,
-                        evidence='有效 job_claim · '+labels.get(heartbeat, heartbeat))
+                        evidence=('领取仍有效 · 阶段已到终态，需清理' if terminal else '有效 job_claim · '+labels.get(heartbeat, heartbeat)))
         slots.append(item)
     entries = events(run) if run else []
     target = pending(database,run,entries) if entries else None

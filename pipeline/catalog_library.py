@@ -1,8 +1,6 @@
 """Local media-work catalogue API backed by the local metadata tables."""
-import json
 import sqlite3
 import re
-import urllib.request
 import time
 
 
@@ -118,10 +116,9 @@ def query(database, params):
 
 
 def detail(database, work_id):
-    # Fill an incomplete record once, then always serve subsequent reads locally.
-    # This corrects the former read-only connection that silently discarded
-    # every metadata write attempt.
-    con = sqlite3.connect(database, timeout=10)
+    # Metadata is imported by catalog_work_metadata.py in the background. Keep
+    # requests local and fast so opening a detail page never waits on the API.
+    con = sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=10)
     con.row_factory = sqlite3.Row
     try:
         row = con.execute('select * from work_catalog where work_id=?', (int(work_id),)).fetchone()
@@ -131,50 +128,6 @@ def detail(database, work_id):
         work_id = int(work_id)
         seasons = con.execute('select season_id,season_number,episode_count,date_air from work_season where work_id=? order by season_number', (work_id,)).fetchall()
         episodes = con.execute('select episode_id,season_number,episode_number,date_air,title,parts_count from work_episode where work_id=? order by season_number,episode_number', (work_id,)).fetchall()
-        if not item.get('overview') or (item.get('kind') == 'tv' and not seasons):
-            try:
-                headers = {'accept': 'application/json', 'user-agent': 'Mozilla/5.0'}
-                def fetch(path):
-                    req = urllib.request.Request('https://theotherdb.org/api' + path, headers=headers)
-                    with urllib.request.urlopen(req, timeout=8) as response:
-                        return json.loads(response.read().decode('utf-8', 'replace'))
-                remote = fetch(f'/video/{work_id}')
-                remote_seasons = fetch(f'/video/{work_id}/season/all') if item.get('kind') == 'tv' and not seasons else []
-                remote_episodes = []
-                episode_fetch_failed = False
-                for season_row in remote_seasons or []:
-                    sn = int(season_row.get('season_number') or 0)
-                    try:
-                        remote_episodes.extend(fetch(f'/video/{work_id}/season/{sn}/episode/all') or [])
-                    except (OSError, ValueError):
-                        episode_fetch_failed = True
-                con.execute('''update work_catalog set title=coalesce(nullif(?,''),title),
-                    orig_title=coalesce(nullif(?,''),orig_title),date=coalesce(nullif(?,''),date),
-                    poster_key=coalesce(nullif(?,''),poster_key),overview=coalesce(nullif(?,''),overview),
-                    status=coalesce(nullif(?,''),status),vote=coalesce(?,vote),updated=? where work_id=?''',
-                    (remote.get('video_title') or '', remote.get('origin_title') or '', remote.get('date_air') or '',
-                     remote.get('image_poster') or '', remote.get('video_description') or remote.get('tagline') or '',
-                     remote.get('status') or '', remote.get('vote_average'), time.time(), work_id))
-                stamp = int(time.time())
-                for season_row in remote_seasons or []:
-                    season_data = (int(season_row.get('season_id') or 0), work_id,
-                                   int(season_row.get('season_number') or 0), int(season_row.get('episode_count') or 0),
-                                   season_row.get('date_air') or '', stamp)
-                    con.execute('insert or replace into work_season(season_id,work_id,season_number,episode_count,date_air,synced_at) values(?,?,?,?,?,?)', season_data)
-                    con.execute('insert or replace into todb_season(season_id,video_id,season_number,episode_count,date_air,synced_at) values(?,?,?,?,?,?)', season_data)
-                if not episode_fetch_failed:
-                    for ep in remote_episodes:
-                        episode_data = (int(ep.get('episode_id') or 0), work_id,
-                                        int(ep.get('season_number') or 0), int(ep.get('episode_number') or 0),
-                                        ep.get('date_air') or '', ep.get('episode_title') or '', int(ep.get('parts_count') or 0))
-                        con.execute('insert or replace into work_episode(episode_id,work_id,season_number,episode_number,date_air,title,parts_count) values(?,?,?,?,?,?,?)', episode_data)
-                        con.execute('insert or replace into todb_episode(episode_id,video_id,season_number,episode_number,date_air,title,parts_count) values(?,?,?,?,?,?,?)', episode_data)
-                con.commit()
-                item = dict(con.execute('select * from work_catalog where work_id=?', (work_id,)).fetchone())
-                seasons = con.execute('select season_id,season_number,episode_count,date_air from work_season where work_id=? order by season_number', (work_id,)).fetchall()
-                episodes = con.execute('select episode_id,season_number,episode_number,date_air,title,parts_count from work_episode where work_id=? order by season_number,episode_number', (work_id,)).fetchall()
-            except (OSError, ValueError, KeyError, sqlite3.Error):
-                con.rollback()
         item.update(work_id=work_id, tmdb=int(item.get('tmdb_id') or 0), todb_id=0,
                     detailId=work_id, files=[], attempts=[], fills={}, upgrades={}, new_rules={})
         item['poster_url'] = ('https://image.theotherdb.org/w500/' + item['poster_key']
