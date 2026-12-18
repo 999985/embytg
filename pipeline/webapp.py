@@ -34,6 +34,7 @@ import catalog_tasks
 import catalog_repairs
 import catalog_infra
 import catalog_health
+import catalog_control_tower
 import catalog_todb_library
 import catalog_library
 import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
