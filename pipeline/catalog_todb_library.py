@@ -131,6 +131,8 @@ def query(database, params):
         states['all'] += local_count
         states['has_resource'] += local_resource_total
         states['all'] += local_resource_total
+        for key in ('missing','unsynced','low_quality','multi_version','mixed_quality','probe','complete'):
+            states.setdefault(key, 0)
         total += len(extra_rows)
         todb_total = total - len(local_rows)
         if state in ('all','has_resource'):
