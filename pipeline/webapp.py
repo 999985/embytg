@@ -226,6 +226,7 @@ def api_title(qs):
     if work_id:
         return catalog_library.detail(DB, work_id)
     todb_id = int((qs.get("todb") or ["0"])[0] or 0)
+    work_id = int((qs.get("work") or ["0"])[0] or 0)
     if todb_id:
         return catalog_todb_library.detail(DB, todb_id)
     tid = int((qs.get("tmdb") or ["0"])[0])
@@ -697,6 +698,8 @@ class H(http.server.SimpleHTTPRequestHandler):
         row = con.execute("select poster from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone() if tid else None
         if work_id and (not row or not row[0]):
             row = con.execute("select poster,poster_key from work_catalog where work_id=?", (work_id,)).fetchone()
+        if work_id and (not row or not row[0]):
+            row = con.execute("select poster from catalog where tmdb_id=(select tmdb_id from work_catalog where work_id=?) and kind=?", (work_id,kind)).fetchone()
         if todb_id and (not row or not row[0]):
             row = con.execute("select poster from catalog where todb_id=? and kind=? order by tmdb_id limit 1",
                               (todb_id,kind)).fetchone()
@@ -738,12 +741,14 @@ class H(http.server.SimpleHTTPRequestHandler):
                 rel = (row[0] or "") if row else ""
             except sqlite3.Error:
                 rel = ""
-        if not rel and (tid > 0 or todb_id > 0):
+        if not rel and (tid > 0 or todb_id > 0 or work_id > 0):
             # Recover mapped TODB-only entries through the local catalog bridge.
             try:
                 con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=10)
                 row = con.execute("select todb_id from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone() if tid else None
                 todb_id = todb_id or (int(row[0] or 0) if row else 0)
+                if work_id and not todb_id:
+                    row=con.execute("select tmdb_id from work_catalog where work_id=?",(work_id,)).fetchone(); tid=int(row[0] or 0) if row else tid
                 con.close()
             except sqlite3.Error:
                 todb_id = 0

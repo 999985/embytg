@@ -1362,6 +1362,18 @@ for L in $LANES_ORDER; do
 done
 
 if [ "$SELECTED" != "1" ]; then
+  # 2026-12-18：scan_pending 是源侧扫描未完成/本轮没有候选，不是故障。
+  # auto loop 原先把这种短轮次按 20s 重试，慢号会持续拿租约、扫 20 条、0 字节退出，
+  # 形成 slot 空转和日志噪声。让路后按确定性冷却等待，下一轮仍会重新检查队列。
+  if [ "${ROUND_REASON:-}" = "scan_pending" ]; then
+    _scan_wait="${SCAN_PENDING_BACKOFF_SEC:-180}"
+    case "$_scan_wait" in ''|*[!0-9]*) _scan_wait=180 ;; esac
+    [ "$_scan_wait" -lt 60 ] && _scan_wait=60
+    [ "$_scan_wait" -gt 900 ] && _scan_wait=900
+    log "SCAN_PENDING_BACKOFF wait=${_scan_wait}s"
+    sleep "$_scan_wait"
+    exit 0
+  fi
   # 预算闸门要求等待：直接按闸门给的秒数睡，别落进「no_job 睡 180/900」那套
   # —— 那会把节流周期和预算节奏错开，等回来时窗口已经又被打满。
   if [ "$BUDGET_PAUSE" = "1" ]; then
