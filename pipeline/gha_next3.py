@@ -5693,7 +5693,15 @@ def main():
         (str(item.get('tmdb')) in _series_priority_targets
          or not _aset or item.get('source_label') in _aset or item_keep_eps(item, _kall)))
     if sweep_path:
-        a.max_attempts = min(a.max_attempts, 12)
+        # Sweep markers are per-worker fairness state. The old fixed cap of 12
+        # made a slow remote slot stop after twelve stale/no-source entries,
+        # although run_one requested 120 attempts. Keep the caller's limit,
+        # with a safety ceiling for malformed calls.
+        try:
+            a.max_attempts = min(max(1, int(a.max_attempts)),
+                                 int(os.environ.get("GHA_SWEEP_MAX_ATTEMPTS", "120")))
+        except (TypeError, ValueError):
+            a.max_attempts = 120
         save_cursor(a.lane, (start + a.max_attempts) % queue_length)
     for item in items:
         # 2026-11-14：已按"点名源是否可用"排序。撞到第一个不匹配的就停 ——
