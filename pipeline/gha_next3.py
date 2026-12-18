@@ -671,6 +671,17 @@ def remember_retry_size(item, size):
 
 
 def sweep_pending(items, path, max_bytes=0):
+    # Queue files are rebuilt independently from this fairness marker.  A
+    # stale marker from an older queue can mark every current item as already
+    # scanned and leave all uploaders at attempts=0/no_job. Expire it before
+    # applying the marker so a fresh queue is consumable again.
+    try:
+        marker_age = time.time() - os.path.getmtime(path)
+        marker_ttl = float(os.environ.get("GHA_SWEEP_MARKER_TTL", "900"))
+        if marker_age > max(60.0, marker_ttl):
+            os.unlink(path)
+    except (OSError, ValueError, TypeError):
+        pass
     try:
         with open(path, encoding='utf-8') as stream:
             seen = set(json.load(stream))
@@ -5057,13 +5068,6 @@ def main():
 
     stage("lock_acquired")
     _start_lock_watchdog(a.lane)
-    higher = pending_higher_lane(a.lane, a.run_id)
-    # Priority markers describe queue order only. They must not stop an
-    # independent uploader: item-level claim_item() below is the duplicate
-    # guard, so every Telegram session can keep consuming available work.
-    if higher:
-        emit({'ok': True, 'reason': 'priority_hint', 'lane': higher,
-              'requested': a.lane, 'continue': True})
 
     if os.path.exists(PAUSE_FILE) and not a.force:
         try:
@@ -5311,11 +5315,7 @@ def main():
                       "detail": "upgrade_shard_empty",
                       "queue_remaining": full_items})
                 return 0
-    # Every active uploader used to start fill/upgrade at item 0. With seven
-    # workers that made all lanes probe the same handful of no_candidate rows
-    # and leave the rest of the queue untouched. The per-lane lock makes this
-    # cursor safe: each consumer gets a different slice, then save_cursor()
-    # advances it for the next round.
+    queue_length = len(items)
     start = load_cursor(a.lane) % len(items)
     items = items[start:] + items[:start]
 
@@ -5692,12 +5692,9 @@ def main():
     items = catalog_controls.prioritize(items, controls, lambda item:
         (str(item.get('tmdb')) in _series_priority_targets
          or not _aset or item.get('source_label') in _aset or item_keep_eps(item, _kall)))
-    # Keep local source parity with production's hard series-priority gate.
-    if _series_priority_targets:
-        _priority_items = [item for item in items
-                           if str(item.get('tmdb')) in _series_priority_targets]
-        if _priority_items:
-            items = _priority_items
+    if sweep_path:
+        a.max_attempts = min(a.max_attempts, 12)
+        save_cursor(a.lane, (start + a.max_attempts) % queue_length)
     for item in items:
         # 2026-11-14：已按"点名源是否可用"排序。撞到第一个不匹配的就停 ——
         # 继续往下试只会得到 hint_source_busy 或 no_source，前者白耗循环，
@@ -5708,7 +5705,7 @@ def main():
             continue
         if _aset and item.get("source_label") not in _aset and not item_keep_eps(item, _kall):
             if not sweep_path:
-                break
+                continue
             if item.get('source_label'):
                 continue
         if attempts >= a.max_attempts:
