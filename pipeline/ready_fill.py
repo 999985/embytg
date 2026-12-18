@@ -40,6 +40,18 @@ def control(args, remote):
                                    stderr=subprocess.DEVNULL, timeout=1400)
 
 
+def last_json(raw):
+    result = {}
+    for line in raw.decode('utf-8', 'replace').splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            result = value
+    return result
+
+
 def prepare(number):
     configured_base = os.environ.get('EMBYTG_RUNNER_BASE')
     base = Path(configured_base) if configured_base else (Path(f'{ROOT}-{number}') if number > 2 else ROOT)
@@ -57,8 +69,13 @@ def prepare(number):
     cap = min(float(speed_line.split()[1]), 8.0) if speed_line.startswith('go ') else 8.0
     if shutil.disk_usage(base).free < 15*2**30 + cap*2**30:
         return 'disk'
-    if os.getenv('TG_BUDGET_GATE','1') != '0':
-        budget = json.loads(subprocess.check_output([base/'venv/bin/python',base/'budget_gate.py','--lane','fill'],timeout=45))
+    # node2 has no local control-plane database; its egress is governed by
+    # the node runner policy, so never block prefetch on a missing tg.db.
+    if not remote and os.getenv('TG_BUDGET_GATE','1') != '0':
+        budget = last_json(subprocess.check_output(
+            [base/'venv/bin/python', base/'budget_gate.py', '--lane', 'fill'],
+            timeout=45,
+        ))
         if not budget.get('ok') or float(budget.get('claim_cap_gb') or 0) <= 0:
             return 'budget'
     run = f'ready-{number}-{secrets.token_hex(8)}'
@@ -70,7 +87,7 @@ def prepare(number):
                '--max-size-gb', f'{cap:.3f}']
     payload = {}
     try:
-        payload = json.loads(control(command, remote).splitlines()[-1])
+        payload = last_json(control(command, remote))
         if not payload.get('job'):
             return payload.get('reason', 'empty')
         worker = payload['job'].get('worker')
