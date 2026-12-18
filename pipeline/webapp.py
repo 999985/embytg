@@ -253,9 +253,24 @@ def api_title(qs):
         episodes = [{"season": s, "ep": e, "name": n or "", "air_date": a or ""}
                     for s, e, n, a in con.execute(
                         "select season,ep,name,air_date from catalog_ep where tmdb_id=? "
-                        "order by season,ep limit 300", (tid,))]
+                        "order by season,ep", (tid,))]
     except sqlite3.OperationalError:
         pass
+    # TODB supplies the complete episode metadata, including Season 0 specials.
+    # Merge it into the same episode list and keep the catalog row when both
+    # sources describe the same season/episode.
+    if kind == "tv" and todb_id:
+        try:
+            for s, e, n, a in con.execute(
+                    "select season_number,episode_number,title,date_air from todb_episode "
+                    "where video_id=? and season_number>=0 and episode_number>0 "
+                    "order by season_number,episode_number", (todb_id,)):
+                key = (int(s), int(e))
+                if not any(int(item["season"]) == key[0] and int(item["ep"]) == key[1] for item in episodes):
+                    episodes.append({"season": key[0], "ep": key[1], "name": n or "", "air_date": a or ""})
+            episodes.sort(key=lambda item: (int(item["season"]), int(item["ep"])))
+        except sqlite3.OperationalError:
+            pass
     con.close()
     seasons_map = {}
     for s_, e_ in eps:
