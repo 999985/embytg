@@ -10,34 +10,9 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from contextlib import contextmanager
 
 PIPE = Path('/opt/embytg/pipeline')
 ROOT = Path('/opt/embytg-runner')
-
-
-@contextmanager
-def hold_reservation(run, worker):
-    import gha_state
-    key = None
-    claim_path = None
-    try:
-        with sqlite3.connect(PIPE / 'tg.db', timeout=10) as db:
-            db.row_factory = sqlite3.Row
-            claim_path, claim = gha_state.find_claim(run)
-            if not claim or claim.get('worker') != worker:
-                raise RuntimeError('reservation_missing')
-            key = gha_state.item_key(claim)
-            yield claim
-    finally:
-        if key:
-            with sqlite3.connect(PIPE / 'tg.db', timeout=10) as db:
-                db.execute('begin immediate')
-                gha_state.release_item(key, worker)
-                if claim_path and os.path.exists(claim_path):
-                    current_path, current = gha_state.find_claim(run)
-                    if current_path == claim_path and current.get('worker') == worker:
-                        gha_state.release_claim(current_path)
 
 
 def release(run):
@@ -66,8 +41,9 @@ def control(args, remote):
 
 
 def prepare(number):
-    remote = number > 2
-    base = Path(f'{ROOT}-{number}') if remote else ROOT
+    configured_base = os.environ.get('EMBYTG_RUNNER_BASE')
+    base = Path(configured_base) if configured_base else (Path(f'{ROOT}-{number}') if number > 2 else ROOT)
+    remote = base != ROOT
     keep = base / '_keep'
     keep.mkdir(exist_ok=True)
     ready_files = [entry for entry in keep.iterdir() if entry.is_file()]
@@ -98,31 +74,30 @@ def prepare(number):
         if not payload.get('job'):
             return payload.get('reason', 'empty')
         worker = payload['job'].get('worker')
-        with hold_reservation(run, worker) as claimed:
-            job = payload['job']
-            name = job.get('name') or ''
-            if not name or Path(name).name != name or int(job.get('size') or 0) <= 0:
-                return 'invalid'
-            if any(entry.name == name for entry in keep.iterdir()):
-                return 'already_stocked'
-            with tempfile.TemporaryDirectory(dir=base, prefix='.ready-') as directory:
-                folder = Path(directory)
-                spec = folder / 'job.json'
-                spec.write_text(json.dumps(payload))
-                env = dict(os.environ, TG_PARTIAL_DIR=str(folder / 'partial'),
-                           TG_MANIFEST_DIR=str(folder / 'manifest'))
-                result = subprocess.run(
-                    [base / 'venv/bin/python', base / 'gha_download.py', '--job', spec,
-                     '--out-dir', folder, '--resume', '--skip-resume-scan', '--chunk-mib', '128'],
-                    env=env, timeout=1800, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if result.returncode:
-                    return f'download_rc_{result.returncode}'
-                actual = json.loads(spec.read_text())['job']
-                media = folder / actual['name']
-                if not actual.get('actual_quality') or media.stat().st_size != int(job['size']):
-                    return 'mismatch'
-                os.link(media, keep / actual['name'])
-                return 'ready'
+        job = payload['job']
+        name = job.get('name') or ''
+        if not name or Path(name).name != name or int(job.get('size') or 0) <= 0:
+            return 'invalid'
+        if any(entry.name == name for entry in keep.iterdir()):
+            return 'already_stocked'
+        with tempfile.TemporaryDirectory(dir=base, prefix='.ready-') as directory:
+            folder = Path(directory)
+            spec = folder / 'job.json'
+            spec.write_text(json.dumps(payload))
+            env = dict(os.environ, TG_PARTIAL_DIR=str(folder / 'partial'),
+                       TG_MANIFEST_DIR=str(folder / 'manifest'))
+            result = subprocess.run(
+                [base / 'venv/bin/python', base / 'gha_download.py', '--job', spec,
+                 '--out-dir', folder, '--resume', '--skip-resume-scan', '--chunk-mib', '128'],
+                env=env, timeout=1800, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if result.returncode:
+                return f'download_rc_{result.returncode}'
+            actual = json.loads(spec.read_text())['job']
+            media = folder / actual['name']
+            if not actual.get('actual_quality') or media.stat().st_size != int(job['size']):
+                return 'mismatch'
+            os.link(media, keep / actual['name'])
+            return 'ready'
     finally:
         if payload.get('job'):
             control(['python3', 'ready_fill.py', '--release', run], remote)
@@ -139,7 +114,13 @@ if __name__ == '__main__':
         os.umask(0o077)
         while True:
             try:
-                with (ROOT / 'run-ready.lock').open('a') as lock:
+                base = Path(os.environ.get('EMBYTG_RUNNER_BASE') or
+                            (f'{ROOT}-{options.slot}' if options.slot > 2 else ROOT))
+                try:
+                    base.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
+                with (base / f'run-ready-{options.slot}.lock').open('a') as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     result = prepare(options.slot)
             except BlockingIOError:
