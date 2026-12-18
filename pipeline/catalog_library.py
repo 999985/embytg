@@ -1,18 +1,20 @@
 """Local media-work catalogue API backed by the local metadata tables."""
 import sqlite3
 import re
+import threading
 import time
-import json
-import urllib.request
 
 
 def _join():
     return ("left join (select tmdb,case when kind='episode' then 'tv' else 'movie' end k,"
-            "count(*) n,sum(coalesce(emby_at,0)>0) synced from resource_state "
+            "count(*) n,sum(coalesce(emby_at,0)>0) synced,max(coalesce(landed_at,0)) landed from resource_state "
             "where tmdb>0 group by tmdb,k) r "
             "on r.tmdb=coalesce(w.tmdb_id,0) and r.k=w.kind")
 
 _status_cache = {'ts': 0, 'data': {}}
+_query_cache = {}
+_query_cache_lock = threading.Lock()
+_QUERY_TTL = 30
 
 def _status_index(con):
     now = time.time()
@@ -52,6 +54,12 @@ def _status_index(con):
 
 
 def query(database, params):
+    cache_key = (database, tuple(sorted((str(k), tuple(str(x) for x in v)) for k, v in params.items())))
+    now = time.time()
+    with _query_cache_lock:
+        cached = _query_cache.get(cache_key)
+        if cached and now - cached[0] < _QUERY_TTL:
+            return cached[1]
     page = max(0, int((params.get('page') or ['0'])[0]))
     size = max(1, min(60, int((params.get('size') or ['21'])[0] or 21)))
     tab = (params.get('tab') or ['all'])[0]
@@ -69,8 +77,11 @@ def query(database, params):
         where.append('coalesce(r.n,0)>0')
     elif state == 'no_resource':
         where.append('coalesce(r.n,0)=0')
-    order = {'new': 'w.date desc', 'old': 'w.date asc',
-             'res': 'coalesce(r.n,0) desc'}.get(sort, 'w.date desc')
+    order = {'landed': 'coalesce(r.landed,0) desc,w.date desc',
+             'new': 'w.date desc,coalesce(r.landed,0) desc',
+             'old': 'w.date asc,coalesce(r.landed,0) asc',
+             'vote': 'coalesce(w.vote,0) desc,w.date desc',
+             'res': 'coalesce(r.n,0) desc,coalesce(r.landed,0) desc'}.get(sort, 'coalesce(r.landed,0) desc,w.date desc')
     con = sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=10)
     con.row_factory = sqlite3.Row
     try:
@@ -112,7 +123,10 @@ def query(database, params):
             items = [item for item in items if status_map.get(item['work_id'], {}).get(where_state)]
             total = len(items)
             items = items[page * size:(page + 1) * size]
-        return {'items': items, 'total': total, 'page': page, 'states': sums, 'facets': {}}
+        result = {'items': items, 'total': total, 'page': page, 'states': sums, 'facets': {}}
+        with _query_cache_lock:
+            _query_cache[cache_key] = (now, result)
+        return result
     finally:
         con.close()
 

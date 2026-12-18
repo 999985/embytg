@@ -307,7 +307,8 @@ def main():
         if not any(k in _reason_l for k in _skip):
             _vid = job.get("key") or job.get("video_id")
             if _vid:
-                _n, _tripped = GS.record_episode_failure(_vid, a.reason)
+                _n, _tripped = GS.record_episode_failure(_vid, a.reason,
+                                                          egress=GS.egress_id(job))
                 if _tripped:
                     print(json.dumps({"ep_backoff": str(_vid), "fails": _n,
                                       "cls": GS.ep_fail_class(a.reason),

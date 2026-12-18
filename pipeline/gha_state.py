@@ -2187,7 +2187,7 @@ def slot_holder(n):
     return None
 
 
-def record_episode_failure(video_id, reason=""):
+def record_episode_failure(video_id, reason="", egress=None):
     """记一次「这一集」的失败。返回 (本类别连续失败次数, 是否进入长冷却)。
 
     2026-11-19：**按原因类别分别计数**。同一个 video_id 先在源站侧失败 5 次
@@ -2201,6 +2201,9 @@ def record_episode_failure(video_id, reason=""):
     d = _ep_fail_load()
     now = time.time()
     rec = d.get(vid) or {}
+    _eg = str(egress or _egress_key() or "").strip()
+    if _eg:
+        rec["egress"] = _eg
     cls = ep_fail_class(reason)
     prev_cls = rec.get("cls") or (ep_fail_class(rec.get("reason")) if rec.get("reason") else cls)
     prev_n = int(rec.get("fails_cls") or rec.get("fails") or 0)
@@ -2231,10 +2234,12 @@ def record_episode_failure(video_id, reason=""):
 
 
 def episode_blocked_set():
-    """返回当前处于长冷却期的 video_id 集合。"""
+    """返回当前出口处于长冷却期的 video_id 集合。"""
     now = time.time()
+    _ek = _egress_key()
     return {str(k) for k, v in _ep_fail_load().items()
-            if isinstance(v, dict) and now < float(v.get("next_check") or 0)}
+            if isinstance(v, dict) and now < float(v.get("next_check") or 0)
+            and (not _ek or not v.get("egress") or str(v.get("egress")) == _ek)}
 
 
 # 2026-12-12（自醒，E516）：**同一张按集失败表被写成了两种键格式，读侧只认其中一种。**
@@ -2280,8 +2285,14 @@ def episode_blocked_index():
     if c["sig"] == sig and now - c["ts"] < 60:
         return c["idx"]
     idx = {}
+    _ek = _egress_key()
     for k, v in _ep_fail_load().items():
         if not isinstance(v, dict) or now >= float(v.get("next_check") or 0):
+            continue
+        # A failed download is scoped to the egress that fetched it.  A PC
+        # 403 must not freeze Oracle or another worker on the same episode.
+        _rec_eg = str(v.get("egress") or "").strip()
+        if _ek and _rec_eg and _rec_eg != _ek:
             continue
         ident = parse_ep_identity(k)
         if not ident:

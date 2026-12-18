@@ -287,7 +287,6 @@ ACTIVE_LANE=""
 CLAIM_ACTIVE=0
 KEEP_CLAIM=0
 PAUSED=0
-PRIORITY_BLOCKED=0
 CAPACITY=0
 ERRORS=0
 
@@ -1322,15 +1321,6 @@ for L in $LANES_ORDER; do
     no_job)
       SKIPS=$($VENV -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]).get("skip_reasons") or {},separators=(",",":"),sort_keys=True))' "$JOB_JSON" 2>/dev/null || echo unknown)
       log "NOJOB lane=$L reason=$REASON skip_reasons=$SKIPS"
-      if [ "$L" = "fill" ] && printf '%s' "$JOB_JSON" | grep -q "priority_series_blocked"; then
-        # fill 的优先级规则只表示「本轮 fill 候选被挡住」，不代表整个
-        # runner 无事可做。继续尝试后面的 upgrade/new，避免 slot1/2
-        # 每次都在这里睡 300 秒而闲置账号。
-        PRIORITY_BLOCKED=1
-        ROUND_REASON=priority_series_blocked
-        log "PRIORITY_SERIES_BLOCKED lane=fill; continue upgrade/new"
-        continue
-      fi
       ;;
     source_budget)
       log "NOJOB lane=$L reason=$REASON"
@@ -1372,11 +1362,6 @@ for L in $LANES_ORDER; do
 done
 
 if [ "$SELECTED" != "1" ]; then
-  if [ "$PRIORITY_BLOCKED" = "1" ]; then
-    log "IDLE_PRIORITY_BLOCKED wait=${PRIORITY_BLOCKED_WAIT_SEC:-300}s"
-    sleep "${PRIORITY_BLOCKED_WAIT_SEC:-300}"
-    exit 0
-  fi
   # 2026-12-18：scan_pending 是源侧扫描未完成/本轮没有候选，不是故障。
   # auto loop 原先把这种短轮次按 20s 重试，慢号会持续拿租约、扫 20 条、0 字节退出，
   # 形成 slot 空转和日志噪声。让路后按确定性冷却等待，下一轮仍会重新检查队列。
