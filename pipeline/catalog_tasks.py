@@ -261,7 +261,9 @@ def report(database,params):
         pass
     if pc_item['heartbeat'] == 'missing':
         try:
-            row = connection.execute("select last_ts from worker_stat where worker='pc-bot'").fetchone()
+            with reader(database) as heartbeat_source:
+                heartbeat_source.row_factory = sqlite3.Row
+                row = heartbeat_source.execute("select last_ts from worker_stat where worker='pc-bot'").fetchone()
             stamp = int(row['last_ts']) if row and row['last_ts'] else 0
             if now - stamp <= 90:
                 pc_item.update(state='idle', state_label='在线，等待领取', phase='等待可领取任务',
