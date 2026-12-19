@@ -263,12 +263,20 @@ def report(database,params):
         try:
             with reader(database) as heartbeat_source:
                 heartbeat_source.row_factory = sqlite3.Row
-                row = heartbeat_source.execute("select last_ts from worker_stat where worker='pc-bot'").fetchone()
+                row = heartbeat_source.execute("select last_ts,last_reason from worker_stat where worker='pc-bot'").fetchone()
             stamp = int(row['last_ts']) if row and row['last_ts'] else 0
             if now - stamp <= 90:
-                pc_item.update(state='idle', state_label='在线，空闲', phase='未领取任务',
-                               phase_source='PC bot worker_stat', heartbeat='fresh', heartbeat_label='心跳正常',
-                               updated=stamp, evidence='独立 pc-bot 在线 · 当前没有 job_claim · worker_stat 最近心跳 %d 秒前' % (now-stamp))
+                reason = str(row['last_reason'] or 'pc-bot-online') if row else 'pc-bot-online'
+                phase_map = {
+                    'pc-uploading': ('running', '上传中', '上传进程'),
+                    'pc-downloading': ('running', '下载中', '下载进程'),
+                    'pc-scanning': ('running', '扫描候选', 'PC loop 日志'),
+                    'pc-idle-no-job': ('idle', '在线，空闲', '未找到可领取任务'),
+                }
+                state, label, phase_source = phase_map.get(reason, ('idle', '在线，空闲', 'PC bot worker_stat'))
+                pc_item.update(state=state, state_label=label, phase=label if state == 'running' else '未领取任务',
+                               phase_source=phase_source, heartbeat='fresh', heartbeat_label='心跳正常',
+                               updated=stamp, evidence='独立 pc-bot · %s · 最近心跳 %d 秒前' % (phase_source, now-stamp))
         except (sqlite3.Error, TypeError, ValueError):
             pass
     if pc_claim:

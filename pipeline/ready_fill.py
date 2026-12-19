@@ -88,7 +88,11 @@ def prepare(number):
                f'EMBYTG_RUN_SLOT={number}', f'EMBYTG_SWEEP_OWNER={run}',
                'EMBYTG_IGNORE_HEALTH=1', 'EMBYTG_SKIP_HIGHER=fill,upgrade,upgrade2',
                'python3', 'gha_next3.py', '--run-id', run, '--lane', 'fill',
-               '--lock-wait', '2', '--max-attempts', '120', '--claim-ttl', '3600',
+               # A normal runner may hold the fill scan lock while it is
+               # choosing or releasing a claim.  Waiting here keeps the
+               # prefetch pipeline alive; returning `busy` after two seconds
+               # left every slot with a single stale _keep file.
+               '--lock-wait', '900', '--max-attempts', '120', '--claim-ttl', '3600',
                '--max-size-gb', f'{cap:.3f}']
     payload = {}
     try:

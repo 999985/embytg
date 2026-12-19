@@ -146,6 +146,14 @@ def detail(database, work_id):
             return {'ok': False}
         item = dict(row)
         work_id = int(work_id)
+        if not item.get('genres') and item.get('tmdb_id'):
+            try:
+                metadata = con.execute('select genres from catalog where tmdb_id=? and kind=?',
+                                       (int(item['tmdb_id']), item['kind'])).fetchone()
+                if metadata:
+                    item['genres'] = metadata['genres'] or ''
+            except sqlite3.OperationalError:
+                pass
         seasons = con.execute('select season_id,season_number,episode_count,date_air from work_season where work_id=? order by season_number', (work_id,)).fetchall()
         episodes = con.execute('select episode_id,season_number,episode_number,date_air,title,parts_count from work_episode where work_id=? order by season_number,episode_number', (work_id,)).fetchall()
         # The preload job fills work_episode incrementally.  TODB already has
