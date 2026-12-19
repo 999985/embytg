@@ -5423,7 +5423,10 @@ def main():
     # PC bot has its own bot session pool and home-network egress.  Its worker
     # must not inherit node2's slot5 slow-rate sample (0.10MB/s), which was
     # shrinking every PC fill job to ~0.48GB and starving the channel.
-    if not _size_explicit and not _pc_independent:
+    # Measured throughput must still cap explicit disk/slow-slot limits.
+    # --max-size-gb is an upper bound; it must not bypass the rate gate.
+    # PC remains exempt because it has an independent bot session and egress.
+    if not _pc_independent:
         # E571：外部 lane 的 slot 是 0（用自带 session），但账号有号 —— 量速按
         # run_id 里的 slotN 查池表，否则「0 号没有样本」会让整段限流被跳过。
         _gate_s = rate_slot_of(slot, _rid)
