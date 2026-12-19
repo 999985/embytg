@@ -27,6 +27,10 @@ set -a
 . "$ENV"
 set +a
 
+# Slot2 is a measured 0.033 MB/s lane: allow sub-250MB jobs only, using the
+# same physical throughput cap in the launcher and control-plane selector.
+if [ "$SLOT" = "2" ]; then export EMBYTG_MIN_VIABLE_JOB_GB=0.10; fi
+
 MODE="${SYSTEM_LANE:-${LANE:-auto}}"
 # 2026-11-15（E105）：默认交给池子决定，不再写死 3。
 # gha_next3 会用 min(传入值, 可用账号槽位数) 作为真正的并发上限 ——
@@ -446,7 +450,7 @@ PYKEEP
       break
     fi
   fi
-  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_EXTERNAL=$EXTERNAL_CLAIM EMBYTG_WORKER='$WORKER_ID' EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 900 $SOURCE_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
+  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_MIN_VIABLE_JOB_GB=${EMBYTG_MIN_VIABLE_JOB_GB:-0.25} EMBYTG_EXTERNAL=$EXTERNAL_CLAIM EMBYTG_WORKER='$WORKER_ID' EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 900 $SOURCE_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
     log "CLAIM_TRANSPORT_FAILED lane=$L"
     sleep 2
     if ! ssh_o "pgrep -af 'gha_next3.py.*$RUN_KEY' >/dev/null 2>&1"; then
