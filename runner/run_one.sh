@@ -105,6 +105,11 @@ case " $_my_ips " in
 esac
 [ "$ORACLE_HOST" = "127.0.0.1" ] && export EMBYTG_LOCAL_CONTROL=1
 [ "$ORACLE_HOST" = "localhost" ] && export EMBYTG_LOCAL_CONTROL=1
+# Keep the node boundary explicit: Oracle slots 1/2 use local rate limits;
+# node2 and the independent PC bot are external claim workers.
+EXTERNAL_CLAIM=0
+[ "$WORKER_ID" = "pc-bot" ] && EXTERNAL_CLAIM=1
+[ "${EMBYTG_LOCAL_CONTROL:-0}" != "1" ] && EXTERNAL_CLAIM=1
 
 # 2026-11-15：**job.json 可能有多行 JSON。**
 # gha_next3 在「扫描闸门重试」时先 emit 一条 {"ok": true, "scan_gate_retry": ...}
@@ -441,7 +446,7 @@ PYKEEP
       break
     fi
   fi
-  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_EXTERNAL=1 EMBYTG_WORKER='$WORKER_ID' EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 900 $SOURCE_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
+  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_EXTERNAL=$EXTERNAL_CLAIM EMBYTG_WORKER='$WORKER_ID' EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 900 $SOURCE_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
     log "CLAIM_TRANSPORT_FAILED lane=$L"
     sleep 2
     if ! ssh_o "pgrep -af 'gha_next3.py.*$RUN_KEY' >/dev/null 2>&1"; then
