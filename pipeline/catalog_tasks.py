@@ -163,12 +163,6 @@ def report(database,params):
             slot_claim_rows = [dict(row) for row in source.execute('select worker,run_id,ts,ttl,key from job_claim where ts+ttl>unixepoch()')]
             slot_stage_map = catalog_v2.job_stages([dict(run_id=row['run_id']) for row in claims], detailed=True)
             jobs_by_run = {job['taskId']: job for job in catalog_v2.active_jobs(source, int(time.time()))}
-        try:
-            stage_map = catalog_v2.job_stages([dict(run_id=run_id) for worker,run_id,expires in claims], detailed=True)
-            terminal = {'indexed','download_stage_failed','upload_failed','closed','cancelled'}
-            claims = [claim for claim in claims if not stage_map.get(claim[1]) or stage_map[claim[1]][-1].get('stage') not in terminal]
-        except Exception:
-            pass
         gates = {}
         for worker,ident,expires in claims:
             row = connection.execute('select * from gates where run=?',(ident,)).fetchone()
@@ -183,11 +177,9 @@ def report(database,params):
         jobs = [ident for worker,ident,expires in claims if worker in slots]
         beats = [gha_state.hb_state(ident) for ident in jobs]
         nodes.append(dict(name=node['name'],slots=slots,jobs=jobs,fresh=beats.count('fresh'),stale=beats.count('stale')))
-    # A node summary is useful for capacity, but it cannot answer the
-    # operator's actual question: what is slot1..slot7 doing right now?
-    # Build a slot-level snapshot from the same claim/stage/heartbeat records
-    # used by the task list.  Keep every configured slot in the response,
-    # including idle slots, so a missing row never looks like a missing slot.
+    # Return a complete slot1..slot7 view, including idle slots.  The stage is
+    # derived from the ledger events for the active claim; heartbeat and lease
+    # are shown alongside it so "执行中" is not inferred from a claim alone.
     slot_nodes = {}
     for node in node_registry.nodes():
         for number in node.get('lanes', []):
@@ -258,6 +250,15 @@ def report(database,params):
                    heartbeat_label='无心跳', lease_expires=0, lease_seconds=0,
                    done=0, total=0, updated=0, stages=[],
                    evidence='当前没有有效 pc-bot job_claim')
+    try:
+        heartbeat_file = Path(database).parent / 'run' / 'pc-bot.hb'
+        stamp = int(heartbeat_file.read_text(encoding='utf-8').split('\t', 1)[0])
+        if now - stamp <= 90:
+            pc_item.update(state='idle', state_label='在线，等待领取', phase='等待可领取任务',
+                           phase_source='PC bot 心跳', heartbeat='fresh', heartbeat_label='心跳正常',
+                           updated=stamp, evidence='独立 pc-bot 在线 · 最近心跳 %d 秒前' % (now-stamp))
+    except (OSError, ValueError, IndexError):
+        pass
     if pc_claim:
         ident, expires = pc_claim['run_id'], pc_claim['ts'] + pc_claim['ttl']
         job = jobs_by_run.get(ident) or {}
