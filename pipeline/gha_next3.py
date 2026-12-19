@@ -70,7 +70,7 @@ def is_external_run(run_id=None):
 
     判据顺序：EMBYTG_EXTERNAL 显式声明 → EMBYTG_RUN_SLOT → run_id 里的 slotN。
     """
-    if os.environ.get("EMBYTG_EXTERNAL") == "1":
+    if os.environ.get("EMBYTG_EXTERNAL") == "1" or os.environ.get("EMBYTG_WORKER") == "pc-bot":
         return True
     slot = 0
     try:

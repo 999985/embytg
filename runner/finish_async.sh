@@ -1,0 +1,39 @@
+#!/bin/bash
+set -u
+BASE="${EMBYTG_RUNNER_BASE:-/opt/embytg-runner}"
+PIPELINE_DIR="${EMBYTG_PIPELINE_DIR:-/opt/embytg/pipeline}"
+RUN_KEY="${1:?run id required}"
+WORK="${2:?work directory required}"
+TARGET_B64="${3:-}"
+TARGET_REL="$(printf '%s' "$TARGET_B64" | base64 -d 2>/dev/null || true)"
+LOG="$WORK/finish.log"
+mkdir -p "$BASE/run" "$WORK"
+set -a
+[ -f "$BASE/runner.env" ] && . "$BASE/runner.env"
+set +a
+if [ "${EMBYTG_LOCAL_CONTROL:-0}" = "1" ] || [ "${ORACLE_HOST:-}" = "127.0.0.1" ] || [ "${ORACLE_HOST:-}" = "localhost" ]; then EMBYTG_LOCAL_CONTROL=1; fi
+remote() {
+  if [ "${EMBYTG_LOCAL_CONTROL:-0}" = "1" ]; then bash -c "$*"; else ssh -i "$ORACLE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -p "$ORACLE_PORT" "$ORACLE_USER@$ORACLE_HOST" "$@"; fi
+}
+alive="$BASE/run/$RUN_KEY.hb"
+heartbeat() {
+  while [ ! -f "$WORK/finish.done" ] && [ ! -f "$WORK/finish.failed" ]; do
+    date +%s >"$alive" 2>/dev/null || true
+    remote "mkdir -p /opt/embytg-runner/run && date +%s > /opt/embytg-runner/run/$RUN_KEY.hb" >/dev/null 2>&1 || true
+    sleep 30
+  done
+  rm -f "$alive" 2>/dev/null || true
+  remote "rm -f /opt/embytg-runner/run/$RUN_KEY.hb" >/dev/null 2>&1 || true
+}
+heartbeat & hb_pid=$!
+trap 'kill "$hb_pid" 2>/dev/null || true; rm -f "$alive"' EXIT TERM INT
+ok=0
+for attempt in 1 2; do
+  printf '\n=== background finish attempt %s ===\n' "$attempt" >>"$LOG"
+  if remote "cd '$PIPELINE_DIR' && timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest '$PIPELINE_DIR/_gha_manifests/$RUN_KEY.json'" >>"$LOG" 2>&1; then ok=1; break; fi
+  [ "$attempt" -eq 1 ] && sleep 30
+done
+if [ "$ok" != "1" ]; then echo "BACKGROUND_FINISH_FAILED run=$RUN_KEY" >>"$LOG"; touch "$WORK/finish.failed"; exit 1; fi
+if [ -n "$TARGET_REL" ]; then remote "cd '$PIPELINE_DIR' && python3 platform_ops.py report '$RUN_KEY' uploaded '$TARGET_REL'" >>"$LOG" 2>&1 || true; fi
+touch "$WORK/finish.done"
+echo "BACKGROUND_FINISH_DONE run=$RUN_KEY" >>"$LOG"

@@ -9,6 +9,9 @@ VENV="$BASE/venv/bin/python"
 POLICY="$BASE/lane_policy.py"
 SLOT="${RUNNER_SLOT:-1}"
 SYSTEM_LANE="${RUNNER_LANE:-}"
+# Finish reconciliation runs in a background worker by default.  Set
+# TG_FINISH_ASYNC=0 only for a deliberate legacy synchronous recovery run.
+TG_FINISH_ASYNC="${TG_FINISH_ASYNC:-1}"
 
 case "$SLOT" in
   # 2026-11-14：原来写死 1|2|3。加了第 4 个 TG 账号（Carlis）后，
@@ -701,6 +704,16 @@ if ! scp -i "$ORACLE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -
   cancel_claim manifest_transfer_failed
   CLAIM_ACTIVE=0
   exit 1
+fi
+
+if [ "${TG_FINISH_ASYNC:-0}" = "1" ]; then
+  TARGET_REL=$($VENV -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); j=d.get("job") if d.get("ok") else d; print(j.get("target_rel") or "")' "$JOB" 2>/dev/null || echo "")
+  TARGET_B64=$(printf '%s' "$TARGET_REL" | base64 -w0 2>/dev/null || printf '%s' "$TARGET_REL" | base64 | tr -d '\n')
+  nohup /opt/embytg-runner/finish_async.sh "$RUN_KEY" "$WORK" "$TARGET_B64" >/dev/null 2>&1 < /dev/null &
+  log "FINISH_QUEUED_BACKGROUND run=$RUN_KEY pid=$!"
+  CLAIM_ACTIVE=0
+  rm -rf -- "$MEDIA_DIR"
+  exit 0
 fi
 
 : >"$WORK/finish.log"
