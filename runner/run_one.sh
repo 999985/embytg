@@ -42,6 +42,9 @@ export PYTHONUNBUFFERED=1
 EMBYTG_LOCAL_CONTROL="${EMBYTG_LOCAL_CONTROL:-0}"
 export EMBYTG_LOCAL_CONTROL
 export TG_CHUNK_MIB=128
+# Slot1-7 use their own measured Telegram throughput to size parts (~120s each).
+# The independent PC bot has a separate account/egress and must not inherit slot5.
+if [ "$WORKER_ID" != "pc-bot" ]; then export TG_CHUNK_AUTO="${TG_CHUNK_AUTO:-1}"; fi
 if [ "$SLOT" = "3" ]; then
   export TG_UPLOAD_JOBS="${TG_UPLOAD_JOBS_SLOT3:-1}"
 else
