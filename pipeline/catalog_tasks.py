@@ -2,6 +2,7 @@ import contextlib
 import json
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -36,6 +37,27 @@ def lease(database, run):
 
 def log(connection, run, label):
     connection.execute('insert into task_log values(?,unixepoch(),?)', (run, label))
+
+
+def live_upload_evidence(run):
+    """Return True only when the claimed run has a live upload process.
+
+    The ledger is intentionally append-only and can lag the runner by several
+    seconds.  A fresh claim with an active gha_upload/pc_upload command is a
+    stronger phase signal than a stale ``claimed`` event.  Restrict the match
+    to the run's job path so another slot cannot affect this card.
+    """
+    if not isinstance(run, str) or not re.fullmatch(r'[\w-]{1,160}', run):
+        return False
+    job_marker = f'/work/{run}/job.json'
+    try:
+        output = subprocess.run(
+            ['ps', '-eo', 'args'], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, timeout=1,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return job_marker in output and ('gha_upload.py' in output or 'pc_upload.py' in output)
 
 
 PHASES = {'download':'下载前', 'upload':'上传前', 'retry':'重传前', 'finish':'登记前'}
@@ -220,20 +242,23 @@ def report(database,params):
                     pass
             episode_match = re.search(r'S\d+E\d+', key, re.I)
             inferred_phase = last.get('label') or ''
+            inferred_code = last.get('stage') or ''
             phase_source = '事件账本'
             if not inferred_phase or last.get('stage') == 'claimed':
-                if job.get('total') and job.get('done', 0) < job.get('total', 0):
-                    inferred_phase, phase_source = '上传中（分片进度）', '上传清单'
+                if live_upload_evidence(ident):
+                    inferred_phase, inferred_code, phase_source = '上传中（上传进程）', 'uploading', '上传进程与心跳'
+                elif job.get('total') and job.get('done', 0) < job.get('total', 0):
+                    inferred_phase, inferred_code, phase_source = '上传中（分片进度）', 'uploading', '上传清单'
                 elif job.get('total') and job.get('done', 0) >= job.get('total', 0):
-                    inferred_phase, phase_source = '上传完成，等待核验/登记', '上传清单'
+                    inferred_phase, inferred_code, phase_source = '上传完成，等待核验/登记', 'uploaded', '上传清单'
                 elif heartbeat == 'fresh':
-                    inferred_phase, phase_source = '已领取，等待获取来源', '心跳与领取记录'
+                    inferred_phase, inferred_code, phase_source = '已领取，等待获取来源', 'claimed', '心跳与领取记录'
                 else:
-                    inferred_phase, phase_source = '已领取，阶段未上报', '领取记录'
+                    inferred_phase, inferred_code, phase_source = '已领取，阶段未上报', 'claimed', '领取记录'
             item.update(state=state,
                         state_label='已完成，领取记录待清理' if terminal else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'),
                         phase=inferred_phase or '已领取，尚未上报阶段', phase_source=phase_source,
-                        phase_code=last.get('stage') or 'claimed', run=ident,
+                        phase_code=inferred_code or 'claimed', run=ident,
                         title=title or (f'TMDB {ident_tmdb}' if ident_tmdb else '任务'), episode=job.get('episode') or (episode_match[0] if episode_match else ''),
                         heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
                         lease_expires=int(expires), lease_seconds=remaining,
@@ -275,7 +300,7 @@ def report(database,params):
                 }
                 state, label, phase_source = phase_map.get(reason, ('idle', '在线，空闲', 'PC bot worker_stat'))
                 pc_item.update(state=state, state_label=label, phase=label if state == 'running' else '未领取任务',
-                               phase_source=phase_source, heartbeat='fresh', heartbeat_label='心跳正常',
+                               phase_code=reason, phase_source=phase_source, heartbeat='fresh', heartbeat_label='心跳正常',
                                updated=stamp, evidence='独立 pc-bot · %s · 最近心跳 %d 秒前' % (phase_source, now-stamp))
         except (sqlite3.Error, TypeError, ValueError):
             pass
@@ -309,10 +334,11 @@ def report(database,params):
         pc_label = pc_phase[0] if pc_phase and heartbeat == 'fresh' else ('上传中' if heartbeat == 'fresh' and total else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'))
         pc_phase_text = pc_phase[0] if pc_phase else ('上传中（分片进度）' if total and done < total else last.get('label') or '已领取，等待上传')
         pc_source = pc_phase[1] if pc_phase else ('上传清单' if total else '心跳与领取记录')
+        pc_code = {'pc-uploading':'uploading','pc-downloading':'downloading','pc-scanning':'pc-scanning'}.get(pc_reason)
         pc_item.update(state='running' if heartbeat == 'fresh' else 'attention',
                        state_label=pc_label,
                        phase=pc_phase_text,
-                       phase_code=last.get('stage') or pc_reason or 'claimed', phase_source=pc_source,
+                       phase_code=pc_code or last.get('stage') or pc_reason or 'claimed', phase_source=pc_source,
                        run=ident, title=job.get('title') or 'PC bot 任务', episode=job.get('episode') or '',
                        heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
                        lease_expires=int(expires), lease_seconds=remaining, done=done, total=total,
