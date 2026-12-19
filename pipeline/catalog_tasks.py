@@ -251,7 +251,7 @@ def report(database,params):
                    done=0, total=0, updated=0, stages=[],
                    evidence='当前没有有效 pc-bot job_claim')
     try:
-        heartbeat_file = Path(database).parent / 'pc-bot.hb'
+        heartbeat_file = Path(database).parent / 'pc-bot.status'
         stamp = int(heartbeat_file.read_text(encoding='utf-8').split('\t', 1)[0])
         if now - stamp <= 90:
             pc_item.update(state='idle', state_label='在线，等待领取', phase='等待可领取任务',
@@ -259,6 +259,16 @@ def report(database,params):
                            updated=stamp, evidence='独立 pc-bot 在线 · 最近心跳 %d 秒前' % (now-stamp))
     except (OSError, ValueError, IndexError):
         pass
+    if pc_item['heartbeat'] == 'missing':
+        try:
+            row = connection.execute("select last_ts from worker_stat where worker='pc-bot'").fetchone()
+            stamp = int(row['last_ts']) if row and row['last_ts'] else 0
+            if now - stamp <= 90:
+                pc_item.update(state='idle', state_label='在线，等待领取', phase='等待可领取任务',
+                               phase_source='PC bot worker_stat', heartbeat='fresh', heartbeat_label='心跳正常',
+                               updated=stamp, evidence='独立 pc-bot 在线 · worker_stat 最近心跳 %d 秒前' % (now-stamp))
+        except (sqlite3.Error, TypeError, ValueError):
+            pass
     if pc_claim:
         ident, expires = pc_claim['run_id'], pc_claim['ts'] + pc_claim['ttl']
         job = jobs_by_run.get(ident) or {}
