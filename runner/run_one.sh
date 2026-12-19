@@ -396,7 +396,7 @@ for L in $LANES_ORDER; do
   [ "$L" = "new3" ] && MAX_ATTEMPTS=30
   [ "$L" = "new4" ] && MAX_ATTEMPTS=30
   [ "$L" = "new5" ] && MAX_ATTEMPTS=30
-  [ "$L" = "fill" ] && MAX_ATTEMPTS=12
+  [ "$L" = "fill" ] && MAX_ATTEMPTS="${EMBYTG_FILL_MAX_ATTEMPTS:-120}"
   [ "$L" = "upgrade2" ] && MAX_ATTEMPTS=300
   SOURCE_ARG=""
   [ -n "$SOURCE_ALLOW" ] && SOURCE_ARG="--source-allow '$SOURCE_ALLOW'"
@@ -559,8 +559,8 @@ if [ "$SELECTED" != "1" ]; then
       # 改成 case 前缀匹配，new/new2/new3/new4/new5 一次覆盖；
       # 且 no_job 多半是临时状态（series_active / cooldown），180 秒就够。
       case "$MODE" in
-        new|new2|new3|new4|new5) sleep 180 ;;
-        *) sleep 900 ;;
+        new|new2|new3|new4|new5) sleep "${EMBYTG_IDLE_NOJOB_SEC:-180}" ;;
+        *) sleep "${EMBYTG_IDLE_NOJOB_SEC:-900}" ;;
       esac
     fi
     exit 0
