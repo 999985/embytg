@@ -105,7 +105,11 @@ def query(database, params):
         row_offset = 0 if where_state else page * size
         rows = con.execute('''select w.work_id,w.kind,w.title,w.orig_title,w.date,
                 w.tmdb_id tmdb,w.poster,w.poster_key,w.overview,w.genres,w.vote,
-                w.seasons,w.eps_total,coalesce(r.n,0) have,coalesce(r.synced,0) synced
+                coalesce(nullif(w.seasons,0),
+                    (select count(distinct e.season_number) from todb_episode e where e.video_id=w.work_id),0) seasons,
+                coalesce(nullif(w.eps_total,0),
+                    (select count(*) from todb_episode e where e.video_id=w.work_id),0) eps_total,
+                coalesce(r.n,0) have,coalesce(r.synced,0) synced
             from work_catalog w ''' + _join() + ' where ' + ' and '.join(where) +
             f' order by {order},w.work_id desc limit ? offset ?', args + [row_limit, row_offset]).fetchall()
         items = []
@@ -144,6 +148,25 @@ def detail(database, work_id):
         work_id = int(work_id)
         seasons = con.execute('select season_id,season_number,episode_count,date_air from work_season where work_id=? order by season_number', (work_id,)).fetchall()
         episodes = con.execute('select episode_id,season_number,episode_number,date_air,title,parts_count from work_episode where work_id=? order by season_number,episode_number', (work_id,)).fetchall()
+        # The preload job fills work_episode incrementally.  TODB already has
+        # the authoritative episode rows for the complete work catalogue, so
+        # use it as the immediate read path when a work has not reached the
+        # background structure queue yet.  This keeps resource and no-resource
+        # works on the same detail contract instead of showing a title/poster
+        # card with an empty season panel during the preload window.
+        if not episodes:
+            try:
+                episodes = con.execute(
+                    'select episode_id,season_number,episode_number,date_air,title,parts_count '
+                    'from todb_episode where video_id=? order by season_number,episode_number',
+                    (work_id,)).fetchall()
+            except sqlite3.OperationalError:
+                episodes = []
+        if not seasons and episodes:
+            seasons = con.execute(
+                'select min(episode_id) season_id,season_number,count(*) episode_count,min(date_air) date_air '
+                'from todb_episode where video_id=? group by season_number order by season_number',
+                (work_id,)).fetchall()
         item.update(work_id=work_id, tmdb=int(item.get('tmdb_id') or 0), todb_id=0,
                     detailId=work_id, files=[], attempts=[], fills={}, upgrades={}, new_rules={})
         item['poster_url'] = ('https://image.theotherdb.org/w500/' + item['poster_key']
@@ -152,8 +175,8 @@ def detail(database, work_id):
                                      date_air=r['date_air']) for r in seasons]
         item['episodes'] = [dict(season=r['season_number'], ep=r['episode_number'], name=r['title'],
                                  air_date=r['date_air']) for r in episodes]
-        item['seasons'] = len(item['season_stats'])
-        item['eps_total'] = sum(int(s['episodes'] or 0) for s in item['season_stats'])
+        item['seasons'] = len(item['season_stats']) or int(item.get('seasons') or 0)
+        item['eps_total'] = sum(int(s['episodes'] or 0) for s in item['season_stats']) or int(item.get('eps_total') or 0)
         item['have'] = 0
         if item['tmdb']:
             resource_kind = 'episode' if item['kind'] == 'tv' else 'movie'
