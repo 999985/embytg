@@ -288,10 +288,31 @@ def report(database,params):
         labels = {'fresh':'心跳正常','stale':'心跳过期','missing':'心跳缺失'}
         remaining = max(0, int(expires-now))
         done, total = job.get('done') or 0, job.get('total') or 0
+        # PC's local upload log is not on the control-plane filesystem.  The
+        # dedicated heartbeat publishes the phase, so prefer that fact over a
+        # missing remote shard manifest; otherwise a real pc_upload process
+        # was rendered as the misleading "已领取" state.
+        pc_reason = ''
+        try:
+            with reader(database) as heartbeat_source:
+                heartbeat_source.row_factory = sqlite3.Row
+                pc_row = heartbeat_source.execute(
+                    "select last_reason from worker_stat where worker='pc-bot'").fetchone()
+            pc_reason = str(pc_row['last_reason'] or '') if pc_row else ''
+        except sqlite3.Error:
+            pc_reason = ''
+        pc_phase = {
+            'pc-uploading': ('上传中', '上传进程'),
+            'pc-downloading': ('下载中', '下载进程'),
+            'pc-scanning': ('扫描候选', 'PC loop 日志'),
+        }.get(pc_reason)
+        pc_label = pc_phase[0] if pc_phase and heartbeat == 'fresh' else ('上传中' if heartbeat == 'fresh' and total else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'))
+        pc_phase_text = pc_phase[0] if pc_phase else ('上传中（分片进度）' if total and done < total else last.get('label') or '已领取，等待上传')
+        pc_source = pc_phase[1] if pc_phase else ('上传清单' if total else '心跳与领取记录')
         pc_item.update(state='running' if heartbeat == 'fresh' else 'attention',
-                       state_label='上传中' if heartbeat == 'fresh' and total else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'),
-                       phase=('上传中（分片进度）' if total and done < total else last.get('label') or '已领取，等待上传'),
-                       phase_code=last.get('stage') or 'claimed', phase_source='上传清单' if total else '心跳与领取记录',
+                       state_label=pc_label,
+                       phase=pc_phase_text,
+                       phase_code=last.get('stage') or pc_reason or 'claimed', phase_source=pc_source,
                        run=ident, title=job.get('title') or 'PC bot 任务', episode=job.get('episode') or '',
                        heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
                        lease_expires=int(expires), lease_seconds=remaining, done=done, total=total,
