@@ -566,6 +566,9 @@ def _finish_staged(a, path, got, t0):
     _local, _remote = _upload_slot_for_this_machine()
     for _n in _remote:
         uenv.pop("TG_SESSION_STRING_%d" % _n, None)
+    # Let pc_upload choose a per-slot chunk size from measured TG throughput.
+    # This keeps slow replacement jobs from holding the credential for hours.
+    uenv.setdefault("TG_CHUNK_AUTO", "1")
     print("  上传会话 slot=%d（本机可用 %s，远程 %s 已从环境摘除）"
           % (_slot, _local, sorted(_remote)), flush=True)
     cmd = [sys.executable, os.path.join(RUNNER, "pc_upload.py"), path,
@@ -1108,6 +1111,7 @@ def _finish_coexist(a, path, got, t0):
     _local, _remote = _upload_slot_for_this_machine()
     for _n in _remote:
         uenv.pop("TG_SESSION_STRING_%d" % _n, None)
+    uenv.setdefault("TG_CHUNK_AUTO", "1")
     print("  上传会话 slot=%d（本机 %s，远程 %s 已摘除）" % (_slot, _local, sorted(_remote)),
           flush=True)
     cmd = [sys.executable, os.path.join(RUNNER, "pc_upload.py"), path,

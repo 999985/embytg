@@ -42,6 +42,8 @@ export PYTHONUNBUFFERED=1
 EMBYTG_LOCAL_CONTROL="${EMBYTG_LOCAL_CONTROL:-0}"
 export EMBYTG_LOCAL_CONTROL
 export TG_CHUNK_MIB=128
+# Use per-slot measured rate to target ~120s Telegram parts on new uploads.
+export TG_CHUNK_AUTO="${TG_CHUNK_AUTO:-1}"
 # Slot1-7 use their own measured Telegram throughput to size parts (~120s each).
 # The independent PC bot has a separate account/egress and must not inherit slot5.
 if [ "$WORKER_ID" != "pc-bot" ]; then export TG_CHUNK_AUTO="${TG_CHUNK_AUTO:-1}"; fi
