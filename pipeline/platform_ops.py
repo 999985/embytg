@@ -585,6 +585,14 @@ def main(argv):
         if state not in ('downloading', 'uploaded', 'cancelled', 'failed'):
             return 2
         with EC.database() as con:
+            # The legacy gha_next3 runner writes .gha_claims/*.json directly,
+            # while the lifecycle database is populated by the platform
+            # backfill bridge.  A report is the first point at which the
+            # worker proves that the claim is still alive, so make that bridge
+            # automatic here instead of requiring a periodic `sync` to run
+            # between claim and download.  This keeps old runners compatible
+            # without changing their claim or upload behavior.
+            backfill_claims(con)
             argument = argv[4] if len(argv) == 5 else None
             detail = {'target_rel': argument} if state == 'uploaded' and argument else None
             changed = workflow.transition(con, run_id, state, 'worker', detail=detail,
