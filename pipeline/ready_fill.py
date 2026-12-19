@@ -58,9 +58,14 @@ def prepare(number):
     remote = base != ROOT
     keep = base / '_keep'
     keep.mkdir(exist_ok=True)
+    # Keep a small warm buffer per upload slot.  A single prefetched file is
+    # easily mismatched with the next queue decision, leaving the slot to
+    # claim another episode and wait on the source again.  Refill immediately
+    # after one file is consumed so ordinary claims can choose a local file.
+    target = max(1, int(os.environ.get('READY_PREFETCH_TARGET', '3')))
     ready_files = [entry for entry in keep.iterdir() if entry.is_file()]
-    if ready_files:
-        return 'stocked'
+    if len(ready_files) >= target:
+        return f'stocked_{len(ready_files)}/{target}'
     speed_line = subprocess.check_output(
         [base/'venv/bin/python', base/'slow_slot.py', str(number)],
         text=True, stderr=subprocess.DEVNULL, timeout=30).strip().splitlines()[-1]
@@ -114,7 +119,7 @@ def prepare(number):
             if not actual.get('actual_quality') or media.stat().st_size != int(job['size']):
                 return 'mismatch'
             os.link(media, keep / actual['name'])
-            return 'ready'
+            return f'ready_{len([entry for entry in keep.iterdir() if entry.is_file()])}/{target}'
     finally:
         if payload.get('job'):
             control(['python3', 'ready_fill.py', '--release', run], remote)
