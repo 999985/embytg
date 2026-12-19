@@ -5217,7 +5217,10 @@ def main():
     # PC bot uses an independent home-network egress.  The control-plane
     # source budget describes Oracle's shared出口 and must not short-circuit
     # an explicitly identified pc-bot before it can try its own allowed source.
-    _pc_independent = str(getattr(a, "run_id", "")).startswith("pc-")
+    _pc_independent = (
+        str(getattr(a, "run_id", "")).startswith("pc-")
+        or os.environ.get("EMBYTG_WORKER") == "pc-bot"
+    )
     if _qkind == "new" and not _pc_independent:
         # Single-episode priority rules are stored in the existing control DB.
         # Materialize them beside the normal queue so the regular claim/source
