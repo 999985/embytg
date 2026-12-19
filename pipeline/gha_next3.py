@@ -5221,7 +5221,9 @@ def main():
         str(getattr(a, "run_id", "")).startswith("pc-")
         or os.environ.get("EMBYTG_WORKER") == "pc-bot"
     )
-    if _qkind == "new" and not _pc_independent:
+    if (_qkind == "new"
+            and not (str(getattr(a, "run_id", "")).startswith("pc-")
+                     or os.environ.get("EMBYTG_WORKER") == "pc-bot")):
         # Single-episode priority rules are stored in the existing control DB.
         # Materialize them beside the normal queue so the regular claim/source
         # safeguards apply; they are removed by the normal reset/expiry path.
@@ -5611,7 +5613,11 @@ def main():
     if not _qsrc:
         _qsrc = sorted({x.get("source_label") for x in items if x.get("source_label")})
     try:
-        _allowed_now = (GS.eligible_sources(_qsrc, leased, load=leased_load)
+        # PC bot has an independent egress.  Do not let Oracle's source lease
+        # rotation turn its entire queue into source_budget; source-level
+        # failures and candidate validation still run below.
+        _allowed_now = (list(_qsrc) if _pc_independent and _qsrc else
+                        GS.eligible_sources(_qsrc, leased, load=leased_load)
                         if _qsrc else [])
     except Exception:                                            # noqa: BLE001
         _allowed_now = []
