@@ -5255,7 +5255,8 @@ def main():
     _series_priority_targets = {str(key) for key, state in controls.items()
                                 if state.get('action') == 'priority' and ':' not in str(key)}
     items = catalog_controls.candidates(items, controls)
-    if _qkind == "new":
+    if (_qkind == "new" and os.environ.get("EMBYTG_WORKER") != "pc-bot"
+            and not str(getattr(a, "run_id", "")).startswith("pc-")):
         if os.path.exists(os.path.join(HERE, ".gha_new5_enabled")):
             shards = 5
             shard = {"new": 0, "new2": 1, "new3": 2,
@@ -5333,7 +5334,8 @@ def main():
     # 本轮只做两件事：把能确定"没有缺口"的残项一次性关掉（missing==[] → 7 天冷却，
     # 这是既有语义，不新增预算/阈值），然后干净地返回 source_budget 让 timer 下一轮再来。
     # 注意 eligible_sources 会推进 rr 游标，这里只在「一轮都没有源可用」时才走到。
-    if _qkind == "new":
+    if (_qkind == "new" and os.environ.get("EMBYTG_WORKER") != "pc-bot"
+            and not str(getattr(a, "run_id", "")).startswith("pc-")):
         probe_labels = sorted(SG.Guard(verbose=False).states)
         if a.source_allow:
             probe_labels = [x for x in probe_labels

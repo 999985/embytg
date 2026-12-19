@@ -392,11 +392,11 @@ def active_jobs(connection, now):
 def tasks(connection, now):
     jobs = active_jobs(connection, now)
     workers = rows(connection, '''select worker,ok,fail_worker,fail_source,fail_auth,last_ts,consec_fail
-        from worker_stat order by last_ts desc''')
+        from worker_stat where worker<>? order by last_ts desc''', ('local',))
     states, changes = catalog_controls.snapshot('worker')
-    names = {row['worker'] for row in workers}
-    active = {job['worker'] for job in jobs}
-    paused = {key for key,state in states.items() if state['action']=='pause'}
+    names = {row['worker'] for row in workers if row['worker'] != 'local'}
+    active = {job['worker'] for job in jobs if job.get('worker') != 'local'}
+    paused = {key for key,state in states.items() if key != 'local' and state['action']=='pause'}
     slots={}
     try:
         import node_registry
@@ -407,7 +407,7 @@ def tasks(connection, now):
         pass
     channels = [dict(name=name,state=states.get(name),busy=name in active,paused=name in paused,
                      node=slots.get(name))
-                for name in sorted((names | active | paused) - {None,''}, key=lambda name:(name not in paused,name not in active,name))]
+                for name in sorted((names | active | paused) - {None,'','local'}, key=lambda name:(name not in paused,name not in active,name))]
     failures, resolutions = followup(connection, now)
     return dict(jobs=jobs, workers=workers, channels=channels, changes=changes, timestamp=now, history=history(),failures=failures,resolutions=resolutions)
 
@@ -661,6 +661,8 @@ def control_action(database, body):
             title = f"{entry['title'] or entry['tmdb']} S{entry['season']}E{entry['ep']} · {entry['lane']}"
     elif lane == 'worker':
         if action not in ('pause','reset') or not target:
+            raise ValueError
+        if target == 'local':
             raise ValueError
         if action=='pause':
             with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:

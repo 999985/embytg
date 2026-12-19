@@ -218,13 +218,13 @@ def collect(database, now=None):
         with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=1)) as connection:
             connection.row_factory = sqlite3.Row
             jobs = catalog_v2.active_jobs(connection, now)
-            workers = catalog_v2.rows(connection, '''select worker from worker_stat
-                union select worker from job_claim where ts+ttl>?''', (now,))
+            workers = catalog_v2.rows(connection, '''select worker from worker_stat where worker<>?
+                union select worker from job_claim where ts+ttl>? and worker<>?''', ('local', now, 'local'))
         states = catalog_controls.snapshot('worker')[0]
         active = {job.get('worker') for job in jobs}
-        names = {row['worker'] for row in workers if row['worker']}
-        names.update(active)
-        names.update(states)
+        names = {row['worker'] for row in workers if row['worker'] and row['worker'] != 'local'}
+        names.update(worker for worker in active if worker and worker != 'local')
+        names.update(worker for worker in states if worker and worker != 'local')
         channels = [dict(name=name, busy=name in active,
                          paused=states.get(name, {}).get('action') == 'pause')
                     for name in sorted(names)]
