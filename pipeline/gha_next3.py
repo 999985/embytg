@@ -5214,7 +5214,11 @@ def main():
         if os.path.exists(qpath):
             data = json.load(open(qpath, encoding="utf-8"))
             items = [GS.norm_job(x) for x in (data.get("items") or [])]
-    if _qkind == "new":
+    # PC bot uses an independent home-network egress.  The control-plane
+    # source budget describes Oracle's shared出口 and must not short-circuit
+    # an explicitly identified pc-bot before it can try its own allowed source.
+    _pc_independent = str(getattr(a, "run_id", "")).startswith("pc-")
+    if _qkind == "new" and not _pc_independent:
         # Single-episode priority rules are stored in the existing control DB.
         # Materialize them beside the normal queue so the regular claim/source
         # safeguards apply; they are removed by the normal reset/expiry path.
