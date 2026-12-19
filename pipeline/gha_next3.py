@@ -5406,7 +5406,10 @@ def main():
     # E174：慢号不许领「它算不完」的大文件。
     # 单会话模式下每条 lane 绑定一个账号，0.06MB/s 的号领到 3.5–5.4GB 的集
     # 就必然撞 timeout（E171：11 小时白烧 + 11 集源站配额）。
-    if not _size_explicit:
+    # PC bot has its own bot session pool and home-network egress.  Its worker
+    # must not inherit node2's slot5 slow-rate sample (0.10MB/s), which was
+    # shrinking every PC fill job to ~0.48GB and starving the channel.
+    if not _size_explicit and not _pc_independent:
         # E571：外部 lane 的 slot 是 0（用自带 session），但账号有号 —— 量速按
         # run_id 里的 slotN 查池表，否则「0 号没有样本」会让整段限流被跳过。
         _gate_s = rate_slot_of(slot, _rid)
