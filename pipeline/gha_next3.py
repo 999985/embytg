@@ -4315,17 +4315,27 @@ def set_asker_local(flag):
 
 
 def parse_keep_listing(txt):
-    """`文件名<TAB>字节` 每行一条 → {文件名: 字节}。坏行忽略，0 字节忽略。"""
+    """Parse one staged-file row into ``{filename: bytes}``.
+
+    New runners send ``filename<TAB>bytes``.  Older helpers documented the
+    reverse order, so accept both forms during rollout; otherwise a perfectly
+    valid PC/node2 inventory is silently treated as an empty keep set.
+    """
     files = {}
     for line in str(txt or "").splitlines():
         if "\t" not in line:
             continue
-        size, name = line.split("\t", 1)
-        name = name.strip()
+        left, right = line.split("\t", 1)
+        left, right = left.strip(), right.strip()
         try:
-            n = int(size)
+            n = int(right)
+            name = left
         except (TypeError, ValueError):
-            continue
+            try:
+                n = int(left)
+                name = right
+            except (TypeError, ValueError):
+                continue
         if name and n > 0:
             files[name] = max(n, files.get(name, 0))
     return files

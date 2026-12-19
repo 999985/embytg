@@ -9,6 +9,7 @@ VENV="$BASE/venv/bin/python"
 POLICY="$BASE/lane_policy.py"
 SLOT="${RUNNER_SLOT:-1}"
 SYSTEM_LANE="${RUNNER_LANE:-}"
+WORKER_ID="${EMBYTG_WORKER:-slot$SLOT}"
 # Finish reconciliation runs in a background worker by default.  Set
 # TG_FINISH_ASYNC=0 only for a deliberate legacy synchronous recovery run.
 TG_FINISH_ASYNC="${TG_FINISH_ASYNC:-1}"
@@ -438,7 +439,7 @@ PYKEEP
       break
     fi
   fi
-  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_EXTERNAL=1 EMBYTG_WORKER=slot$SLOT EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 900 $SOURCE_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
+  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_EXTERNAL=1 EMBYTG_WORKER='$WORKER_ID' EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 900 $SOURCE_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
     log "CLAIM_TRANSPORT_FAILED lane=$L"
     sleep 2
     if ! ssh_o "pgrep -af 'gha_next3.py.*$RUN_KEY' >/dev/null 2>&1"; then

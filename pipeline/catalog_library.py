@@ -66,7 +66,14 @@ def query(database, params):
     state = (params.get('state') or ['all'])[0]
     q = (params.get('q') or [''])[0].strip()
     sort = (params.get('sort') or ['landed'])[0]
-    where, args = ['1=1'], []
+    canonical_work = '''not exists (
+        select 1 from catalog canonical
+        join work_catalog primary_work on primary_work.work_id=canonical.todb_id
+            and primary_work.kind=canonical.kind
+        where canonical.tmdb_id=w.tmdb_id and canonical.kind=w.kind
+          and canonical.todb_id<>w.work_id
+    )'''
+    where, args = [canonical_work], []
     if tab in ('movie', 'tv'):
         where.append('w.kind=?')
         args.append(tab)
@@ -89,14 +96,15 @@ def query(database, params):
         base = ' from work_catalog w ' + _join() + ' where ' + ' and '.join(where)
         total = con.execute('select count(*)' + base, args).fetchone()[0]
         sums = {
-            'all': con.execute('select count(*) from work_catalog').fetchone()[0],
+            'all': con.execute('select count(*) from work_catalog w where ' + canonical_work).fetchone()[0],
             'has_resource': con.execute('select count(*) from work_catalog w ' + _join() +
-                                        ' where coalesce(r.n,0)>0').fetchone()[0],
+                                        ' where ' + canonical_work + ' and coalesce(r.n,0)>0').fetchone()[0],
             'no_resource': con.execute('select count(*) from work_catalog w ' + _join() +
-                                       ' where coalesce(r.n,0)=0').fetchone()[0],
+                                       ' where ' + canonical_work + ' and coalesce(r.n,0)=0').fetchone()[0],
         }
         for key in ('missing', 'unsynced', 'low_quality', 'multi_version', 'mixed_quality', 'probe', 'complete'):
-            sums[key] = sum(bool(flags.get(key)) for flags in status_map.values())
+            sums[key] = sum(bool(status_map.get(int(row['work_id']), {}).get(key)) for row in con.execute(
+                'select w.work_id from work_catalog w where ' + canonical_work))
         if state in sums and state not in ('all','has_resource','no_resource'):
             where_state = state
         else:
