@@ -251,7 +251,7 @@ def report(database,params):
                    done=0, total=0, updated=0, stages=[],
                    evidence='当前没有有效 pc-bot job_claim')
     try:
-        heartbeat_file = Path(database).parent / 'run' / 'pc-bot.hb'
+        heartbeat_file = Path(database).parent / 'pc-bot.hb'
         stamp = int(heartbeat_file.read_text(encoding='utf-8').split('\t', 1)[0])
         if now - stamp <= 90:
             pc_item.update(state='idle', state_label='在线，等待领取', phase='等待可领取任务',
