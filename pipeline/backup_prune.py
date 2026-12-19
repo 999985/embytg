@@ -12,6 +12,7 @@ tg.db.before（~300MB+），无保留策略 → 一天 10GB+，两天三次 wake
   4. 上述之外，若保留集合总大小 > CAP_GB，从最旧的开始删直到 <= CAP_GB（但至少留 KEEP_MIN 个）
 """
 import os
+import re
 import sys
 import time
 import shutil
@@ -54,7 +55,11 @@ def main():
     keep |= {x["name"] for x in items if x["mtime"] > now - RECENT_H * 3600}
     bypre = {}
     for x in items:
-        pre = x["name"].rsplit("-2026", 1)[0]
+        # 2026-12-19：原来 rsplit("-2026") —— todb-one-<id>-20261218_132930 去掉时间戳后
+        # 还带每次运行都不同的 id（todb-one-157704），"每前缀留 1 个" 退化成全留（6 个=2GB）；
+        # tg.db.pre_daily_20261219_040002 没有 "-2026"，前缀=全名也永远不重合。
+        pre = re.sub(r"[-_]\d{8}(?:_\d{6})?$", "", x["name"])
+        pre = re.sub(r"-\d+$", "", pre)
         if pre not in bypre or x["mtime"] > bypre[pre]["mtime"]:
             bypre[pre] = x
     keep |= {x["name"] for x in bypre.values()}

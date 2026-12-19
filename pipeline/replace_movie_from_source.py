@@ -1841,6 +1841,18 @@ def main():
     os.makedirs(WORK, exist_ok=True)
     dst = os.path.join(WORK, name)
 
+    # 2026-12-19（磁盘/清理轮）：`_pick_upload_slot()` 原来只在 `_finish_staged` 里调，
+    # 在下载之后 —— 本机 slot1/2 被生产上传占着时，3–6GB 下完才 SystemExit rc=1，
+    # 临时片留在 work/replace 没人删（12-17/18/19 三夜：旁观者 3.73G、天才眼镜狗 2.34G、
+    # 死无对证 2.64G，日志都停在「校验 X 秒」后）。下载前先问号：没号就不下，0 字节浪费；
+    # REPLACE_SLOT_WAIT_S 仍生效（服务里设 900s，等一轮空闲号再下）。
+    if not a.dry:
+        try:
+            _pick_upload_slot()
+        except SystemExit as _e:
+            print("  ⛔ 无空闲上传号，未下载：%s" % _e, flush=True)
+            return 12
+
     # 并存已成立就别返工（2026-12-12）：同一集被下一轮再次挑中时，
     # 旧闸「新名已存在」在下载/上传之后才响，白下 4GB、白占号。
     if a.coexist:

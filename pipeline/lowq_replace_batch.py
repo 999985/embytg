@@ -345,6 +345,41 @@ def budget_left():
     except Exception:                                          # noqa: BLE001
         return None
 
+WORK_DIR = "/opt/embytg-runner/work/replace"
+
+
+def _drop_dead_dst(rel):
+    """换片失败后清掉本批自己下的那份临时片（2026-12-19 磁盘轮）。
+
+    下载完成后失败（无空闲上传号 rc=1 / 校验闸拒绝 / 上传 rc≠0 / 超时）原来谁都不删 dst，
+    work/replace 连三夜堆着 旁观者 3.73G + 天才眼镜狗 2.34G + 死无对证 2.64G。
+    只删 rel 同名文件，且确认没有进程正打开它才删；返回释放字节数。
+    """
+    p = os.path.join(WORK_DIR, rel.rsplit("/", 1)[-1])
+    try:
+        if not os.path.isfile(p):
+            return 0
+        real = os.path.realpath(p)
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                fds = os.listdir("/proc/%s/fd" % pid)
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    if os.path.realpath("/proc/%s/fd/%s" % (pid, fd)) == real:
+                        return 0
+                except OSError:
+                    pass
+        sz = os.path.getsize(p)
+        os.remove(p)
+        return sz
+    except OSError:
+        return 0
+
+
 def replace(rel, cand):
     minutes = max(1, int((cand.get("dur_sec") or 0) / 60) - 3)
     cmd = [sys.executable, os.path.join(HERE, "replace_movie_from_source.py"),
@@ -354,11 +389,21 @@ def replace(rel, cand):
         os.path.basename(rel)[:46], cand["source"], cand["id"],
         cand.get("mbps") or 0, int((cand.get("size") or 0) / 1e9)))
     t0 = time.time()
-    r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=21600)
+    try:
+        r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=21600)
+    except subprocess.TimeoutExpired:
+        freed = _drop_dead_dst(rel)
+        log("  FAIL timeout %.1fmin | 清残留 %.2fGB" % ((time.time() - t0) / 60, freed / 1e9))
+        return False, -9, []
     tail = (r.stdout or "").strip().splitlines()[-3:]
     ok = r.returncode == 0 and any("完成" in x or "OK" in x for x in tail)
-    log("  %s rc=%d %.1fmin %s" % ("OK" if ok else "FAIL", r.returncode,
-                                   (time.time() - t0) / 60, " / ".join(tail)[:120]))
+    err = [x for x in (r.stderr or "").strip().splitlines() if x.strip()]
+    freed = 0 if ok else _drop_dead_dst(rel)
+    log("  %s rc=%d %.1fmin %s%s%s" % (
+        "OK" if ok else "FAIL", r.returncode, (time.time() - t0) / 60,
+        " / ".join(tail)[:120],
+        (" | stderr: " + err[-1][:140]) if (not ok and err) else "",
+        (" | 清残留 %.2fGB" % (freed / 1e9)) if freed else ""))
     return ok, r.returncode, tail
 
 
