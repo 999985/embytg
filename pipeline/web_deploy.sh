@@ -14,7 +14,7 @@ import ast
 src = open('/opt/embytg/pipeline/webapp.py', encoding='utf-8').read()
 ast.parse(src)
 PY
-[ -s /opt/embytg/www/app2.html ] || { echo "✗ www/app2.html 缺失或为空，拒绝重启"; exit 2; }
+[ -s /opt/embytg/www/v2.html ] || { echo "✗ www/v2.html 缺失或为空，拒绝重启"; exit 2; }
 if [ "$MODE" = "--check" ]; then
   echo "✓ 语法与页面检查通过（未重启）"
   exit 0
@@ -27,12 +27,12 @@ systemctl restart embytg-web.service || { echo "✗ systemctl restart embytg-web
 T=$(cat /opt/embytg/config/coverage_token.txt 2>/dev/null)
 code=""
 for i in $(seq 1 20); do
-  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8899/catalog?t=$T")
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8899/?t=$T")
   if [ "$code" = "200" ]; then
-    echo "✓ 已发布：/catalog 200（第 ${i} 次探测）"
+    echo "✓ 已发布：/ 200（第 ${i} 次探测）"
     exit 0
   fi
   sleep 0.5
 done
-echo "✗ 重启后 /catalog 仍非 200（最后 $code）；journalctl -u embytg-web -n 50 看原因"
+echo "✗ 重启后 / 仍非 200（最后 $code）；journalctl -u embytg-web -n 50 看原因"
 exit 4
