@@ -5719,13 +5719,12 @@ def main():
         if attempts >= a.max_attempts:
             partial = bool(sweep_path)
             break
-        # 2026-12-13：**慢号的空转成本要压掉。** 实测 slot2 的 SLOW_SLOT_CAP 只有
-        # 0.29GB（该号实测 0.25MB/s），fill 队列里几乎没有 ≤0.29GB 的集，于是它
-        # 每轮把 120 次尝试全部扫完仍 no_job，5 分钟一轮地转（日志 11:45/11:50/11:51/11:55）。
-        # 上限 0.6GB 以下时 20 次尝试足够判定「这段没有它能领的」，别再烧 100 次源查询。
-        if attempts >= 20 and max_bytes and max_bytes <= 600_000_000:
-            partial = bool(sweep_path)
-            break
+        # Keep the full fairness scan for slow slots as well.  A fixed
+        # 20-attempt cutoff for caps below 0.6GB starved slot4 (and previously
+        # slot3/5): the queue's first 20 entries were mostly no-source, so the
+        # slot never reached a small executable episode.  The real byte cap
+        # still protects the slow account; only the premature scan cutoff is
+        # removed.
         if sweep_path:
             item['_retry_size'] = None
         # 2026-11-14（E088）：预算/租约类跳过不消耗尝试次数。
