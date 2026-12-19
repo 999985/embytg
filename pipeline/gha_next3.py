@@ -5467,10 +5467,12 @@ def main():
             if (a.lane.startswith("upgrade") and slot and _up_floor > 0
                     and float(_lim) < _up_floor):
                 hold_lease(slot, _rid)
-                _cooled = cool_pool_slot(slot)
-                print("  upgrade 需要单集 ≥%.2fGB，slot%d 上限只有 %.2fGB → 不领片，冷却%s"
-                      % (_up_floor, slot, float(_lim),
-                         "已记" if _cooled else "写入失败"),
+                # Upgrade is intentionally skipped because this lane cannot carry
+                # a >=1GB replacement, but that is not a fresh upload failure.
+                # Keep the measured slot available for fill's small-file cap;
+                # cooling here starved slot2 even though fill could still work.
+                print("  upgrade 需要单集 ≥%.2fGB，slot%d 上限只有 %.2fGB → 只让出 upgrade，不冷却账号"
+                      % (_up_floor, slot, float(_lim)),
                       file=sys.stderr, flush=True)
                 emit({"ok": False, "reason": "session_too_slow", "lane": a.lane,
                       "detail": "upgrade_floor slot%d cap=%.2fGB < %.2fGB"
