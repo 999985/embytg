@@ -18,7 +18,7 @@ case "$SLOT" in
   # 2026-11-14：原来写死 1|2|3。加了第 4 个 TG 账号（Carlis）后，
   # 本机想再起一个 runner 实例会被这里挡回去 —— 账号空着用不上。
   # 槽位上限必须跟 TG_SESSION_STRING_N 的数量对齐，不能再写死。
-  1|2|3|4|5|6) ;;
+  1|2|3|4|5|6|7) ;;
   *) echo "bad RUNNER_SLOT=$SLOT"; exit 2 ;;
 esac
 
@@ -35,6 +35,8 @@ MODE="${SYSTEM_LANE:-${LANE:-auto}}"
 MAX_ACTIVE="${TG_MAX_ACTIVE:-99}"
 SOURCE_ALLOW="${GHA_SOURCE_ALLOW:-}"
 export PYTHONUNBUFFERED=1
+EMBYTG_LOCAL_CONTROL="${EMBYTG_LOCAL_CONTROL:-0}"
+export EMBYTG_LOCAL_CONTROL
 export TG_CHUNK_MIB=128
 if [ "$SLOT" = "3" ]; then
   export TG_UPLOAD_JOBS="${TG_UPLOAD_JOBS_SLOT3:-1}"
