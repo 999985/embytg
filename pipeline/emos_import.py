@@ -851,21 +851,41 @@ def main():
             # 2026-11-19 事故：上传 lane 的 run_one.sh 结束时会 rm -rf media.slotN，
             # 我们下载到 media.slotN 的文件会被它顺手删掉，表现为
             # 「下载完成 → 上传 FileNotFoundError」。改用独占目录，谁也别动。
-            tmp = os.path.join("/opt/embytg-runner", "media.emos",
+            media_dir = os.path.join("/opt/embytg-runner", "media.emos")
+            os.makedirs(media_dir, exist_ok=True)
+            tmp = os.path.join(media_dir,
                                "emos_%s_S%02dE%02d.download" % (a.series, a.season, ep))
-            os.makedirs(os.path.dirname(tmp), exist_ok=True)
-            print("  下载 E%s 源侧 %s %.2fGB" % (ep, q, (ms.get("Size") or 0)/1e9), flush=True)
-            t0 = time.time()
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=600) as r, open(tmp, "wb") as f:
-                while True:
-                    chunk = r.read(4 * 1024 * 1024)
-                    if not chunk:
+            # E253 等失败重试：完整文件和分片 manifest 已保留时，按集号+源侧大小
+            # 复用本地文件，避免再次下载数 GB；pc_upload 会继续沿用 manifest。
+            expected_size = int(ms.get("Size") or 0)
+            reuse = None
+            prefix = "%s S%02dE%02d - " % (a.series, a.season, ep)
+            for _candidate in sorted(os.listdir(media_dir)):
+                if not (_candidate.startswith(prefix) and _candidate.endswith(".mkv")):
+                    continue
+                _path = os.path.join(media_dir, _candidate)
+                try:
+                    if expected_size > 0 and os.path.getsize(_path) == expected_size:
+                        reuse = _path
                         break
-                    f.write(chunk)
-            el = max(time.time() - t0, 0.001)
-            print("  下载完成 %.2fGB %.1f MB/s" % (os.path.getsize(tmp)/1e9,
-                                                os.path.getsize(tmp)/el/1e6), flush=True)
+                except OSError:
+                    continue
+            if reuse:
+                print("  复用本地完整文件 E%s（%s，跳过源下载）" % (ep, os.path.basename(reuse)), flush=True)
+                tmp = reuse
+            else:
+                print("  下载 E%s 源侧 %s %.2fGB" % (ep, q, expected_size/1e9), flush=True)
+                t0 = time.time()
+                req = urllib.request.Request(url, headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=600) as r, open(tmp, "wb") as f:
+                    while True:
+                        chunk = r.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                el = max(time.time() - t0, 0.001)
+                print("  下载完成 %.2fGB %.1f MB/s" % (os.path.getsize(tmp)/1e9,
+                                                    os.path.getsize(tmp)/el/1e6), flush=True)
             # 命名/入库一律按 **ffprobe 实测**，不照抄源站标签（2026-11-21 假 720p 事故）。
             rw, rh = probe_dims(tmp)
             real_q = quality_from_dims(rw, rh) if (rw or rh) else q

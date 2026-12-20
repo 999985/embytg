@@ -74,9 +74,12 @@ except Exception:                                                  # noqa: BLE00
     pass
 TRASH_KEEP_DAYS = 2
 INGEST_PER_CYCLE_GB = 30.0
-# 调度层自检：4h 看护 job 自己死了没人知道，由 systemd 层的 autoops 反查。
+# 调度层自检：看护 job 自己死了没人知道，由 systemd 层的 autoops 反查。
 # 2026-11-13 交接：qwenpaw 已停用，改查 Hermes cron（/root/.hermes/cron/jobs.json）。
-CRON_JOB = "abd003ea5889"     # 运维守护-四小时看护（Hermes cron job id）
+# 2026-12-20：新调度里旧「五路生产巡检」(abd003ea5889) 已 enabled=false，改盯
+# 7dde810dd360「看门狗（30分钟，静默）」——每 30 分钟查磁盘/契约/lane/claim，
+# 是调度层还活着的探针；不换 id 会每轮报一条假 P1 cron_stale。
+CRON_JOB = "7dde810dd360"     # 看门狗（Hermes cron job id，interval 30m）
 CRON_LATE_MIN = 30       # next_run_at 已过 30min 仍未触发 = 调度停摆
 # 2026-11-14：警戒线必须与排程周期匹配。CRON_JOB 是 `45 */6 * * *`（周期 360min），
 # 原来写死 5*60=300 → 每轮都判「已 326 分钟没有执行」误报 P1 并发邮件。
