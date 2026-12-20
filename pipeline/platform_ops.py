@@ -318,7 +318,15 @@ def advance_indexed(con=None, now=None, limit=2000):
 # ---------------------------------------------------------------- janitor
 
 def janitor(con=None, now=None):
-    """Expire abandoned runs with no fresh heartbeat."""
+    """Expire abandoned runs with no fresh heartbeat.
+
+    A runner failure can release the legacy claim before its lifecycle report
+    arrives.  Waiting the normal 45-minute stall window leaves a dead
+    ``downloading`` row occupying the operator's view and delays a clean retry.
+    Reap only the especially safe shape early: no active lease row, no fresh
+    heartbeat, and no active claim row at all.  A live claim or fresh heartbeat
+    always keeps the original conservative timeout.
+    """
     own = con is None
     if own:
         con = EC.connect()
@@ -334,7 +342,12 @@ def janitor(con=None, now=None):
             "and released_at is null)))"
         ).fetchall()
         for r in rows:
+            claim_live = bool(con.execute(
+                'select 1 from job_claim where run_id=? and ts+ttl>? limit 1',
+                (r['run_id'], now)).fetchone())
             timeout = max(EC.STALL_SEC, 3700) if r['worker'] == 'autoingest' else EC.STALL_SEC
+            if not claim_live and r['state'] == 'downloading':
+                timeout = min(timeout, float(os.environ.get('EMBYTG_ORPHAN_DOWNLOAD_SEC', '600')))
             if now - float(r["updated_at"]) < timeout:
                 continue
             hb = os.path.join(EC.RUN_DIR, "%s.hb" % (r["run_id"] or ""))
@@ -343,7 +356,7 @@ def janitor(con=None, now=None):
                 hb_fresh = (now - os.path.getmtime(hb)) <= EC.HB_FRESH_SEC
             except OSError:
                 pass
-            if hb_fresh:
+            if hb_fresh or claim_live:
                 continue
             try:
                 with EC.atomic(con):

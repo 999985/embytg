@@ -525,6 +525,21 @@ PYKEEP
     no_job)
       log "NOJOB lane=$L reason=$REASON"
       ;;
+    scan_pending)
+      # A sweep can legitimately stop after its bounded scan while the queue
+      # still has candidates.  Treat it as a short retry condition instead of
+      # IDLE_WITH_ERRORS: exiting makes the outer supervisor restart the whole
+      # runner and repeatedly pay startup/SSH/scan costs without increasing
+      # throughput.
+      log "SCAN_PENDING lane=$L reason=$REASON; short retry"
+      ;;
+    session_too_slow|source_budget|worker_probation)
+      # Expected back-pressure states.  They mean this slot should retry
+      # later, not that the runner process failed.  Treating them as errors
+      # made slow slot2 exit on every scan and restart from scratch, wasting
+      # the next scan window and keeping the lane visibly idle.
+      log "BACKPRESSURE lane=$L reason=$REASON; retry without error"
+      ;;
     *)
       log "NOJOB lane=$L reason=$REASON"
       ERRORS=1

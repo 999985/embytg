@@ -324,7 +324,13 @@ def report(database,params):
             heartbeat = gha_state.hb_state(ident)
             labels = {'fresh':'心跳正常','stale':'心跳过期','missing':'心跳缺失'}
             remaining = max(0, int(expires-now))
-            terminal = last.get('stage') in {'indexed','download_stage_failed','upload_failed','closed','cancelled'}
+            # finish_async removes the runner heartbeat before the control
+            # plane finishes its manifest verification and registration.  A
+            # terminal ledger stage is stronger evidence than the missing
+            # heartbeat here; otherwise a successful upload briefly appeared
+            # as “任务异常待核对” while gha_finish was still running.
+            terminal = last.get('stage') in {'manifest_verified','registered','verified','indexed',
+                                             'download_stage_failed','upload_failed','closed','cancelled'}
             state = 'cleanup' if terminal else ('running' if heartbeat == 'fresh' else 'attention')
             key = claim.get('key') or ''
             match = re.search(r'id:(\d+)', key)
