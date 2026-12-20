@@ -243,18 +243,47 @@ def transfer(run, worker, claimed, now):
             payload = json.loads((work / 'job.json').read_text())
         name = Path(payload.get('job', payload)['name']).stem
         manifest = runner / ('_manifests.' + worker) / (name + '.json')
-        updated = manifest.stat().st_mtime
-        if updated < claimed:
+        if manifest.exists():
+            updated = manifest.stat().st_mtime
+            if updated < claimed:
+                return {}
+            record = json.loads(manifest.read_text())
+            parts = {part['part_no']: part['plain_size'] for part in record['parts']}
+            done = sum(parts.values())
+            total = record['total_size']
+            if not 0 <= done <= total or not total:
+                return {}
+            speeds = [] if remote else re.findall(r'累计 ([\d.]+) MB/s', tail(work / 'upload.log'))
+            speed = float(speeds[-1]) if speeds and now-updated < 300 and done < total else 0
+            return dict(done=done, total=total, updated=updated, speed=speed, remote=remote,
+                        eta=round((total-done)/1e6/speed) if speed else None)
+
+        # A manifest is written only after the uploader finishes.  During a
+        # long upload the task center used to show 0/0 even though upload.log
+        # was advancing.  Parse the uploader's durable per-part lines as a
+        # read-only fallback so the operator can see real progress before the
+        # final manifest exists.  The job JSON supplies the authoritative
+        # total size; completed part sizes are summed from the log.
+        upload_log = work / 'upload.log'
+        if remote or not upload_log.exists():
             return {}
-        record = json.loads(manifest.read_text())
-        parts = {part['part_no']: part['plain_size'] for part in record['parts']}
-        done = sum(parts.values())
-        total = record['total_size']
-        if not 0 <= done <= total or not total:
+        text = tail(upload_log)
+        matches = re.findall(r'OK\s+区段\s+(\d+)\s*/\s*(\d+)\s*->.*?\s([\d.]+)\s*MB', text)
+        if not matches:
             return {}
-        speeds = [] if remote else re.findall(r'累计 ([\d.]+) MB/s', tail(work / 'upload.log'))
+        total = int((payload.get('job', payload).get('size') or 0))
+        if total <= 0:
+            return {}
+        # Keep the latest observation per part number in case a retry logged
+        # the same segment twice.  The segment size in the log is decimal MB,
+        # matching the uploader's displayed transfer accounting.
+        part_sizes = {int(part): float(size) for part, _count, size in matches}
+        done = int(sum(part_sizes.values()) * 1_000_000)
+        done = min(max(done, 0), total)
+        updated = upload_log.stat().st_mtime
+        speeds = re.findall(r'累计 ([\d.]+) MB/s', text)
         speed = float(speeds[-1]) if speeds and now-updated < 300 and done < total else 0
-        return dict(done=done, total=total, updated=updated, speed=speed, remote=remote,
+        return dict(done=done, total=total, updated=updated, speed=speed, remote=False,
                     eta=round((total-done)/1e6/speed) if speed else None)
     except (OSError, ValueError, TypeError, KeyError):
         return {}

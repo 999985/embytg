@@ -334,6 +334,7 @@ def report(database,params):
                         heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
                         lease_expires=int(expires), lease_seconds=remaining,
                         done=job.get('done') or 0, total=job.get('total') or 0,
+                        speed=job.get('speed') or 0, eta=job.get('eta'),
                         updated=job.get('updated') or 0, stages=stages,
                         source_label=task_source, source_size=task_size, source_mbps=task_mbps,
                         source_attempts=task_attempts, source_detail=task_detail,
@@ -342,6 +343,19 @@ def report(database,params):
     # PC bot is an extra upload channel. It has its own bot session and must
     # be visible beside slot1..slot7 without consuming slot5's account.
     pc_claim = slot_claims.get('pc-bot')
+    # Make the separation explicit in the slot5 card.  PC's local lock uses
+    # the historical slot5 name for queue compatibility, but it does not own
+    # the node2 slot5 Telegram session.  Showing plain "空闲" beside a busy PC
+    # card made operators think slot5 had stopped when the independent channel
+    # was actually running.
+    if not slot_claims.get('slot5') and pc_claim:
+        for existing in slots:
+            if existing.get('worker') == 'slot5':
+                existing.update(state='idle', state_label='空闲（PC 独立通道运行）',
+                                phase='节点 slot5 可领取', phase_code='available',
+                                phase_source='slot5 与 PC bot 分离',
+                                evidence='node2 slot5 当前无 claim · PC bot 使用独立会话，不占用此槽位')
+                break
     pc_item = dict(slot=0, worker='pc-bot', node='PC bot（独立通道）',
                    state='idle', state_label='空闲，等待领取', phase='—', phase_code='',
                    phase_source='', run='', title='', episode='', heartbeat='missing',
