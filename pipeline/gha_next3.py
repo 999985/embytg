@@ -4791,6 +4791,11 @@ def effective_max_gb(lane, hour=None):
 
     超限的条目不会被丢弃：当晚就会重新进入候选（too_big 只是本轮跳过）。
     """
+    # PC bot uses an independent home egress and a dedicated bot pool. It
+    # must not inherit Oracle daytime 4/8GB caps; rate, disk and source gates
+    # still apply after this policy cap.
+    if os.environ.get("EMBYTG_WORKER") == "pc-bot":
+        return 12.0
     if lane == "upgrade":
         return 8.0
     h = time.localtime().tm_hour if hour is None else hour
