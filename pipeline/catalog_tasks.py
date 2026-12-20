@@ -326,11 +326,33 @@ def report(database,params):
             pc_reason = str(pc_row['last_reason'] or '') if pc_row else ''
         except sqlite3.Error:
             pc_reason = ''
+        # A PC claim is executed on the Windows worker, so its local
+        # pc_upload process is not visible in this server's process table.
+        # The shared task ledger is the authoritative control-plane signal in
+        # that case: an active upload task in ``downloading`` has already
+        # passed claiming and is transferring the file.  Prefer it over a
+        # stale heartbeat reason of ``claimed`` so the operator does not see a
+        # real upload reported as merely waiting for a task.
+        task_state = ''
+        task_op = ''
+        try:
+            with reader(database) as task_source:
+                task_source.row_factory = sqlite3.Row
+                task_row = task_source.execute(
+                    'select state,op from task where run_id=? order by updated_at desc limit 1',
+                    (ident,)).fetchone()
+            if task_row:
+                task_state = str(task_row['state'] or '')
+                task_op = str(task_row['op'] or '')
+        except sqlite3.Error:
+            pass
         pc_phase = {
             'pc-uploading': ('上传中', '上传进程'),
             'pc-downloading': ('下载中', '下载进程'),
             'pc-scanning': ('扫描候选', 'PC loop 日志'),
         }.get(pc_reason)
+        if not pc_phase and task_state == 'downloading' and task_op == 'upload':
+            pc_phase = ('上传中', '任务状态')
         pc_label = pc_phase[0] if pc_phase and heartbeat == 'fresh' else ('上传中' if heartbeat == 'fresh' and total else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'))
         pc_phase_text = pc_phase[0] if pc_phase else ('上传中（分片进度）' if total and done < total else last.get('label') or '已领取，等待上传')
         pc_source = pc_phase[1] if pc_phase else ('上传清单' if total else '心跳与领取记录')
