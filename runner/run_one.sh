@@ -700,6 +700,13 @@ if [ "$UPLOAD_OK" != "1" ]; then
         && log "KEEP_SAVE name=$MEDIA_NAME bytes=$(stat -c %s "$KEEP_DIR/$MEDIA_NAME" 2>/dev/null || echo 0)"
     fi
   fi
+  # Keep the platform task state in step with the runner lifecycle. The
+  # legacy cancel endpoint releases the claim and writes ingest history, but
+  # without this report the shared task remains stuck at `downloading` after
+  # both upload attempts fail. Report before releasing the claim; the call is
+  # idempotent and does not touch media or manifests.
+  ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' failed" \
+    >>"$WORK/finish.log" 2>&1 || log "PLATFORM_FAILED_REPORT failed; reap will retry"
   cancel_claim upload_failed
   CLAIM_ACTIVE=0
   exit 1
