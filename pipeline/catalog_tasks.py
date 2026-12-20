@@ -265,6 +265,11 @@ def report(database,params):
             # detailed phase model, including pre-upload acquisition.
             task_state = ''
             task_op = ''
+            task_source = ''
+            task_size = 0
+            task_mbps = 0
+            task_attempts = 0
+            task_detail = ''
             try:
                 # ``task`` belongs to the operational database opened by
                 # reader(), while ``connection`` is the journal used for
@@ -274,10 +279,16 @@ def report(database,params):
                 with reader(database) as task_source:
                     task_source.row_factory = sqlite3.Row
                     task_row = task_source.execute(
-                        'select state,op from task where run_id=? order by updated_at desc limit 1',
+                        'select state,op,source_label,size,mbps,attempts,detail '
+                        'from task where run_id=? order by updated_at desc limit 1',
                         (ident,)).fetchone()
                 if task_row:
                     task_state, task_op = str(task_row['state'] or ''), str(task_row['op'] or '')
+                    task_source = str(task_row['source_label'] or '')
+                    task_size = task_row['size'] or 0
+                    task_mbps = task_row['mbps'] or 0
+                    task_attempts = task_row['attempts'] or 0
+                    task_detail = str(task_row['detail'] or '')
             except sqlite3.Error:
                 pass
             heartbeat = gha_state.hb_state(ident)
@@ -324,6 +335,8 @@ def report(database,params):
                         lease_expires=int(expires), lease_seconds=remaining,
                         done=job.get('done') or 0, total=job.get('total') or 0,
                         updated=job.get('updated') or 0, stages=stages,
+                        source_label=task_source, source_size=task_size, source_mbps=task_mbps,
+                        source_attempts=task_attempts, source_detail=task_detail,
                         evidence=('领取仍有效 · 阶段已到终态，需清理' if terminal else '有效 job_claim · '+labels.get(heartbeat, heartbeat)))
         slots.append(item)
     # PC bot is an extra upload channel. It has its own bot session and must

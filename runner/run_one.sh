@@ -165,6 +165,13 @@ ssh_o() {
 }
 cancel_claim() {
   local reason="$1"; shift || true
+  # Keep the lifecycle ledger in sync before returning the legacy claim.  A
+  # download/source failure used to release the claim first and leave a task
+  # at ``downloading`` with no owner until janitor ran.  Reporting failed is
+  # idempotent for already-terminal rows and is safe for the claimed phase;
+  # successful finish paths set CLAIM_ACTIVE=0 before cleanup reaches here.
+  ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' failed" \
+    >>"$BASE/logs/platform_failed.log" 2>&1 || true
   # 2026-11-14（E082）：**不能再 `|| true` 静默吞错** ——
   # 释放失败 = claim 变僵尸 = 占着 session 槽 = 整条 lane 空转。
   # 重试 3 次（间隔递增），仍失败就留下显式证据到日志和磁盘，
