@@ -24,7 +24,7 @@ LEGACY_CLAIM = os.path.join(HERE, ".gha_claim.json")
 LANES = ("new", "new2", "new3", "new4", "new5", "fill", "upgrade", "upgrade2")
 CLAIM_TTL = int(os.getenv("GHA_CLAIM_TTL", str(24 * 3600)))
 
-BUDGET_FILE = os.path.join(HERE, ".gha_src_budget.json")
+BUDGET_FILE = os.environ.get("EMBYTG_SRC_BUDGET_FILE") or os.path.join(HERE, ".gha_src_budget.json")
 BUDGET_LOCK = os.path.join(HERE, ".gha_src_budget.lock")
 BURST_WINDOW = 20 * 60
 # 2026-11-25（自省）：源站延迟只在这里落一份 EMA（跨日保留）。
@@ -1482,9 +1482,15 @@ def record_source_failure(label, reason="", egress=None):
         rec["last"] = now
         rec["last_download_error"] = str(reason or "")[:200]
         if streak >= 2:
+            # 2026-12-20：连败退避。固定 600s 冷却让已死源（mirror/ct.cdn/goemby）
+            # 每 10 分钟重试一次、streak 涨到 26 仍被反复选中；按 2^(streak-2)
+            # 指数退避，上限 GHA_SRC_FAIL_COOLDOWN_MAX（默认 6h）。
+            _base = int(d["limits"]["fail_cooldown_sec"])
+            _cap = int(os.getenv("GHA_SRC_FAIL_COOLDOWN_MAX", "21600") or 21600)
+            _cd = min(_base * (2 ** min(streak - 2, 6)), _cap)
             rec["download_cooldown_until"] = max(
                 float(rec.get("download_cooldown_until") or 0),
-                now + int(d["limits"]["fail_cooldown_sec"]))
+                now + _cd)
         # 2026-12-17（E691）：**出口级连败/冷却**。同一个 403 在 oracle 上是
         # 「源限流」，在 node2 上是「这个出口被源站拒」——两者必须分开记，
         # 否则一边的成功会把另一边的失效洗白（node2 连续 403 仍被派 emos）。

@@ -29,7 +29,7 @@ set +a
 
 # Slot2 is a measured 0.033 MB/s lane: allow sub-250MB jobs only, using the
 # same physical throughput cap in the launcher and control-plane selector.
-if [ "$SLOT" = "2" ]; then export EMBYTG_MIN_VIABLE_JOB_GB=0.10; fi
+if [ "$SLOT" = "2" ]; then export EMBYTG_MIN_VIABLE_JOB_GB=0.05; fi
 
 MODE="${SYSTEM_LANE:-${LANE:-auto}}"
 # 2026-11-15（E105）：默认交给池子决定，不再写死 3。

@@ -31,8 +31,12 @@ if [ -d "$RUNNER/_manifests" ]; then
 fi
 
 if [ -d "$PIPE/logs" ]; then
-  n_log=$(find "$PIPE/logs" -type f -mtime +14 2>/dev/null | wc -l)
-  find "$PIPE/logs" -type f -mtime +14 -delete 2>/dev/null
+  # 2026-12-20：只删「日志类」文件（*.log*/*.jsonl*/*.out/*.bak*/*.old），
+  # 保留状态类 .json/.db/.sqlite/.md（source_index.json 等被误删过，见 E? deadrepair）。
+  n_log=$(find "$PIPE/logs" -type f -mtime +14 \( -name '*.log' -o -name '*.log.*' \
+      -o -name '*.jsonl' -o -name '*.jsonl.*' -o -name '*.out' -o -name '*.bak*' -o -name '*.old' \) 2>/dev/null | wc -l)
+  find "$PIPE/logs" -type f -mtime +14 \( -name '*.log' -o -name '*.log.*' \
+      -o -name '*.jsonl' -o -name '*.jsonl.*' -o -name '*.out' -o -name '*.bak*' -o -name '*.old' \) -delete 2>/dev/null
 fi
 
 n_bak=$(find "$PIPE" -maxdepth 1 -name "*.bak*" -mtime +7 2>/dev/null | wc -l)
