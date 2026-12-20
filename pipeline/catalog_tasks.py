@@ -77,7 +77,15 @@ def slow_lane_status(slot):
         mbps = float(node.get('mbps') or node.get('last_mbps') or 0)
         budget = float(os.environ.get('EMBYTG_LANE_UPLOAD_BUDGET_SEC', '6000'))
         margin = float(os.environ.get('EMBYTG_UPLOAD_BUDGET_MARGIN', '0.8'))
-        minimum = float(os.environ.get('EMBYTG_MIN_VIABLE_JOB_GB', '0.25'))
+        # slot2's runner deliberately lowers the viable floor to 0.05GB
+        # because its measured account is slow but still useful for small
+        # episodes.  The task center previously used the global 0.25GB floor,
+        # so it reported slot2 as protected even when the runner would accept
+        # the same small job.  Keep the display aligned with run_one.sh while
+        # allowing an explicit per-slot override for future lanes.
+        default_minimum = '0.05' if int(slot) == 2 else '0.25'
+        minimum = float(os.environ.get('EMBYTG_MIN_VIABLE_JOB_GB_SLOT%d' % int(slot),
+                                      os.environ.get('EMBYTG_MIN_VIABLE_JOB_GB', default_minimum)))
         cap = mbps * max(60.0, budget) * margin / 1000.0
         if mbps > 0 and cap < minimum:
             reason = str(node.get('last_err') or 'session_too_slow')
@@ -85,6 +93,25 @@ def slow_lane_status(slot):
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         pass
     return None
+
+
+def prefetch_status(slot):
+    """Return the local warm-file count for Oracle prefetch lanes.
+
+    The node2 runners have their own filesystem and are intentionally not
+    guessed from the control-plane host.  For slot1/2 the ready-fill service
+    uses /opt/embytg-runner/_keep, so expose only that authoritative local
+    count to the task center.
+    """
+    if int(slot) not in (1, 2):
+        return None
+    try:
+        root = Path('/opt/embytg-runner/_keep')
+        count = sum(1 for entry in root.iterdir() if entry.is_file()) if root.exists() else 0
+        target = max(1, int(os.environ.get('READY_PREFETCH_TARGET', '3')))
+        return dict(count=count, target=target)
+    except (OSError, TypeError, ValueError):
+        return None
 
 
 PHASES = {'download':'下载前', 'upload':'上传前', 'retry':'重传前', 'finish':'登记前'}
@@ -247,11 +274,14 @@ def report(database,params):
                     lease_expires=0, lease_seconds=0, done=0, total=0, updated=0,
                     stages=[], evidence='当前没有有效 job_claim')
         slow = slow_lane_status(number)
+        warm = prefetch_status(number)
         if slow:
             item.update(state='attention', state_label='保护性空闲', phase='慢速保护，等待合适任务',
                         phase_code='session-too-slow', phase_source='上传速度闸门',
                         evidence='未领取：实测 %.3f MB/s，单集上限 %.2f GB（%s）'
                                  % (slow['mbps'], slow['cap'], slow['reason']))
+        if warm:
+            item.update(prefetch_count=warm['count'], prefetch_target=warm['target'])
         if claim:
             ident, expires = claim['run_id'], claim['ts'] + claim['ttl']
             job = jobs_by_run.get(ident) or {}
