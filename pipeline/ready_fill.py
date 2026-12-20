@@ -66,9 +66,13 @@ def prepare(number):
     ready_files = [entry for entry in keep.iterdir() if entry.is_file()]
     if len(ready_files) >= target:
         return f'stocked_{len(ready_files)}/{target}'
+    # slot2 is intentionally allowed to carry very small files.
+    _speed_env = dict(os.environ)
+    if int(number) == 2:
+        _speed_env['EMBYTG_MIN_VIABLE_JOB_GB'] = '0.05'
     speed_line = subprocess.check_output(
         [base/'venv/bin/python', base/'slow_slot.py', str(number)],
-        text=True, stderr=subprocess.DEVNULL, timeout=30).strip().splitlines()[-1]
+        env=_speed_env, text=True, stderr=subprocess.DEVNULL, timeout=30).strip().splitlines()[-1]
     if speed_line.startswith('skip'):
         return 'slow_slot'
     cap = min(float(speed_line.split()[1]), 8.0) if speed_line.startswith('go ') else 8.0
