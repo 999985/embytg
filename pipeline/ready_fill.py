@@ -62,7 +62,7 @@ def prepare(number):
     # easily mismatched with the next queue decision, leaving the slot to
     # claim another episode and wait on the source again.  Refill immediately
     # after one file is consumed so ordinary claims can choose a local file.
-    target = max(1, int(os.environ.get('READY_PREFETCH_TARGET', '3')))
+    target = max(1, int(os.environ.get('READY_PREFETCH_TARGET', '1')))
     ready_files = [entry for entry in keep.iterdir() if entry.is_file()]
     if len(ready_files) >= target:
         return f'stocked_{len(ready_files)}/{target}'
@@ -72,7 +72,15 @@ def prepare(number):
     if speed_line.startswith('skip'):
         return 'slow_slot'
     cap = min(float(speed_line.split()[1]), 8.0) if speed_line.startswith('go ') else 8.0
-    if shutil.disk_usage(base).free < 15*2**30 + cap*2**30:
+    # Keep one next-file buffer without the old fixed 15GiB gate.
+    # The runner reserves EMBYTG_DISK_RESERVE_GB; add current job budget
+    # and a 512MiB margin so prefetch can work on the 30GiB Oracle disk.
+    try:
+        reserve_gb = max(1.0, float(os.environ.get('EMBYTG_DISK_RESERVE_GB', '3')))
+    except (TypeError, ValueError):
+        reserve_gb = 3.0
+    margin_gb = float(os.environ.get('READY_PREFETCH_MARGIN_GB', '0.5'))
+    if shutil.disk_usage(base).free < (reserve_gb + cap + margin_gb) * 2**30:
         return 'disk'
     # node2 has no local control-plane database; its egress is governed by
     # the node runner policy, so never block prefetch on a missing tg.db.
