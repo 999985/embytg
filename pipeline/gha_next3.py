@@ -5967,7 +5967,9 @@ def main():
         try:
             if os.environ.get("EMBYTG_IGNORE_HEALTH") != "1":
                 _h = _health.get(_worker) or {}
-                if _h and not _h.get("healthy", True):
+                _keep_probe = bool(job.get("from_keep") or
+                                   str(job.get("source_label") or "") == "local_keep")
+                if _h and not _h.get("healthy", True) and not _keep_probe:
                     if time.time() - int(_h.get("last_ts") or 0) < 600:
                         emit({"ok": False, "reason": "worker_probation",
                               "worker": _worker,
