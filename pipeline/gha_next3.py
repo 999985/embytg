@@ -5184,10 +5184,32 @@ def main():
         _cap = _total_cap
     else:
         _cap = min(int(a.max_active or _total_cap), _total_cap)
-    if len(active) >= _cap and not a.force:
-        emit({"ok": False, "reason": "max_active", "active": len(active),
-              "cap": _cap, "pool_cap": _pool_cap})
-        return 0
+    # Prefetch downloads prepare a local _keep file while the owning slot is
+    # uploading.  They do not consume a Telegram upload session, so counting
+    # their temporary claims against the upload pool made prefetch permanently
+    # return max_active whenever the seven upload lanes were busy.  Keep a
+    # separate, small source-download pool instead; the cap is deliberately
+    # bounded so prefetch cannot saturate egress or starve real uploads.
+    _rid = str(getattr(a, "run_id", "") or "")
+    _is_prefetch = _rid.startswith("ready-")
+    _prefetch_active = [x for x in active
+                        if str(x.get("run_id") or "").startswith("ready-")]
+    if _is_prefetch:
+        try:
+            _prefetch_cap = max(1, int(os.environ.get("READY_PREFETCH_CAP", "2")))
+        except (TypeError, ValueError):
+            _prefetch_cap = 2
+        if len(_prefetch_active) >= _prefetch_cap and not a.force:
+            emit({"ok": False, "reason": "prefetch_max_active",
+                  "active": len(_prefetch_active), "cap": _prefetch_cap})
+            return 0
+    else:
+        _upload_active = len(active) - len(_prefetch_active)
+        if _upload_active >= _cap and not a.force:
+            emit({"ok": False, "reason": "max_active", "active": _upload_active,
+                  "cap": _cap, "pool_cap": _pool_cap,
+                  "prefetch_active": len(_prefetch_active)})
+            return 0
     # 2026-11-20：ingest_busy 原本是全局闸门 —— 只要 autoingest 在跑，
     # 所有 worker 一律领不到活，等于把并发压回 1。
     # 改成本机首次并发限制：允许 1 个继续，其余等（默认关闭，可用
