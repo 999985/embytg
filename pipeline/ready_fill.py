@@ -176,4 +176,5 @@ if __name__ == '__main__':
             except Exception as error:
                 result = 'error:'+str(error)[:160]
             print(time.strftime('%F %T'), options.slot, result, flush=True)
-            time.sleep(30 if result == 'ready' else 120)
+            # Refill a consumed warm file promptly; ready_N/M is healthy too.
+            time.sleep(30 if (result == 'ready' or result.startswith('ready_') or result.startswith('stocked_')) else 120)
