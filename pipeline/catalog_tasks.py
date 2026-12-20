@@ -405,7 +405,9 @@ def report(database,params):
         try:
             with reader(database) as heartbeat_source:
                 heartbeat_source.row_factory = sqlite3.Row
-                row = heartbeat_source.execute("select last_ts,last_reason from worker_stat where worker='pc-bot'").fetchone()
+                columns = {r[1] for r in heartbeat_source.execute('pragma table_info(worker_stat)')}
+                progress_columns = ',run_id,progress_done,progress_total,progress_speed,progress_eta,progress_title,progress_episode' if 'run_id' in columns else ''
+                row = heartbeat_source.execute("select last_ts,last_reason" + progress_columns + " from worker_stat where worker='pc-bot'").fetchone()
             stamp = int(row['last_ts']) if row and row['last_ts'] else 0
             if now - stamp <= 90:
                 reason = str(row['last_reason'] or 'pc-bot-online') if row else 'pc-bot-online'
@@ -419,6 +421,12 @@ def report(database,params):
                 pc_item.update(state=state, state_label=label, phase=label if state == 'running' else '未领取任务',
                                phase_code=reason, phase_source=phase_source, heartbeat='fresh', heartbeat_label='心跳正常',
                                updated=stamp, evidence='独立 pc-bot · %s · 最近心跳 %d 秒前' % (phase_source, now-stamp))
+                if 'run_id' in columns and row['run_id']:
+                    pc_item.update(run=row['run_id'], title=row['progress_title'] or 'PC bot 任务',
+                                   episode=row['progress_episode'] or '', done=row['progress_done'] or 0,
+                                   total=row['progress_total'] or 0, speed=row['progress_speed'] or 0,
+                                   eta=row['progress_eta'], updated=stamp,
+                                   evidence='独立 pc-bot · 上传进度来自本机 upload.log · 最近心跳 %d 秒前' % (now-stamp))
         except (sqlite3.Error, TypeError, ValueError):
             pass
     if pc_claim:
@@ -430,6 +438,12 @@ def report(database,params):
         labels = {'fresh':'心跳正常','stale':'心跳过期','missing':'心跳缺失'}
         remaining = max(0, int(expires-now))
         done, total = job.get('done') or 0, job.get('total') or 0
+        # The PC worker's manifest/log lives on the Windows side, so the
+        # shared job snapshot can remain 0/0 while the upload is active.  Keep
+        # the progress that the heartbeat reader already published instead of
+        # overwriting it with the empty control-plane snapshot.
+        if not total and pc_item.get('total'):
+            done, total = pc_item.get('done') or 0, pc_item.get('total') or 0
         # PC's local upload log is not on the control-plane filesystem.  The
         # dedicated heartbeat publishes the phase, so prefer that fact over a
         # missing remote shard manifest; otherwise a real pc_upload process
@@ -478,11 +492,12 @@ def report(database,params):
                        state_label=pc_label,
                        phase=pc_phase_text,
                        phase_code=pc_code or last.get('stage') or pc_reason or 'claimed', phase_source=pc_source,
-                       run=ident, title=job.get('title') or 'PC bot 任务', episode=job.get('episode') or '',
+                       run=ident, title=job.get('title') or pc_item.get('title') or 'PC bot 任务', episode=job.get('episode') or pc_item.get('episode') or '',
                        heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
                        lease_expires=int(expires), lease_seconds=remaining, done=done, total=total,
-                       updated=job.get('updated') or 0, stages=stages,
-                       evidence='独立 pc-bot claim · '+labels.get(heartbeat, heartbeat))
+                       updated=job.get('updated') or pc_item.get('updated') or 0, stages=stages,
+                       evidence=('独立 pc-bot claim · '+labels.get(heartbeat, heartbeat)
+                                 + (' · 上传初始化，首个分片尚未落地' if total and not done else '')))
     slots.append(pc_item)
     entries = events(run) if run else []
     target = pending(database,run,entries) if entries else None
