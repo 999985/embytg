@@ -1,5 +1,6 @@
 import contextlib
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -58,6 +59,32 @@ def live_upload_evidence(run):
     except (OSError, subprocess.SubprocessError):
         return False
     return job_marker in output and ('gha_upload.py' in output or 'pc_upload.py' in output)
+
+
+def slow_lane_status(slot):
+    """Explain a slot that is intentionally left unclaimed by the size gate.
+
+    The runner already refuses work that cannot finish within its measured
+    upload budget.  Expose that decision in the task center instead of making
+    the lane look like a broken idle worker.  This is read-only telemetry; it
+    does not change the dispatch gate.
+    """
+    try:
+        pool = os.environ.get('EMBYTG_TG_POOL', '/opt/embytg-runner/config/tg_pool.json')
+        with open(pool, encoding='utf-8') as fh:
+            data = json.load(fh)
+        node = (data.get('nodes') or {}).get(str(int(slot))) or {}
+        mbps = float(node.get('mbps') or node.get('last_mbps') or 0)
+        budget = float(os.environ.get('EMBYTG_LANE_UPLOAD_BUDGET_SEC', '6000'))
+        margin = float(os.environ.get('EMBYTG_UPLOAD_BUDGET_MARGIN', '0.8'))
+        minimum = float(os.environ.get('EMBYTG_MIN_VIABLE_JOB_GB', '0.25'))
+        cap = mbps * max(60.0, budget) * margin / 1000.0
+        if mbps > 0 and cap < minimum:
+            reason = str(node.get('last_err') or 'session_too_slow')
+            return dict(mbps=mbps, cap=cap, reason=reason)
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        pass
+    return None
 
 
 PHASES = {'download':'下载前', 'upload':'上传前', 'retry':'重传前', 'finish':'登记前'}
@@ -219,6 +246,12 @@ def report(database,params):
                     run='', title='', episode='', heartbeat='missing', heartbeat_label='无心跳',
                     lease_expires=0, lease_seconds=0, done=0, total=0, updated=0,
                     stages=[], evidence='当前没有有效 job_claim')
+        slow = slow_lane_status(number)
+        if slow:
+            item.update(state='attention', state_label='保护性空闲', phase='慢速保护，等待合适任务',
+                        phase_code='session-too-slow', phase_source='上传速度闸门',
+                        evidence='未领取：实测 %.3f MB/s，单集上限 %.2f GB（%s）'
+                                 % (slow['mbps'], slow['cap'], slow['reason']))
         if claim:
             ident, expires = claim['run_id'], claim['ts'] + claim['ttl']
             job = jobs_by_run.get(ident) or {}
