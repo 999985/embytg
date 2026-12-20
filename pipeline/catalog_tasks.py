@@ -257,6 +257,29 @@ def report(database,params):
             job = jobs_by_run.get(ident) or {}
             stages = slot_stage_map.get(ident) or []
             last = stages[-1] if stages else {}
+            # The task ledger is the authoritative control-plane phase while
+            # a runner is between claim and its first manifest.  Previously a
+            # fresh heartbeat with no shard manifest fell straight through to
+            # “等待获取来源”, which hid the fact that the source download was
+            # already running.  Read it here so every slot exposes the same
+            # detailed phase model, including pre-upload acquisition.
+            task_state = ''
+            task_op = ''
+            try:
+                # ``task`` belongs to the operational database opened by
+                # reader(), while ``connection`` is the journal used for
+                # task-center controls.  Querying the latter silently made
+                # this phase fallback ineffective because it has no task
+                # table.
+                with reader(database) as task_source:
+                    task_source.row_factory = sqlite3.Row
+                    task_row = task_source.execute(
+                        'select state,op from task where run_id=? order by updated_at desc limit 1',
+                        (ident,)).fetchone()
+                if task_row:
+                    task_state, task_op = str(task_row['state'] or ''), str(task_row['op'] or '')
+            except sqlite3.Error:
+                pass
             heartbeat = gha_state.hb_state(ident)
             labels = {'fresh':'心跳正常','stale':'心跳过期','missing':'心跳缺失'}
             remaining = max(0, int(expires-now))
@@ -284,6 +307,10 @@ def report(database,params):
                     inferred_phase, inferred_code, phase_source = '上传中（分片进度）', 'uploading', '上传清单'
                 elif job.get('total') and job.get('done', 0) >= job.get('total', 0):
                     inferred_phase, inferred_code, phase_source = '上传完成，等待核验/登记', 'uploaded', '上传清单'
+                elif task_state == 'downloading':
+                    inferred_phase, inferred_code, phase_source = '获取来源（下载中）', 'downloading', '任务状态与心跳'
+                elif task_state == 'uploaded':
+                    inferred_phase, inferred_code, phase_source = '上传完成，等待核验/登记', 'uploaded', '任务状态'
                 elif heartbeat == 'fresh':
                     inferred_phase, inferred_code, phase_source = '已领取，等待获取来源', 'claimed', '心跳与领取记录'
                 else:

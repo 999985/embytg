@@ -677,9 +677,27 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_error(400)
             return
         con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=10)
-        row = con.execute("select poster from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone()
-        con.close()
+        work = int((qs.get("work") or ["0"])[0] or 0)
+        row = None
+        # work_catalog is the canonical complete catalogue.  A work id is
+        # supplied by the library/detail pages so local poster paths are
+        # resolved even when the legacy catalog row is absent or stale.
+        if work:
+            try:
+                row = con.execute("select poster from work_catalog where work_id=?", (work,)).fetchone()
+            except sqlite3.OperationalError:
+                row = None
+        if not row:
+            row = con.execute("select poster from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone()
         rel = (row[0] or "") if row else ""
+        poster_key = ""
+        if not rel and work:
+            try:
+                key_row = con.execute("select poster_key from work_catalog where work_id=?", (work,)).fetchone()
+                poster_key = (key_row[0] or "") if key_row else ""
+            except sqlite3.OperationalError:
+                poster_key = ""
+        con.close()
         # 2026-12-09：三种情况都要能出图
         #   ① local: 且文件在 → 直接吐（最快）
         #   ② local: 但文件名变了（改名批次后 catalog 里的路径是旧的）→ 同目录按 tmdb 找一次
@@ -701,6 +719,13 @@ class H(http.server.SimpleHTTPRequestHandler):
         elif rel.startswith("/"):
             self.send_response(302)
             self.send_header("Location", "https://image.tmdb.org/t/p/w342" + rel)
+            self.send_header("Cache-Control", "max-age=86400")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        elif poster_key:
+            self.send_response(302)
+            self.send_header("Location", "https://image.theotherdb.org/w500/" + poster_key)
             self.send_header("Cache-Control", "max-age=86400")
             self.send_header("Content-Length", "0")
             self.end_headers()
