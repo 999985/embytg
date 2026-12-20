@@ -4515,8 +4515,15 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
     # 白烧 2-3 次搜索。实测 no_job 一次试 30 条，这类空转占了搜索量的大头。
     # 现在：点名源不可用 → 零成本跳过，不冷藏，下一轮它回来了自然就做。
     _hint_label = item.get("source_label")
+    _pc_hint_fallback = (os.environ.get("EMBYTG_WORKER") == "pc-bot")
     if _hint_label and _hint_label not in set(allowed):
-        return None, "hint_source_busy"
+        # PC has an independent egress. A queue hint can be stale or tied to
+        # a source cooling on another egress; let PC search the currently
+        # allowed sources instead of discarding the whole series.
+        if _pc_hint_fallback:
+            _hint_label = None
+        else:
+            return None, "hint_source_busy"
     # 2026-11-30（E239）：这个源对这部剧已明确"没有集"（E233 停泊过）。
     # E233 的停泊键是 video_id（= crc32(源|series_id)），同一部剧换个源就是
     # 另一个 id，于是会绕开冷却再搜一次。这里按 (tmdb, 源) 再挡一层，零请求。
@@ -4543,7 +4550,8 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
             sources = SP.resolve_series_all(
                 g, item["series"], exclude=HARD_EXCLUDE, max_hosts=_pick_max_hosts(),
                 year=item.get("year", 0), order_labels=allowed,
-                hint=(item.get("source_label"), item.get("source_series_id")),
+                hint=((_hint_label, item.get("source_series_id"))
+                      if _hint_label else (None, None)),
                 stats=_sstat, tmdb=item.get("tmdb") or 0)
     finally:
         GS.charge_guard(g)
