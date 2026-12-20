@@ -5713,7 +5713,29 @@ def main():
                         if str(item.get('tmdb')) in _series_priority_targets
                         or any(f"{item.get('tmdb')}:{item.get('season')}:{ep}" in _forced_fill_keys
                                for ep in item.get('missing') or [])]
+        # Save the already-batched resident candidates before the fairness
+        # marker is applied.  Re-reading the queue file here would race its
+        # atomic rebuild and could reintroduce stale, unfiltered entries.
+        _keep_candidates = list(items) if _kall else []
         items, sweep_keys, seen = sweep_pending(items, sweep_path, max_bytes)
+        # A complete local _keep file is already downloaded and only needs
+        # Telegram upload.  It must bypass the per-worker fairness marker:
+        # the marker may have been written before the file was staged, and
+        # retaining it would make the ready buffer report stocked forever
+        # while no runner can consume it.
+        if _keep_candidates:
+            _keep_items = [x for x in _keep_candidates if item_keep_eps(x, _kall)]
+            _keep_keys = {sweep_key(x) for x in _keep_items}
+            if _keep_keys:
+                _keep_ids = {sweep_key(x) for x in _keep_items}
+                # Put ready bytes at the front.  Appending them after the
+                # unscanned queue defeats the bypass because max_attempts is
+                # consumed by those ordinary candidates first.
+                items = _keep_items + [x for x in items
+                                       if sweep_key(x) not in _keep_ids]
+                seen.difference_update(_keep_keys)
+                print("fill: _keep 条目绕过旧公平标记 %d 条" % len(_keep_keys),
+                      file=sys.stderr, flush=True)
         if forced_items:
             forced_ids = {id(item) for item in forced_items}
             items = forced_items + [item for item in items if id(item) not in forced_ids]
