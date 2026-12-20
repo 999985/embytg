@@ -483,19 +483,27 @@ def report(database,params):
                 task_op = str(task_row['op'] or '')
         except sqlite3.Error:
             pass
+        pc_terminal = last.get('stage') in {'manifest_verified','registered','verified','indexed',
+                                             'download_stage_failed','upload_failed','closed','cancelled'}
         pc_phase = {
             'pc-uploading': ('上传中', '上传进程'),
             'pc-downloading': ('下载中', '下载进程'),
             'pc-scanning': ('扫描候选', 'PC loop 日志'),
         }.get(pc_reason)
-        if not pc_phase and task_state == 'downloading' and task_op == 'upload':
+        if pc_terminal:
+            # The event ledger is authoritative during finish_async cleanup;
+            # a stale pc-scanning heartbeat must not hide a registered result.
+            pc_phase = (last.get('label') or catalog_v2.STAGES.get(last.get('stage'), last.get('stage') or '已完成'),
+                        '事件账本')
+        elif not pc_phase and task_state == 'downloading' and task_op == 'upload':
             pc_phase = ('上传中', '任务状态')
         pc_label = pc_phase[0] if pc_phase and heartbeat == 'fresh' else ('上传中' if heartbeat == 'fresh' and total else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'))
         pc_phase_text = pc_phase[0] if pc_phase else ('上传中（分片进度）' if total and done < total else last.get('label') or '已领取，等待上传')
         pc_source = pc_phase[1] if pc_phase else ('上传清单' if total else '心跳与领取记录')
-        pc_code = {'pc-uploading':'uploading','pc-downloading':'downloading','pc-scanning':'pc-scanning'}.get(pc_reason)
-        pc_item.update(state='running' if heartbeat == 'fresh' else 'attention',
-                       state_label=pc_label,
+        pc_code = (last.get('stage') if pc_terminal else
+                   {'pc-uploading':'uploading','pc-downloading':'downloading','pc-scanning':'pc-scanning'}.get(pc_reason))
+        pc_item.update(state='cleanup' if pc_terminal else ('running' if heartbeat == 'fresh' else 'attention'),
+                       state_label='已完成，领取记录待清理' if pc_terminal else pc_label,
                        phase=pc_phase_text,
                        phase_code=pc_code or last.get('stage') or pc_reason or 'claimed', phase_source=pc_source,
                        run=ident, title=job.get('title') or pc_item.get('title') or 'PC bot 任务', episode=job.get('episode') or pc_item.get('episode') or '',
