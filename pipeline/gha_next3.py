@@ -5544,6 +5544,9 @@ def main():
     # 冷却条目对 try_new 是免费的，但它们把尝试次数吃光了，
     # 等于用 30 次机会去证明"这一段都在冷却"。直接过滤掉。
     # 2026-11-14（E074）：按集失败退避 —— 下不动的集别反复喂给 lane。
+    # A complete local _keep file is already downloaded; it must bypass this
+    # source-failure cooldown or the ready buffer can never be uploaded.
+    _keep_cooldown_eps = keep_resident_eps(slot=_kslot) if a.lane == 'fill' and keep_allowed(_kslot) else set()
     _epbad = GS.episode_blocked_set()
     _forced_fill_keys = {key for key, state in controls.items()
                          if state.get('action') == 'fill' and ':' in str(key)} if _qkind == 'fill' else set()
@@ -5551,6 +5554,7 @@ def main():
         _before = len(items)
         items = [x for x in items
                  if str(x.get("key") or x.get("video_id")) not in _epbad
+                 or item_keep_eps(x, _keep_cooldown_eps)
                  or any(f"{x.get('tmdb')}:{x.get('season')}:{ep}" in _forced_fill_keys
                         for ep in x.get('missing') or [])]
         if len(items) != _before and os.environ.get("GHA_DEBUG"):
@@ -5901,7 +5905,11 @@ def main():
         # 永远匹配不到，同一集照样被领走。先按原文精确判，再按 (tmdb,s,e) 归一判。
         _manual_fill = (a.lane == 'fill' and
                         f"{job.get('tmdb')}:{job.get('season')}:{job.get('ep')}" in _forced_fill_keys)
-        if not _manual_fill and (_jk in GS.episode_blocked_set() or GS.episode_blocked_canonical(_jk)):
+        # A local _keep job has already paid the source download cost and
+        # needs only upload.  Source failure backoff must not discard it at
+        # this final gate; otherwise it is filtered after make_keep_job has
+        # explicitly selected it.
+        if not job.get("from_keep") and not _manual_fill and (_jk in GS.episode_blocked_set() or GS.episode_blocked_canonical(_jk)):
             skip_reasons["ep_backoff"] = skip_reasons.get("ep_backoff", 0) + 1
             continue
         # 2026-11-15：**落 claim 前最后一道闸 —— TMDB 锚点必须真实存在。**
