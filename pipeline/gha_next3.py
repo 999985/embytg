@@ -5807,6 +5807,9 @@ def main():
         # marker is applied.  Re-reading the queue file here would race its
         # atomic rebuild and could reintroduce stale, unfiltered entries.
         _keep_candidates = list(items) if _kall else []
+        if a.lane == 'fill' and _kslot == 2:
+            items = order_fill_for_size(items, max_bytes, _kall, _forced_fill_keys,
+                                        _series_priority_targets)
         items, sweep_keys, seen = sweep_pending(items, sweep_path, max_bytes)
         # A complete local _keep file is already downloaded and only needs
         # Telegram upload.  It must bypass the per-worker fairness marker:
@@ -5837,9 +5840,6 @@ def main():
     items = catalog_controls.prioritize(items, controls, lambda item:
         (str(item.get('tmdb')) in _series_priority_targets
          or not _aset or item.get('source_label') in _aset or item_keep_eps(item, _kall)))
-    if a.lane == 'fill' and _kslot == 2:
-        items = order_fill_for_size(items, max_bytes, _kall, _forced_fill_keys,
-                                     _series_priority_targets)
     if sweep_path:
         # Sweep markers are per-worker fairness state. The old fixed cap of 12
         # made a slow remote slot stop after twelve stale/no-source entries,
