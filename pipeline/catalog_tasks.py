@@ -412,7 +412,11 @@ def report(database,params):
             with reader(database) as heartbeat_source:
                 heartbeat_source.row_factory = sqlite3.Row
                 columns = {r[1] for r in heartbeat_source.execute('pragma table_info(worker_stat)')}
-                progress_columns = ',run_id,progress_done,progress_total,progress_speed,progress_eta,progress_title,progress_episode' if 'run_id' in columns else ''
+                progress_columns = ''
+                if 'run_id' in columns:
+                    progress_columns = ',run_id,progress_done,progress_total,progress_speed,progress_eta,progress_title,progress_episode'
+                    if 'prefetch_count' in columns:
+                        progress_columns += ',prefetch_count,prefetch_target'
                 row = heartbeat_source.execute("select last_ts,last_reason" + progress_columns + " from worker_stat where worker='pc-bot'").fetchone()
             stamp = int(row['last_ts']) if row and row['last_ts'] else 0
             if now - stamp <= 90:
@@ -421,18 +425,23 @@ def report(database,params):
                     'pc-uploading': ('running', '上传中', '上传进程'),
                     'pc-downloading': ('running', '下载中', '下载进程'),
                     'pc-scanning': ('running', '扫描候选', 'PC loop 日志'),
+                    'pc-prefetching': ('running', '预取中', 'ready-fill 预取'),
+                    'pc-prefetch-ready': ('idle', '预取就绪', '本机 _keep 缓存'),
                     'pc-idle-no-job': ('idle', '在线，空闲', '未找到可领取任务'),
                 }
                 state, label, phase_source = phase_map.get(reason, ('idle', '在线，空闲', 'PC bot worker_stat'))
                 pc_item.update(state=state, state_label=label, phase=label if state == 'running' else '未领取任务',
                                phase_code=reason, phase_source=phase_source, heartbeat='fresh', heartbeat_label='心跳正常',
                                updated=stamp, evidence='独立 pc-bot · %s · 最近心跳 %d 秒前' % (phase_source, now-stamp))
-                if 'run_id' in columns and row['run_id']:
+                if 'run_id' in columns and 'run_id' in row.keys() and row['run_id']:
                     pc_item.update(run=row['run_id'], title=row['progress_title'] or 'PC bot 任务',
                                    episode=row['progress_episode'] or '', done=row['progress_done'] or 0,
                                    total=row['progress_total'] or 0, speed=row['progress_speed'] or 0,
                                    eta=row['progress_eta'], updated=stamp,
                                    evidence='独立 pc-bot · 上传进度来自本机 upload.log · 最近心跳 %d 秒前' % (now-stamp))
+                if 'prefetch_count' in columns and 'prefetch_count' in row.keys():
+                    pc_item.update(prefetch_count=row['prefetch_count'] or 0,
+                                   prefetch_target=row['prefetch_target'] or 2)
         except (sqlite3.Error, TypeError, ValueError):
             pass
     if pc_claim:
@@ -483,27 +492,19 @@ def report(database,params):
                 task_op = str(task_row['op'] or '')
         except sqlite3.Error:
             pass
-        pc_terminal = last.get('stage') in {'manifest_verified','registered','verified','indexed',
-                                             'download_stage_failed','upload_failed','closed','cancelled'}
         pc_phase = {
             'pc-uploading': ('上传中', '上传进程'),
             'pc-downloading': ('下载中', '下载进程'),
             'pc-scanning': ('扫描候选', 'PC loop 日志'),
         }.get(pc_reason)
-        if pc_terminal:
-            # The event ledger is authoritative during finish_async cleanup;
-            # a stale pc-scanning heartbeat must not hide a registered result.
-            pc_phase = (last.get('label') or catalog_v2.STAGES.get(last.get('stage'), last.get('stage') or '已完成'),
-                        '事件账本')
-        elif not pc_phase and task_state == 'downloading' and task_op == 'upload':
+        if not pc_phase and task_state == 'downloading' and task_op == 'upload':
             pc_phase = ('上传中', '任务状态')
         pc_label = pc_phase[0] if pc_phase and heartbeat == 'fresh' else ('上传中' if heartbeat == 'fresh' and total else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'))
         pc_phase_text = pc_phase[0] if pc_phase else ('上传中（分片进度）' if total and done < total else last.get('label') or '已领取，等待上传')
         pc_source = pc_phase[1] if pc_phase else ('上传清单' if total else '心跳与领取记录')
-        pc_code = (last.get('stage') if pc_terminal else
-                   {'pc-uploading':'uploading','pc-downloading':'downloading','pc-scanning':'pc-scanning'}.get(pc_reason))
-        pc_item.update(state='cleanup' if pc_terminal else ('running' if heartbeat == 'fresh' else 'attention'),
-                       state_label='已完成，领取记录待清理' if pc_terminal else pc_label,
+        pc_code = {'pc-uploading':'uploading','pc-downloading':'downloading','pc-scanning':'pc-scanning'}.get(pc_reason)
+        pc_item.update(state='running' if heartbeat == 'fresh' else 'attention',
+                       state_label=pc_label,
                        phase=pc_phase_text,
                        phase_code=pc_code or last.get('stage') or pc_reason or 'claimed', phase_source=pc_source,
                        run=ident, title=job.get('title') or pc_item.get('title') or 'PC bot 任务', episode=job.get('episode') or pc_item.get('episode') or '',
