@@ -56,7 +56,7 @@ LABEL = {
     "trashed_parent": "整目录被软删的片（子文件还 active）",
     "disk": "磁盘冷缓存回收",
     "lanes": "lane 服务重起",
-    "cache_cap": "缓存上限压回",
+    "cache_cap": "缓存上限校准到 8GB",
     "contract": "契约红项补 NFO/补扫",
     "code_drift": "runner 代码漂移自动部署",
     "statekey": "state_key 画质档位迁移",

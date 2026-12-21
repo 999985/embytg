@@ -474,7 +474,7 @@ def fix_lanes(apply):
     return out
 
 
-# ── 5. teldrive 缓存上限被改大 → 压回 6G ─────────────────────────
+# ── 5. teldrive 缓存上限超过 8GB → 压回 8GB ─────────────────────
 def fix_cache_cap(apply):
     out = {"name": "cache_cap", "found": [], "fixed": [], "blocked": []}
     cfgp = "/opt/embytg/config/config.toml"
@@ -484,14 +484,14 @@ def fix_cache_cap(apply):
         return out
     import re
     m = re.search(r'max-size\s*=\s*"(\d+)GB"', txt)
-    if not m or int(m.group(1)) <= 6:
+    if not m or int(m.group(1)) <= 8:
         return out
     out["found"].append({"current": m.group(1) + "GB"})
     if apply:
-        txt = txt.replace(m.group(0), 'max-size = "6GB"')
+        txt = txt.replace(m.group(0), 'max-size = "8GB"')
         open(cfgp, "w", encoding="utf-8").write(txt)
         subprocess.run(["docker", "restart", "teldrive"], capture_output=True, timeout=180)
-        out["fixed"].append("6GB")
+        out["fixed"].append("8GB")
     return out
 
 
