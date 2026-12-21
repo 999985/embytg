@@ -652,6 +652,19 @@ def movie_dup_key(path):
     return key, ql
 
 
+def teldrive_manage_verdict(disc, pend, ageh, trash):
+    """6.58 teldrive 管理会话判据：近 48h 无 River 丢弃 且 deletion_pending 最老 <48h。"""
+    ok = disc == 0 and ageh < 48
+    if ok:
+        msg = ("48h 丢弃 %d 条；deletion_pending %d（最老 %dh）；trashed %d"
+               % (disc, pend, ageh, trash))
+    else:
+        msg = ("River 丢弃 %d 条/48h，deletion_pending %d（最老 %dh），trashed %d → "
+               "teldrive TG 管理会话未授权，需人工在 teldrive 重登（手机码）"
+               % (disc, pend, ageh, trash))
+    return ok, msg
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
@@ -2282,6 +2295,36 @@ select count(*) from tree
             line(None, "分片完整性", "psql 无输出")
     except Exception as _e:
         line(None, "分片完整性", str(_e)[:60])
+
+    # 6.58) teldrive 管理会话（2026-12-21）
+    # 事故：teldrive 的 Telegram 用户会话（sessions.telegram_session，账号 7582337469）
+    # 未授权 → River 后台任务 teldrive_purge_pending_files / teldrive_cleanup_uploads /
+    # teldrive_cleanup_orphaned_telegram_parts 每 12h 丢弃一次，回收站与待删分片只进不出。
+    # 读/上传走 bot 与 api_key 不受影响，所以 6.55/6.56 全绿而字节永不释放。
+    # 判据：近 48h 有 discarded，或 deletion_pending 最老 >48h（正常 12h 内清完）。
+    sec("6.58) teldrive 管理会话")
+    try:
+        _q58 = ("select "
+                "(select count(*) from river_job where state='discarded' and kind in "
+                "('teldrive_purge_pending_files','teldrive_cleanup_uploads',"
+                "'teldrive_cleanup_orphaned_telegram_parts') "
+                "and created_at > now() - interval '48 hours'), "
+                "(select count(*) from files where status='deletion_pending'), "
+                "(select coalesce(max(extract(epoch from (now()-updated_at))/3600),0)::int "
+                "from files where status='deletion_pending'), "
+                "(select count(*) from files where status='trashed');")
+        _r58 = subprocess.run(["docker", "exec", "teldrive-postgres", "psql", "-U", "teldrive",
+                               "-d", "teldrive", "-t", "-A", "-F", "|", "-c", _q58],
+                              capture_output=True, text=True, timeout=60)
+        _p58 = (_r58.stdout or "").strip().split("|")
+        if len(_p58) == 4:
+            _ok58, _msg58 = teldrive_manage_verdict(
+                int(_p58[0]), int(_p58[1]), int(_p58[2]), int(_p58[3]))
+            line(_ok58, "管理会话", _msg58)
+        else:
+            line(None, "管理会话", "psql 无输出")
+    except Exception as _e:
+        line(None, "管理会话", str(_e)[:60])
 
     # 6.6) 文件名画质一致性（2026-11-26 E214）
     # 事故形状：手工换片时按「高度 804」把 1920x804 写成 720p，而项目判据是
