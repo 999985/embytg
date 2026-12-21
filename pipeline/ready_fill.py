@@ -14,6 +14,23 @@ from pathlib import Path
 PIPE = Path('/opt/embytg/pipeline')
 ROOT = Path('/opt/embytg-runner')
 
+# Old retry files remain usable by an explicitly matching upload, but must not
+# keep the warm prefetch buffer permanently full.
+READY_STALE_SEC = max(3600, int(os.environ.get('READY_PREFETCH_STALE_H', '12')) * 3600)
+
+def fresh_keep_files(keep):
+    now = time.time()
+    result = []
+    for entry in keep.iterdir():
+        if not entry.is_file() or entry.name.startswith('.'):
+            continue
+        try:
+            if now - entry.stat().st_mtime <= READY_STALE_SEC:
+                result.append(entry)
+        except OSError:
+            continue
+    return result
+
 
 def release(run):
     import gha_state
@@ -69,7 +86,7 @@ def prepare(number):
     # claim another episode and wait on the source again.  Refill immediately
     # after one file is consumed so ordinary claims can choose a local file.
     target = max(1, int(os.environ.get('READY_PREFETCH_TARGET', '3')))
-    ready_files = [entry for entry in keep.iterdir() if entry.is_file()]
+    ready_files = fresh_keep_files(keep)
     if len(ready_files) >= target:
         return f'stocked_{len(ready_files)}/{target}'
     try:
@@ -125,7 +142,7 @@ def prepare(number):
         name = job.get('name') or ''
         if not name or Path(name).name != name or int(job.get('size') or 0) <= 0:
             return 'invalid'
-        if any(entry.name == name for entry in keep.iterdir()):
+        if any(entry.name == name for entry in keep.iterdir() if entry.is_file()):
             return 'already_stocked'
         with tempfile.TemporaryDirectory(dir=base, prefix='.ready-') as directory:
             folder = Path(directory)
@@ -144,7 +161,7 @@ def prepare(number):
             if not actual.get('actual_quality') or media.stat().st_size != int(job['size']):
                 return 'mismatch'
             os.link(media, keep / actual['name'])
-            return f'ready_{len([entry for entry in keep.iterdir() if entry.is_file()])}/{target}'
+            return f'ready_{len(fresh_keep_files(keep))}/{target}'
     finally:
         if payload.get('job'):
             control(['python3', 'ready_fill.py', '--release', run], remote)
