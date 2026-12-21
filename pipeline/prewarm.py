@@ -28,7 +28,10 @@ import urllib.request as ur
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIPE = HERE
-HEAD_MB = 32
+HEAD_MB = 16
+# 2026-12-21：32→16。read-ahead 降到 16MiB 后实测一集预热实占 ~48MB（请求 16MB + 读前 16MiB + 跨块补齐），
+# 6GB 缓存能装 ~125 集（此前 32MB 请求实占 78MB，只装 ~77 集）。
+# 起播只需要 moov + 首段，16MB 对 1080p/4K 都是十几秒的缓冲。
 # E695(2026-12-17)：非 faststart 的 mp4 索引(moov)在文件尾 —— 播放器起播必须先读尾块，
 # 只预热头部对它们无效（实测尾 1MB 冷读 0.83MB/s、头 40MB/s）。故对这类片补预热尾部。
 MP4_EXTS = ('.mp4', '.mov', '.m4v')
