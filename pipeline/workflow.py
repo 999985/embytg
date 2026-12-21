@@ -187,10 +187,16 @@ def claim(con, job, now=None, actor='gha_next3', resume=False, managed=False):
     job = dict(job, run_id=run_id, lane=job.get('lane') or lane, status='running')
     job.setdefault('ts', now)
     with core.atomic(con):
-        rollout.require(con, job.get('tmdb'), 'platform' if managed else 'legacy', now)
         previous = con.execute('select * from task_run where run_id=?', (run_id,)).fetchone()
         if previous and not resume:
+            if previous['released_at'] is not None:
+                raise core.BadTransition('run_id already used')
+            existing = core.get_task(con, previous['task_key'])
+            if (existing and existing['state'] in ('claimed', 'downloading')
+                    and existing['run_id'] == run_id):
+                return previous['task_key'], False
             raise core.BadTransition('run_id already used')
+        rollout.require(con, job.get('tmdb'), 'platform' if managed else 'legacy', now)
         if job.get('tmdb') and job.get('ep') is not None:
             identity_tuple = (int(job['tmdb']), int(job.get('season') or 0), int(job['ep']))
             if lane != 'rename' and identity_tuple in scheduler_store.blocked_episodes(con, now):
@@ -202,6 +208,12 @@ def claim(con, job, now=None, actor='gha_next3', resume=False, managed=False):
             if other:
                 raise core.BadTransition('Episode in progress: %s' % other['task_key'])
         key = identity(lane, job)
+        existing_run = con.execute(
+            'select task_key,released_at from task_run where run_id=?', (run_id,)).fetchone()
+        if existing_run and not resume:
+            if existing_run['task_key'] == key:
+                raise core.BadTransition('Run ID already owns this task')
+            raise core.BadTransition('Run ID belongs to another task')
         parsed = core.parse_key(key)
         if not parsed:
             raise ValueError('Invalid media identity')
@@ -250,6 +262,15 @@ def claim(con, job, now=None, actor='gha_next3', resume=False, managed=False):
             raise core.BadTransition('Resolve a series to an episode before claiming')
         if task['lane'] == 'pc':
             raise core.BadTransition('PC task is owned by the local transfer queue')
+        if (actor == 'backfill_claims' and task['state'] == 'failed'
+                and job.get('source_label') == 'local_keep' and task['run_id']):
+            prior = con.execute('select payload from task_run where run_id=?',
+                                (task['run_id'],)).fetchone()
+            prior_job = json.loads(prior['payload']) if prior else {}
+            if str(prior_job.get('worker') or '').startswith('ready-'):
+                core.requeue(con, key, actor='backfill_claims',
+                             reason='resume_prefetch_reservation_for_local_upload', now=now)
+                task = core.get_task(con, key)
         if task['state'] != 'discovered' and not (
                 actor == 'backfill_claims' and task['run_id'] == run_id
                 and task['state'] in ('claimed', 'downloading')):

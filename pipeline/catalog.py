@@ -18,6 +18,7 @@ EMOS /video 的模型其实很简单：
   python3 catalog.py --stats           # 看目录规模
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -31,6 +32,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 DB = os.path.join(HERE, "tg.db")
 LANGS = ("zh-CN", "en-US")
+
+
+def digest(value):
+    """Return a stable, opaque identifier for telemetry keys."""
+    return hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:32]
+
+
+def encode(value):
+    """Encode a compact JSON payload for internal catalog telemetry."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 SCHEMA = """
 create table if not exists catalog(

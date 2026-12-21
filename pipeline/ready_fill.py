@@ -7,6 +7,7 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -47,18 +48,24 @@ def release(run):
         db.row_factory = sqlite3.Row
         db.execute('begin immediate')
         path, job = gha_state.find_claim(run)
-        if path and job.get('worker') == run and job.get('lane') == 'fill':
-            row = db.execute('select task_key,released_at from task_run where run_id=?', (run,)).fetchone()
-            if row and row['released_at'] is None:
-                task = EC.get_task(db, row['task_key'])
-                if task and task['state'] in ('claimed', 'downloading') and task.get('run_id') == run:
+        row = db.execute('select task_key,released_at,lane from task_run where run_id=?', (run,)).fetchone()
+        task = EC.get_task(db, row['task_key']) if row and row['lane'] == 'fill' else None
+        claim_matches = bool(path and job.get('worker') == run and job.get('lane') == 'fill')
+        task_matches = bool(task and task.get('run_id') == run and task.get('worker') == run)
+        if claim_matches or task_matches:
+            if task_matches:
+                if row and row['released_at'] is None and task['state'] in ('claimed', 'downloading'):
                     workflow.transition(db, run, 'cancelled', 'ready_fill',
                                         reason='prefetch_finished_release_claim')
                     EC.requeue(db, row['task_key'], actor='ready_fill',
                                reason='prefetch_finished_release_claim')
-                elif task and task['state'] in ('uploaded', 'indexed'):
+                elif task['state'] == 'failed':
+                    EC.requeue(db, row['task_key'], actor='ready_fill',
+                               reason='prefetch_failed_reservation_release')
+                elif row and row['released_at'] is None and task['state'] in ('uploaded', 'indexed'):
                     workflow.release(db, run)
-            gha_state.release_claim(path)
+            if claim_matches:
+                gha_state.release_claim(path)
         db.execute('delete from job_claim where worker=? and run_id=?', (run, run))
 
 
@@ -169,7 +176,8 @@ def prepare(number):
     run = f'ready-{number}-{secrets.token_hex(8)}'
     command = ['env', 'EMBYTG_EXTERNAL=1', f'EMBYTG_WORKER={run}',
                f'EMBYTG_RUN_SLOT={number}', f'EMBYTG_SWEEP_OWNER={run}',
-               *(['GHA_SWEEP_MAX_ATTEMPTS=500'] if number == 2 else []),
+               *(['GHA_SWEEP_MAX_ATTEMPTS=30', 'EMBYTG_MIN_VIABLE_JOB_GB=0.05']
+                 if number == 2 else []),
                'EMBYTG_IGNORE_HEALTH=1', 'EMBYTG_SKIP_HIGHER=fill,upgrade,upgrade2',
                'python3', 'gha_next3.py', '--run-id', run, '--lane', 'fill',
                # A normal runner may hold the fill scan lock while it is
@@ -177,7 +185,7 @@ def prepare(number):
                # prefetch pipeline alive; returning `busy` after two seconds
                # left every slot with a single stale _keep file.
                '--lock-wait', '30' if os.environ.get('EMBYTG_PREFETCH_CONTROL_REMOTE') == '1' else '900',
-               '--max-attempts', ('500' if number == 2 else '120'),
+               '--max-attempts', ('30' if number == 2 else '120'),
                '--claim-ttl', '3600', '--max-size-gb', f'{cap:.3f}']
     payload = {}
     try:

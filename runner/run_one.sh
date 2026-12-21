@@ -413,6 +413,12 @@ for L in $LANES_ORDER; do
   [ "$L" = "new4" ] && MAX_ATTEMPTS=30
   [ "$L" = "new5" ] && MAX_ATTEMPTS=30
   [ "$L" = "fill" ] && MAX_ATTEMPTS="${EMBYTG_FILL_MAX_ATTEMPTS:-120}"
+  if [ "$SLOT" = "2" ] && [ "$L" = "fill" ]; then
+    # Slot2 is rate-limited to 0.15GB uploads; scanning the regular 0.25GB
+    # floor can never produce work and holds the shared fill lock for minutes.
+    export EMBYTG_MIN_VIABLE_JOB_GB=0.05
+    MAX_ATTEMPTS="${EMBYTG_SLOT2_FILL_MAX_ATTEMPTS:-30}"
+  fi
   [ "$L" = "upgrade2" ] && MAX_ATTEMPTS=300
   SOURCE_ARG=""
   [ -n "$SOURCE_ALLOW" ] && SOURCE_ARG="--source-allow '$SOURCE_ALLOW'"
