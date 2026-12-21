@@ -87,6 +87,16 @@ def prepare(number):
     # after one file is consumed so ordinary claims can choose a local file.
     target = max(1, int(os.environ.get('READY_PREFETCH_TARGET', '3')))
     ready_files = fresh_keep_files(keep)
+    # The measured slow Oracle slot can only finish sub-150MB jobs.  Large
+    # retry caches remain available to exact upload retries, but must not make
+    # its prefetch buffer look full and prevent finding a small executable job.
+    if number == 2:
+        try:
+            small_max = int(float(os.environ.get('READY_PREFETCH_SLOT2_MAX_MB', '150')) * 1000000)
+        except (TypeError, ValueError):
+            small_max = 150_000_000
+        ready_files = [entry for entry in ready_files
+                       if entry.stat().st_size <= small_max]
     if len(ready_files) >= target:
         return f'stocked_{len(ready_files)}/{target}'
     try:
@@ -94,8 +104,15 @@ def prepare(number):
             [base/'venv/bin/python', base/'slow_slot.py', str(number)],
             text=True, stderr=subprocess.DEVNULL, timeout=30).strip().splitlines()[-1]
         if speed_line.startswith('skip'):
-            return 'slow_slot'
-        cap = min(float(speed_line.split()[1]), 8.0) if speed_line.startswith('go ') else 8.0
+            # Slot2 is intentionally slow but can still make progress on very
+            # small episodes. Keep a bounded prefetch path for it instead of
+            # letting the skip gate leave the warm buffer permanently empty.
+            if number == 2:
+                cap = 0.15
+            else:
+                return 'slow_slot'
+        else:
+            cap = min(float(speed_line.split()[1]), 8.0) if speed_line.startswith('go ') else 8.0
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         # PC has no cloud slow-slot probe; its own home egress is governed by
         # the download timeout and local disk guard below.

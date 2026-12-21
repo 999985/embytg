@@ -1,0 +1,214 @@
+import argparse
+import fcntl
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+PIPE = Path('/opt/embytg/pipeline')
+ROOT = Path('/opt/embytg-runner')
+
+# Old retry files remain usable by an explicitly matching upload, but must not
+# keep the warm prefetch buffer permanently full.
+READY_STALE_SEC = max(3600, int(os.environ.get('READY_PREFETCH_STALE_H', '12')) * 3600)
+
+def fresh_keep_files(keep):
+    now = time.time()
+    result = []
+    for entry in keep.iterdir():
+        if not entry.is_file() or entry.name.startswith('.'):
+            continue
+        try:
+            if now - entry.stat().st_mtime <= READY_STALE_SEC:
+                result.append(entry)
+        except OSError:
+            continue
+    return result
+
+
+def release(run):
+    import gha_state
+    if not re.fullmatch(r'ready-[1-7]-[a-f0-9]{16}', run):
+        raise ValueError('invalid reservation')
+    with sqlite3.connect(PIPE / 'tg.db', timeout=10) as db:
+        db.execute('begin immediate')
+        path, job = gha_state.find_claim(run)
+        if path and job.get('worker') == run and job.get('lane') == 'fill':
+            gha_state.release_claim(path)
+        db.execute('delete from job_claim where worker=? and run_id=?', (run, run))
+
+
+def control(args, remote):
+    if remote:
+        import shlex
+        command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+                   '-i', os.environ['ORACLE_KEY'], '-p', os.environ['ORACLE_PORT'],
+                   os.environ['ORACLE_USER']+'@'+os.environ['ORACLE_HOST'],
+                   'cd /opt/embytg/pipeline && '+shlex.join(args)]
+    else:
+        command = args
+    result = subprocess.run(command, cwd=None if remote else PIPE,
+                            capture_output=True, timeout=1400)
+    if result.returncode:
+        detail = (result.stderr or result.stdout or b'').decode('utf-8', 'replace')
+        raise RuntimeError('control rc=%d: %s' % (result.returncode, detail[-600:]))
+    return result.stdout
+
+
+def last_json(raw):
+    result = {}
+    for line in raw.decode('utf-8', 'replace').splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            result = value
+    return result
+
+
+def prepare(number):
+    configured_base = os.environ.get('EMBYTG_RUNNER_BASE')
+    base = Path(configured_base) if configured_base else (Path(f'{ROOT}-{number}') if number > 2 else ROOT)
+    # PC has the data plane locally but no control-plane gha_next3 checkout.
+    # In that mode claim/release stays on Oracle while gha_download runs on PC.
+    remote = base != ROOT or os.environ.get('EMBYTG_PREFETCH_CONTROL_REMOTE') == '1'
+    keep = base / '_keep'
+    keep.mkdir(exist_ok=True)
+    # Keep a small warm buffer per upload slot.  A single prefetched file is
+    # easily mismatched with the next queue decision, leaving the slot to
+    # claim another episode and wait on the source again.  Refill immediately
+    # after one file is consumed so ordinary claims can choose a local file.
+    target = max(1, int(os.environ.get('READY_PREFETCH_TARGET', '3')))
+    ready_files = fresh_keep_files(keep)
+    # The measured slow Oracle slot can only finish sub-150MB jobs.  Large
+    # retry caches remain available to exact upload retries, but must not make
+    # its prefetch buffer look full and prevent finding a small executable job.
+    if number == 2:
+        try:
+            small_max = int(float(os.environ.get('READY_PREFETCH_SLOT2_MAX_MB', '150')) * 1000000)
+        except (TypeError, ValueError):
+            small_max = 150_000_000
+        ready_files = [entry for entry in ready_files
+                       if entry.stat().st_size <= small_max]
+    if len(ready_files) >= target:
+        return f'stocked_{len(ready_files)}/{target}'
+    try:
+        speed_line = subprocess.check_output(
+            [base/'venv/bin/python', base/'slow_slot.py', str(number)],
+            text=True, stderr=subprocess.DEVNULL, timeout=30).strip().splitlines()[-1]
+        if speed_line.startswith('skip'):
+            # Slot2 is intentionally slow but can still make progress on very
+            # small episodes. Keep a bounded prefetch path for it instead of
+            # letting the skip gate leave the warm buffer permanently empty.
+            if number == 2:
+                cap = 0.15
+            else:
+                return 'slow_slot'
+        else:
+            cap = min(float(speed_line.split()[1]), 8.0) if speed_line.startswith('go ') else 8.0
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        # PC has no cloud slow-slot probe; its own home egress is governed by
+        # the download timeout and local disk guard below.
+        cap = min(float(os.environ.get('READY_PREFETCH_CAP_GB', '2.0')), 8.0)
+    if shutil.disk_usage(base).free < 15*2**30 + cap*2**30:
+        return 'disk'
+    # node2 has no local control-plane database; its egress is governed by
+    # the node runner policy, so never block prefetch on a missing tg.db.
+    if not remote and os.getenv('TG_BUDGET_GATE','1') != '0':
+        budget = last_json(subprocess.check_output(
+            [base/'venv/bin/python', base/'budget_gate.py', '--lane', 'fill'],
+            timeout=45,
+        ))
+        if not budget.get('ok') or float(budget.get('claim_cap_gb') or 0) <= 0:
+            return 'budget'
+    run = f'ready-{number}-{secrets.token_hex(8)}'
+    command = ['env', 'EMBYTG_EXTERNAL=1', f'EMBYTG_WORKER={run}',
+               f'EMBYTG_RUN_SLOT={number}', f'EMBYTG_SWEEP_OWNER={run}',
+               'EMBYTG_IGNORE_HEALTH=1', 'EMBYTG_SKIP_HIGHER=fill,upgrade,upgrade2',
+               'python3', 'gha_next3.py', '--run-id', run, '--lane', 'fill',
+               # A normal runner may hold the fill scan lock while it is
+               # choosing or releasing a claim.  Waiting here keeps the
+               # prefetch pipeline alive; returning `busy` after two seconds
+               # left every slot with a single stale _keep file.
+               '--lock-wait', '30' if os.environ.get('EMBYTG_PREFETCH_CONTROL_REMOTE') == '1' else '900',
+               '--max-attempts', '120', '--claim-ttl', '3600',
+               '--max-size-gb', f'{cap:.3f}']
+    payload = {}
+    try:
+        payload = last_json(control(command, remote))
+        if not payload.get('job'):
+            reason = payload.get('reason', 'empty')
+            # Keep the control-plane decision visible.  A prefetcher can be
+            # healthy while a sweep returns scan_pending/source_budget, but
+            # the old loop only printed the short reason and gave no attempt
+            # or skip histogram, making an apparently idle cache impossible
+            # to diagnose.
+            detail = payload.get('detail') or payload.get('skip_reasons') or ''
+            print('prefetch slot=%d reason=%s attempts=%s detail=%s' %
+                  (number, reason, payload.get('attempts', '—'), detail), flush=True)
+            return reason
+        worker = payload['job'].get('worker')
+        job = payload['job']
+        name = job.get('name') or ''
+        if not name or Path(name).name != name or int(job.get('size') or 0) <= 0:
+            return 'invalid'
+        if any(entry.name == name for entry in keep.iterdir() if entry.is_file()):
+            return 'already_stocked'
+        with tempfile.TemporaryDirectory(dir=base, prefix='.ready-') as directory:
+            folder = Path(directory)
+            spec = folder / 'job.json'
+            spec.write_text(json.dumps(payload))
+            env = dict(os.environ, TG_PARTIAL_DIR=str(folder / 'partial'),
+                       TG_MANIFEST_DIR=str(folder / 'manifest'))
+            result = subprocess.run(
+                [base / 'venv/bin/python', base / 'gha_download.py', '--job', spec,
+                 '--out-dir', folder, '--resume', '--skip-resume-scan', '--chunk-mib', '128'],
+                env=env, timeout=1800, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if result.returncode:
+                return f'download_rc_{result.returncode}'
+            actual = json.loads(spec.read_text())['job']
+            media = folder / actual['name']
+            if not actual.get('actual_quality') or media.stat().st_size != int(job['size']):
+                return 'mismatch'
+            os.link(media, keep / actual['name'])
+            return f'ready_{len(fresh_keep_files(keep))}/{target}'
+    finally:
+        if payload.get('job'):
+            control(['python3', 'ready_fill.py', '--release', run], remote)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--release')
+    parser.add_argument('--slot', type=int, choices=range(1, 8))
+    options = parser.parse_args()
+    if options.release:
+        release(options.release)
+    elif options.slot:
+        os.umask(0o077)
+        while True:
+            try:
+                base = Path(os.environ.get('EMBYTG_RUNNER_BASE') or
+                            (f'{ROOT}-{options.slot}' if options.slot > 2 else ROOT))
+                try:
+                    base.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
+                with (base / f'run-ready-{options.slot}.lock').open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    result = prepare(options.slot)
+            except BlockingIOError:
+                time.sleep(10)
+                continue
+            except Exception as error:
+                result = 'error:'+str(error)[:160]
+            print(time.strftime('%F %T'), options.slot, result, flush=True)
+            # Refill a consumed warm file promptly; ready_N/M is healthy too.
+            time.sleep(30 if (result == 'ready' or result.startswith('ready_') or result.startswith('stocked_')) else 120)
