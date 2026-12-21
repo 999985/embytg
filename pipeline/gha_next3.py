@@ -682,11 +682,11 @@ def order_fill_for_size(items, cap_bytes, resident, forced, priority_targets):
                 "select tmdb,rel,size from resource_state where kind='episode' "
                 "and tmdb in (%s) and size>0" % marks, batch)
             for tmdb, rel, size in rows:
-                match = re.search(r'/Season\\s*(\\d+)', str(rel or ''), re.I)
+                match = re.search(r'/Season[ ]*([0-9]+)', str(rel or ''), re.I)
                 if match:
                     season = int(match.group(1))
                 else:
-                    match = re.search(r'[Ss](\\d{1,2})[Ee]\\d{1,4}', str(rel or ''))
+                    match = re.search(r'[Ss]([0-9]{1,2})[Ee][0-9]{1,4}', str(rel or ''))
                     season = int(match.group(1)) if match else 0
                 by_season.setdefault((int(tmdb), season), []).append(int(size))
     finally:
