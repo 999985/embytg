@@ -46,7 +46,7 @@ def landing_head_mb():
     except ValueError:
         return 8
 API = "http://127.0.0.1:8080"
-RESERVE = 8 * 1024 ** 3
+RESERVE = int(os.environ.get("EMBYTG_PREWARM_RESERVE_GB", "15")) * 1024 ** 3
 WARM_COOLDOWN = 90 * 60
 WARM_STATE = os.path.join(PIPE, 'logs', 'prewarm_state.json')
 
@@ -277,7 +277,7 @@ def run(a):
                 print('预热暂停，上传或媒体库扫描已开始，稍后重试')
                 break
             if not disk_ready(a.mb * 1024 ** 2):
-                print('预热暂停，无法确认预热后仍有 8 GiB 可用空间')
+                print('预热暂停，无法确认预热后仍有 15 GB 可用空间')
                 break
             if subprocess.run(['systemctl', 'is-active', '--quiet', 'embytg-readverify.service']).returncode == 0:
                 print('预热暂停，读回验证进行中')
@@ -298,7 +298,7 @@ def run(a):
             print("   [dry] %s" % name[:60])
             continue
         if not disk_ready(head_mb * 1024 ** 2):
-            print('预热暂停，无法确认预热后仍有 8 GiB 可用空间')
+            print('预热暂停，无法确认预热后仍有 15 GB 可用空间')
             break
         good, detail = warm(fid, head_mb)
         if good:
