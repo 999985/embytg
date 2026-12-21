@@ -178,6 +178,24 @@ def fill_source_hint(item):
             priority = json.load(open(os.path.join(HERE, 'config', 'source_priority.json'), encoding='utf-8')) or {}
         except Exception:
             pass
+        # 源索引只给“可能存在”的正向提示；选择时还要看最近预算/失败冷却。
+        # budget 的 label 历史上有冒号/下划线两种写法，统一按两种键读取，
+        # 避免 nhk.wemby.top:1234 被误判成没有健康记录。
+        budget = {}
+        try:
+            with open(os.path.join(HERE, '.gha_src_budget.json'), encoding='utf-8') as fh:
+                budget = (json.load(fh) or {}).get('sources') or {}
+        except Exception:
+            budget = {}
+        def _budget_for(label):
+            keys = [str(label)]
+            if ':' in str(label): keys.append(str(label).replace(':', '_'))
+            if '_' in str(label): keys.append(str(label).replace('_', ':'))
+            for k in keys:
+                if isinstance(budget.get(k), dict):
+                    return budget[k]
+            return {}
+        now = time.time()
         choices = []
         for label, entry in entries.items():
             if not _SP.allows(label, 'fill') or _SP.get(label).get('queue_eligible') is False:
@@ -185,12 +203,18 @@ def fill_source_hint(item):
             sid = entry[0] if isinstance(entry, list) else entry
             if not sid:
                 continue
-            score = priority.get(label, 0)
-            if not isinstance(score, (int, float)):
-                score = 0
-            choices.append((_SP.tier_rank(label), -float(score), str(label), str(sid)))
+            rec = _budget_for(label)
+            if now < float(rec.get('cooldown_until') or 0) or now < float(rec.get('download_cooldown_until') or 0):
+                continue
+            raw_score = priority.get(label, 0)
+            if not isinstance(raw_score, (int, float)):
+                raw_score = 0
+            day = float(rec.get('day') or 0)
+            ok = float(rec.get('ok') or 0)
+            success = ok / day if day > 0 else 0.0
+            choices.append((_SP.tier_rank(label), -success, -float(raw_score), str(label), str(sid)))
         if choices:
-            _tier, _score, label, sid = sorted(choices)[0]
+            _tier, _success, _score, label, sid = sorted(choices)[0]
             item['source_label'] = label
             item['source_series_id'] = sid
     except Exception:

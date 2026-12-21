@@ -579,6 +579,10 @@ if [ "$SELECTED" != "1" ]; then
     # 真正的"没活可干"（no_job / 队列空）才值得睡久一点。
     if [ "$CAPACITY" = "1" ]; then
       sleep 20
+    elif [ "$REASON" = "session_too_slow" ] && [ "$SLOT" = "2" ]; then
+      # Telegram rate-limits slot2. Avoid restarting it every minute while
+      # the session is cooling down and paying the full scan/SSH startup cost.
+      sleep $((120 + RANDOM % 120))
     elif [ "$REASON" = "source_budget" ]; then
       # 2026-11-14：**必须加抖动**。
       # 原来固定 sleep 60，而节流器的槽位周期也是整数分钟 ——
