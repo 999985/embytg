@@ -188,6 +188,7 @@ HARD_EXCLUDE = frozenset()
 PAUSE_FILE = os.path.join(HERE, ".gha_paused")
 CHANNELS_FILE = os.path.join(HERE, ".gha_channels.json")
 CHANNEL_RR = os.path.join(HERE, ".gha_channel_rr")
+CHANNEL_LOCK = os.path.join(HERE, ".gha_channel.lock")
 NEW_DONE = os.path.join(HERE, ".gha_new_done.json")
 
 # E410（2026-12-07 18:40）：**一次目录故障不许升级成两千条 7 天停泊。**
@@ -558,30 +559,32 @@ def choose_store_channel():
     channels, part_limit = channel_pool()
     if not channels:
         return 0, []
-    counts = {}
-    try:
-        rows = A.psql_rows(
-            "select channel_id,count(*) from file_parts group by channel_id;")
-        for line in rows.splitlines():
-            f = line.split("|")
-            if len(f) >= 2:
-                counts[int(f[0])] = int(f[1])
-    except Exception:                                      # noqa: BLE001
+    with open(CHANNEL_LOCK, 'a+', encoding='utf-8') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
         counts = {}
-    usable = [c for c in channels if counts.get(c, 0) < part_limit]
-    if not usable:
-        raise RuntimeError("所有存储频道都接近分片上限，需先加频道")
-    idx = 0
-    try:
-        idx = int(open(CHANNEL_RR, encoding="utf-8").read().strip() or 0)
-    except Exception:                                      # noqa: BLE001
-        idx = 0
-    selected = usable[idx % len(usable)]
-    tmp = CHANNEL_RR + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(str((idx + 1) % len(usable)))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, CHANNEL_RR)
+        try:
+            rows = A.psql_rows(
+                "select channel_id,count(*) from file_parts group by channel_id;")
+            for line in rows.splitlines():
+                f = line.split("|")
+                if len(f) >= 2:
+                    counts[int(f[0])] = int(f[1])
+        except Exception:
+            counts = {}
+        usable = [c for c in channels if counts.get(c, 0) < part_limit]
+        if not usable:
+            raise RuntimeError("所有存储频道都接近分片上限，需先加频道")
+        try:
+            idx = int(open(CHANNEL_RR, encoding="utf-8").read().strip() or 0)
+        except Exception:
+            idx = 0
+        ordered = usable[idx % len(usable):] + usable[:idx % len(usable)]
+        selected = min(ordered, key=lambda cid: counts.get(cid, 0))
+        tmp = CHANNEL_RR + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(str((usable.index(selected) + 1) % len(usable)))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CHANNEL_RR)
     return selected, usable
 
 

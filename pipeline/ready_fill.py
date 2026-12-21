@@ -91,6 +91,23 @@ def last_json(raw):
     return result
 
 
+def write_prefetch_state(base, slot, **changes):
+    path = base / '_prefetch_state.json'
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, ValueError):
+        state = {}
+    current = state.setdefault('slots', {}).setdefault(str(slot), {})
+    current.update(changes)
+    current['slot'] = int(slot)
+    current['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    tmp = path.with_suffix('.json.tmp')
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
+    os.replace(tmp, path)
+
+
 def prepare(number):
     configured_base = os.environ.get('EMBYTG_RUNNER_BASE')
     base = Path(configured_base) if configured_base else (Path(f'{ROOT}-{number}') if number > 2 else ROOT)
@@ -116,6 +133,7 @@ def prepare(number):
         ready_files = [entry for entry in ready_files
                        if entry.stat().st_size <= small_max]
     if len(ready_files) >= target:
+        write_prefetch_state(base, number, status='stocked', ready_files=[entry.name for entry in ready_files], target_slot=number, download_status='idle', verification_status='present')
         return f'stocked_{len(ready_files)}/{target}'
     try:
         speed_line = subprocess.check_output(
@@ -136,6 +154,7 @@ def prepare(number):
         # the download timeout and local disk guard below.
         cap = min(float(os.environ.get('READY_PREFETCH_CAP_GB', '2.0')), 8.0)
     if shutil.disk_usage(base).free < 15*2**30 + cap*2**30:
+        write_prefetch_state(base, number, status='skipped', skip_reason='disk', upload_cap_gb=cap)
         return 'disk'
     # node2 has no local control-plane database; its egress is governed by
     # the node runner policy, so never block prefetch on a missing tg.db.
@@ -145,6 +164,7 @@ def prepare(number):
             timeout=45,
         ))
         if not budget.get('ok') or float(budget.get('claim_cap_gb') or 0) <= 0:
+            write_prefetch_state(base, number, status='skipped', skip_reason='budget', upload_cap_gb=cap)
             return 'budget'
     run = f'ready-{number}-{secrets.token_hex(8)}'
     command = ['env', 'EMBYTG_EXTERNAL=1', f'EMBYTG_WORKER={run}',
@@ -172,10 +192,12 @@ def prepare(number):
             detail = payload.get('detail') or payload.get('skip_reasons') or ''
             print('prefetch slot=%d reason=%s attempts=%s detail=%s' %
                   (number, reason, payload.get('attempts', '—'), detail), flush=True)
+            write_prefetch_state(base, number, status='no_candidate', candidate_set=payload.get('candidates') or [], skip_reason=reason, skip_detail=detail, attempts=payload.get('attempts'), upload_cap_gb=cap, verification_status='pending')
             return reason
         worker = payload['job'].get('worker')
         job = payload['job']
         name = job.get('name') or ''
+        write_prefetch_state(base, number, status='claimed', candidate_set=payload.get('candidates') or [name], selected_candidate=name, estimated_size=int(job.get('size') or 0), source=job.get('source_label') or '', target_slot=number, upload_cap_gb=cap, download_status='pending', verification_status='pending', run_id=run)
         if not name or Path(name).name != name or int(job.get('size') or 0) <= 0:
             return 'invalid'
         if any(entry.name == name for entry in keep.iterdir() if entry.is_file()):
@@ -191,12 +213,15 @@ def prepare(number):
                  '--out-dir', folder, '--resume', '--skip-resume-scan', '--chunk-mib', '128'],
                 env=env, timeout=1800, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if result.returncode:
+                write_prefetch_state(base, number, status='download_failed', download_status=f'rc_{result.returncode}', verification_status='failed')
                 return f'download_rc_{result.returncode}'
             actual = json.loads(spec.read_text())['job']
             media = folder / actual['name']
             if not actual.get('actual_quality') or media.stat().st_size != int(job['size']):
+                write_prefetch_state(base, number, status='verification_failed', download_status='complete', verification_status='failed', actual_size=media.stat().st_size)
                 return 'mismatch'
             os.link(media, keep / actual['name'])
+            write_prefetch_state(base, number, status='ready', ready_files=[entry.name for entry in keep.iterdir() if entry.is_file()], download_status='complete', verification_status='passed', actual_size=media.stat().st_size, actual_quality=actual.get('actual_quality'))
             return f'ready_{len(fresh_keep_files(keep))}/{target}'
     finally:
         if payload.get('job'):
