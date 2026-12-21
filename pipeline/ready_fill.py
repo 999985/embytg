@@ -131,6 +131,7 @@ def prepare(number):
     run = f'ready-{number}-{secrets.token_hex(8)}'
     command = ['env', 'EMBYTG_EXTERNAL=1', f'EMBYTG_WORKER={run}',
                f'EMBYTG_RUN_SLOT={number}', f'EMBYTG_SWEEP_OWNER={run}',
+               *(['GHA_SWEEP_MAX_ATTEMPTS=500'] if number == 2 else []),
                'EMBYTG_IGNORE_HEALTH=1', 'EMBYTG_SKIP_HIGHER=fill,upgrade,upgrade2',
                'python3', 'gha_next3.py', '--run-id', run, '--lane', 'fill',
                # A normal runner may hold the fill scan lock while it is
@@ -138,8 +139,8 @@ def prepare(number):
                # prefetch pipeline alive; returning `busy` after two seconds
                # left every slot with a single stale _keep file.
                '--lock-wait', '30' if os.environ.get('EMBYTG_PREFETCH_CONTROL_REMOTE') == '1' else '900',
-               '--max-attempts', '120', '--claim-ttl', '3600',
-               '--max-size-gb', f'{cap:.3f}']
+               '--max-attempts', ('500' if number == 2 else '120'),
+               '--claim-ttl', '3600', '--max-size-gb', f'{cap:.3f}']
     payload = {}
     try:
         payload = last_json(control(command, remote))

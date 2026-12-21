@@ -32,6 +32,7 @@ import sqlite3
 import subprocess
 import sys
 import random
+import urllib.request
 from prewarm import background_io, disk_ready
 from contextvars import ContextVar
 
@@ -238,6 +239,56 @@ def _read_windows(p, windows, timeout_factor):
     return ok, err
 
 
+def _probe_api(rel, windows="all", timeout=READ_TIMEOUT):
+    """经 teldrive API 的 attachment 路径（?download=1，不写 varc 磁盘缓存）读窗口。
+
+    为什么：挂载路径上的 64KB 探针会被 teldrive 放大成 16MiB 分片并写进 6GB
+    varc 缓存（180 条/小时 × 16MiB ≈ 2.9GB/h）→ 预热头部活不过一小时。
+    attachment 路径按 Telegram part 直读、不碰缓存也不放大，命中即算可读。
+    拿不到 file_id / token / 非预期异常时返回 None → 调用方退回挂载探针。
+    """
+    try:
+        import prewarm
+        p = os.path.join(ROOT, rel)
+        try:
+            size = os.path.getsize(p)
+        except OSError:
+            return None
+        if size <= 0:
+            return False, "size=0"
+        hit = prewarm.file_id_of(os.path.basename(rel), size)
+        if not hit:
+            return None
+        tok = prewarm.api_token()
+        if not tok:
+            return None
+        fid = hit[0]
+        offs = []
+        if windows in ("all", "head"):
+            offs.append(("头", 0))
+        if size > CHUNK * 3:
+            if windows in ("all", "mid"):
+                offs.append(("中", int(size * 0.5)))
+            if windows in ("all", "tail"):
+                offs.append(("尾", max(0, size - CHUNK)))
+        for label, off in offs:
+            end = min(size, off + CHUNK) - 1
+            req = urllib.request.Request(
+                "%s/v1/files/%s/content?download=1" % (prewarm.API, fid),
+                headers={"Authorization": "Bearer " + tok,
+                         "Range": "bytes=%d-%d" % (off, end)})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    data = r.read(CHUNK)
+            except Exception as e:                          # noqa: BLE001
+                return False, "api %s: %s" % (label, str(e)[:60])
+            if not data:
+                return False, "api %s读为空" % label
+        return True, ""
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
 def verify(rel, c=None, rotate=False, contended=False):
     token = _batch_locked.set(True)
     try:
@@ -284,13 +335,21 @@ def _verify_resource(rel, c=None, rotate=False, contended=False):
             row = None
         win = _rot_window((row[0] if row else 0))
     factor = 2 if contended else 6
-    ok, err = _probe_once(p, win, factor)
+
+    def _probe(win_):
+        res = _probe_api(rel, win_)
+        if res is not None:
+            return res[0], res[1], "api"
+        ok_, err_ = _probe_once(p, win_, factor)
+        return ok_, err_, "mount"
+
+    ok, err, via = _probe(win)
     if not ok and win != "all":
         # 单窗失败不足以判死：先按原来的三窗口口径复探一次
-        ok, err = _probe_once(p, "all", factor)
+        ok, err, via = _probe("all")
         if ok:
             err = ""
-    if not ok and (_is_mount_err(err) or _is_eio(err)):
+    if not ok and via == "mount" and (_is_mount_err(err) or _is_eio(err)):
         # E376：挂载重挂是秒级事件（05:00:05 stop → 05:00:11 起来）。等一小会儿
         # 再探，最多 3 次；仍挂死才记账（那种情况 mount 单元/daily_ops 会报）。
         for _ in range(MOUNT_RETRY_N):
