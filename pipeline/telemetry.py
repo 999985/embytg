@@ -112,7 +112,7 @@ def activity(con, now, fetch):
         for item in items:
             # Emby may ignore the `types` query and return authentication or
             # other activity entries. Count only actual video playback rows.
-            if item.get('Type') != 'VideoPlayback':
+            if item.get('Type') != 'playback.start':
                 continue
             stamp = datetime.datetime.fromisoformat(item['Date'].replace('Z', '+00:00'))
             if stamp.tzinfo is None:
