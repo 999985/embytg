@@ -178,17 +178,29 @@ def fill_source_hint(item):
             priority = json.load(open(os.path.join(HERE, 'config', 'source_priority.json'), encoding='utf-8')) or {}
         except Exception:
             pass
+        budget = {}
+        try:
+            budget = json.load(open(os.path.join(HERE, '.gha_src_budget.json'), encoding='utf-8')).get('sources') or {}
+        except Exception:
+            pass
         choices = []
+        now = time.time()
         for label, entry in entries.items():
             if not _SP.allows(label, 'fill') or _SP.get(label).get('queue_eligible') is False:
                 continue
             sid = entry[0] if isinstance(entry, list) else entry
             if not sid:
                 continue
+            rec = budget.get(label) or {}
+            if now < float(rec.get('cooldown_until') or 0) or now < float(rec.get('download_cooldown_until') or 0):
+                continue
             score = priority.get(label, 0)
             if not isinstance(score, (int, float)):
                 score = 0
-            choices.append((_SP.tier_rank(label), -float(score), str(label), str(sid)))
+            day = float(rec.get('day') or 0)
+            ok = float(rec.get('ok') or 0)
+            success = ok / day if day > 0 else 0.0
+            choices.append((_SP.tier_rank(label), -success, -float(score), str(label), str(sid)))
         if choices:
             _tier, _score, label, sid = sorted(choices)[0]
             item['source_label'] = label
