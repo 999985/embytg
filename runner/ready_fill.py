@@ -36,10 +36,28 @@ def release(run):
     import gha_state
     if not re.fullmatch(r'ready-[1-7]-[a-f0-9]{16}', run):
         raise ValueError('invalid reservation')
+    # Release the platform lifecycle before removing the legacy claim.  Without
+    # this, a prefetch run left task.state=claimed/task_run unreleased; a normal
+    # uploader then reclaimed the same _keep file and failed at
+    # platform_ops.report(..., downloading) with "Inactive run".
+    sys.path.insert(0, str(PIPE))
+    import event_core as EC
+    import workflow
     with sqlite3.connect(PIPE / 'tg.db', timeout=10) as db:
+        db.row_factory = sqlite3.Row
         db.execute('begin immediate')
         path, job = gha_state.find_claim(run)
         if path and job.get('worker') == run and job.get('lane') == 'fill':
+            row = db.execute('select task_key,released_at from task_run where run_id=?', (run,)).fetchone()
+            if row and row['released_at'] is None:
+                task = EC.get_task(db, row['task_key'])
+                if task and task['state'] in ('claimed', 'downloading') and task.get('run_id') == run:
+                    workflow.transition(db, run, 'cancelled', 'ready_fill',
+                                        reason='prefetch_finished_release_claim')
+                    EC.requeue(db, row['task_key'], actor='ready_fill',
+                               reason='prefetch_finished_release_claim')
+                elif task and task['state'] in ('uploaded', 'indexed'):
+                    workflow.release(db, run)
             gha_state.release_claim(path)
         db.execute('delete from job_claim where worker=? and run_id=?', (run, run))
 
