@@ -48,35 +48,20 @@ def read_session(env_path, slot):
 
 
 def ctrl_leases():
-    """读控制面租约表。本机是控制面就直接读，否则 ssh 过去读。"""
+    """Read control-plane leases, falling back to Oracle when a node DB is a placeholder."""
     if os.path.exists(CTRL_DB):
         try:
             con = sqlite3.connect("file:%s?mode=ro" % CTRL_DB, uri=True, timeout=15)
             rows = con.execute("select key,slot,owner,host,expires from cred_leases").fetchall()
-            con.close()
-            return rows
-        except Exception:                                      # noqa: BLE001
-            return None
-    code = ("import sqlite3,json;c=sqlite3.connect('file:%s?mode=ro',uri=True);"
-            "print(json.dumps(c.execute('select key,slot,owner,host,expires from cred_leases').fetchall()))"
-            % CTRL_DB)
-    # ssh 会把 argv 用空格拼成远端命令行，带引号/空格的 python 代码会被拆碎。
-    # 用 base64 包一层，远端只看到一串标识符。
-    import base64
-    b64 = base64.b64encode(code.encode()).decode()
-    remote = "/usr/bin/python3 -c \"import base64;exec(base64.b64decode('%s'))\"" % b64
-    r = subprocess.run(["ssh", "-p", ORACLE_PORT, "-i", ORACLE_KEY,
-                        "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                        "root@%s" % ORACLE_HOST, remote],
-                       capture_output=True, text=True, timeout=40)
-    if r.returncode != 0 or not (r.stdout or "").strip():
-        return None
-    try:
-        return json.loads(r.stdout)
-    except Exception:                                          # noqa: BLE001
-        return None
-
-
+            con.close(); return rows
+        except Exception:
+            try: con.close()
+            except Exception: pass
+    code = ("import sqlite3,json;c=sqlite3.connect('file:%s?mode=ro',uri=True);" "print(json.dumps(c.execute('select key,slot,owner,host,expires from cred_leases').fetchall()))" % CTRL_DB)
+    r = subprocess.run(["ssh", "-p", ORACLE_PORT, "-i", ORACLE_KEY, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "root@%s" % ORACLE_HOST, "/usr/bin/python3", "-"], input=code, capture_output=True, text=True, timeout=40)
+    if r.returncode != 0 or not (r.stdout or "").strip(): return None
+    try: return json.loads(r.stdout)
+    except Exception: return None
 def _slot_of_key(key):
     """从租约主键里取槽位号：slot:N 或 slot:N:<owner> 都返回 N。"""
     p = str(key or "").split(":")
