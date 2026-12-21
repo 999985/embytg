@@ -709,7 +709,11 @@ def order_fill_for_size(items, cap_bytes, resident, forced, priority_targets):
         priority_rank = 0 if (str(item.get('tmdb')) in priority_targets or any(
             f"{item.get('tmdb')}:{item.get('season')}:{ep}" in forced
             for ep in item.get('missing') or [])) else 1
-        ranked.append((keep_rank, priority_rank, *size_rank, index, item))
+        # Small historical files are useful only when the queued item has a
+        # source that can be probed immediately. Dynamic-search items without
+        # a label otherwise consume the slow slot's entire scan window.
+        source_rank = 0 if item.get('source_label') else 1
+        ranked.append((keep_rank, priority_rank, source_rank, *size_rank, index, item))
     if eligible:
         print('fill: slot2 容量优先 %d 个可传季 / %d 季（cap=%.0fMB）'
               % (eligible, len(items), cap_bytes / 1e6), file=sys.stderr, flush=True)
