@@ -61,6 +61,12 @@ def record(con, data, origin='client'):
     if not data['id']:
         raise ValueError('Missing playback event identity')
     event_id = origin + ':' + catalog.digest(data['id'])
+    if origin == 'emby' and data.get('item'):
+        con.execute('create table if not exists playback_item_map('
+                    'digest text primary key, emby_item text not null, last_seen real not null)')
+        con.execute('insert into playback_item_map(digest,emby_item,last_seen) values(?,?,?) '
+                    'on conflict(digest) do update set emby_item=excluded.emby_item,last_seen=excluded.last_seen',
+                    (catalog.digest(data['item']), str(data['item']), timestamp))
     metrics = [data.get(field) for field in METRICS]
     for value in [*metrics, data.get('seconds')]:
         if value is not None and (not math.isfinite(value) or value < 0):

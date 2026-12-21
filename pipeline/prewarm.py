@@ -80,10 +80,20 @@ def api_token():
 def recent_items(hours, limit):
     con = sqlite3.connect("file:%s?mode=ro" % os.path.join(PIPE, "tg.db"), uri=True, timeout=20)
     try:
+        cutoff = int(time.time()) - hours * 3600
         rows = con.execute(
             "select rel, size, landed_at from resource_state "
             "where landed_at > ? and kind in ('tv','episode','movie') "
-            "order by landed_at desc limit ?", (int(time.time()) - hours * 3600, limit)).fetchall()
+            "order by landed_at desc limit ?", (cutoff, limit)).fetchall()
+        # Give recent real playback a bounded priority boost without increasing
+        # the prewarm count or disk allocation.
+        try:
+            played = {row[0]: row[1] for row in con.execute(
+                "select rs.rel, map.last_seen from resource_state rs join playback_item_map map "
+                "on rs.emby_item=map.emby_item where map.last_seen > ?", (cutoff,))}
+        except sqlite3.Error:
+            played = {}
+        rows = sorted(rows, key=lambda row: (row[0] not in played, -(played.get(row[0], row[2]) or 0), -(row[2] or 0)))
     finally:
         con.close()
     return rows
