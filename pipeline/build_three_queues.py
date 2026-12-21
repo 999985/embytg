@@ -166,6 +166,38 @@ def classify_new_lib(countrys, languages):
     return "国产剧"
 
 
+def fill_source_hint(item):
+    """Attach a source index hint when a catalog knows this TMDB."""
+    try:
+        import source_index as _SI
+        import source_policy as _SP
+        mapping, _cov = _SI.index()
+        entries = mapping.get(str(item.get('tmdb') or '')) or {}
+        priority = {}
+        try:
+            priority = json.load(open(os.path.join(HERE, 'config', 'source_priority.json'), encoding='utf-8')) or {}
+        except Exception:
+            pass
+        choices = []
+        for label, entry in entries.items():
+            if not _SP.allows(label, 'fill') or _SP.get(label).get('queue_eligible') is False:
+                continue
+            sid = entry[0] if isinstance(entry, list) else entry
+            if not sid:
+                continue
+            score = priority.get(label, 0)
+            if not isinstance(score, (int, float)):
+                score = 0
+            choices.append((_SP.tier_rank(label), -float(score), str(label), str(sid)))
+        if choices:
+            _tier, _score, label, sid = sorted(choices)[0]
+            item['source_label'] = label
+            item['source_series_id'] = sid
+    except Exception:
+        pass
+    return item
+
+
 def load_fill(data=None):
     if data is None:
         data = load_json(FILL_IN, {})
@@ -175,7 +207,7 @@ def load_fill(data=None):
         item["lane"] = "fill"
         item["missing"] = sorted({int(e) for e in (x.get("missing") or [])})
         if item["missing"]:
-            items.append(item)
+            items.append(fill_source_hint(item))
     # 2026-12-14 用户口径「最新优先」：新剧先、新季先、缺得多的季先。
     # 以前按 .autoingest_queue.json 的原始顺序（大致是建库顺序），正在播的剧
     # 会排在几百部老剧后面。
