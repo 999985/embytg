@@ -110,6 +110,10 @@ def activity(con, now, fetch):
                           hasUserId='true', types='VideoPlayback'))
         items = page['Items']
         for item in items:
+            # Emby may ignore the `types` query and return authentication or
+            # other activity entries. Count only actual video playback rows.
+            if item.get('Type') != 'VideoPlayback':
+                continue
             stamp = datetime.datetime.fromisoformat(item['Date'].replace('Z', '+00:00'))
             if stamp.tzinfo is None:
                 raise ValueError('Missing playback timezone')
