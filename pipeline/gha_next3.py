@@ -665,6 +665,54 @@ def fill_batches(items, limit, hot, resident, forced=()):
                        _forced_fill=any(f"{item.get('tmdb')}:{item.get('season')}:{ep}" in forced for ep in batch))
 
 
+def order_fill_for_size(items, cap_bytes, resident, forced, priority_targets):
+    """Prioritize seasons likely to fit a slow slot's measured byte cap."""
+    if not items or cap_bytes <= 0:
+        return items
+    tmdbs = sorted({int(x.get('tmdb') or 0) for x in items if x.get('tmdb')})
+    if not tmdbs:
+        return items
+    by_season = {}
+    con = sqlite3.connect('file:%s?mode=ro' % A.TGDB, uri=True, timeout=5)
+    try:
+        for offset in range(0, len(tmdbs), 400):
+            batch = tmdbs[offset:offset + 400]
+            marks = ','.join('?' for _ in batch)
+            rows = con.execute(
+                "select tmdb,rel,size from resource_state where kind='episode' "
+                "and tmdb in (%s) and size>0" % marks, batch)
+            for tmdb, rel, size in rows:
+                match = re.search(r'/Season\\s*(\\d+)', str(rel or ''), re.I)
+                if match:
+                    season = int(match.group(1))
+                else:
+                    match = re.search(r'[Ss](\\d{1,2})[Ee]\\d{1,4}', str(rel or ''))
+                    season = int(match.group(1)) if match else 0
+                by_season.setdefault((int(tmdb), season), []).append(int(size))
+    finally:
+        con.close()
+    ranked = []
+    eligible = 0
+    for index, item in enumerate(items):
+        samples = by_season.get((int(item.get('tmdb') or 0), int(item.get('season') or 0)), ())
+        if not samples:
+            size_rank = (2, 0)
+        else:
+            ordered = sorted(samples)
+            median = ordered[len(ordered) // 2]
+            size_rank = (0, -median) if median <= cap_bytes else (1, median)
+            eligible += int(median <= cap_bytes)
+        keep_rank = 0 if item_keep_eps(item, resident) else 1
+        priority_rank = 0 if (str(item.get('tmdb')) in priority_targets or any(
+            f"{item.get('tmdb')}:{item.get('season')}:{ep}" in forced
+            for ep in item.get('missing') or [])) else 1
+        ranked.append((keep_rank, priority_rank, *size_rank, index, item))
+    if eligible:
+        print('fill: slot2 容量优先 %d 个可传季 / %d 季（cap=%.0fMB）'
+              % (eligible, len(items), cap_bytes / 1e6), file=sys.stderr, flush=True)
+    return [entry[-1] for entry in sorted(ranked)]
+
+
 def remember_retry_size(item, size):
     if item is not None and '_retry_size' in item and size > 0:
         item['_retry_size'] = min(item['_retry_size'] or size, size)
@@ -5786,6 +5834,9 @@ def main():
     items = catalog_controls.prioritize(items, controls, lambda item:
         (str(item.get('tmdb')) in _series_priority_targets
          or not _aset or item.get('source_label') in _aset or item_keep_eps(item, _kall)))
+    if a.lane == 'fill' and _kslot == 2:
+        items = order_fill_for_size(items, max_bytes, _kall, _forced_fill_keys,
+                                     _series_priority_targets)
     if sweep_path:
         # Sweep markers are per-worker fairness state. The old fixed cap of 12
         # made a slow remote slot stop after twelve stale/no-source entries,
