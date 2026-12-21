@@ -72,6 +72,9 @@ def disk():
         items = []
         for r in bl.splitlines():
             n, _, sz = r.partition(":")
+            # 已轮转的历史文件(.1/.2/.gz)不算「未轮转」：logrotate 按 size 100M 正常切过
+            if n.endswith(".gz") or ("." in n and n.rsplit(".", 1)[-1].isdigit()):
+                continue
             if sz.isdigit():
                 items.append("%s %.0fM" % (n, int(sz) / 1048576))
         if items:
