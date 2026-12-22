@@ -1182,6 +1182,7 @@ def main():
             # A fresh playback takes priority over this optional index mutation.
             if job.get("upgrade") and playback_scan_pending("finish_before_pre_dup"):
                 print("  ⚠ 播放中，延后升级旧文件改名与 Emby 扫描", file=sys.stderr)
+                print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
                 return P.PENDING_EXIT
             if (job.get("upgrade") and old_rel and not same_name
                     and not job.get("pre_dup")):
@@ -1258,10 +1259,11 @@ def main():
                 indexed_episode = verify_actual_emby(
                     job, int(manifest["actual_width"]),
                     int(manifest["actual_height"]), timeout=180)
+                if indexed_episode is None and playback_scan_pending("finish_after_verify"):
+                    print("  ⚠ 播放中延后收尾，保留 claim 交 reconcile", file=sys.stderr)
+                    print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
+                    return P.PENDING_EXIT
             record_stage('indexed' if indexed_episode is not None else 'index_pending', job)
-            if playback_deferred:
-                print("  ⚠ 播放中延后收尾，保留 claim 交 reconcile", file=sys.stderr)
-                return P.PENDING_EXIT
 
             dup_rel = (old_rel + ".dup") if (job.get("pre_dup") and not _coexist()) else ""
             if job.get("upgrade"):
@@ -1303,9 +1305,11 @@ def main():
                         job, int(manifest["actual_width"]),
                         int(manifest["actual_height"]), timeout=180)
                     if indexed_episode is None and playback_scan_pending("finish_after_verify"):
+                        print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
                         return P.PENDING_EXIT
                     upgrade_result = verify_upgrade_emby(job, timeout=300)
                     if upgrade_result is None and playback_scan_pending("finish_after_upgrade_verify"):
+                        print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
                         return P.PENDING_EXIT
 
             # 2026-11-15：扫描前先等 sidecar 进 teldrive 文件树（异步上传竞态，

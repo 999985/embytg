@@ -1214,7 +1214,7 @@ def main():
                     print("  ② 挂载目录缓存自愈 %d 条（vfs/forget 后可见）" % _healed)
             except Exception as e:                                # noqa: BLE001
                 print("  ② 挂载缓存自愈跳过：%s" % str(e)[:80])
-            if playback_scan_pending("post_ingest_after_mount_heal"):
+            if updates and playback_scan_pending("post_ingest_after_mount_heal"):
                 print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
                 return PENDING_EXIT
             try:
