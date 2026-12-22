@@ -374,6 +374,8 @@ def finish_metrics(job, fid, total):
 
 
 def warm_landing(fid, rel):
+    if playback_scan_pending("finish_before_landing_prewarm"):
+        return
     try:
         subprocess.run(['systemd-run', '--quiet', '--collect', '--no-block', '--expand-environment=no',
                         '-p', 'Nice=15', '-p', 'IOSchedulingClass=idle', '-p', 'RuntimeMaxSec=180',

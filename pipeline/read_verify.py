@@ -92,6 +92,18 @@ CONTENTION_MARKS = ("读超时", "冷读超时", "Errno 107", "Transport endpoin
 def _is_contention_err(err):
     return any(m in (err or "") for m in CONTENTION_MARKS)
 
+
+def playback_active():
+    gate = os.path.join(HERE, 'playback_upload_gate.py')
+    if not os.path.isfile(gate):
+        return False
+    try:
+        result = subprocess.run([sys.executable, gate, '--json'],
+                                capture_output=True, text=True, timeout=10)
+        return result.returncode == 75
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
 DDL = """
 CREATE TABLE IF NOT EXISTS read_verify(
   path    TEXT PRIMARY KEY,
@@ -549,6 +561,9 @@ def main():
     if not (a.rel or a.stats or a.prune_ghosts or a.backfill or a.retry):
         ap.print_help()
         return 0
+    if playback_active() and not a.stats and not a.prune_ghosts:
+        print('播放正在进行，延后读回验证')
+        return 0
     if a.rel or a.stats or a.prune_ghosts:
         return run(a)
     with background_io() as acquired:
@@ -634,6 +649,9 @@ def run(a):
     contended_hits = 0
     next_check = time.monotonic() + 5
     for i, (rel, rot) in enumerate(todo, 1):
+        if playback_active() and not a.force:
+            print('播放已开始，本轮停止读回验证')
+            break
         if not disk_ready(48 << 20):
             print('磁盘余量不足，本轮停止')
             break
