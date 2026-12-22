@@ -214,20 +214,6 @@ cleanup() {
     [ -n "$k" ] || continue
     ssh_o "rm -f /opt/embytg-runner/run/$k.hb" >/dev/null 2>&1 || true
   done
-  if [ "$CLAIM_ACTIVE" = "1" ] && [ "$KEEP_CLAIM" != "1" ] && [ "$rc" -ne 0 ] &&
-     [ -n "$RUN_KEY" ] && [ -f "$WORK/manifest.path" ]; then
-    _manifest=$(cat "$WORK/manifest.path" 2>/dev/null || true)
-    if [ -s "$_manifest" ] && grep -q '"parts"' "$_manifest" 2>/dev/null; then
-      log "RECOVER_COMPLETE_MANIFEST run=$RUN_KEY rc=$rc"
-      ssh_o 'mkdir -p /opt/embytg/pipeline/_gha_manifests && chmod 700 /opt/embytg/pipeline/_gha_manifests' >/dev/null 2>&1 || true
-      if scp -i "$ORACLE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -P "$ORACLE_PORT" "$_manifest" "$ORACLE_USER@$ORACLE_HOST:/opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >/dev/null 2>&1; then
-        _target=$($VENV -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); j=d.get("job") if d.get("ok") else d; print(j.get("target_rel") or "")' "$JOB" 2>/dev/null || true)
-        _target_b64=$(printf '%s' "$_target" | base64 -w0 2>/dev/null || printf '%s' "$_target" | base64 | tr -d '\n')
-        nohup /opt/embytg-runner/finish_async.sh "$RUN_KEY" "$WORK" "$_target_b64" >/dev/null 2>&1 < /dev/null &
-        CLAIM_ACTIVE=0
-      fi
-    fi
-  fi
   if [ "$CLAIM_ACTIVE" = "1" ] && [ "$KEEP_CLAIM" != "1" ]; then
     cancel_claim "runner_exit_rc_${rc}"
   fi
@@ -695,6 +681,10 @@ if [ "$DOWNLOAD_RC" -ne 0 ]; then
   exit 1
 fi
 
+# Download has completed and the local media file is ready. Publish the
+# upload phase before starting Telegram workers so remote node cards do not
+# remain stuck at “获取来源（下载中）” for the whole upload.
+ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' uploading" >>"$WORK/next.err" 2>&1 || log "PLATFORM_UPLOAD_REPORT_FAILED run=$RUN_KEY"
 UPLOAD_OK=0
 : >"$WORK/upload.log"
 UP_BYTES=0
