@@ -29,6 +29,7 @@ import json
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 import urllib.error
@@ -304,6 +305,31 @@ def _q(s):
     return "'" + str(s).replace("'", "''") + "'"
 
 
+def playback_active():
+    gate = os.path.join(HERE, 'playback_upload_gate.py')
+    if not os.path.isfile(gate):
+        return False
+    try:
+        result = subprocess.run([sys.executable, gate, '--json'],
+                                capture_output=True, text=True, timeout=10)
+        return result.returncode == 75
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+def background_busy():
+    if playback_active():
+        return 'playback_active'
+    try:
+        sys.path.insert(0, HERE)
+        from prewarm import prewarm_busy
+        if prewarm_busy():
+            return 'upload_or_scan_busy'
+    except Exception:
+        return None
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--id")
@@ -350,6 +376,10 @@ def main():
 
     if a.sweep:
         import subprocess
+        busy_reason = background_busy()
+        if busy_reason:
+            print('后台读取闸门：%s，延后 teldrive 健康扫描' % busy_reason)
+            return 0
         cut = int(time.time() - a.since_hours * 3600)
         # 递归 CTE 拼完整路径（files 表只有 parent_id，没有 path 列）
         # 关键：只输出「目标文件」一行（distinct on id + max lvl），否则递归会把
@@ -412,6 +442,10 @@ def main():
         signal.signal(signal.SIGTERM, _on_term)
         bad = []
         for line in rows:
+            busy_reason = background_busy()
+            if busy_reason:
+                print('后台读取闸门：%s，本轮停止 teldrive 健康扫描' % busy_reason)
+                break
             fid, rel = line.split("|", 1)
             fid = fid.strip()
             if rel.rstrip("/").rsplit("/", 1)[-1].endswith(".bad"):
