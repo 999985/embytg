@@ -201,6 +201,14 @@ def classify_identity_group(paths):
         `_deliberate_same_tier_coexist`）。
     其余一律判重复 —— 同 Path 两条、跨目录同身份（错挂/重复下载）、同档同码率两份。
     宽高为 0（没探测出来）时档位不可信，绝不因此放行。
+
+    E7xx（2026-12-22，画质轮）：**同档判定按档分组，不要求整组只有两份。**
+    升级车道会在「老 1080p + 假 4K 2160p」之上再落一份 2160p-HQ，于是同身份键
+    下是 3 份：1080p / 2160p / 2160p-hq（实测 终极笔记 E01/E20、扫毒风暴 E06、
+    永夜星河 E13）。原来 `_deliberate_same_tier_coexist` 第一句 `len(paths)!=2`
+    就把整组判 dup → C6 红 + A7 新增 3 条脏数据 P1 + dedupe_episodes「整组待复核」。
+    现在：**只有一个档位出现多份**、且那一档内部满足显式并存判据，才算 version；
+    两个以上档位各有重复、或同档两份没有 HQ/低码标记 → 照旧 dup。
     """
     rels = [p[0] for p in paths]
     if len(set(rels)) < len(rels):
@@ -209,10 +217,15 @@ def classify_identity_group(paths):
         return "dup"                                   # 跨目录同身份：真重复/错挂
     if any(int(p[1] or 0) <= 0 or int(p[2] or 0) <= 0 for p in paths):
         return "dup"                                   # 档位不可知，不放行
-    tiers = [tier_of(int(p[1]), int(p[2])) for p in paths]
-    if len(set(tiers)) < len(tiers):
-        return "version" if _deliberate_same_tier_coexist(paths) else "dup"
-    return "version"
+    by_tier = {}
+    for p in paths:
+        by_tier.setdefault(tier_of(int(p[1]), int(p[2])), []).append(p)
+    same = [g for g in by_tier.values() if len(g) > 1]
+    if not same:
+        return "version"                               # 档位互不重复：正常洗版/升级
+    if len(same) > 1:
+        return "dup"                                   # 两个档位各自重复：不是洗版形状
+    return "version" if _deliberate_same_tier_coexist(same[0]) else "dup"
 
 
 VIDEO_EXT = (".mp4", ".mkv", ".ts", ".mov", ".m4v")

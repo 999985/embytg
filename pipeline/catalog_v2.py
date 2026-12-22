@@ -303,6 +303,10 @@ def history():
         run = event.get('claim')
         item = {key: event.get(key) for key in ('ts', 'result', 'rc', 'bytes', 'lane', 'slot')}
         item['taskId'] = run if isinstance(run,str) and re.fullmatch(r'[\w-]{1,128}',run) else None
+        if not item.get('slot') and item['taskId']:
+            worker_match = re.search(r'-(slot[1-7]|pc-bot)-', item['taskId'])
+            if worker_match:
+                item['slot'] = worker_match.group(1)
         events.append(item)
         if len(events) == 100:
             break

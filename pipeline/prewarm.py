@@ -159,6 +159,8 @@ def range_length(headers, limit):
 
 
 def warm(fid, mb=HEAD_MB):
+    if prewarm_busy():
+        return False, 'upload or scan busy'
     remaining = mb * 1024 ** 2
     if remaining <= 0 or not disk_ready(remaining):
         return False, 'disk guard'
@@ -178,6 +180,8 @@ def warm(fid, mb=HEAD_MB):
                 return False, 'invalid range response'
             next_check = 4 << 20
             while n < remaining:
+                if prewarm_busy():
+                    return False, 'upload or scan busy'
                 if n >= next_check:
                     if not disk_ready(remaining - n):
                         return False, 'disk guard'
@@ -195,6 +199,8 @@ def warm(fid, mb=HEAD_MB):
 
 def _range_bytes(fid, start, length, timeout=90):
     """读 [start,start+length) 并返回字节串（同时进 teldrive 稀疏缓存）；失败返回 None。"""
+    if prewarm_busy():
+        return None
     if length <= 0:
         return None
     tok = api_token()
@@ -207,6 +213,8 @@ def _range_bytes(fid, start, length, timeout=90):
         with ur.urlopen(req, timeout=timeout) as r:
             buf = b''
             while len(buf) < length:
+                if prewarm_busy():
+                    return None
                 b = r.read(min(1 << 20, length - len(buf)))
                 if not b:
                     break
@@ -234,6 +242,8 @@ def layout_of(fid, size, name):
 
 def warm_tail(fid, size, mb=None):
     """把文件尾部 mb MB 读进 teldrive 稀疏缓存（moov 在尾的 mp4 起播靠它）。"""
+    if prewarm_busy():
+        return False, 'upload or scan busy'
     mb = tail_mb() if mb is None else mb
     if mb <= 0 or not size:
         return False, 'skip tail'
