@@ -271,10 +271,9 @@ def main():
 
 def run(a):
     landing = getattr(a, 'landing', None)
-    # E695：--landing 是「单集刚落盘、随即预热」的专用通道，必须绕开上传/扫描/读回验证闸门
-    # （此前它和批量闸门共用 prewarm_busy，导致近 24h 每条 landing 预热都被「上传中」挡掉、100% 空转）。
-    # 代价受控：landing 头部封顶 8MB、尾部 8MB，且 background_io 单实例，~16MB/集远小于一集上传量。
-    if not a.dry and not landing and prewarm_busy():
+    # Landing 预热和批量预热都必须避开上传与媒体库扫描。
+    # 上传持续进行时由已上传的媒体按需冷读，避免预热与观众读取争用 Telegram 回源。
+    if not a.dry and prewarm_busy():
         print('预热暂停，上传或媒体库扫描正在运行，稍后重试')
         return 0
     if landing:
