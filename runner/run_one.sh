@@ -354,10 +354,43 @@ if [ "${TG_UPLOAD_BREAKER:-1}" != "0" ] && [ -f "$PIPELINE_DIR/upload_health.py"
   fi
 fi
 
+# Playback priority gate: do not claim a new upload while a fresh, unpaused
+# Emby session is actively playing. Existing pc_upload workers are never killed.
+# The helper fails open on API errors, and rc=75 reuses the normal hold/retry path.
+if [ "${TG_PLAYBACK_GATE:-1}" != "0" ] && [ -f "$PIPELINE_DIR/playback_upload_gate.py" ]; then
+  PB_JSON="$("$SYSPY" "$PIPELINE_DIR/playback_upload_gate.py" --json 2>>"$BASE/logs/playback_gate.err")"
+  PB_RC=$?
+  if [ "$PB_RC" = "75" ]; then
+    PB_WAIT=$(printf '%s' "$PB_JSON" | sed -n 's/.*"wait_sec": *\([0-9]*\).*/\1/p' | head -1)
+    case "$PB_WAIT" in ''|*[!0-9]*) PB_WAIT=45 ;; esac
+    [ "$PB_WAIT" -lt 30 ] && PB_WAIT=30
+    [ "$PB_WAIT" -gt 120 ] && PB_WAIT=120
+    log "PLAYBACK_HOLD slot=$SLOT wait=${PB_WAIT}s $PB_JSON"
+    sleep "$PB_WAIT"
+    exit 0
+  fi
+fi
+
 SELECTED=0
 BUDGET_PAUSE=0
 BUDGET_WAIT=600
 for L in $LANES_ORDER; do
+  # Recheck immediately before each claim to close the race where playback
+  # starts after the runner-level gate but before a later lane is selected.
+  # This only stops new claims and never interrupts an existing upload.
+  if [ "${TG_PLAYBACK_GATE:-1}" != "0" ] && [ -f "$PIPELINE_DIR/playback_upload_gate.py" ]; then
+    PB_JSON="$("$SYSPY" "$PIPELINE_DIR/playback_upload_gate.py" --json 2>>"$BASE/logs/playback_gate.err")"
+    PB_RC=$?
+    if [ "$PB_RC" = "75" ]; then
+      PB_WAIT=$(printf '%s' "$PB_JSON" | sed -n 's/.*"wait_sec": *\([0-9]*\).*/\1/p' | head -1)
+      case "$PB_WAIT" in ''|*[!0-9]*) PB_WAIT=45 ;; esac
+      [ "$PB_WAIT" -lt 30 ] && PB_WAIT=30
+      [ "$PB_WAIT" -gt 120 ] && PB_WAIT=120
+      log "PLAYBACK_HOLD_BEFORE_CLAIM lane=$L slot=$SLOT wait=${PB_WAIT}s $PB_JSON"
+      sleep "$PB_WAIT"
+      exit 0
+    fi
+  fi
   RUN_KEY="$(date -u +%Y%m%d_%H%M%S)-slot${SLOT}-${L}-$(openssl rand -hex 3)"
   RUN_KEYS+=("$RUN_KEY")
   # 2026-12-12（E146 收口）：**外部执行方（PC）必须把心跳写到控制面。**
