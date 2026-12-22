@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 
 import catalog_tasks
 
@@ -46,6 +48,45 @@ def media_metrics():
         METRICS.update(expires=time.monotonic()+300, result=result)
         return result
 
+
+
+def teldrive_health(opener=None):
+    checked_at = int(time.time())
+    result = dict(state='unknown', version=None, checked_at=checked_at,
+                  endpoint='teldrive:/health/ready', error=None)
+    request = opener or urllib.request.urlopen
+    probe_url = 'http://127.0.0.1:8080/health/ready'
+    try:
+        with request(probe_url, timeout=1.5) as response:
+            status = getattr(response, 'status', None)
+            if status is None:
+                status = response.getcode()
+            if status != 200:
+                result['state'] = 'unready'
+                result['error'] = 'Readiness endpoint returned HTTP %d' % status
+                return result
+            payload = json.loads(response.read())
+        if not isinstance(payload, dict) or payload.get('status') != 'ok':
+            result['state'] = 'unready'
+            result['error'] = 'Readiness endpoint did not report ok'
+            return result
+        version = payload.get('version')
+        if isinstance(version, str) and re.fullmatch(r'[A-Za-z0-9._+-]{1,64}', version):
+            result['version'] = version
+        result['state'] = 'ready'
+    except urllib.error.HTTPError as error:
+        result['state'] = 'unready'
+        result['error'] = 'Readiness endpoint returned HTTP %d' % error.code
+    except TimeoutError:
+        result['state'] = 'timeout'
+        result['error'] = 'Readiness endpoint timed out or is unavailable'
+    except urllib.error.URLError:
+        result['state'] = 'error'
+        result['error'] = 'Readiness endpoint is unavailable'
+    except (OSError, ValueError, TypeError):
+        result['state'] = 'error'
+        result['error'] = 'Readiness response could not be read'
+    return result
 
 def execute(*args):
     try:
@@ -147,8 +188,9 @@ def report(database,params):
     disk = shutil.disk_usage('/')
     mounted = any(line.split()[1:3]==['/opt/embytg/mnt/embytg','fuse.rclone']
                   for line in Path('/proc/mounts').read_text().splitlines())
+    teldrive = teldrive_health()
     if params.get('summary')==['1']:
-        return dict(services=list(services().values()),mounted=mounted,disk=[disk.free,disk.total])
+        return dict(services=list(services().values()),mounted=mounted,disk=[disk.free,disk.total],teldrive=teldrive)
     try:
         entries = logs(name)
     except (OSError,ValueError,KeyError):
@@ -156,4 +198,5 @@ def report(database,params):
     return dict(ts=int(time.time()),unit=name,logs=entries,services=list(services().values()),
                 nodes=catalog_tasks.report(database,{})['nodes'],load=os.getloadavg(),cores=os.cpu_count(),
                 disk=[disk.free,disk.total],memory=[memory['MemAvailable']*1024,memory['MemTotal']*1024],
-                mounted=mounted,media=media_metrics(),sample=sample(),hermes=hermes_usage() if params.get('panel')==['hermes'] else None)
+                mounted=mounted,teldrive=teldrive,media=media_metrics(),sample=sample(),
+                hermes=hermes_usage() if params.get('panel')==['hermes'] else None)
