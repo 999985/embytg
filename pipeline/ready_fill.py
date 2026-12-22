@@ -18,15 +18,35 @@ ROOT = Path('/opt/embytg-runner')
 # Old retry files remain usable by an explicitly matching upload, but must not
 # keep the warm prefetch buffer permanently full.
 READY_STALE_SEC = max(3600, int(os.environ.get('READY_PREFETCH_STALE_H', '12')) * 3600)
+CONSUMED_LEDGER = ROOT / 'logs' / 'keep_consumed.tsv'
+
+def consumed_keep_keys():
+    keys = set()
+    try:
+        with CONSUMED_LEDGER.open(encoding='utf-8') as stream:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_SH)
+            for line in stream:
+                fields = line.rstrip('\n').split('\t', 2)
+                if len(fields) == 3:
+                    try:
+                        keys.add((fields[2], int(fields[1])))
+                    except ValueError:
+                        pass
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    return keys
 
 def fresh_keep_files(keep):
     now = time.time()
+    consumed = consumed_keep_keys()
     result = []
     for entry in keep.iterdir():
         if not entry.is_file() or entry.name.startswith('.'):
             continue
         try:
-            if now - entry.stat().st_mtime <= READY_STALE_SEC:
+            stat = entry.stat()
+            if now - stat.st_mtime <= READY_STALE_SEC and (entry.name, stat.st_size) not in consumed:
                 result.append(entry)
         except OSError:
             continue
