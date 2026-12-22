@@ -1181,6 +1181,9 @@ def main():
         root_hit, root_err = 0, []
         plugin_ok = (res or {}).get("mode") == "scanpath"
         if not ready and not scan_running() and not plugin_ok:
+            if updates and playback_scan_pending("post_ingest_before_library_refresh"):
+                print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
+                return PENDING_EXIT
             # 只有插件不可用（mode != scanpath）才允许目录级刷新作为建条目退路；
             # 插件可用时 TargetedScan 是唯一建条目入口（E115 第三~五根因）。
             root_hit, root_err = refresh_library_roots(sorted({s[0] for s in series}))
@@ -1188,7 +1191,7 @@ def main():
         # E115 第五根因（2026-11-23）：Series 级 Refresh 即使 Recursive=false 也会刷新
         # 子季并枚举季目录，把「文件已落地、条目未入库」的新集插成第二条。本批只刷
         # **集条目本身**（叶子），机制上不可能再造出兄弟条目。
-        if playback_scan_pending("post_ingest_before_episode_refresh"):
+        if updates and playback_scan_pending("post_ingest_before_episode_refresh"):
             print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
             return PENDING_EXIT
         hit, refresh_err = refresh_episodes([u["Path"] for u in updates])

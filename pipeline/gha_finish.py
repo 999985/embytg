@@ -1249,6 +1249,9 @@ def main():
             elif r.returncode != 0:
                 print("  洗版首轮 post_ingest rc=%d；NFO 已生成，旧版改名后再复核"
                       % r.returncode, file=sys.stderr)
+            if playback_deferred:
+                print("  ⚠ 播放中延后收尾，保留 claim 交 reconcile", file=sys.stderr)
+                return P.PENDING_EXIT
             if emby_pending:
                 indexed_episode = None
             else:
@@ -1287,8 +1290,13 @@ def main():
                 if r2.returncode not in (0, P.PENDING_EXIT):
                     raise RuntimeError("洗版改名后 post_ingest 失败 rc=%d"
                                        % r2.returncode)
+                if (r2.returncode == P.PENDING_EXIT and
+                        "PLAYBACK_SCAN_PENDING" in ((r2.stdout or "") + (r2.stderr or ""))):
+                    print("  ⚠ 洗版改名后播放仍在进行，保留 claim 交 reconcile",
+                          file=sys.stderr)
+                    return P.PENDING_EXIT
                 if r2.returncode == P.PENDING_EXIT:
-                    print("  ⚠ 洗版改名后 Emby 扫描等待播放结束，保留 claim 交 reconcile",
+                    print("  ⚠ 洗版改名后 Emby 扫描等待结束，保留 claim 交 reconcile",
                           file=sys.stderr)
                 else:
                     indexed_episode = verify_actual_emby(
