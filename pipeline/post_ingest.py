@@ -97,6 +97,23 @@ def verdict_exit(n_file, n_emby, n_series, file_scope):
     return 0
 
 
+def playback_scan_pending(stage):
+    """Return True when a fresh Emby playback should defer media probing."""
+    gate = os.path.join(HERE, "playback_upload_gate.py")
+    if not os.path.isfile(gate):
+        return False
+    try:
+        result = subprocess.run([sys.executable, gate, "--json"],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode == 75:
+            print("  Playback active, defer Emby TargetedScan (%s)" % stage,
+                  file=sys.stderr)
+            return True
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return False
+
+
 def emby(path, method="GET", body=None, timeout=120):
     req = urllib.request.Request(EMBY + path, method=method,
                                  data=json.dumps(body).encode() if body is not None else None,
@@ -1142,6 +1159,10 @@ def main():
         # 实测：缺失的「初代奥特曼 S01E05」→ Status=Created，ItemId=166580，25 秒后
         # Name 已是 NFO 里的「食虫草的秘密」，集号 5 正确 —— 全程 <1 秒，无整库 ffprobe。
         updates = media_file_updates(series, a.verify_file)
+        if playback_scan_pending("post_ingest_before_emby_scan"):
+            # Files and NFOs are already on disk. Leave them for reconcile instead
+            # of probing cold media while a user is watching.
+            return PENDING_EXIT
         created = 0
         res = {}
         try:

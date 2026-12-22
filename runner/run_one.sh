@@ -93,6 +93,10 @@ KEEP_CLAIM=0
 PAUSED=0
 CAPACITY=0
 ERRORS=0
+# Periodically refresh the execution phase while a Telegram upload is active.
+# This only appends task_observation rows; it does not change lifecycle state,
+# claims, worker count, or upload behavior.
+UPLOAD_OBS_PID=""
 # 2026-12-12（E146 收口）：心跳状态。外部执行方（PC）必须把心跳写到控制面，
 # 否则 claim_reap 只能按 150 分钟硬上限判死，超过阈值的活单会被误杀。
 RUN_HB_PID=""
@@ -200,6 +204,11 @@ policy_lane() {
 }
 cleanup() {
   local rc=$? k
+  if [ -n "$UPLOAD_OBS_PID" ]; then
+    kill "$UPLOAD_OBS_PID" 2>/dev/null || true
+    wait "$UPLOAD_OBS_PID" 2>/dev/null || true
+    UPLOAD_OBS_PID=""
+  fi
   # 2026-12-12（E146 收口）：心跳子进程必须跟着本轮退出；否则控制面会把
   # 已结束的 run 判成「活着」，过期 .hb 也会干扰 claim_reap 的判据。
   for k in "${RUN_HB_PIDS[@]:-}"; do
@@ -718,6 +727,22 @@ fi
 # upload phase before starting Telegram workers so remote node cards do not
 # remain stuck at “获取来源（下载中）” for the whole upload.
 ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' uploading" >>"$WORK/next.err" 2>&1 || log "PLATFORM_UPLOAD_REPORT_FAILED run=$RUN_KEY"
+# Keep the latest execution phase fresh for the task center during long uploads.
+# The first report above is immediate; this loop repeats it every two minutes
+# and is stopped by cleanup() as soon as the run exits.
+start_upload_observation() {
+  local _obs_run="$RUN_KEY" _obs_sec="${EMBYTG_UPLOAD_OBSERVATION_SEC:-120}"
+  case "$_obs_sec" in ''|*[!0-9]*) _obs_sec=120 ;; esac
+  (
+    while :; do
+      sleep "$_obs_sec" || exit 0
+      [ -n "$_obs_run" ] || exit 0
+      ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$_obs_run' uploading" >>"$WORK/next.err" 2>&1 || true
+    done
+  ) &
+  UPLOAD_OBS_PID=$!
+}
+start_upload_observation
 UPLOAD_OK=0
 : >"$WORK/upload.log"
 UP_BYTES=0

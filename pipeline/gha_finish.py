@@ -641,6 +641,23 @@ def wait_sidecars_in_td(job, timeout=180):
     return missing
 
 
+def playback_scan_pending(stage):
+    """Return True when a fresh Emby playback should defer media probing."""
+    gate = os.path.join(HERE, "playback_upload_gate.py")
+    if not os.path.isfile(gate):
+        return False
+    try:
+        result = subprocess.run([sys.executable, gate, "--json"],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode == 75:
+            print("  Playback active, defer Emby TargetedScan (%s)" % stage,
+                  file=sys.stderr)
+            return True
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return False
+
+
 def refresh_episode(job):
     """扫描本集文件 + 只刷**这条集条目**（leaf）。绝不刷 Series/Season 目录。
 
@@ -657,6 +674,8 @@ def refresh_episode(job):
     # 正路是 TargetedScan 的 /Library/ScanPath：向上找最近已知祖先，<1 秒建出
     # Series/Season/Episode；插件不在时 emby_scan 自动降级回 Media/Updated（不会整库扫）。
     scan_path = "/mnt/embytg/" + job["target_rel"].lstrip("/")
+    if playback_scan_pending("finish_before_emby_scan"):
+        return 0
     res = {}
     try:
         import emby_scan
