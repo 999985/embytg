@@ -1159,9 +1159,10 @@ def main():
         # 实测：缺失的「初代奥特曼 S01E05」→ Status=Created，ItemId=166580，25 秒后
         # Name 已是 NFO 里的「食虫草的秘密」，集号 5 正确 —— 全程 <1 秒，无整库 ffprobe。
         updates = media_file_updates(series, a.verify_file)
-        if playback_scan_pending("post_ingest_before_emby_scan"):
+        if updates and playback_scan_pending("post_ingest_before_emby_scan"):
             # Files and NFOs are already on disk. Leave them for reconcile instead
             # of probing cold media while a user is watching.
+            print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
             return PENDING_EXIT
         created = 0
         res = {}
@@ -1187,6 +1188,9 @@ def main():
         # E115 第五根因（2026-11-23）：Series 级 Refresh 即使 Recursive=false 也会刷新
         # 子季并枚举季目录，把「文件已落地、条目未入库」的新集插成第二条。本批只刷
         # **集条目本身**（叶子），机制上不可能再造出兄弟条目。
+        if playback_scan_pending("post_ingest_before_episode_refresh"):
+            print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
+            return PENDING_EXIT
         hit, refresh_err = refresh_episodes([u["Path"] for u in updates])
         rf2, re2 = repair_series_metadata(series)
         print("  ② 集条目 Refresh %d 条；库根 Refresh %d 个；本批枚举 %s%s；身份修 %d%s" % (
@@ -1207,6 +1211,9 @@ def main():
                     print("  ② 挂载目录缓存自愈 %d 条（vfs/forget 后可见）" % _healed)
             except Exception as e:                                # noqa: BLE001
                 print("  ② 挂载缓存自愈跳过：%s" % str(e)[:80])
+            if playback_scan_pending("post_ingest_after_mount_heal"):
+                print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
+                return PENDING_EXIT
             try:
                 import emby_scan
                 _res2 = emby_scan.scan_paths([u["Path"] for u in updates])

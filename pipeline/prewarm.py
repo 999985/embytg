@@ -147,6 +147,18 @@ def prewarm_busy():
         return True
 
 
+def playback_busy():
+    gate = os.path.join(PIPE, 'playback_upload_gate.py')
+    if not os.path.isfile(gate):
+        return False
+    try:
+        result = subprocess.run([sys.executable, gate, '--json'],
+                                capture_output=True, text=True, timeout=10)
+        return result.returncode == 75
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
 def range_length(headers, limit):
     match = re.fullmatch(r'bytes 0-(\d+)/(\d+|\*)', headers.get('Content-Range', '').strip(), re.I)
     if not match:

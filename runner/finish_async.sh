@@ -31,6 +31,13 @@ ok=0
 for attempt in 1 2; do
   printf '\n=== background finish attempt %s ===\n' "$attempt" >>"$LOG"
   if remote "cd '$PIPELINE_DIR' && timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest '$PIPELINE_DIR/_gha_manifests/$RUN_KEY.json'" >>"$LOG" 2>&1; then ok=1; break; fi
+  if grep -q 'PLAYBACK_SCAN_PENDING' "$LOG"; then
+    while :; do
+      sleep 45
+      if remote "cd '$PIPELINE_DIR' && timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest '$PIPELINE_DIR/_gha_manifests/$RUN_KEY.json'" >>"$LOG" 2>&1; then ok=1; break 2; fi
+      grep -q 'PLAYBACK_SCAN_PENDING' "$LOG" || break
+    done
+  fi
   [ "$attempt" -eq 1 ] && sleep 30
 done
 if [ "$ok" != "1" ]; then echo "BACKGROUND_FINISH_FAILED run=$RUN_KEY" >>"$LOG"; touch "$WORK/finish.failed"; exit 1; fi

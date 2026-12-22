@@ -904,9 +904,15 @@ def verify_actual_emby(job, width, height, timeout=180, allow_missing=False):
                 floor_endcheck(job, episode, got_w, got_h)
                 return episode
         if not refreshed and time.time() > deadline - max(30, timeout - 30):
+            if playback_scan_pending("finish_verify_before_emby_scan"):
+                print("  ⚠ Emby 验证遇到活动播放，延后 ScanPath", file=sys.stderr)
+                return None
             refresh_episode(job)
             refreshed = True
         time.sleep(10)
+    if last is None and playback_scan_pending("finish_verify_timeout"):
+        print("  ⚠ Emby 验证超时遇到活动播放，交 reconcile 处理", file=sys.stderr)
+        return None
     if allow_missing and last is None:
         print("  ⚠ Emby 尚未枚举该文件（不判失败；reconcile 15 分钟内 ScanPath 补齐）",
               file=sys.stderr)
@@ -1003,8 +1009,14 @@ def verify_upgrade_emby(job, timeout=300):
             if n:
                 print("  已摘掉缺文件的旧 Emby 条目 %d 条：%s"
                       % (n, os.path.basename(old_abs)), file=sys.stderr)
+        if playback_scan_pending("finish_upgrade_before_emby_scan"):
+            print("  ⚠ 洗版验证遇到活动播放，交 reconcile 处理", file=sys.stderr)
+            return None
         refresh_episode(job)
         time.sleep(15)
+    if playback_scan_pending("finish_upgrade_timeout"):
+        print("  ⚠ 洗版验证超时遇到活动播放，交 reconcile 处理", file=sys.stderr)
+        return None
     raise RuntimeError("洗版后 Emby 定向刷新未收敛：%s" % (last or "无数据"))
 
 
@@ -1165,6 +1177,10 @@ def main():
             # file in Emby. Rename it to .dup before NFO/Emby verification so
             # the new episode can become visible immediately; rollback restores
             # it if any later verification fails.
+            # A fresh playback takes priority over this optional index mutation.
+            if job.get("upgrade") and playback_scan_pending("finish_before_pre_dup"):
+                print("  ⚠ 播放中，延后升级旧文件改名与 Emby 扫描", file=sys.stderr)
+                return P.PENDING_EXIT
             if (job.get("upgrade") and old_rel and not same_name
                     and not job.get("pre_dup")):
                 job["pre_dup"] = True
@@ -1218,6 +1234,8 @@ def main():
             # 这类失败 claim 自己修不好（要等 Emby 扫描/挂载缓存自愈），
             # 判成本集失败只会让它被重新领取、重新下载 —— 白烧配额。
             emby_pending = (r.returncode == P.PENDING_EXIT)
+            playback_deferred = bool(emby_pending and
+                                     "PLAYBACK_SCAN_PENDING" in ((r.stdout or "") + (r.stderr or "")))
             if r.returncode not in (0, P.PENDING_EXIT) and not job.get("upgrade"):
                 raise RuntimeError("post_ingest 失败 rc=%d；%s"
                                    % (r.returncode, _last_line(r)))
@@ -1229,11 +1247,16 @@ def main():
             elif r.returncode != 0:
                 print("  洗版首轮 post_ingest rc=%d；NFO 已生成，旧版改名后再复核"
                       % r.returncode, file=sys.stderr)
-            indexed_episode = verify_actual_emby(
-                job, int(manifest["actual_width"]),
-                int(manifest["actual_height"]), timeout=180,
-                allow_missing=emby_pending)
+            if emby_pending:
+                indexed_episode = None
+            else:
+                indexed_episode = verify_actual_emby(
+                    job, int(manifest["actual_width"]),
+                    int(manifest["actual_height"]), timeout=180)
             record_stage('indexed' if indexed_episode is not None else 'index_pending', job)
+            if playback_deferred:
+                print("  ⚠ 播放中延后收尾，保留 claim 交 reconcile", file=sys.stderr)
+                return P.PENDING_EXIT
 
             dup_rel = (old_rel + ".dup") if (job.get("pre_dup") and not _coexist()) else ""
             if job.get("upgrade"):
@@ -1259,13 +1282,17 @@ def main():
                           "--sample", "5", "--verify-file", job["name"],
                           "--strict-emby"],
                          timeout=1800)
-                if r2.returncode != 0:
+                if r2.returncode not in (0, P.PENDING_EXIT):
                     raise RuntimeError("洗版改名后 post_ingest 失败 rc=%d"
                                        % r2.returncode)
-                verify_actual_emby(
-                    job, int(manifest["actual_width"]),
-                    int(manifest["actual_height"]), timeout=180)
-                verify_upgrade_emby(job, timeout=300)
+                if r2.returncode == P.PENDING_EXIT:
+                    print("  ⚠ 洗版改名后 Emby 扫描等待播放结束，保留 claim 交 reconcile",
+                          file=sys.stderr)
+                else:
+                    verify_actual_emby(
+                        job, int(manifest["actual_width"]),
+                        int(manifest["actual_height"]), timeout=180)
+                    verify_upgrade_emby(job, timeout=300)
 
             # 2026-11-15：扫描前先等 sidecar 进 teldrive 文件树（异步上传竞态，
             # 见 wait_sidecars_in_td 的说明）。等不到不是致命错误：只跳过等待，
