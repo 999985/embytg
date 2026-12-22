@@ -30,12 +30,14 @@ trap 'kill "$hb_pid" 2>/dev/null || true; rm -f "$alive"' EXIT TERM INT
 ok=0
 for attempt in 1 2; do
   printf '\n=== background finish attempt %s ===\n' "$attempt" >>"$LOG"
+  before_lines=$(wc -l < "$LOG")
   if remote "cd '$PIPELINE_DIR' && timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest '$PIPELINE_DIR/_gha_manifests/$RUN_KEY.json'" >>"$LOG" 2>&1; then ok=1; break; fi
-  if grep -q 'PLAYBACK_SCAN_PENDING' "$LOG"; then
+  if tail -n +$((before_lines + 1)) "$LOG" | grep -q 'PLAYBACK_SCAN_PENDING'; then
     while :; do
       sleep 45
+      before_lines=$(wc -l < "$LOG")
       if remote "cd '$PIPELINE_DIR' && timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest '$PIPELINE_DIR/_gha_manifests/$RUN_KEY.json'" >>"$LOG" 2>&1; then ok=1; break 2; fi
-      grep -q 'PLAYBACK_SCAN_PENDING' "$LOG" || break
+      tail -n +$((before_lines + 1)) "$LOG" | grep -q 'PLAYBACK_SCAN_PENDING' || break
     done
   fi
   [ "$attempt" -eq 1 ] && sleep 30

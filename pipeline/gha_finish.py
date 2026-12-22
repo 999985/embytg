@@ -1289,10 +1289,14 @@ def main():
                     print("  ⚠ 洗版改名后 Emby 扫描等待播放结束，保留 claim 交 reconcile",
                           file=sys.stderr)
                 else:
-                    verify_actual_emby(
+                    indexed_episode = verify_actual_emby(
                         job, int(manifest["actual_width"]),
                         int(manifest["actual_height"]), timeout=180)
-                    verify_upgrade_emby(job, timeout=300)
+                    if indexed_episode is None and playback_scan_pending("finish_after_verify"):
+                        return P.PENDING_EXIT
+                    upgrade_result = verify_upgrade_emby(job, timeout=300)
+                    if upgrade_result is None and playback_scan_pending("finish_after_upgrade_verify"):
+                        return P.PENDING_EXIT
 
             # 2026-11-15：扫描前先等 sidecar 进 teldrive 文件树（异步上传竞态，
             # 见 wait_sidecars_in_td 的说明）。等不到不是致命错误：只跳过等待，

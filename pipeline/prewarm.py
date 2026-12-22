@@ -171,6 +171,8 @@ def range_length(headers, limit):
 
 
 def warm(fid, mb=HEAD_MB):
+    if playback_busy():
+        return False, 'playback active'
     if prewarm_busy():
         return False, 'upload or scan busy'
     remaining = mb * 1024 ** 2
@@ -211,6 +213,8 @@ def warm(fid, mb=HEAD_MB):
 
 def _range_bytes(fid, start, length, timeout=90):
     """读 [start,start+length) 并返回字节串（同时进 teldrive 稀疏缓存）；失败返回 None。"""
+    if playback_busy():
+        return None
     if prewarm_busy():
         return None
     if length <= 0:
@@ -254,6 +258,8 @@ def layout_of(fid, size, name):
 
 def warm_tail(fid, size, mb=None):
     """把文件尾部 mb MB 读进 teldrive 稀疏缓存（moov 在尾的 mp4 起播靠它）。"""
+    if playback_busy():
+        return False, 'playback active'
     if prewarm_busy():
         return False, 'upload or scan busy'
     mb = tail_mb() if mb is None else mb
@@ -293,7 +299,10 @@ def main():
 
 def run(a):
     landing = getattr(a, 'landing', None)
-    # 预热也必须避开上传、媒体库扫描与读回验证，避免后台读取争用 Telegram 回源。
+    # 预热也必须避开上传、媒体库扫描、播放与读回验证，避免后台读取争用 Telegram 回源。
+    if not a.dry and playback_busy():
+        print('预热暂停，播放正在进行')
+        return 0
     if not a.dry and prewarm_busy():
         print('预热暂停，上传或媒体库扫描正在运行，稍后重试')
         return 0
@@ -312,6 +321,10 @@ def run(a):
     ok = fail = skip = recent = tail_warmed = 0
     state = load_warm_state()
     for rel, size, ts in rows:
+        if not a.dry:
+            if playback_busy():
+                print('预热暂停，播放已开始')
+                break
         if not a.dry and not landing:
             # 2026-12-16（E664）：闸门原来只在 run() 开头判一次，上传/扫描在批量中途开始后
             # 剩余条仍继续冷读（最多 11×32MB）。每条读取前复判，开始即停。
