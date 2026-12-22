@@ -281,10 +281,12 @@ def main():
 
 def run(a):
     landing = getattr(a, 'landing', None)
-    # Landing 预热和批量预热都必须避开上传与媒体库扫描。
-    # 上传持续进行时由已上传的媒体按需冷读，避免预热与观众读取争用 Telegram 回源。
+    # 预热也必须避开上传、媒体库扫描与读回验证，避免后台读取争用 Telegram 回源。
     if not a.dry and prewarm_busy():
         print('预热暂停，上传或媒体库扫描正在运行，稍后重试')
+        return 0
+    if not a.dry and subprocess.run(['systemctl', 'is-active', '--quiet', 'embytg-readverify.service']).returncode == 0:
+        print('预热暂停，读回验证正在运行')
         return 0
     if landing:
         from contextlib import closing
