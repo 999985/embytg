@@ -108,11 +108,51 @@ def write_prefetch_state(base, slot, **changes):
         state = {}
     current = state.setdefault('slots', {}).setdefault(str(slot), {})
     current.update(changes)
+    if changes.get('status') in ('stocked', 'ready'):
+        for key in ('skip_reason', 'skip_detail', 'attempts', 'hold_stage', 'sessions'):
+            current.pop(key, None)
     current['slot'] = int(slot)
     current['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     tmp = path.with_suffix('.json.tmp')
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
     os.replace(tmp, path)
+
+
+def playback_gate():
+    """Return (allowed, payload) using the same gate as normal upload runners.
+
+    Prefetch is optional work.  An Emby API failure therefore keeps the old
+    fail-open behavior, while a fresh unpaused session stops new prefetch
+    claims and records the hold for the next retry.
+    """
+    gate = PIPE / 'playback_upload_gate.py'
+    if not gate.is_file():
+        return True, {}
+    try:
+        result = subprocess.run(
+            [sys.executable, str(gate), '--json'],
+            capture_output=True, text=True, timeout=10)
+        payload = {}
+        for line in reversed((result.stdout or '').splitlines()):
+            try:
+                value = json.loads(line)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(value, dict):
+                payload = value
+                break
+        if result.returncode == 75:
+            return False, payload
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return True, payload if 'payload' in locals() else {}
+
+
+def playback_hold(base, number, stage, payload):
+    write_prefetch_state(
+        base, number, status='playback_hold', skip_reason='playback_active',
+        hold_stage=stage, sessions=payload.get('sessions') or [])
+    return 'playback_hold'
 
 
 def prepare(number):
@@ -142,6 +182,9 @@ def prepare(number):
     if len(ready_files) >= target:
         write_prefetch_state(base, number, status='stocked', ready_files=[entry.name for entry in ready_files], target_slot=number, download_status='idle', verification_status='present')
         return f'stocked_{len(ready_files)}/{target}'
+    allowed, gate_payload = playback_gate()
+    if not allowed:
+        return playback_hold(base, number, 'before_candidate', gate_payload)
     try:
         speed_line = subprocess.check_output(
             [base/'venv/bin/python', base/'slow_slot.py', str(number)],
@@ -187,6 +230,11 @@ def prepare(number):
                '--lock-wait', '30' if os.environ.get('EMBYTG_PREFETCH_CONTROL_REMOTE') == '1' else '900',
                '--max-attempts', ('30' if number == 2 else '120'),
                '--claim-ttl', '3600', '--max-size-gb', f'{cap:.3f}']
+    # Recheck immediately before the optional prefetch claim.  This closes the
+    # usual race where playback starts during the slow-slot or budget checks.
+    allowed, gate_payload = playback_gate()
+    if not allowed:
+        return playback_hold(base, number, 'before_claim', gate_payload)
     payload = {}
     try:
         payload = last_json(control(command, remote))
@@ -202,6 +250,12 @@ def prepare(number):
                   (number, reason, payload.get('attempts', '—'), detail), flush=True)
             write_prefetch_state(base, number, status='no_candidate', candidate_set=payload.get('candidates') or [], skip_reason=reason, skip_detail=detail, attempts=payload.get('attempts'), upload_cap_gb=cap, verification_status='pending')
             return reason
+        # The claim scan can take long enough for playback to begin after the
+        # pre-claim check.  Release this optional claim without downloading if
+        # that happens.
+        allowed, gate_payload = playback_gate()
+        if not allowed:
+            return playback_hold(base, number, 'after_claim', gate_payload)
         worker = payload['job'].get('worker')
         job = payload['job']
         name = job.get('name') or ''
@@ -210,6 +264,9 @@ def prepare(number):
             return 'invalid'
         if any(entry.name == name for entry in keep.iterdir() if entry.is_file()):
             return 'already_stocked'
+        allowed, gate_payload = playback_gate()
+        if not allowed:
+            return playback_hold(base, number, 'before_download', gate_payload)
         with tempfile.TemporaryDirectory(dir=base, prefix='.ready-') as directory:
             folder = Path(directory)
             spec = folder / 'job.json'
@@ -233,6 +290,12 @@ def prepare(number):
             return f'ready_{len(fresh_keep_files(keep))}/{target}'
     finally:
         if payload.get('job'):
+            # A session may have started while the complete prefetch was
+            # downloading.  The download is allowed to finish, then the claim
+            # is released immediately and the hold is recorded for observability.
+            allowed, gate_payload = playback_gate()
+            if not allowed:
+                playback_hold(base, number, 'before_release', gate_payload)
             control(['python3', 'ready_fill.py', '--release', run], remote)
 
 
@@ -262,5 +325,11 @@ if __name__ == '__main__':
             except Exception as error:
                 result = 'error:'+str(error)[:160]
             print(time.strftime('%F %T'), options.slot, result, flush=True)
-            # Refill a consumed warm file promptly; ready_N/M is healthy too.
-            time.sleep(30 if (result == 'ready' or result.startswith('ready_') or result.startswith('stocked_')) else 120)
+            # Refill a consumed warm file promptly.  Playback holds retry at
+            # the same 45-second cadence as the normal upload gate.
+            if result == 'playback_hold':
+                time.sleep(45)
+            elif result == 'ready' or result.startswith('ready_') or result.startswith('stocked_'):
+                time.sleep(30)
+            else:
+                time.sleep(120)
