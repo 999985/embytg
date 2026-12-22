@@ -538,9 +538,8 @@ def main():
                     help="（未实现，忽略）并发读的瓶颈是 rclone 冷读，不是 CPU")
     ap.add_argument("--force", action="store_true",
                     help="忽略写回硬拦与 canary 争用判定，按严格口径验（会摘到假失败）")
-    ap.add_argument("--contended-max", type=int, default=60,
-                    help="上传在跑时本轮最多验多少条（默认 60 ≈ 180 条/小时，"
-                         "覆盖 2.5 万集 7 天复查的 ~150 条/小时；单轮 churn <1GB）")
+    ap.add_argument("--contended-max", type=int, default=0,
+                    help="上传在跑时本轮最多验多少条（默认 0，完全让出媒体读取）")
     ap.add_argument("--contended-abort", type=int, default=3,
                     help="canary 模式连续争用类失败到这个数就收手（默认 3）")
     ap.add_argument("--max-seconds", type=float, default=1500,
@@ -602,7 +601,11 @@ def run(a):
     contended = None if a.force else uploads_active()
     cap = n
     if contended:
-        cap = max(1, min(n, a.contended_max))
+        cap = max(0, min(n, a.contended_max))
+        if cap <= 0:
+            print("上传在跑（%s）→ 本轮完全让出媒体读取" % contended, flush=True)
+            c.close()
+            return 0
         print("上传在跑（%s）→ canary 模式：本轮最多 %d 条，争用类失败不记账"
               % (contended, cap), flush=True)
     # E493：挑活之前先清幽灵行 —— 否则它们按 ok_at 最久优先占住名额。
