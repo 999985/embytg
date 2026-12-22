@@ -194,6 +194,8 @@ def warm(fid, mb=HEAD_MB):
                 return False, 'invalid range response'
             next_check = 4 << 20
             while n < remaining:
+                if playback_busy():
+                    return False, 'playback active'
                 if prewarm_busy():
                     return False, 'upload or scan busy'
                 if n >= next_check:
@@ -229,6 +231,8 @@ def _range_bytes(fid, start, length, timeout=90):
         with ur.urlopen(req, timeout=timeout) as r:
             buf = b''
             while len(buf) < length:
+                if playback_busy():
+                    return None
                 if prewarm_busy():
                     return None
                 b = r.read(min(1 << 20, length - len(buf)))

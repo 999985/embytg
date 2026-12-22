@@ -1208,6 +1208,10 @@ def main():
             # 这里用 HTTP Range 直连 teldrive（不经 FUSE），代价固定 1MiB 头 + 2MiB 尾，
             # 与文件大小无关；读不出来就抛错，这个文件永远进不了 Emby 的视野。
             if not a.no_probe:
+                if playback_scan_pending("finish_before_tdprobe"):
+                    print("  ⚠ 播放中延后 Teldrive 头尾验证，保留 claim", file=sys.stderr)
+                    print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
+                    return P.PENDING_EXIT
                 import tdprobe
                 _ok, _det = tdprobe.probe_file(
                     fid, ext=os.path.splitext(job.get("name") or "")[1])
@@ -1252,6 +1256,7 @@ def main():
                       % r.returncode, file=sys.stderr)
             if playback_deferred:
                 print("  ⚠ 播放中延后收尾，保留 claim 交 reconcile", file=sys.stderr)
+                print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
                 return P.PENDING_EXIT
             if emby_pending:
                 indexed_episode = None
@@ -1304,11 +1309,13 @@ def main():
                     indexed_episode = verify_actual_emby(
                         job, int(manifest["actual_width"]),
                         int(manifest["actual_height"]), timeout=180)
-                    if indexed_episode is None and playback_scan_pending("finish_after_verify"):
+                    if (indexed_episode is None
+                            and playback_scan_pending("finish_after_verify")):
                         print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
                         return P.PENDING_EXIT
                     upgrade_result = verify_upgrade_emby(job, timeout=300)
-                    if upgrade_result is None and playback_scan_pending("finish_after_upgrade_verify"):
+                    if (upgrade_result is None
+                            and playback_scan_pending("finish_after_upgrade_verify")):
                         print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
                         return P.PENDING_EXIT
 

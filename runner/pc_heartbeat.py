@@ -11,6 +11,16 @@ from pathlib import Path
 
 ENV_FILE = Path('/opt/embytg-runner/runner.env')
 LOOP_LOG = Path('/opt/embytg-runner/logs/pc_new_loop.log')
+READY_STALE_SEC = max(3600, int(os.environ.get('READY_PREFETCH_STALE_H', '12')) * 3600)
+
+
+def _fresh_keep_count():
+    now = time.time()
+    try:
+        return sum(1 for entry in Path('/opt/embytg-runner/_keep').iterdir()
+                   if entry.is_file() and now - entry.stat().st_mtime <= READY_STALE_SEC)
+    except OSError:
+        return 0
 
 
 def prefetch_reason():
@@ -31,11 +41,7 @@ def prefetch_reason():
         target = int(row.get('target') or 2)
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         pass
-    try:
-        count = sum(1 for entry in Path('/opt/embytg-runner/_keep').iterdir()
-                    if entry.is_file())
-    except OSError:
-        count = 0
+    count = _fresh_keep_count()
     if status in ('stocked', 'ready') and count >= max(1, target):
         return 'pc-prefetch-ready'
     if active or status in ('scanning', 'claimed', 'downloading'):
@@ -44,11 +50,7 @@ def prefetch_reason():
 
 
 def prefetch_counts():
-    try:
-        count = sum(1 for entry in Path('/opt/embytg-runner/_keep').iterdir()
-                    if entry.is_file())
-    except OSError:
-        count = 0
+    count = _fresh_keep_count()
     target = 2
     try:
         state = json.loads(Path('/opt/embytg-runner/_prefetch_state.json')
