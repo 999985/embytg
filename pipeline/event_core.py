@@ -401,12 +401,27 @@ def replay(events):
                         detail=None, created_at=event['ts'], updated_at=event['ts'], closed_at=None)
             continue
         if (event['task_key'] != task['task_key'] or event['from_state'] != task['state']
-                or state not in TRANSITIONS[task['state']]):
+                or (state != task['state'] and state not in TRANSITIONS[task['state']])):
             raise BadTransition('Broken event chain at %s' % event['id'])
-        task.update(state=state, run_id=event['run_id'], worker=event['worker'],
-                    source_label=event['source'], lane=event['lane'], updated_at=event['ts'],
-                    detail=event['reason'] or event['detail'], closed_at=event['ts'] if state == 'closed' else None)
-        task['attempts'] += int(state == 'claimed')
+        # Earlier platform_ops versions appended a same-state downloading
+        # event to mark the upload phase. Accept such historical rows while
+        # future progress is stored in task_observation. Progress rows do not
+        # change the materialized task projection.
+        if state == task['state']:
+            task.update(updated_at=event['ts'], detail=event['reason'] or event['detail'])
+            if event['run_id'] is not None:
+                task['run_id'] = event['run_id']
+            if event['worker'] is not None:
+                task['worker'] = event['worker']
+            if event['source'] is not None:
+                task['source_label'] = event['source']
+            if event['lane'] is not None:
+                task['lane'] = event['lane']
+        else:
+            task.update(state=state, run_id=event['run_id'], worker=event['worker'],
+                        source_label=event['source'], lane=event['lane'], updated_at=event['ts'],
+                        detail=event['reason'] or event['detail'], closed_at=event['ts'] if state == 'closed' else None)
+            task['attempts'] += int(state == 'claimed')
         for field in ('size', 'mbps', 'quality', 'target_rel'):
             if isinstance(detail, dict) and detail.get(field) is not None:
                 task[field] = detail[field]
@@ -425,6 +440,15 @@ def audit(con):
                 if not expected or not actual:
                     raise BadTransition('Missing task or events')
                 different = [field for field, value in actual.items() if expected.get(field) != value]
+                # Legacy same-state progress callbacks updated the task row and
+                # appended their event with separate time.time() calls. Their
+                # projection timestamps can differ by a few microseconds.
+                if 'updated_at' in different:
+                    try:
+                        if abs(float(actual['updated_at']) - float(expected['updated_at'])) <= 0.01:
+                            different.remove('updated_at')
+                    except (TypeError, ValueError):
+                        pass
                 queue_lane = 'new' if expected['op'] == 'upload' else expected['op']
                 queue = con.execute('select state from queue_item where qkey=?',
                                     (queue_lane + '|' + key,)).fetchone()

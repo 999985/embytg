@@ -608,16 +608,15 @@ def main(argv):
             backfill_claims(con)
             argument = argv[4] if len(argv) == 5 else None
             if state == 'uploading':
-                # Uploading is an execution phase while the lifecycle state
-                # stays downloading until manifest verification completes.
+                # Uploading is an execution phase, not a lifecycle state. Keep
+                # it in the append-only observation stream so replay remains a
+                # legal state chain and UI consumers can still show progress.
                 row = con.execute('select task_run.task_key,task.state from task_run join task using(task_key) where task_run.run_id=? and task_run.released_at is null', (run_id,)).fetchone()
-                if not row:
-                    raise ValueError('Inactive run: %s' % run_id)
-                detail = json.dumps({'phase': 'uploading', 'label': '上传中'}, ensure_ascii=False)
-                con.execute('update task set detail=?, updated_at=? where task_key=? and state=?',
-                            (detail, time.time(), row['task_key'], 'downloading'))
-                con.execute('insert into task_event(task_key,ts,from_state,to_state,actor,run_id,detail) values(?,?,?,?,?,?,?)',
-                            (row['task_key'], time.time(), 'downloading', 'downloading', 'worker', run_id, detail))
+                if not row or row['state'] != 'downloading':
+                    raise ValueError('Inactive downloading run: %s' % run_id)
+                con.execute('insert into task_observation(task_key,run_id,stage,ts,payload) values(?,?,?,?,?)',
+                            (row['task_key'], run_id, 'uploading', time.time(),
+                             json.dumps({'phase': 'uploading', 'label': '上传中'}, ensure_ascii=False)))
                 changed = True
             else:
                 detail = {'target_rel': argument} if state == 'uploaded' and argument else None
