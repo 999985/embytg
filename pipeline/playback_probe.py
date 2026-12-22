@@ -211,11 +211,29 @@ def main():
     from prewarm import background_io, disk_ready
     if a.clients_only:
         out = {}
+        try:
+            import prewarm_daemon
+            if prewarm_daemon.prewarm_busy():
+                out['deferred'] = 'upload_or_scan_busy'
+                print(json.dumps(out))
+                return 0
+        except Exception:
+            out['deferred'] = 'playback_path_busy_unknown'
+            print(json.dumps(out))
+            return 0
         if disk_ready(64 << 20):
             record_poll(*emby(), [], out)
         else:
             out['deferred'] = 'disk'
         print(json.dumps(out))
+        return 0
+    try:
+        import prewarm_daemon
+        if prewarm_daemon.prewarm_busy():
+            print(json.dumps({'deferred': 'upload_or_scan_busy'}) if a.json else '上传或媒体库扫描运行中，推迟媒体探测')
+            return 0
+    except Exception:
+        print(json.dumps({'deferred': 'playback_path_busy_unknown'}) if a.json else '无法确认上传/扫描状态，推迟媒体探测')
         return 0
     with background_io() as acquired:
         if not disk_ready(64 << 20):
@@ -223,8 +241,6 @@ def main():
             return 0
         if not acquired:
             out = {'deferred': 'background_io'}
-            if a.record:
-                record_poll(*emby(), [], out)
             print(json.dumps(out) if a.json else '后台读任务繁忙，推迟媒体探测')
             return 0
         return run(a)

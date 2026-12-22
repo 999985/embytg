@@ -300,15 +300,16 @@ def report(database,params):
             task_mbps = 0
             task_attempts = 0
             task_detail = ''
+            observed_phase = ''
             try:
                 # ``task`` belongs to the operational database opened by
                 # reader(), while ``connection`` is the journal used for
                 # task-center controls.  Querying the latter silently made
                 # this phase fallback ineffective because it has no task
                 # table.
-                with reader(database) as task_source:
-                    task_source.row_factory = sqlite3.Row
-                    task_row = task_source.execute(
+                with reader(database) as task_db:
+                    task_db.row_factory = sqlite3.Row
+                    task_row = task_db.execute(
                         'select state,op,source_label,size,mbps,attempts,detail '
                         'from task where run_id=? order by updated_at desc limit 1',
                         (ident,)).fetchone()
@@ -319,6 +320,18 @@ def report(database,params):
                     task_mbps = task_row['mbps'] or 0
                     task_attempts = task_row['attempts'] or 0
                     task_detail = str(task_row['detail'] or '')
+                    # Runner execution phases are append-only observations,
+                    # since "uploading" is not a lifecycle state. Use the
+                    # latest observation for this run to distinguish an
+                    # active Telegram upload from source acquisition.
+                    try:
+                        observation = task_db.execute(
+                            'select stage,payload from task_observation where run_id=? '
+                            'order by ts desc,rowid desc limit 1', (ident,)).fetchone()
+                        if observation:
+                            observed_phase = str(observation['stage'] or '')
+                    except sqlite3.Error:
+                        observed_phase = ''
             except sqlite3.Error:
                 pass
             heartbeat = gha_state.hb_state(ident)
@@ -360,7 +373,7 @@ def report(database,params):
                         _phase = str((json.loads(task_detail or '{}') or {}).get('phase') or '')
                     except (TypeError, ValueError, json.JSONDecodeError):
                         _phase = ''
-                    if _phase == 'uploading':
+                    if _phase == 'uploading' or observed_phase == 'uploading':
                         inferred_phase, inferred_code, phase_source = '上传中（Telegram 分片）', 'uploading', '任务阶段上报'
                     else:
                         inferred_phase, inferred_code, phase_source = '获取来源（下载中）', 'downloading', '任务状态与心跳'
@@ -370,6 +383,11 @@ def report(database,params):
                     inferred_phase, inferred_code, phase_source = '已领取，等待获取来源', 'claimed', '心跳与领取记录'
                 else:
                     inferred_phase, inferred_code, phase_source = '已领取，阶段未上报', 'claimed', '领取记录'
+            if task_state == 'downloading' and observed_phase == 'uploading':
+                # The event ledger's downloading label may be newer than the
+                # runner's phase observation. An uploading observation is a
+                # more specific current execution fact for this same run.
+                inferred_phase, inferred_code, phase_source = '上传中（Telegram 分片）', 'uploading', '任务阶段上报'
             item.update(state=state,
                         state_label='已完成，领取记录待清理' if terminal else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'),
                         phase=inferred_phase or '已领取，尚未上报阶段', phase_source=phase_source,

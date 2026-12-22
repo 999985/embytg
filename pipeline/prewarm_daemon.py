@@ -408,6 +408,13 @@ def main():
         if not acquired or not disk_ready(a.concurrency * (64 << 20)):
             skip_log("io_busy", '后台读任务繁忙或磁盘空间不足，本轮跳过')
             return
+        try:
+            if prewarm_busy():
+                skip_log("preflight_busy", "上传或媒体库扫描正在运行，预热后台读取暂停")
+                return
+        except Exception:
+            skip_log("preflight_busy", "无法确认上传/扫描状态，预热后台读取暂停")
+            return
         return run(a)
 
 
