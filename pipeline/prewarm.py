@@ -85,15 +85,24 @@ def recent_items(hours, limit):
             "select rel, size, landed_at from resource_state "
             "where landed_at > ? and kind in ('tv','episode','movie') "
             "order by landed_at desc limit ?", (cutoff, limit)).fetchall()
-        # Give recent real playback a bounded priority boost without increasing
-        # the prewarm count or disk allocation.
+        # Combine recent landings with the actual most recently played media
+        # before applying the fixed prewarm limit. This lets a popular older
+        # title enter the bounded list without increasing disk use.
         try:
-            played = {row[0]: row[1] for row in con.execute(
-                "select rs.rel, map.last_seen from resource_state rs join playback_item_map map "
-                "on rs.emby_item=map.emby_item where map.last_seen > ?", (cutoff,))}
+            played_rows = con.execute(
+                "select rs.rel, rs.size, rs.landed_at, map.last_seen "
+                "from resource_state rs join playback_item_map map "
+                "on rs.emby_item=map.emby_item where map.last_seen > ? "
+                "order by map.last_seen desc limit ?", (cutoff, limit)).fetchall()
         except sqlite3.Error:
-            played = {}
-        rows = sorted(rows, key=lambda row: (row[0] not in played, -(played.get(row[0], row[2]) or 0), -(row[2] or 0)))
+            played_rows = []
+        by_rel = {row[0]: (row[0], row[1], row[2], row[3]) for row in played_rows}
+        for rel, size, landed_at in rows:
+            previous = by_rel.get(rel)
+            played_at = previous[3] if previous else 0
+            by_rel[rel] = (rel, size, landed_at, played_at)
+        candidates = sorted(by_rel.values(), key=lambda row: (row[3] > 0, row[3] or row[2] or 0), reverse=True)
+        rows = [(rel, size, landed_at) for rel, size, landed_at, _played_at in candidates[:limit]]
     finally:
         con.close()
     return rows
