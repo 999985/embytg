@@ -355,7 +355,15 @@ def report(database,params):
                 elif job.get('total') and job.get('done', 0) >= job.get('total', 0):
                     inferred_phase, inferred_code, phase_source = '上传完成，等待核验/登记', 'uploaded', '上传清单'
                 elif task_state == 'downloading':
-                    inferred_phase, inferred_code, phase_source = '获取来源（下载中）', 'downloading', '任务状态与心跳'
+                    _phase = ''
+                    try:
+                        _phase = str((json.loads(task_detail or '{}') or {}).get('phase') or '')
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        _phase = ''
+                    if _phase == 'uploading':
+                        inferred_phase, inferred_code, phase_source = '上传中（Telegram 分片）', 'uploading', '任务阶段上报'
+                    else:
+                        inferred_phase, inferred_code, phase_source = '获取来源（下载中）', 'downloading', '任务状态与心跳'
                 elif task_state == 'uploaded':
                     inferred_phase, inferred_code, phase_source = '上传完成，等待核验/登记', 'uploaded', '任务状态'
                 elif heartbeat == 'fresh':

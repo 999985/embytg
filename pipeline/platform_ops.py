@@ -595,7 +595,7 @@ def main(argv):
         print(json.dumps({'task_key': key}, ensure_ascii=False))
     elif cmd == 'report' and len(argv) in (4, 5):
         run_id, state = argv[2:4]
-        if state not in ('downloading', 'uploaded', 'cancelled', 'failed'):
+        if state not in ('downloading', 'uploading', 'uploaded', 'cancelled', 'failed'):
             return 2
         with EC.database() as con:
             # The legacy gha_next3 runner writes .gha_claims/*.json directly,
@@ -607,9 +607,22 @@ def main(argv):
             # without changing their claim or upload behavior.
             backfill_claims(con)
             argument = argv[4] if len(argv) == 5 else None
-            detail = {'target_rel': argument} if state == 'uploaded' and argument else None
-            changed = workflow.transition(con, run_id, state, 'worker', detail=detail,
-                                          reason=argument if state != 'uploaded' else None)
+            if state == 'uploading':
+                # Uploading is an execution phase while the lifecycle state
+                # stays downloading until manifest verification completes.
+                row = con.execute('select task_run.task_key,task.state from task_run join task using(task_key) where task_run.run_id=? and task_run.released_at is null', (run_id,)).fetchone()
+                if not row:
+                    raise ValueError('Inactive run: %s' % run_id)
+                detail = json.dumps({'phase': 'uploading', 'label': '上传中'}, ensure_ascii=False)
+                con.execute('update task set detail=?, updated_at=? where task_key=? and state=?',
+                            (detail, time.time(), row['task_key'], 'downloading'))
+                con.execute('insert into task_event(task_key,ts,from_state,to_state,actor,run_id,detail) values(?,?,?,?,?,?,?)',
+                            (row['task_key'], time.time(), 'downloading', 'downloading', 'worker', run_id, detail))
+                changed = True
+            else:
+                detail = {'target_rel': argument} if state == 'uploaded' and argument else None
+                changed = workflow.transition(con, run_id, state, 'worker', detail=detail,
+                                              reason=argument if state != 'uploaded' else None)
             if state == 'uploaded' and changed:
                 workflow.release(con, run_id)
         print(json.dumps(dict(changed=changed)))
