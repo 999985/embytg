@@ -703,7 +703,9 @@ def order_fill_for_size(items, cap_bytes, resident, forced, priority_targets):
         else:
             ordered = sorted(samples)
             median = ordered[len(ordered) // 2]
-            size_rank = (0, -median) if median <= cap_bytes else (1, median)
+            # For a slow lane, fitting smaller files completes more episodes
+            # within the same Telegram budget and reduces lease occupancy.
+            size_rank = (0, median) if median <= cap_bytes else (1, median)
             eligible += int(median <= cap_bytes)
         keep_rank = 0 if item_keep_eps(item, resident) else 1
         priority_rank = 0 if (str(item.get('tmdb')) in priority_targets or any(
@@ -715,8 +717,9 @@ def order_fill_for_size(items, cap_bytes, resident, forced, priority_targets):
         source_rank = 0 if item.get('source_label') else 1
         ranked.append((keep_rank, priority_rank, source_rank, *size_rank, index, item))
     if eligible:
-        print('fill: slot2 容量优先 %d 个可传季 / %d 季（cap=%.0fMB）'
-              % (eligible, len(items), cap_bytes / 1e6), file=sys.stderr, flush=True)
+        print('fill: slot%d 容量优先（可完成小集优先）%d / %d 季（cap=%.0fMB）'
+              % (int(os.environ.get('EMBYTG_RUN_SLOT') or 0), eligible,
+                 len(items), cap_bytes / 1e6), file=sys.stderr, flush=True)
     return [entry[-1] for entry in sorted(ranked)]
 
 
@@ -5811,9 +5814,14 @@ def main():
         # marker is applied.  Re-reading the queue file here would race its
         # atomic rebuild and could reintroduce stale, unfiltered entries.
         _keep_candidates = list(items) if _kall else []
-        if a.lane == 'fill' and _kslot == 2:
-            items = order_fill_for_size(items, max_bytes, _kall, _forced_fill_keys,
-                                        _series_priority_targets)
+        if a.lane == 'fill' and _kslot:
+            # Slow Telegram accounts finish more tasks if they claim a fitting
+            # episode first. Keep fast lanes on the normal queue order.
+            _fill_rate = lane_rate_mbps(_kslot)
+            if 0 < _fill_rate < 0.5:
+                items = order_fill_for_size(items, max_bytes, _kall,
+                                            _forced_fill_keys,
+                                            _series_priority_targets)
         items, sweep_keys, seen = sweep_pending(items, sweep_path, max_bytes)
         # A complete local _keep file is already downloaded and only needs
         # Telegram upload.  It must bypass the per-worker fairness marker:
