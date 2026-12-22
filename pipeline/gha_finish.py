@@ -1264,8 +1264,8 @@ def main():
                 indexed_episode = verify_actual_emby(
                     job, int(manifest["actual_width"]),
                     int(manifest["actual_height"]), timeout=180)
-                if indexed_episode is None and playback_scan_pending("finish_after_verify"):
-                    print("  ⚠ 播放中延后收尾，保留 claim 交 reconcile", file=sys.stderr)
+                if indexed_episode is None:
+                    print("  ⚠ Emby 验证被播放闸门推迟，保留 claim", file=sys.stderr)
                     print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
                     return P.PENDING_EXIT
             record_stage('indexed' if indexed_episode is not None else 'index_pending', job)
@@ -1309,13 +1309,11 @@ def main():
                     indexed_episode = verify_actual_emby(
                         job, int(manifest["actual_width"]),
                         int(manifest["actual_height"]), timeout=180)
-                    if (indexed_episode is None
-                            and playback_scan_pending("finish_after_verify")):
+                    if indexed_episode is None:
                         print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
                         return P.PENDING_EXIT
                     upgrade_result = verify_upgrade_emby(job, timeout=300)
-                    if (upgrade_result is None
-                            and playback_scan_pending("finish_after_upgrade_verify")):
+                    if upgrade_result is None:
                         print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
                         return P.PENDING_EXIT
 
