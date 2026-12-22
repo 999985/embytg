@@ -279,6 +279,24 @@ def emby_media_updated(paths):
     paths = [p for p in paths if p]
     if not paths:
         return
+    # Channel forwarding is zero-egress, but TargetedScan triggers Emby ffprobe
+    # over the remote mount. Defer only this optional notification during playback.
+    try:
+        gate = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'playback_upload_gate.py')
+        if os.path.isfile(gate):
+            g = subprocess.run([sys.executable, gate, '--json'],
+                               capture_output=True, text=True, timeout=10)
+            if g.returncode == 75:
+                with open(NOTIFY_LOG, 'a', encoding='utf-8') as f:
+                    for p in paths:
+                        f.write(json.dumps({'ts': int(time.time()), 'path': p,
+                                            'reason': 'playback_active'}, ensure_ascii=False) + '\n')
+                print(f'# 播放中延迟 Emby 通知: {len(paths)} 路径已写入 {NOTIFY_LOG}',
+                      flush=True)
+                return
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        print(f'  ! 播放闸门检查失败，继续通知 Emby: {type(e).__name__}',
+              file=sys.stderr, flush=True)
     if REFRESH_MODE == "full":
         emby("/Library/Refresh", "POST", {})
         print(f"# [full 回落] /Library/Refresh（本批新增 {len(paths)} 路径）", flush=True)

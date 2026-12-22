@@ -210,17 +210,9 @@ def main():
         ap.error('n must be positive')
     from prewarm import background_io, disk_ready
     if a.clients_only:
+        # Client-only sampling reads Emby /Sessions and writes the local metrics DB.
+        # It does not touch media bytes, so uploads must not defer it.
         out = {}
-        try:
-            import prewarm_daemon
-            if prewarm_daemon.prewarm_busy():
-                out['deferred'] = 'upload_or_scan_busy'
-                print(json.dumps(out))
-                return 0
-        except Exception:
-            out['deferred'] = 'playback_path_busy_unknown'
-            print(json.dumps(out))
-            return 0
         if disk_ready(64 << 20):
             record_poll(*emby(), [], out)
         else:

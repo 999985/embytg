@@ -326,7 +326,7 @@ def report(database,params):
                     # active Telegram upload from source acquisition.
                     try:
                         observation = task_db.execute(
-                            'select stage,payload from task_observation where run_id=? '
+                            'select stage,ts,payload from task_observation where run_id=? '
                             'order by ts desc,rowid desc limit 1', (ident,)).fetchone()
                         if observation:
                             observed_phase = str(observation['stage'] or '')
@@ -334,6 +334,12 @@ def report(database,params):
                         observed_phase = ''
             except sqlite3.Error:
                 pass
+            observation_fresh = False
+            try:
+                observation_fresh = (observed_phase == 'uploading'
+                                     and float(observation['ts']) >= now - 180)
+            except (NameError, TypeError, ValueError, KeyError):
+                observation_fresh = False
             heartbeat = gha_state.hb_state(ident)
             labels = {'fresh':'心跳正常','stale':'心跳过期','missing':'心跳缺失'}
             remaining = max(0, int(expires-now))
@@ -373,7 +379,7 @@ def report(database,params):
                         _phase = str((json.loads(task_detail or '{}') or {}).get('phase') or '')
                     except (TypeError, ValueError, json.JSONDecodeError):
                         _phase = ''
-                    if _phase == 'uploading' or observed_phase == 'uploading':
+                    if observation_fresh or live_upload_evidence(ident):
                         inferred_phase, inferred_code, phase_source = '上传中（Telegram 分片）', 'uploading', '任务阶段上报'
                     else:
                         inferred_phase, inferred_code, phase_source = '获取来源（下载中）', 'downloading', '任务状态与心跳'
@@ -383,7 +389,7 @@ def report(database,params):
                     inferred_phase, inferred_code, phase_source = '已领取，等待获取来源', 'claimed', '心跳与领取记录'
                 else:
                     inferred_phase, inferred_code, phase_source = '已领取，阶段未上报', 'claimed', '领取记录'
-            if task_state == 'downloading' and observed_phase == 'uploading':
+            if task_state == 'downloading' and (observation_fresh or live_upload_evidence(ident)):
                 # The event ledger's downloading label may be newer than the
                 # runner's phase observation. An uploading observation is a
                 # more specific current execution fact for this same run.

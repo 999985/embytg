@@ -29,6 +29,7 @@ python3 notify_replay.py --max 200  # 单轮上限
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -49,6 +50,18 @@ HOST_PREFIX = "/opt/embytg/mnt/embytg"
 
 def _log(msg):
     print("[%s] %s" % (time.strftime("%F %T"), msg), flush=True)
+
+
+def playback_active():
+    gate = os.path.join(HERE, 'playback_upload_gate.py')
+    if not os.path.isfile(gate):
+        return False
+    try:
+        result = subprocess.run([sys.executable, gate, '--json'],
+                                capture_output=True, text=True, timeout=10)
+        return result.returncode == 75
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
 
 
 def host_path(p):
@@ -135,6 +148,9 @@ def main():
         return 0
 
     entries = load_queue()
+    if playback_active() and not a.dry:
+        _log("播放正在进行，延后 notify_pending 重放")
+        return 0
     if not entries:
         _log("队列空")
         return 0

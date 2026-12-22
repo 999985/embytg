@@ -817,8 +817,18 @@ if [ -n "$MEDIA_NAME" ]; then
   printf '%s\t%s\n' "$(date -Is)" "$MEDIA_NAME" >>"$UPLOAD_LEDGER"
 fi
 ssh_o 'mkdir -p /opt/embytg/pipeline/_gha_manifests && chmod 700 /opt/embytg/pipeline/_gha_manifests' >/dev/null 2>&1 || true
-if ! scp -i "$ORACLE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -P "$ORACLE_PORT" "$MANIFEST" "$ORACLE_USER@$ORACLE_HOST:/opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >"$WORK/scp.log" 2>&1; then
-  log "SCP failed; see $WORK/scp.log"
+MANIFEST_SENT=0
+: >"$WORK/scp.log"
+for _scp_try in 1 2 3; do
+  if scp -i "$ORACLE_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -P "$ORACLE_PORT" "$MANIFEST" "$ORACLE_USER@$ORACLE_HOST:/opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >>"$WORK/scp.log" 2>&1; then
+    MANIFEST_SENT=1
+    break
+  fi
+  log "SCP manifest attempt $_scp_try/3 failed; see $WORK/scp.log"
+  [ "$_scp_try" -lt 3 ] && sleep $(( _scp_try * 5 ))
+done
+if [ "$MANIFEST_SENT" != "1" ]; then
+  log "SCP failed after 3 attempts; keeping manifest for recovery"
   cancel_claim manifest_transfer_failed
   CLAIM_ACTIVE=0
   exit 1
