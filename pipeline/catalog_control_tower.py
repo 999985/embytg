@@ -63,10 +63,12 @@ def _job_projection(job, now):
     stages = job.get('stages') or []
     latest = max((stage for stage in stages if isinstance(stage, dict)),
                  key=lambda stage: stage.get('ts') or 0, default={})
+    terminal_labels = {'已登记', '等待索引', '索引完成', '已收尾', '上传结束', '分片核验', '分片已核验'}
+    terminal = latest.get('label') in terminal_labels or latest.get('stage') in {'registered', 'index_pending', 'indexed', 'closed', 'uploaded', 'manifest_verified'}
     result = {key: job.get(key) for key in ('taskId', 'title', 'worker', 'episode', 'tmdb', 'kind',
                                              'done', 'total', 'eta')}
     result.update(stage=latest.get('label'), updated=updated, age_seconds=age,
-                  progress_stale=age is None or age > STALE_AFTER)
+                  terminal=terminal, progress_stale=False if terminal else age is None or age > STALE_AFTER)
     return result
 
 
