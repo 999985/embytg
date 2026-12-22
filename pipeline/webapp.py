@@ -513,7 +513,10 @@ class H(http.server.SimpleHTTPRequestHandler):
                         section = section[3:]
                     if section=='infra' and not _cookie_auth(self.headers):
                         return self.send_error(403)
-                    if section == 'requests':
+                    # The request-management feature was removed. Keep every
+                    # retired route explicit so it remains a 404 instead of
+                    # falling through to catalog_v2 and becoming a 400.
+                    if section in ('req', 'requests'):
                         return self.send_error(404)
                     if section == 'events':
                         return catalog_admin.stream(self, DB)
