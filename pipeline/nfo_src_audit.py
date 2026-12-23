@@ -171,7 +171,8 @@ def main():
         meta, eps = blk["meta"], blk["eps"]
         _pv = _prior.get(key) or {}
         _eps_now = sorted(e["ep"] for e in eps)
-        if (_pv and not _pv.get("act") and not _pv.get("fb") and _pv.get("ph") == len(eps)
+        if (_pv and not _pv.get("act") and not _pv.get("fb") and not _pv.get("plot_avail")
+                and _pv.get("ph") == len(eps)
                 and sorted(_pv.get("eps") or []) == _eps_now
                 and (_now - float(_pv.get("ts") or 0)) < _reuse):
             detail[key] = _pv
@@ -208,7 +209,7 @@ def main():
                                          "air": d_info.get("air") or "", "runtime": 0}
                 elif (d_info.get("d") or "").strip() and e["noplot"]:
                     plot_todo.append({"path": e["path"], "season": meta["season"],
-                                      "ep": e["ep"],
+                                      "ep": e["ep"], "key": key,
                                       "info": {"title": e["name"],
                                                "plot": d_info.get("d") or "",
                                                "air": d_info.get("air") or "",
@@ -246,11 +247,13 @@ def main():
             else:
                 failed += 1
     wrote_plot = 0
+    _done_plot = set()
     if a.apply and a.plot and plot_todo:
         for j in plot_todo:
             host = j["path"].replace(CTR, MNT)
             if nfo_std.write_episode_nfo_info(host, j["season"], j["ep"], j["info"]):
                 wrote_plot += 1
+                _done_plot.add(j["path"])
 
     # 2026-12-03（E313 同族）：**apply 之后写出去的缓存必须是「还欠多少」，不是「开始时欠多少」。**
     # 事故形状：06:5x 手工 `--apply` 写了 17 条，`.nfo_src_audit.json` 里 actionable 仍是 17，
@@ -263,6 +266,8 @@ def main():
         _row["fb"] = len(_fbs)
         _row["act_eps"] = [j["ep"] for j in _acts]
         _row["fb_eps"] = [j["ep"] for j in _fbs]
+        _row["plot_avail"] = len([j for j in plot_todo
+                                  if j.get("key") == _key and j["path"] not in _done_plot])
     _done_real = {j["path"] for j in todo
                   if j["src"] != "fallback" and j["path"] in _done_paths}
     _act = sum(1 for j in todo if j["src"] != "fallback" and j["path"] not in _done_paths)
@@ -271,7 +276,8 @@ def main():
            "episodes": len(items),
            "placeholder": max(0, sum(v["ph"] for v in detail.values()) - len(_done_real)),
            "no_plot": noplot, "actionable": _act, "fallback": _fb,
-           "plot_gain": len(plot_todo), "wrote": wrote, "wrote_plot": wrote_plot,
+           "plot_gain": len([j for j in plot_todo if j["path"] not in _done_plot]),
+           "wrote": wrote, "wrote_plot": wrote_plot,
            "failed": failed, "series": detail}
     json.dump(res, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 

@@ -2213,6 +2213,40 @@ select count(*) from tree
     except Exception as e:                                          # noqa: BLE001
         line(False, "重复剧(tmdb)", str(e)[:60])
 
+    # 5.995) 空壳剧（0 集 Series）—— 2026-12-23 元数据轮
+    # 现场：28 部 11-08 预建的剧目录（poster + tvshow.nfo + 空 Season）在 Emby 里是
+    # 「0 集剧」——点开全空。幽灵集清理只删 Episode/Season 行，Series 容器留着；
+    # autofix ghost_series 只认「Path 已不存在」，Path 还在的空壳永远轮不到。
+    # 判据：Emby type=6 且子树 0 集；目录 mtime <6h 的算入库中新剧，不计。
+    sec("5.995) 空壳剧（0 集）")
+    try:
+        _ldb = "/var/lib/docker/volumes/embytg_embydata/_data/data/library.db"
+        _mnt = "/opt/embytg/mnt/embytg"
+        _c = sqlite3.connect("file:%s?mode=ro" % _ldb, uri=True, timeout=15)
+        try:
+            _es = _c.execute(
+                "select s.Id,s.Name,s.Path from MediaItems s where s.type=6 "
+                "and not exists (select 1 from MediaItems se join MediaItems e "
+                "on e.ParentId=se.Id where se.ParentId=s.Id and se.type=7 and e.type=8)"
+            ).fetchall()
+        finally:
+            _c.close()
+        _old = []
+        for _i, _n, _p in _es:
+            _hp = _mnt + "/" + (_p or "").replace("/mnt/embytg/", "", 1)
+            try:
+                _age_h = (time.time() - os.path.getmtime(_hp)) / 3600.0
+            except OSError:
+                _age_h = 1e9          # 目录不在 = 幽灵，归 autofix ghost_series
+            if _age_h >= 6:
+                _old.append((_i, _n))
+        line(not _old, "空壳剧(0 集)",
+             ("旧空壳 %d 部：%s → mv 到 _holding/empty_series + clean_dup_items.delete_items_by_id"
+              % (len(_old), "、".join(n for _i, n in _old[:5]))) if _old
+             else "空壳剧 0 部")
+    except Exception as e:                                          # noqa: BLE001
+        line(False, "空壳剧(0 集)", str(e)[:60])
+
     # 6) 源服
     sec("6) 源服可用性")
     try:

@@ -221,11 +221,15 @@ def main():
         return 0
     try:
         import prewarm_daemon
-        if prewarm_daemon.prewarm_busy():
-            print(json.dumps({'deferred': 'upload_or_scan_busy'}) if a.json else '上传或媒体库扫描运行中，推迟媒体探测')
+        token = prewarm_daemon.cfg().get("emby_token", "")
+        # 2026-12-23：只认「媒体库扫描」这一个闸门。上传（pc_upload/pc_worker/gha）几乎 24h 在跑，
+        # 旧口径 prewarm_busy() 把上传也当繁忙 → 每小时采样从 12-22 12:13 起连续被 defer，起播基线断了 32h。
+        # 本探测每小时只读 2×1MiB，对上传带宽可忽略，故上传不再 defer。
+        if not token or prewarm_daemon.emby_scan_state(token) != "Idle":
+            print(json.dumps({'deferred': 'scan_busy'}) if a.json else '媒体库扫描运行中，推迟媒体探测')
             return 0
     except Exception:
-        print(json.dumps({'deferred': 'playback_path_busy_unknown'}) if a.json else '无法确认上传/扫描状态，推迟媒体探测')
+        print(json.dumps({'deferred': 'playback_path_busy_unknown'}) if a.json else '无法确认扫描状态，推迟媒体探测')
         return 0
     with background_io() as acquired:
         if not disk_ready(64 << 20):
