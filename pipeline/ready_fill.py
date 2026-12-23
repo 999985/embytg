@@ -133,7 +133,10 @@ def write_prefetch_state(base, slot, **changes):
     keep = base / '_keep'
     actual_files = []
     try:
-        actual_files = [entry.name for entry in fresh_keep_files(keep)]
+        ready_entries = fresh_keep_files(keep)
+        if int(slot) == 2:
+            ready_entries = [entry for entry in ready_entries if entry.stat().st_size <= 150_000_000]
+        actual_files = [entry.name for entry in ready_entries]
     except OSError:
         actual_files = []
     current.update(changes)
