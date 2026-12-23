@@ -255,7 +255,7 @@ def prepare(number):
     run = f'ready-{number}-{secrets.token_hex(8)}'
     command = ['env', 'EMBYTG_EXTERNAL=1', f'EMBYTG_WORKER={run}',
                f'EMBYTG_RUN_SLOT={number}', f'EMBYTG_SWEEP_OWNER={run}',
-               *(['GHA_SWEEP_MAX_ATTEMPTS=30', 'EMBYTG_MIN_VIABLE_JOB_GB=0.05']
+               *(['GHA_SWEEP_MAX_ATTEMPTS=120', 'EMBYTG_MIN_VIABLE_JOB_GB=0.05']
                  if number == 2 else []),
                'EMBYTG_IGNORE_HEALTH=1', 'EMBYTG_SKIP_HIGHER=fill,upgrade,upgrade2',
                'python3', 'gha_next3.py', '--run-id', run, '--lane', 'fill',
@@ -264,7 +264,7 @@ def prepare(number):
                # prefetch pipeline alive; returning `busy` after two seconds
                # left every slot with a single stale _keep file.
                '--lock-wait', '30' if os.environ.get('EMBYTG_PREFETCH_CONTROL_REMOTE') == '1' else '900',
-               '--max-attempts', ('30' if number == 2 else '120'),
+               '--max-attempts', ('120' if number == 2 else '120'),
                '--claim-ttl', '3600', '--max-size-gb', f'{cap:.3f}']
     # Recheck immediately before the optional prefetch claim.  This closes the
     # usual race where playback starts during the slow-slot or budget checks.
