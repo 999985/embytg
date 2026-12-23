@@ -26,6 +26,11 @@ RECENT_H = float(os.environ.get("BACKUP_PRUNE_RECENT_H", "2"))
 CAP_GB = float(os.environ.get("BACKUP_PRUNE_CAP_GB", "4.0"))
 SNAP_FILES = ("tg.db.before", "tg.db")
 APPLY = "--apply" in sys.argv
+# 2026-12-23：dev 快照把库放在 <dir>/db/tg.db（子目录），旧逻辑只看顶层 →
+# 20 个 dev 快照 6.3GB 全绕过保留策略，disk_low 反复复发。改为递归识别。
+# 但含「大媒体文件」的目录跳过（那是 handoff 里的片，不能按快照删）。
+MEDIA_EXT = (".mp4", ".mkv", ".ts", ".avi", ".mov")
+MEDIA_GUARD_B = 100 * 1024 * 1024
 
 
 def snap_dirs():
@@ -34,13 +39,23 @@ def snap_dirs():
         p = os.path.join(BASE, n)
         if not os.path.isdir(p):
             continue
-        if not any(os.path.exists(os.path.join(p, f)) for f in SNAP_FILES):
-            continue
+        hit = False
+        big_media = False
         sz = 0
-        for f in os.listdir(p):
-            fp = os.path.join(p, f)
-            if os.path.isfile(fp):
-                sz += os.path.getsize(fp)
+        for root, _dirs, files in os.walk(p):
+            for f in files:
+                fp = os.path.join(root, f)
+                try:
+                    st = os.stat(fp)
+                except OSError:
+                    continue
+                sz += st.st_size
+                if f in SNAP_FILES:
+                    hit = True
+                if f.lower().endswith(MEDIA_EXT) and st.st_size >= MEDIA_GUARD_B:
+                    big_media = True
+        if not hit or big_media:
+            continue
         out.append({"name": n, "path": p, "mtime": os.path.getmtime(p),
                     "size": sz})
     out.sort(key=lambda x: x["mtime"])
