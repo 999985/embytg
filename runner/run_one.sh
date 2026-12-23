@@ -459,6 +459,7 @@ for L in $LANES_ORDER; do
     # Slot2 is rate-limited to 0.15GB uploads; scanning the regular 0.25GB
     # floor can never produce work and holds the shared fill lock for minutes.
     export EMBYTG_MIN_VIABLE_JOB_GB=0.05
+    export EMBYTG_UPLOAD_BUDGET_MARGIN="${EMBYTG_SLOT2_UPLOAD_BUDGET_MARGIN:-0.95}"
     MAX_ATTEMPTS="${EMBYTG_SLOT2_FILL_MAX_ATTEMPTS:-120}"
   fi
   [ "$L" = "upgrade2" ] && MAX_ATTEMPTS=300
