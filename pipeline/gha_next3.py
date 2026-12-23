@@ -4967,6 +4967,15 @@ def gate_verdict(lim_gb, base_gb, has_lease):
 
 
 UPLOAD_BUDGET_MARGIN = float(os.getenv("EMBYTG_UPLOAD_BUDGET_MARGIN", "0.8"))
+# Slot2 has a measured 49-job safe envelope up to ~170.5 MB. Its 0.8
+# margin capped proven 165 MB jobs at 158 MB, producing repeated no_candidate
+# scans. Keep the global margin unchanged and widen only this lane slightly.
+def upload_budget_margin_for_slot(slot):
+    try:
+        return 0.88 if int(slot or 0) == 2 else UPLOAD_BUDGET_MARGIN
+    except (TypeError, ValueError):
+        return UPLOAD_BUDGET_MARGIN
+
 MIN_VIABLE_JOB_GB = float(os.getenv("EMBYTG_MIN_VIABLE_JOB_GB", "0.25"))
 SLOW_COOL_SEC = float(os.getenv("EMBYTG_SLOW_COOL_SEC", "1800"))
 
@@ -4991,7 +5000,7 @@ def rate_limited_max_gb(base_gb, mbps, budget_sec=None, floor_gb=None):
         return base_gb
     b = float(budget_sec if budget_sec is not None
               else os.getenv("EMBYTG_LANE_UPLOAD_BUDGET_SEC", "6000"))
-    cap = float(mbps) * max(60.0, b) * UPLOAD_BUDGET_MARGIN / 1000.0
+    cap = float(mbps) * max(60.0, b) * upload_budget_margin_for_slot(os.getenv("EMBYTG_RUN_SLOT", "")) / 1000.0
     if cap < MIN_VIABLE_JOB_GB:
         return 0.0
     return round(min(float(base_gb), cap), 3)
