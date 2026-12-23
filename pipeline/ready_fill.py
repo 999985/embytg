@@ -210,9 +210,12 @@ def prepare(number):
     # its prefetch buffer look full and prevent finding a small executable job.
     if number == 2:
         try:
-            small_max = int(float(os.environ.get('READY_PREFETCH_SLOT2_MAX_MB', '163')) * 1000000)
+            # Keep prefetch aligned with the slot2 runner's 0.88 budget margin
+            # (~174MB at the current 0.033MB/s sample). This still excludes
+            # the known 480MB+ _keep files while allowing proven 165-170MB jobs.
+            small_max = int(float(os.environ.get('READY_PREFETCH_SLOT2_MAX_MB', '174')) * 1000000)
         except (TypeError, ValueError):
-            small_max = 163_000_000
+            small_max = 174_000_000
         ready_files = [entry for entry in ready_files
                        if entry.stat().st_size <= small_max]
     if len(ready_files) >= target:
@@ -230,7 +233,7 @@ def prepare(number):
             # small episodes. Keep a bounded prefetch path for it instead of
             # letting the skip gate leave the warm buffer permanently empty.
             if number == 2:
-                cap = 0.163
+                cap = 0.174
             else:
                 return 'slow_slot'
         else:
