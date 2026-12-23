@@ -178,6 +178,48 @@ def run_payload(job):
     return json.dumps({field: job[field] for field in fields.split() if field in job}, ensure_ascii=False)
 
 
+def _retryable_terminal_failure(con, task, job, run_id, actor):
+    """Allow only proven pre-registration worker failures to be retried by a fresh claim.
+
+    A legacy claim can be written before the lifecycle bridge sees it. When the
+    same episode previously failed, backfill_claims must reopen that terminal
+    task atomically or the next downloading report has no task_run and fails as
+    inactive. Finish/janitor failures and cancelled tasks stay closed.
+    """
+    if actor != 'backfill_claims' or task.get('state') != 'failed':
+        return False
+    old_run = str(task.get('run_id') or '')
+    incoming_run = str(run_id or '')
+    if not old_run or not incoming_run or old_run == incoming_run:
+        return False
+    if con.execute('select 1 from task_run where task_key=? and released_at is null',
+                   (task['task_key'],)).fetchone():
+        return False
+    latest = con.execute(
+        'select to_state,actor,reason,run_id from task_event where task_key=? order by id desc limit 1',
+        (task['task_key'],)).fetchone()
+    if not latest or latest['to_state'] != 'failed' or latest['actor'] != 'worker':
+        return False
+    if con.execute(
+            "select 1 from task_event where task_key=? and to_state in "
+            "('uploaded','indexed','verified','closed') limit 1",
+            (task['task_key'],)).fetchone():
+        return False
+    reason = str(latest['reason'] or '')
+    structured = reason in {
+        'upload_preflight_session_conflict',
+        'upload_session_denied',
+        'upload_zero_progress',
+    }
+    legacy_local_keep = bool(
+        job.get('source_label') == 'local_keep'
+        and con.execute(
+            "select 1 from task_observation where task_key=? and run_id=? "
+            "and stage='uploading' limit 1",
+            (task['task_key'], old_run)).fetchone())
+    return structured or legacy_local_keep
+
+
 def claim(con, job, now=None, actor='gha_next3', resume=False, managed=False):
     now = time.time() if now is None else now
     lane = queue_lane(job.get('queue_lane') or job['lane'])
@@ -274,7 +316,12 @@ def claim(con, job, now=None, actor='gha_next3', resume=False, managed=False):
         if task['state'] != 'discovered' and not (
                 actor == 'backfill_claims' and task['run_id'] == run_id
                 and task['state'] in ('claimed', 'downloading')):
-            raise core.BadTransition('Not claimable: %s' % key)
+            if _retryable_terminal_failure(con, task, job, run_id, actor):
+                core.requeue(con, key, actor='backfill_claims',
+                             reason='retry_after_pre_registration_failure', now=now)
+                task = core.get_task(con, key)
+            else:
+                raise core.BadTransition('Not claimable: %s' % key)
         claimed = False
         if task['state'] == 'discovered':
             claimed = core.emit(con, key, 'claimed', actor=actor, run_id=run_id, now=now,

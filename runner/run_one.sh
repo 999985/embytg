@@ -777,8 +777,13 @@ if [ "$UPLOAD_OK" = "1" ]; then
 fi
 if [ "$UPLOAD_OK" != "1" ]; then
   log "UPLOAD failed after retry; see $WORK/upload.log"
-  UP_ERR=$(grep -a -E "ZERO_PROGRESS|worker 超时|FloodWait|RPC 超时|QuotaRest|no manifest" "$WORK/upload.log" \
+  UP_ERR=$(grep -a -E "SESSION_LEASED_ELSEWHERE|SESSION_LEASE_DENIED|ZERO_PROGRESS|worker 超时|FloodWait|RPC 超时|QuotaRest|no manifest" "$WORK/upload.log" \
             | tail -1 | tr -d '\r' | cut -c1-180)
+  case "$UP_ERR" in
+    *SESSION_LEASED_ELSEWHERE*) UP_ERR=upload_preflight_session_conflict ;;
+    *SESSION_LEASE_DENIED*) UP_ERR=upload_session_denied ;;
+    *ZERO_PROGRESS*) UP_ERR=upload_zero_progress ;;
+  esac
   "$SYSPY" "$PIPELINE_DIR/upload_health.py" --record fail --rc "$UPLOAD_RC" --bytes "$UP_BYTES" \
     --claim "$RUN_KEY" --lane "${ACTIVE_LANE:-$MODE}" --err="$UP_ERR" \
     >>"$BASE/logs/upload_health.err" 2>&1 || true
@@ -799,7 +804,7 @@ if [ "$UPLOAD_OK" != "1" ]; then
   # without this report the shared task remains stuck at `downloading` after
   # both upload attempts fail. Report before releasing the claim; the call is
   # idempotent and does not touch media or manifests.
-  ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' failed" \
+  ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' failed '$UP_ERR'" \
     >>"$WORK/finish.log" 2>&1 || log "PLATFORM_FAILED_REPORT failed; reap will retry"
   cancel_claim upload_failed
   CLAIM_ACTIVE=0
