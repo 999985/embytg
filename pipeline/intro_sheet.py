@@ -29,8 +29,16 @@ def grab(mp4, out_dir, stem):
     frames = []
     for t in (2, 8, 20):
         p = os.path.join(out_dir, "_f%d.jpg" % t)
-        subprocess.run(["ffmpeg", "-v", "error", "-ss", str(t), "-i", mp4, "-frames:v", "1",
-                        "-vf", "scale=480:-2", "-y", p], capture_output=True, timeout=120)
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+        try:
+            subprocess.run(["ffmpeg", "-v", "error", "-ss", str(t), "-i", mp4, "-frames:v", "1",
+                            "-vf", "scale=480:-2", "-y", p], capture_output=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            print("  ! 抽帧超时跳过 t=%ss: %s" % (t, os.path.basename(mp4)), flush=True)
+            continue
         if os.path.exists(p) and os.path.getsize(p) > 0:
             frames.append(p)
     if not frames:
@@ -41,8 +49,12 @@ def grab(mp4, out_dir, stem):
     for f in frames:
         inputs += ["-i", f]
     filt = "".join("[%d:v]" % i for i in range(len(frames))) + "hstack=inputs=%d" % len(frames)
-    r = subprocess.run(["ffmpeg", "-v", "error"] + inputs + ["-filter_complex", filt, "-y", sheet],
-                       capture_output=True, timeout=180)
+    try:
+        r = subprocess.run(["ffmpeg", "-v", "error"] + inputs + ["-filter_complex", filt, "-y", sheet],
+                           capture_output=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        print("  ! 拼图超时跳过: %s" % os.path.basename(mp4), flush=True)
+        r = None
     for f in frames:
         try:
             os.remove(f)
@@ -79,7 +91,11 @@ def main():
         if not os.path.exists(p):
             continue
         stem = os.path.splitext(os.path.basename(p))[0][:60]
-        sheet = grab(p, out_dir, stem)
+        try:
+            sheet = grab(p, out_dir, stem)
+        except Exception as e:
+            print("  ! 跳过 %s: %s" % (os.path.basename(p)[:60], e), flush=True)
+            continue
         if sheet:
             ok += 1
             print("  ✔ %s" % os.path.basename(sheet)[:60])
