@@ -127,9 +127,22 @@ def write_prefetch_state(base, slot, **changes):
     except (OSError, ValueError):
         state = {}
     current = state.setdefault('slots', {}).setdefault(str(slot), {})
+    # State is an operational snapshot, so every write must reconcile the
+    # actual warm files. A no_candidate result must not keep old ready_files
+    # or selected_candidate values that no longer exist in _keep.
+    keep = base / '_keep'
+    actual_files = []
+    try:
+        actual_files = [entry.name for entry in fresh_keep_files(keep)]
+    except OSError:
+        actual_files = []
     current.update(changes)
+    current['ready_files'] = actual_files
     if changes.get('status') in ('stocked', 'ready'):
         for key in ('skip_reason', 'skip_detail', 'attempts', 'hold_stage', 'sessions'):
+            current.pop(key, None)
+    elif changes.get('status') in ('no_candidate', 'skipped', 'download_failed', 'verification_failed', 'playback_hold'):
+        for key in ('selected_candidate', 'estimated_size', 'source', 'run_id', 'actual_size', 'actual_quality', 'download_status'):
             current.pop(key, None)
     current['slot'] = int(slot)
     current['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
