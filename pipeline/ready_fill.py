@@ -135,7 +135,7 @@ def write_prefetch_state(base, slot, **changes):
     try:
         ready_entries = fresh_keep_files(keep)
         if int(slot) == 2:
-            ready_entries = [entry for entry in ready_entries if entry.stat().st_size <= 150_000_000]
+            ready_entries = [entry for entry in ready_entries if entry.stat().st_size <= 163_000_000]
         actual_files = [entry.name for entry in ready_entries]
     except OSError:
         actual_files = []
@@ -210,9 +210,9 @@ def prepare(number):
     # its prefetch buffer look full and prevent finding a small executable job.
     if number == 2:
         try:
-            small_max = int(float(os.environ.get('READY_PREFETCH_SLOT2_MAX_MB', '150')) * 1000000)
+            small_max = int(float(os.environ.get('READY_PREFETCH_SLOT2_MAX_MB', '163')) * 1000000)
         except (TypeError, ValueError):
-            small_max = 150_000_000
+            small_max = 163_000_000
         ready_files = [entry for entry in ready_files
                        if entry.stat().st_size <= small_max]
     if len(ready_files) >= target:
@@ -230,7 +230,7 @@ def prepare(number):
             # small episodes. Keep a bounded prefetch path for it instead of
             # letting the skip gate leave the warm buffer permanently empty.
             if number == 2:
-                cap = 0.15
+                cap = 0.163
             else:
                 return 'slow_slot'
         else:
