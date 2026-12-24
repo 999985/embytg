@@ -139,10 +139,11 @@ def save_warm_state(values):
     os.replace(temporary, WARM_STATE)
 
 
-def prewarm_busy():
+def prewarm_busy(ignore_upload=True):
+    """头尾预热只认「媒体库扫描」闸门（上传 24h 常驻，不再挡住预热；口径同 playback_probe 12-23 修）。"""
     try:
         import prewarm_daemon
-        return prewarm_daemon.prewarm_busy()
+        return prewarm_daemon.prewarm_busy(ignore_upload=ignore_upload)
     except Exception:
         return True
 
@@ -307,7 +308,8 @@ def run(a):
     if not a.dry and playback_busy():
         print('预热暂停，播放正在进行')
         return 0
-    if not a.dry and prewarm_busy():
+    if not a.dry and not landing and prewarm_busy():
+        # landing（刚落地的单条）只读 8MB 头 + 8MB 尾，不该被上传闸门挡住；tests/test_e695 定的口径
         print('预热暂停，上传或媒体库扫描正在运行，稍后重试')
         return 0
     if not a.dry and subprocess.run(['systemctl', 'is-active', '--quiet', 'embytg-readverify.service']).returncode == 0:

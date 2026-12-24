@@ -189,9 +189,19 @@ def busy_agents():
     return n
 
 
-def prewarm_busy():
+def prewarm_busy(ignore_upload=False):
+    """闸门：媒体库扫描 > 上传 > 无。
+
+    2026-12-24：上传（pc_upload/pc_worker/tgpipe apply）24h 常驻，旧口径把它也当繁忙，
+    每小时的头尾预热（prewarm.py，12×16MB）从 12-22 起 100% 被 defer（7 天 16 次暂停 0 次成功）。
+    头尾预热只读 192MB/h 且是回源读、不占本机出口额度，与 playback_probe 同口径
+    （2026-12-23 修）—— 只有 prewarm.py 传 ignore_upload=True；ffprobe shim/冷缓存
+    重读（daemon）仍按原口径在上传期暂停。
+    """
     token = cfg().get("emby_token", "")
-    return not token or emby_scan_state(token) != "Idle" or busy_agents() > 0
+    if not token or emby_scan_state(token) != "Idle":
+        return True
+    return False if ignore_upload else busy_agents() > 0
 
 
 def cache_key(container_path, size):

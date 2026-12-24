@@ -149,11 +149,16 @@ def probe_file(fid, size=None, timeout=PROBE_TIMEOUT, retries=PROBE_RETRIES, ext
             fid, "bytes=0-%d" % (PROBE_HEAD - 1), timeout)
         if ok:
             if ext.lower() in MP4_EXT and body:
-                st, why = mp4_index_status(body, total or size or 0)
-                if st == "dead":
-                    return False, {"err": "mp4_index_missing", "why": why,
-                                   "total": total, "head": detail,
-                                   "attempt": attempt + 1}
+                # 2026-12-24：内容其实是 Matroska/WebM（EBML 魔数 1A45DFA3）却被命名成 .mp4 的
+                # 文件（实测 12 例，Emby 侧 Container=mkv 能正常播）。把 EBML 头当 ISO-BMFF
+                # box 解析会读出 size=0x1a45dfa3=440786851 → 必判 bad_box@0 → dead → 改名 .bad。
+                # 扩展名不可信，先看魔数：EBML 一律不做 moov 体检。
+                if body[:4] != b"\x1a\x45\xdf\xa3":
+                    st, why = mp4_index_status(body, total or size or 0)
+                    if st == "dead":
+                        return False, {"err": "mp4_index_missing", "why": why,
+                                       "total": total, "head": detail,
+                                       "attempt": attempt + 1}
             if total and total > PROBE_TAIL:
                 ok2, code2, _t2, d2 = _one_range(
                     fid, "bytes=%d-%d" % (total - PROBE_TAIL, total - 1), timeout)
