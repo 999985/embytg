@@ -668,6 +668,69 @@ def fill_batches(items, limit, hot, resident, forced=()):
                        _forced_fill=any(f"{item.get('tmdb')}:{item.get('season')}:{ep}" in forced for ep in batch))
 
 
+SIZE_HINT_DB = os.environ.get("EMBYTG_SIZE_HINT_DB") or os.path.join(HERE, ".size_hint.db")
+SIZE_HINT_TTL_SEC = float(os.environ.get("EMBYTG_SIZE_HINT_TTL_SEC", str(14 * 86400)))
+
+
+def _size_hint_url_fp(url):
+    try:
+        parsed = urllib.parse.urlsplit(str(url or ""))
+        token = "%s://%s%s" % (parsed.scheme, parsed.netloc, parsed.path)
+    except Exception:
+        token = str(url or "")
+    return hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()[:20]
+
+
+def _size_hint_write(source_label, tmdb, season, ep, quality, source_id, size, url, status="ok"):
+    # Advisory only; real Range probe and quality gates remain authoritative.
+    if not source_label or not tmdb or not season or not ep or not size:
+        return
+    con = None
+    try:
+        con = sqlite3.connect(SIZE_HINT_DB, timeout=1.0)
+        con.execute("PRAGMA busy_timeout=1000")
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE IF NOT EXISTS size_hint (source_label TEXT NOT NULL, tmdb INTEGER NOT NULL, season INTEGER NOT NULL, ep INTEGER NOT NULL, quality TEXT NOT NULL, source_id TEXT NOT NULL, size INTEGER NOT NULL, observed_at REAL NOT NULL, url_fp TEXT, probe_status TEXT, PRIMARY KEY(source_label,tmdb,season,ep,quality,source_id))")
+        con.execute("INSERT INTO size_hint(source_label,tmdb,season,ep,quality,source_id,size,observed_at,url_fp,probe_status) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_label,tmdb,season,ep,quality,source_id) DO UPDATE SET size=excluded.size,observed_at=excluded.observed_at,url_fp=excluded.url_fp,probe_status=excluded.probe_status", (str(source_label), int(tmdb), int(season), int(ep), str(quality or "na"), str(source_id or ""), int(size), time.time(), _size_hint_url_fp(url), str(status)))
+        con.commit()
+    except Exception as exc:
+        print("SIZE_HINT_WRITE_IGNORED %s" % type(exc).__name__, file=sys.stderr, flush=True)
+        try:
+            if con is not None:
+                con.rollback()
+        except Exception:
+            pass
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _size_hint_samples(tmdbs):
+    out = {}
+    if not tmdbs or not os.path.exists(SIZE_HINT_DB):
+        return out
+    con = None
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % SIZE_HINT_DB, uri=True, timeout=2.0)
+        cutoff = time.time() - SIZE_HINT_TTL_SEC
+        unique = sorted({int(x) for x in tmdbs if x})
+        for offset in range(0, len(unique), 400):
+            batch = unique[offset:offset + 400]
+            marks = ",".join("?" for _ in batch)
+            rows = con.execute("SELECT source_label,tmdb,season,size FROM size_hint WHERE observed_at>=? AND probe_status=? AND tmdb IN (%s)" % marks, [cutoff, "probed"] + batch)
+            for source, tmdb, season, size in rows:
+                try:
+                    out.setdefault((int(tmdb), int(season), str(source)), []).append(int(size))
+                except (TypeError, ValueError):
+                    continue
+    except Exception:
+        return {}
+    finally:
+        if con is not None:
+            con.close()
+    return out
+
+
 def order_fill_for_size(items, cap_bytes, resident, forced, priority_targets):
     """Prioritize seasons likely to fit a slow slot's measured byte cap."""
     if not items or cap_bytes <= 0:
@@ -694,10 +757,23 @@ def order_fill_for_size(items, cap_bytes, resident, forced, priority_targets):
                 by_season.setdefault((int(tmdb), season), []).append(int(size))
     finally:
         con.close()
+    hint_by_season = _size_hint_samples(tmdbs)
     ranked = []
     eligible = 0
     for index, item in enumerate(items):
-        samples = by_season.get((int(item.get('tmdb') or 0), int(item.get('season') or 0)), ())
+        _tmdb = int(item.get('tmdb') or 0)
+        _season = int(item.get('season') or 0)
+        samples = by_season.get((_tmdb, _season), ())
+        if not samples:
+            _hint_values = []
+            _source = str(item.get('source_label') or "")
+            if _source:
+                _hint_values.extend(hint_by_season.get((_tmdb, _season, _source), ()))
+            else:
+                for (_ht, _hs, _hl), _vals in hint_by_season.items():
+                    if _ht == _tmdb and _hs == _season:
+                        _hint_values.extend(_vals)
+            samples = _hint_values
         if not samples:
             size_rank = (2, 0)
         else:
@@ -3616,6 +3692,10 @@ def make_job(lane, item, season, ep, target, candidate, key, store_ch, store_cha
         print("SOURCE_SIZE_CORRECTED reported=%d actual=%d source=%s" % (
             reported_size, actual_size, job.get("source_label") or "?"),
             file=sys.stderr, flush=True)
+    if actual_size:
+        _size_hint_write(job.get("source_label"), job.get("tmdb"), job.get("season"),
+                         job.get("ep"), job.get("quality"), episode.get("Id") or "",
+                         actual_size, job.get("source_url"), status="probed")
     # 2026-12-13（M80）：**闸门必须卡在实测体积上。**
     # 上面这段自己就在把声明体积换成实测体积 —— 换完不比一次，等于「声明小就放行」。
     # 慢号会挑「源站写着 300MB」而实际 5.78GB 的集：领片过了、下载超时、

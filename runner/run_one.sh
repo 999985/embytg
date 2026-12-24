@@ -174,7 +174,7 @@ cancel_claim() {
   # at ``downloading`` with no owner until janitor ran.  Reporting failed is
   # idempotent for already-terminal rows and is safe for the claimed phase;
   # successful finish paths set CLAIM_ACTIVE=0 before cleanup reaches here.
-  ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' failed" \
+  ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' failed '$reason'" \
     >>"$BASE/logs/platform_failed.log" 2>&1 || true
   # 2026-11-14（E082）：**不能再 `|| true` 静默吞错** ——
   # 释放失败 = claim 变僵尸 = 占着 session 槽 = 整条 lane 空转。

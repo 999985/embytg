@@ -210,6 +210,10 @@ def _retryable_terminal_failure(con, task, job, run_id, actor):
         'upload_preflight_session_conflict',
         'upload_session_denied',
         'upload_zero_progress',
+        'source_download_failed',
+        'source_too_slow',
+        'resume_scan_failed',
+        'quality_rejected',
     }
     legacy_local_keep = bool(
         job.get('source_label') == 'local_keep'
