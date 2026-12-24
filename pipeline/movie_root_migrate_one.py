@@ -311,6 +311,23 @@ def sqlite_backup(path):
         dst.close(); src.close()
 
 
+def prune_old_db_backups(keep=1):
+    """Keep only the newest N full tg.db snapshots.
+
+    Each movie migration writes a full tg.db copy (~590MB); the root flatten
+    plan has ~4000 movies -> 2.3TB if every item keeps its own copy.  The
+    per-item rollback record is snapshot.json; the db copy is only a safety
+    net, so one rolling copy is enough.
+    """
+    paths = sorted(glob.glob(os.path.join(BACKUPS, "movie_root_one_*", "tg.db")),
+                   key=os.path.getmtime, reverse=True)
+    for old in paths[keep:]:
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+
+
 def stage1(old_dir, new_dir, snap, tmdb):
     old_prefix = old_dir + "/"
     new_prefix = new_dir + "/"
@@ -440,15 +457,21 @@ def _run(rel, apply=False):
         raise RuntimeError("active claim touches movie: %s" % blocked)
     scan_lock = os.path.join(HERE, ".resource_state.lock")
     scan_fd = os.open(scan_lock, os.O_CREAT | os.O_RDWR, 0o644)
-    try:
-        fcntl.flock(scan_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(scan_fd)
-        raise RuntimeError("resource_state scan/write lock is busy")
+    scan_deadline = time.time() + 120
+    while True:
+        try:
+            fcntl.flock(scan_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.time() >= scan_deadline:
+                os.close(scan_fd)
+                raise RuntimeError("resource_state scan/write lock is busy after 120s")
+            time.sleep(2)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     backup_dir = os.path.join(BACKUPS, "movie_root_one_%s_%s" % (stamp, int(row["tmdb"])))
     os.makedirs(backup_dir, exist_ok=True)
     sqlite_backup(os.path.join(backup_dir, "tg.db"))
+    prune_old_db_backups(keep=1)
     with open(os.path.join(backup_dir, "snapshot.json"), "w", encoding="utf-8") as fh:
         json.dump(plan, fh, ensure_ascii=False, indent=1)
     moved = db1 = old_deleted = False
