@@ -18,7 +18,23 @@ import argparse
 import asyncio
 import json
 import os
+import subprocess
 import sys
+import time
+
+
+def wait_for_playback_idle():
+    gate = os.path.join(os.path.dirname(os.path.abspath(__file__)), "playback_upload_gate.py")
+    while True:
+        proc = subprocess.run([sys.executable, gate], capture_output=True, text=True, timeout=60)
+        try:
+            state = json.loads(proc.stdout or "{}")
+        except Exception:
+            state = {"allow": False, "reason": "playback_gate_invalid_output"}
+        if state.get("allow"):
+            return state
+        print("  播放中，旧低码入口等待：%s" % state.get("reason", "unknown"), flush=True)
+        time.sleep(max(15, int(state.get("wait_sec") or 45)))
 
 sys.path.insert(0, "/opt/embytg/pipeline")
 import gha_state as GS                                     # noqa: E402
@@ -65,6 +81,8 @@ async def main():
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args()
 
+    if a.apply:
+        wait_for_playback_idle()
     low = load_low()
     if not low:
         print("  没有 .lowq_library.json，先跑一次扫描")

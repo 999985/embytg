@@ -30,6 +30,20 @@ import time
 import pt_reject
 import quality_gate as QG
 
+
+def wait_for_playback_idle():
+    gate = os.path.join(os.path.dirname(os.path.abspath(__file__)), "playback_upload_gate.py")
+    while True:
+        proc = subprocess.run([sys.executable, gate], capture_output=True, text=True, timeout=60)
+        try:
+            state = json.loads(proc.stdout or "{}")
+        except Exception:
+            state = {"allow": False, "reason": "playback_gate_invalid_output"}
+        if state.get("allow"):
+            return state
+        log("播放中，低码换片等待：%s" % state.get("reason", "unknown"))
+        time.sleep(max(15, int(state.get("wait_sec") or 45)))
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "tg.db")
 LOG = os.path.join(HERE, "logs", "lowq_replace.log")
@@ -418,6 +432,8 @@ def main():
                     help="忽略死胡同名单，全部重探（名单丢了/源站大更新后用）")
     a = ap.parse_args()
 
+    if not a.dry:
+        wait_for_playback_idle()
     items = low_movies()
     if a.only:
         items = [x for x in items if a.only in x["rel"]]
