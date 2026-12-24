@@ -135,7 +135,10 @@ def write_prefetch_state(base, slot, **changes):
     try:
         ready_entries = fresh_keep_files(keep)
         if int(slot) == 2:
-            ready_entries = [entry for entry in ready_entries if entry.stat().st_size <= 163_000_000]
+            # Keep the status snapshot aligned with the actual slot2 prefetch
+            # ceiling (0.174 GB). Otherwise a valid 166–173 MB warm file is
+            # hidden from heartbeat/monitoring even though the runner can use it.
+            ready_entries = [entry for entry in ready_entries if entry.stat().st_size <= 174_000_000]
         actual_files = [entry.name for entry in ready_entries]
     except OSError:
         actual_files = []

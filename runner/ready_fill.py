@@ -105,15 +105,14 @@ def prepare(number):
     # after one file is consumed so ordinary claims can choose a local file.
     target = max(1, int(os.environ.get('READY_PREFETCH_TARGET', '3')))
     ready_files = fresh_keep_files(keep)
-    # Slot2 is measured at about 0.033 MB/s but has repeatedly completed
-    # 166–173 MB jobs inside its 6000s budget.  Keep the prefetch ceiling in
-    # sync with the runner's 0.174 GB cap so it can warm the same executable
-    # jobs instead of reporting no_candidate forever.
+    # The measured slow Oracle slot can only finish sub-150MB jobs.  Large
+    # retry caches remain available to exact upload retries, but must not make
+    # its prefetch buffer look full and prevent finding a small executable job.
     if number == 2:
         try:
-            small_max = int(float(os.environ.get('READY_PREFETCH_SLOT2_MAX_MB', '174')) * 1000000)
+            small_max = int(float(os.environ.get('READY_PREFETCH_SLOT2_MAX_MB', '150')) * 1000000)
         except (TypeError, ValueError):
-            small_max = 174_000_000
+            small_max = 150_000_000
         ready_files = [entry for entry in ready_files
                        if entry.stat().st_size <= small_max]
     if len(ready_files) >= target:
