@@ -92,7 +92,7 @@ def canonical_movie_folder(folder: str, metadata: Optional[Mapping[str, object]]
         if selected == "root_title" and (_YEAR_RE.search(anchor) or _TMDB_RE.search(anchor)):
             return folder
         if selected == "genre_title":
-            return folder
+            raise ValueError(f"genre_title requires Movies/<genre>/<title>: {folder}")
         raise ValueError(f"movie title folder is required for {selected}: {folder}")
     parsed = parse_movie_rel(folder + "/__movie__.mp4")
     if not parsed:

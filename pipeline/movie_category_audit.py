@@ -103,6 +103,10 @@ def main():
                 want = GENRE_LIB[g]
                 break
         want = want or "其他片"
+        # Root layout stores lib=Movies, so category comparison is only meaningful
+        # for legacy genre_title rows. Root rows are classified by metadata/collections.
+        if (lib or "") == "Movies":
+            continue
         cur = (lib or "").split("/")[-1]
         if want != cur:
             key = "%s → %s" % (cur, want)

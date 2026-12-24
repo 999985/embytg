@@ -116,7 +116,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--json", default="")
+    ap.add_argument("--apply", action="store_true",
+                    help="迁移影片目录（严格单批，需 EMBYTG_MOVIE_MIGRATION=enabled）")
+    ap.add_argument("--batch", type=int, default=1)
     a = ap.parse_args()
+    if a.apply:
+        raise SystemExit("apply is disabled until Emby cutover is prepared and code review is complete")
     plans, malformed = target_plan(a.limit)
     enrich_teldrive(plans)
     targets = {}
@@ -126,6 +131,7 @@ def main():
         if plan["new_folder"] in targets and len(targets[plan["new_folder"]]) > 1:
             plan["blocked"].append("root_target_collision")
         plan["blocked"].append("emby_root_library_not_verified")
+        plan["blocked"].append("apply_disabled_in_code")
     result = {
         "apply_supported": False,
         "reason": "Emby root library cutover and item/userdata retention are not verified",

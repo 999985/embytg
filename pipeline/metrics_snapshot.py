@@ -50,14 +50,14 @@ def sh(cmd, timeout=60):
 
 
 def flat_count():
+    """Return layout-neutral movie counters for telemetry compatibility."""
     try:
         c = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
-        n = c.execute("""select count(*) from resource_state where kind='movie'
-            and rel like 'Movies/%'
-            and (length(rel)-length(replace(rel,'/','')))=2""").fetchone()[0]
-        tot = c.execute("select count(*) from resource_state").fetchone()[0]
+        legacy = c.execute("select count(*) from resource_state where kind='movie' and rel like 'Movies/%/%/%'").fetchone()[0]
+        root = c.execute("select count(*) from resource_state where kind='movie' and rel like 'Movies/%/%' and rel not like 'Movies/%/%/%'").fetchone()[0]
+        total = c.execute("select count(*) from resource_state").fetchone()[0]
         c.close()
-        return n, tot
+        return legacy + root, total
     except Exception:                                          # noqa: BLE001
         return -1, -1
 
