@@ -216,17 +216,69 @@ def migration_lock():
 
 
 def active_movie_mutation(rel):
-    # Active claims are represented in the shared claim directory. Any claim
-    # touching this title blocks a move, even when the file is not playing.
-    base = os.path.join(HERE, ".gha_claims")
-    anchor = rel.rsplit("/", 1)[-1].split(" - ", 1)[0]
-    for path in glob.glob(os.path.join(base, "*.json")):
+    """Block concurrent writes that name this exact movie path or folder.
+
+    Claims are the authoritative per-run markers. Upgrade/swap state is checked
+    only when it explicitly says an operation is active and contains the old or
+    new folder/file path. Historical result files therefore do not block a move.
+    """
+    rel = (rel or "").replace("\\", "/").strip("/")
+    if not rel:
+        return ""
+    old_dir = rel.rsplit("/", 1)[0]
+    new_dir = "Movies/" + old_dir.rsplit("/", 1)[-1].split("{tmdb=", 1)[0].rstrip()
+    targets = {rel, old_dir, new_dir}
+    active = {"running", "active", "claimed", "downloading", "in_progress", "working", "processing"}
+
+    def matches(data):
+        if not isinstance(data, dict):
+            return False
+        state = str(data.get("status") or data.get("state") or data.get("phase") or "").lower()
+        if state not in active:
+            return False
+        values = []
+        for key in ("target_rel", "rel", "path", "old_rel", "new_rel", "source_rel", "dest_rel", "folder", "folders", "dir"):
+            value = data.get(key)
+            if isinstance(value, str):
+                values.append(value)
+            elif isinstance(value, list):
+                values.extend(x for x in value if isinstance(x, str))
+        for value in values:
+            value = value.replace("\\", "/").strip("/")
+            if value in targets or value.startswith(old_dir + "/") or value.startswith(new_dir + "/"):
+                return True
+        return False
+
+    for path in glob.glob(os.path.join(HERE, ".gha_claims", "*.json")):
         try:
-            data = json.load(open(path, encoding="utf-8"))
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
         except Exception:
             continue
-        text = json.dumps(data, ensure_ascii=False)
-        if data.get("status") == "running" and anchor in text:
+        if matches(data):
+            return path
+
+    for path in (os.path.join(HERE, "logs", "movie_upgrade_state.json"),):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            for key, value in data.items():
+                if isinstance(value, dict):
+                    probe = dict(value)
+                    probe.setdefault("rel", key)
+                    if matches(probe):
+                        return path
+
+    for path in glob.glob(os.path.join(HERE, "state", "swap", "*.json")):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        if matches(data):
             return path
     return ""
 
@@ -360,13 +412,28 @@ def stage1(old_dir, new_dir, snap, tmdb):
 
 def stage2(old_dir, new_dir, new_rel, old_item_id, new_item_id, subs_snapshot):
     def apply(con):
-        con.execute("update resource_state set emby_item=?,emby_at=? where rel=?",
-                    (str(new_item_id), int(time.time()), new_rel))
+        result = con.execute("update resource_state set emby_item=?,emby_at=? where rel=?",
+                             (str(new_item_id), int(time.time()), new_rel))
+        if result.rowcount != 1:
+            raise RuntimeError("resource_state target row is not unique: %s (%d)" %
+                               (new_rel, result.rowcount))
+        seen = set()
         for sub in subs_snapshot:
             old_rel = sub.get("rel") or ""
             target_rel = remap_path(old_rel, old_dir, new_dir)
-            con.execute("update subs_emb set item_id=?,rel=? where (item_id=? and rel=?) or rel=?",
-                        (str(new_item_id), target_rel, str(old_item_id), target_rel, target_rel))
+            if target_rel in seen:
+                raise RuntimeError("duplicate subs_emb snapshot target: %s" % target_rel)
+            seen.add(target_rel)
+            rows = con.execute("select rowid,item_id,rel from subs_emb where rel=?",
+                               (target_rel,)).fetchall()
+            if len(rows) != 1:
+                raise RuntimeError("subs_emb target row is not unique: %s (%d)" %
+                                   (target_rel, len(rows)))
+            result = con.execute("update subs_emb set item_id=?,rel=? where rowid=?",
+                                 (str(new_item_id), target_rel, rows[0][0]))
+            if result.rowcount != 1:
+                raise RuntimeError("subs_emb update did not affect exactly one row: %s (%d)" %
+                                   (target_rel, result.rowcount))
     tg_tx(apply)
 
 
@@ -520,12 +587,21 @@ def _run(rel, apply=False):
         return 0
     except Exception as exc:
         rollback_error = None
+        cleanup_error = None
         try:
             if new_item_id:
-                try:
-                    emby_delete(new_item_id)
-                except Exception:
-                    pass
+                old_id = str((old_item or {}).get("Id") or row["emby_item"] or "")
+                candidate = emby_item(new_item_id) or {}
+                expected_path = PREFIX + "/" + new_rel
+                if str(new_item_id) == old_id:
+                    cleanup_error = "new Emby item id matches old item; deletion skipped"
+                elif candidate.get("Path") != expected_path:
+                    cleanup_error = "new Emby cleanup skipped because path is not exact target: %s" % (candidate.get("Path") or "")
+                else:
+                    try:
+                        emby_delete(new_item_id)
+                    except Exception as cleanup:
+                        cleanup_error = "new Emby cleanup failed: %s" % cleanup
             if moved:
                 current = tree_snapshot(new_dir)
                 compare_tree(tree, new_dir)
@@ -552,6 +628,8 @@ def _run(rel, apply=False):
                 tg_tx(fix_old)
         except Exception as rb:
             rollback_error = str(rb)
+        if cleanup_error:
+            rollback_error = (rollback_error + "; " if rollback_error else "") + cleanup_error
         raise RuntimeError("migration failed: %s; rollback=%s" % (exc, rollback_error or "ok"))
 
 
