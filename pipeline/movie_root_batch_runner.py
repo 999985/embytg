@@ -163,6 +163,24 @@ def run_one(migrator, row, env):
     if blocked:
         write_log("mutation_wait", rel=rel, blocked=blocked)
         return "wait"
+    current = migrator.sqlite3.connect("file:%s?mode=ro" % migrator.DB, uri=True, timeout=30)
+    try:
+        current_row = current.execute("select rel,tmdb,emby_item from resource_state where kind=\"movie\" and rel=?", (rel,)).fetchone()
+    finally:
+        current.close()
+    if current_row is None:
+        write_log("stale_skip", rel=rel, tmdb=row.get("tmdb"), reason="resource_state_rel_missing")
+        return "skip"
+    if str(current_row[1]) != str(row.get("tmdb")):
+        write_log("stale_skip", rel=rel, tmdb=row.get("tmdb"), reason="resource_state_tmdb_changed")
+        return "skip"
+    old_dir = rel.rsplit("/", 1)[0]
+    root_rel = "Movies/" + old_dir.rsplit("/", 1)[-1]
+    old_mount = migrator.MNT + "/" + rel
+    root_mount = migrator.MNT + "/" + root_rel + "/" + rel.rsplit("/", 1)[-1]
+    if not migrator.os.path.exists(old_mount) and migrator.os.path.exists(root_mount):
+        write_log("stale_skip", rel=rel, tmdb=row.get("tmdb"), reason="source_missing_root_target_present")
+        return "skip"
     write_log("start", rel=rel, tmdb=row.get("tmdb"), size=row.get("size"), old_item=row.get("emby_item"))
     proc = subprocess.run(
         [sys.executable, str(MIGRATION), "--rel", rel, "--apply"],
@@ -215,6 +233,9 @@ def main():
                 waits = 0
                 if successes < args.max_items:
                     time.sleep(max(0, args.sleep_sec))
+                continue
+            if result == "skip":
+                waits = 0
                 continue
             if result == "wait":
                 waits += 1
