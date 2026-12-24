@@ -25,6 +25,8 @@ import argparse
 import asyncio
 import json
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -33,7 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PIPE = "/opt/embytg/pipeline"
 import sys as _sys
 _sys.path.insert(0, PIPE)
-from movie_layout import canonical_movie_folder
+from movie_layout import canonical_movie_folder, movie_dir
 
 STORE_CH = 4413117262          # teldrive 内部裸 id（写库用）
 TG_CH = -1004413117262         # TG 侧 id（读消息用）
@@ -195,7 +197,22 @@ def main():
     ap.add_argument("--src-msg", type=int, default=0, help="该频道里的消息 id")
     a = ap.parse_args()
     if a.folder.strip('/').startswith('Movies/'):
-        a.folder = canonical_movie_folder(a.folder)
+        raw_folder = a.folder.strip('/')
+        if raw_folder.count('/') == 1 and os.environ.get("EMBYTG_MOVIE_LAYOUT", "root_title").strip().lower() == "root_title":
+            con = sqlite3.connect("file:%s/tg.db?mode=ro" % PIPE, uri=True, timeout=30)
+            try:
+                rows = con.execute(
+                    "select rel from resource_state where kind='movie' and rel like ?",
+                    ("Movies/%/" + a.name,)
+                ).fetchall()
+            finally:
+                con.close()
+            if len(rows) != 1:
+                raise SystemExit("genre-only repair folder is ambiguous or missing in resource_state: %s (%d)" % (a.name, len(rows)))
+            old_folder = rows[0][0].rsplit("/", 1)[0]
+            a.folder = canonical_movie_folder(old_folder)
+        else:
+            a.folder = canonical_movie_folder(a.folder)
 
     # 固定目录：按时间戳建目录会让「续传」永远失效（每次都是新目录、从 0 开始）。
     out_dir = os.path.join(WORK, "cache")

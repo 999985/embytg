@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """Canonical movie folder layout helpers.
 
-The default keeps the production layout Movies/<genre>/<title>/.
-root_title is intentionally opt-in and remains disabled until the Emby
-library cutover and the root migration are verified.
+New movies default to Movies/<title>/ after the single-root Emby library
+cutover. Set EMBYTG_MOVIE_LAYOUT=genre_title only for an explicit legacy
+compatibility operation.
 """
 from __future__ import annotations
 
@@ -21,8 +21,8 @@ _YEAR_RE = re.compile(r"\((\d{4})\)")
 
 def layout_mode() -> str:
     """Return the explicitly selected layout, defaulting to current production."""
-    value = os.environ.get(_LAYOUT_ENV, "genre_title").strip().lower()
-    return value if value in _LAYOUTS else "genre_title"
+    value = os.environ.get(_LAYOUT_ENV, "root_title").strip().lower()
+    return value if value in _LAYOUTS else "root_title"
 
 
 def _clean(value: object) -> str:

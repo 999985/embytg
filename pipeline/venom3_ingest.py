@@ -22,12 +22,13 @@ import urllib.request
 import urllib.error
 
 HERE = "/opt/embytg/pipeline"
+from movie_layout import movie_dir
 RUNNER = "/opt/embytg-runner"
 LOG = os.path.join(HERE, "logs", "venom3_ingest.log")
 PROD_LOG = LOG                      # 生产默认路径（E675/E692 测试进程守卫比较用）
 LOG_ENV = "TG_VENOM3_INGEST_LOG"    # 用例/排查把日志指到临时文件
 NAME = "毒液：最后一舞 (2024) {tmdb=912649} - 2160p.mp4"
-FOLDER = "Movies/动作片/毒液：最后一舞 (2024) {tmdb=912649}"
+FOLDER = movie_dir("毒液：最后一舞", "2024", 912649, metadata={"genre_lib": "动作片"})
 REL = FOLDER + "/" + NAME
 TMDB = 912649
 TORRENT_ID = 12
