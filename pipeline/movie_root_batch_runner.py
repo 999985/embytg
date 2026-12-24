@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Serial, guarded runner for the transactional movie root migration."""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import importlib.util
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.parse
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DB = HERE / "tg.db"
+MIGRATION = HERE / "movie_root_migrate_one.py"
+C1 = HERE / "pertitle_c1_gate.py"
+LAYOUT = HERE / "movie_layout_audit.py"
+PLAYBACK_GATE = HERE / "playback_upload_gate.py"
+RUN_LOCK = Path("/run/embytg-movie-root-batch.lock")
+LOG = HERE / "logs" / "movie_root_batch_runner.jsonl"
+
+
+def load_migrator():
+    spec = importlib.util.spec_from_file_location("movie_root_migrate_one_batch", MIGRATION)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load movie_root_migrate_one.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def write_log(event, **fields):
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    row = {"ts": datetime.now(timezone.utc).isoformat(), "event": event, **fields}
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    print(json.dumps(row, ensure_ascii=False), flush=True)
+
+
+def command_json(command, timeout=240, env=None):
+    proc = subprocess.run(command, cwd=HERE, capture_output=True, text=True, timeout=timeout, env=env)
+    if proc.returncode:
+        raise RuntimeError("command failed rc=%d: %s\n%s" % (proc.returncode, " ".join(command), (proc.stderr or proc.stdout)[-2000:]))
+    text = proc.stdout.strip()
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        value = None
+        for line in reversed(lines):
+            try:
+                candidate = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(candidate, dict):
+                value = candidate
+                break
+        if value is None:
+            raise RuntimeError("command returned no JSON: %s" % " ".join(command))
+    if isinstance(value, dict):
+        return value
+    raise RuntimeError("command returned non-object JSON: %s" % " ".join(command))
+
+
+def playback_status():
+    return command_json([sys.executable, str(PLAYBACK_GATE)], timeout=90)
+
+
+def played_tmdb(migrator):
+    users = migrator.emby_users()
+    if not users:
+        return set()
+    params = urllib.parse.urlencode({
+        "Recursive": "true",
+        "IncludeItemTypes": "Movie",
+        "Fields": "ProviderIds,UserData",
+        "Limit": "5000",
+        "StartIndex": "0",
+    })
+    code, data = migrator.emby_request("/Users/%s/Items?%s" % (users[0]["Id"], params))
+    if code != 200 or not data:
+        raise RuntimeError("Emby movie state query failed: %s" % code)
+    result = set()
+    for item in data.get("Items") or []:
+        user_data = item.get("UserData") or {}
+        if any(user_data.get(key) for key in ("PlaybackPositionTicks", "Played", "PlayCount", "IsFavorite")):
+            tmdb = (item.get("ProviderIds") or {}).get("Tmdb")
+            if tmdb is not None:
+                result.add(str(tmdb))
+    return result
+
+
+def candidates(played):
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = [dict(row) for row in con.execute(
+            "select rel,tmdb,title,size,emby_item from resource_state "
+            "where kind='movie' and rel like 'Movies/%' order by size,rel"
+        )]
+    finally:
+        con.close()
+    grouped = {}
+    for row in rows:
+        parts = (row.get("rel") or "").split("/")
+        if len(parts) != 4 or parts[0] != "Movies":
+            continue
+        tmdb = str(row.get("tmdb"))
+        if tmdb in played:
+            continue
+        folder = "/".join(parts[:3])
+        grouped.setdefault(folder, []).append(row)
+    result = []
+    for folder, items in grouped.items():
+        # Multi-version folders need a separate migration proof because one
+        # old Emby item must not be used to bind several new items implicitly.
+        if len(items) != 1:
+            continue
+        result.append(items[0])
+    return result
+
+
+def movie_c1(migrator):
+    result = command_json([sys.executable, str(C1), "--json"], timeout=240)
+    movie = result.get("movie") or {}
+    keys = ("only_td", "only_led", "only_emby", "missing_emby")
+    values = {key: movie.get(key) for key in keys}
+    values["inflight_pairs"] = movie.get("inflight_pairs", 0)
+    if any(values[key] != 0 for key in keys):
+        raise RuntimeError("movie C1 failed: %s" % json.dumps(values, ensure_ascii=False))
+    return values
+
+
+def layout_audit():
+    result = command_json([sys.executable, str(LAYOUT), "--json", "true"], timeout=240)
+    layouts = result.get("layouts") or {}
+    summary = {
+        "root_title": layouts.get("root_title"),
+        "genre_title": layouts.get("genre_title"),
+        "malformed": len(result.get("malformed_paths") or []),
+        "duplicate_tmdb": len(result.get("duplicate_tmdb_across_folders") or {}),
+        "root_collisions": len(result.get("cross_source_root_collisions") or {}),
+    }
+    if any(summary[key] for key in ("malformed", "duplicate_tmdb", "root_collisions")):
+        raise RuntimeError("movie layout audit failed: %s" % json.dumps(summary, ensure_ascii=False))
+    return summary
+
+
+def run_one(migrator, row, env):
+    rel = row["rel"]
+    gate = playback_status()
+    if not gate.get("allow"):
+        write_log("playback_wait", rel=rel, gate=gate)
+        return "wait"
+    blocked = migrator.active_movie_mutation(rel)
+    if blocked:
+        write_log("mutation_wait", rel=rel, blocked=blocked)
+        return "wait"
+    write_log("start", rel=rel, tmdb=row.get("tmdb"), size=row.get("size"), old_item=row.get("emby_item"))
+    proc = subprocess.run(
+        [sys.executable, str(MIGRATION), "--rel", rel, "--apply"],
+        cwd=HERE,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        env=env,
+    )
+    if proc.stdout:
+        write_log("migration_output", rel=rel, output=proc.stdout[-8000:])
+    if proc.stderr:
+        write_log("migration_stderr", rel=rel, output=proc.stderr[-4000:])
+    if proc.returncode:
+        write_log("failed", rel=rel, rc=proc.returncode)
+        return "stop"
+    c1 = movie_c1(migrator)
+    audit = layout_audit()
+    write_log("success", rel=rel, tmdb=row.get("tmdb"), movie_c1=c1, layout=audit)
+    return "success"
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--max-items", type=int, default=20)
+    parser.add_argument("--sleep-sec", type=int, default=30)
+    parser.add_argument("--wait-sec", type=int, default=60)
+    args = parser.parse_args()
+    RUN_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(RUN_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            write_log("already_running")
+            return 2
+        migrator = load_migrator()
+        env = os.environ.copy()
+        env["EMBYTG_MOVIE_MIGRATION"] = "enabled"
+        successes = 0
+        waits = 0
+        while successes < args.max_items:
+            rows = candidates(played_tmdb(migrator))
+            if not rows:
+                write_log("complete", successes=successes)
+                return 0
+            result = run_one(migrator, rows[0], env)
+            if result == "success":
+                successes += 1
+                waits = 0
+                if successes < args.max_items:
+                    time.sleep(max(0, args.sleep_sec))
+                continue
+            if result == "wait":
+                waits += 1
+                time.sleep(max(5, args.wait_sec))
+                continue
+            write_log("stopped", successes=successes, reason="migration_failed")
+            return 1
+        write_log("max_items_reached", successes=successes)
+        return 0
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
