@@ -83,16 +83,17 @@ def played_tmdb(migrator):
         "Limit": "5000",
         "StartIndex": "0",
     })
-    code, data = migrator.emby_request("/Users/%s/Items?%s" % (users[0]["Id"], params))
-    if code != 200 or not data:
-        raise RuntimeError("Emby movie state query failed: %s" % code)
     result = set()
-    for item in data.get("Items") or []:
-        user_data = item.get("UserData") or {}
-        if any(user_data.get(key) for key in ("PlaybackPositionTicks", "Played", "PlayCount", "IsFavorite")):
-            tmdb = (item.get("ProviderIds") or {}).get("Tmdb")
-            if tmdb is not None:
-                result.add(str(tmdb))
+    for user in users:
+        code, data = migrator.emby_request("/Users/%s/Items?%s" % (user["Id"], params))
+        if code != 200 or not data:
+            raise RuntimeError("Emby movie state query failed for user %s: %s" % (user.get("Name") or user["Id"], code))
+        for item in data.get("Items") or []:
+            user_data = item.get("UserData") or {}
+            if any(user_data.get(key) for key in ("PlaybackPositionTicks", "Played", "PlayCount", "IsFavorite")):
+                tmdb = (item.get("ProviderIds") or {}).get("Tmdb")
+                if tmdb is not None:
+                    result.add(str(tmdb))
     return result
 
 
@@ -138,7 +139,7 @@ def movie_c1(migrator):
 
 
 def layout_audit():
-    result = command_json([sys.executable, str(LAYOUT), "--json", "true"], timeout=240)
+    result = command_json([sys.executable, str(LAYOUT)], timeout=240)
     layouts = result.get("layouts") or {}
     summary = {
         "root_title": layouts.get("root_title"),
