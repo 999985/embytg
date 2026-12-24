@@ -779,6 +779,7 @@ def _finish_staged(a, path, got, t0):
         return 8
 
     # ⑤ 旧片最终删除（此时新片已入库/读回/送扫/五账齐）
+    wait_for_playback_idle()
     dup_rel = HOLD + "/" + name + ".dup"
     print("  五账一致，删除旧片 %s …" % dup_rel[-44:], flush=True)
     d = subprocess.run([sys.executable, os.path.join(HERE, "drop_old.py"),
@@ -1557,6 +1558,7 @@ def _swap_clean_ghost(hq):
     铁律（E412）：绝不走 DELETE /Items/{id}（Emby 4.10 会级联软删磁盘文件）；
     clean_ghost_movies 只删 library.db 行，且自带「盘上还在就不删」的闸。
     """
+    wait_for_playback_idle()
     p = os.path.join(MNT, hq)
     try:
         r = subprocess.run([sys.executable, os.path.join(HERE, "clean_ghost_movies.py"),
@@ -1794,6 +1796,7 @@ def swap_rollback(rel, dry=False):
     if dry:
         print("  [dry] 将 rename A→B / LOW→A", flush=True)
         return 0
+    wait_for_playback_idle()
     os.rename(pa, pb_)
     os.rename(pl, pa)
     hb = os.path.splitext(os.path.join(MNT, hq))[0]
