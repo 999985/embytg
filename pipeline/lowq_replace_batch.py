@@ -521,6 +521,8 @@ def main():
             results.append({**it, "status": "deferred", "why": "budget"})
             continue
         used += (best.get("size") or 0) / 1e9
+        # 探源和预算检查可能耗时很久，真正启动换片前再检查一次播放状态。
+        wait_for_playback_idle()
         ok, rc, tail = replace(rel, best)
         if ok:
             fixed, why = heal_cascade(rel)

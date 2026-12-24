@@ -39,6 +39,20 @@ PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
         "-d", "teldrive", "-Atq", "-F", "\t"]
 MIME = {".mkv": "video/x-matroska", ".mp4": "video/mp4", ".avi": "video/x-msvideo",
         ".ts": "video/mp2t", ".m4v": "video/mp4", ".mov": "video/quicktime"}
+
+
+def wait_for_playback_idle():
+    gate = os.path.join(HERE, "playback_upload_gate.py")
+    while True:
+        proc = subprocess.run([sys.executable, gate], capture_output=True, text=True, timeout=60)
+        try:
+            state = json.loads(proc.stdout or "{}")
+        except Exception:
+            state = {"allow": False, "reason": "playback_gate_invalid_output"}
+        if state.get("allow"):
+            return state
+        print("  播放中，换片等待：%s" % state.get("reason", "unknown"), flush=True)
+        time.sleep(max(15, int(state.get("wait_sec") or 45)))
 # 旧片换下来后放这里，不放进 Emby 库（否则 drop_old 删它的 Emby 条目会按同名级联，
 # 把已换好的新片一起软删 —— 2026-12-04 喊·山 实测）。
 HOLD = "_holding/replace"
@@ -531,6 +545,7 @@ def _pick_upload_slot():
 
 
 def _finish_staged(a, path, got, t0):
+    wait_for_playback_idle()
     import repair_from_tg as R
     import read_verify as RV
     import emby_scan as ES
@@ -679,6 +694,7 @@ def _finish_staged(a, path, got, t0):
                   ensure_ascii=False, indent=1)
     print("  备份 → %s" % bk, flush=True)
 
+    wait_for_playback_idle()
     print("  换名：旧 → %s/%s.dup …" % (HOLD, name[-36:]), flush=True)
     _drop_rows(name)
     rb = _register(HOLD, name + ".dup", oparts, mime)
@@ -701,6 +717,7 @@ def _finish_staged(a, path, got, t0):
                 x.strip() for x in _r.stdout.split() if x.strip())[:80], flush=True)
     except Exception:                                           # noqa: BLE001
         pass
+    wait_for_playback_idle()
     _drop_rows(tmp_name)
     rn = _register(folder, name, tparts, mime)
     if rn.returncode not in (0, 3):
@@ -1076,6 +1093,7 @@ def _finish_coexist(a, path, got, t0):
     与 _finish_staged 的区别：不换名、不删旧、没有 .dup。失败只回滚自己刚写的东西，
     旧文件始终可播 —— 所以这是**可逆**的验证路径。
     """
+    wait_for_playback_idle()
     import repair_from_tg as R
     import read_verify as RV
     import emby_scan as ES
@@ -1136,6 +1154,7 @@ def _finish_coexist(a, path, got, t0):
                "message_id": int(p["message_id"]),
                "plain_size": int(p["plain_size"])} for p in mf["parts"]]
 
+    wait_for_playback_idle()
     print("  登记并存名 …", flush=True)
     rg = _register(folder, new_name, tparts, mime)
     if rg.returncode not in (0, 3):
@@ -1516,6 +1535,7 @@ def _swap_snapshot(old, hq, low):
 
 
 def _swap_renames(old, hq, low):
+    wait_for_playback_idle()
     t0 = time.time()
     os.rename(os.path.join(MNT, old), os.path.join(MNT, low))
     os.rename(os.path.join(MNT, hq), os.path.join(MNT, old))
@@ -1685,6 +1705,8 @@ def _swap_load_state(rel):
 
 def swap_run(rel, dry=False):
     """对已并存的一对做同路径换字节；幂等（已换过就只验收）。"""
+    if not dry:
+        wait_for_playback_idle()
     import quality_gate as QG                                     # noqa: F401
     old, hq, low = swap_resolve(rel)
     pa, pb_, pl = (os.path.join(MNT, r) for r in (old, hq, low))
@@ -1753,6 +1775,8 @@ def swap_run(rel, dry=False):
 
 
 def swap_rollback(rel, dry=False):
+    if not dry:
+        wait_for_playback_idle()
     old, hq, low = swap_resolve(rel)
     # 快照里存的是**施工时真实用过的**三个名字：HQ 侧常与 A 不同名
     # （`剑来 S01E09 - 2160p-HQ.mp4` 对 `… - 一身拳意 - 2160p.mp4`），
@@ -1818,6 +1842,9 @@ def main():
     ap.add_argument("--dst-name", default="",
                     help="--coexist 时新文件的文件名（默认旧名版本段后加 HQ）")
     a = ap.parse_args()
+
+    if not a.dry and not (a.swap_only or a.swap_rollback):
+        wait_for_playback_idle()
 
     # 换字节车道（E528）：不下载不上传，只对已并存的一对做改名 + 验收
     if a.swap_rollback:
@@ -2042,6 +2069,10 @@ def main():
             except OSError:
                 pass
             return 13
+
+    if not a.dry:
+        # 下载和 ffprobe 可能持续很久，进入登记、扫描或换名前再次确认播放空闲。
+        wait_for_playback_idle()
 
     class _A:
         pass

@@ -90,6 +90,20 @@ def log(msg):
         pass
 
 
+def wait_for_playback_idle():
+    gate = os.path.join(HERE, "playback_upload_gate.py")
+    while True:
+        proc = subprocess.run([sys.executable, gate], capture_output=True, text=True, timeout=60)
+        try:
+            state = json.loads(proc.stdout or "{}")
+        except Exception:
+            state = {"allow": False, "reason": "playback_gate_invalid_output"}
+        if state.get("allow"):
+            return state
+        log("播放中，TV 换片等待：%s" % state.get("reason", "unknown"))
+        time.sleep(max(15, int(state.get("wait_sec") or 45)))
+
+
 def a2_episodes():
     """**待修**的假 4K 剧集（含 E537 豁免口径），按码率升序 → [(mbps, rel), …]。
 
@@ -643,6 +657,7 @@ def main():
 
     owner = "swap-batch-%d" % os.getpid()
     if a.apply:
+        wait_for_playback_idle()
         rc = ops_lock.wait_for(owner, "745 假 4K 小批换字节（%d 集）" % len(picked),
                                ttl=7200, timeout=900, interval=20, hold="proc")
         if rc != 0:
@@ -661,6 +676,8 @@ def main():
         for p in picked:
             rel = p["rel"]
             log("== %s" % rel)
+            if a.apply:
+                wait_for_playback_idle()
             if pinned:
                 # E549：显式指定的候选不走「探针列表」（药还在、只是这一轮没被列出来）。
                 # 但必须现场验活，且质量由施工侧对实测字节判（rc=13）。
