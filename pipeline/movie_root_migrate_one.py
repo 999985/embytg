@@ -419,6 +419,33 @@ def restore_folder(folder_id, old_parent, new_parent):
          % (q(old_parent), q(folder_id), q(new_parent)))
 
 
+def resource_state_lock(fn):
+    """Serialize resource_state mutations and always release the lock."""
+    def wrapped(rel, apply=False):
+        if not apply:
+            return fn(rel, apply=False)
+        scan_lock = os.path.join(HERE, ".resource_state.lock")
+        scan_fd = os.open(scan_lock, os.O_CREAT | os.O_RDWR, 0o644)
+        deadline = time.time() + 120
+        try:
+            while True:
+                try:
+                    fcntl.flock(scan_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.time() >= deadline:
+                        raise RuntimeError("resource_state scan/write lock is busy after 120s")
+                    time.sleep(2)
+            return fn(rel, apply=True)
+        finally:
+            try:
+                fcntl.flock(scan_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(scan_fd)
+    return wrapped
+
+
+@resource_state_lock
 def _run(rel, apply=False):
     parsed = parse_movie_rel(rel)
     if not parsed or parsed["mode"] != "genre_title":
@@ -455,18 +482,6 @@ def _run(rel, apply=False):
     blocked = active_movie_mutation(rel)
     if blocked:
         raise RuntimeError("active claim touches movie: %s" % blocked)
-    scan_lock = os.path.join(HERE, ".resource_state.lock")
-    scan_fd = os.open(scan_lock, os.O_CREAT | os.O_RDWR, 0o644)
-    scan_deadline = time.time() + 120
-    while True:
-        try:
-            fcntl.flock(scan_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            break
-        except BlockingIOError:
-            if time.time() >= scan_deadline:
-                os.close(scan_fd)
-                raise RuntimeError("resource_state scan/write lock is busy after 120s")
-            time.sleep(2)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     backup_dir = os.path.join(BACKUPS, "movie_root_one_%s_%s" % (stamp, int(row["tmdb"])))
     os.makedirs(backup_dir, exist_ok=True)
