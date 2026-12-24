@@ -614,19 +614,9 @@ def main(argv):
                 row = con.execute('select task_run.task_key,task.state from task_run join task using(task_key) where task_run.run_id=? and task_run.released_at is null', (run_id,)).fetchone()
                 if not row or row['state'] != 'downloading':
                     raise ValueError('Inactive downloading run: %s' % run_id)
-                progress = {'phase': 'uploading', 'label': '上传中'}
-                if argument:
-                    try:
-                        candidate = json.loads(argument)
-                        if isinstance(candidate, dict):
-                            for field in ('done', 'total', 'speed', 'eta', 'title', 'episode'):
-                                if field in candidate:
-                                    progress[field] = candidate[field]
-                    except (TypeError, ValueError, json.JSONDecodeError):
-                        pass
                 con.execute('insert into task_observation(task_key,run_id,stage,ts,payload) values(?,?,?,?,?)',
                             (row['task_key'], run_id, 'uploading', time.time(),
-                             json.dumps(progress, ensure_ascii=False)))
+                             json.dumps({'phase': 'uploading', 'label': '上传中'}, ensure_ascii=False)))
                 changed = True
             else:
                 detail = {'target_rel': argument} if state == 'uploaded' and argument else None

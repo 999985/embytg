@@ -732,42 +732,32 @@ ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' uplo
 # and is stopped by cleanup() as soon as the run exits.
 start_upload_observation() {
   local _obs_run="$RUN_KEY" _obs_sec="${EMBYTG_UPLOAD_OBSERVATION_SEC:-120}"
-  case "$_obs_sec" in ''|*[!0-9]*) _obs_sec=120 ;; esac
   upload_progress_json() {
     "$VENV" - "$JOB" "$WORK/upload.log" <<'PYPROG'
-import json, re, sys
-job_path, log_path = sys.argv[1:3]
+import json,re,sys
 try:
-    payload=json.load(open(job_path,encoding="utf-8")); job=payload.get("job") if isinstance(payload,dict) else {}
+    payload=json.load(open(sys.argv[1],encoding="utf-8")); job=payload.get("job") if isinstance(payload,dict) else {}
     total=int((job or {}).get("size") or 0)
-except Exception:
-    total=0
-parts={}
-speed=0.0
+except Exception: total=0
+parts={}; speed=0.0
 try:
-    text=open(log_path,encoding="utf-8",errors="replace").read()[-262144:]
-    for m in re.finditer(r"OK\s+区段\s+(\d+)\s*/\s*(\d+).*?\s([\d.]+)\s*MB",text):
-        parts[int(m.group(1))]=float(m.group(3))
+    text=open(sys.argv[2],encoding="utf-8",errors="replace").read()[-262144:]
+    for m in re.finditer(r"OK\s+区段\s+(\d+)\s*/\s*(\d+).*?\s([\d.]+)\s*MB",text): parts[int(m.group(1))]=float(m.group(3))
     rates=re.findall(r"累计\s+([\d.]+)\s+MB/s",text)
     if rates: speed=float(rates[-1])
-except Exception:
-    pass
+except Exception: pass
 done=int(sum(parts.values())*1000000)
 if total<=0: total=done
 eta=int((total-done)/1000000/speed) if speed>0 and done<total else None
 print(json.dumps({"phase":"uploading","label":"上传中","done":done,"total":total,"speed":speed,"eta":eta},ensure_ascii=False))
 PYPROG
   }
+  case "$_obs_sec" in ''|*[!0-9]*) _obs_sec=120 ;; esac
   (
     while :; do
       sleep "$_obs_sec" || exit 0
       [ -n "$_obs_run" ] || exit 0
-      _prog=$(upload_progress_json 2>/dev/null || true)
-      if [ -n "$_prog" ]; then
-        ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$_obs_run' uploading '$_prog'" >>"$WORK/next.err" 2>&1 || true
-      else
-        ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$_obs_run' uploading" >>"$WORK/next.err" 2>&1 || true
-      fi
+      ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$_obs_run' uploading" >>"$WORK/next.err" 2>&1 || true
     done
   ) &
   UPLOAD_OBS_PID=$!
