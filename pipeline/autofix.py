@@ -355,13 +355,19 @@ def _dead_replace_temps(min_age_s=7200):
     return dead
 
 
-def fix_disk(apply, floor_gb=16):
+def fix_disk(apply, floor_gb=24):
     """磁盘低于 floor_gb 就清死临时片与冷缓存。
 
     2026-12-10：原来 floor_gb=12，而 daily_ops 的告警线是 free>15 —— 触发点
     比告警线还低，等于「先报警、后自愈」，夜里五路上传把 free 压到 9G 时
     daily_ops 必然 FAIL。触发点必须**高于**告警线（16 > 15），缓存才会在
     告警之前被回收；缓存清的是只读冷数据，清了只是下次首帧慢一点。
+
+    2026-12-24：floor 16（十进制GB=14.9GiB）仍低于 wake_check.disk_state 的
+    low 线 20GiB（=21.5GB 十进制）→ 19~21GB 区间 wake 反复报 disk_low 而
+    fix_disk 判「不需要清」（当天第 7 次，20GiB 线每 5h 必撞，teldrive
+    varc 上限 8GB 回填）。触发点提到 24GB（22.4GiB）> 21.5GB 告警线，
+    留 ~2.5GB 给 15 分钟周期之间的上传/缓存增长，恢复「先自愈、后告警」。
     """
     out = {"name": "disk", "found": [], "fixed": [], "blocked": []}
     st = shutil.disk_usage("/")
