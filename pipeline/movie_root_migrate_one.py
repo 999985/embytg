@@ -99,10 +99,18 @@ def emby_users():
     return data
 
 
-def emby_item(item_id):
-    uid = emby_users()[0]["Id"]
+def emby_item(item_id, user_id=None):
+    uid = user_id or emby_users()[0]["Id"]
     code, data = emby_request("/Users/%s/Items/%s?Fields=Path,ProviderIds,Genres,ProductionYear,UserData,PresentationUniqueKey,ParentId,MediaSources,RunTimeTicks" % (uid, item_id))
     return data if code == 200 else None
+
+
+def assert_all_user_state_clear(item_id, tmdb):
+    for user in emby_users():
+        item = emby_item(item_id, user["Id"]) or {}
+        user_data = item.get("UserData") or {}
+        if any(user_data.get(key) for key in ("PlaybackPositionTicks", "Played", "PlayCount", "IsFavorite")):
+            raise RuntimeError("movie has playback/favorite state for user %s (tmdb=%s), use a tested user-data replay flow first" % (user.get("Name") or user["Id"], tmdb))
 
 
 def emby_exact(path):
@@ -527,9 +535,7 @@ def _run(rel, apply=False):
     if row is None:
         raise RuntimeError("resource_state row missing")
     old_item = emby_item(row["emby_item"])
-    user_data = (old_item or {}).get("UserData") or {}
-    if user_data.get("PlaybackPositionTicks") or user_data.get("Played") or user_data.get("PlayCount") or user_data.get("IsFavorite"):
-        raise RuntimeError("movie has playback/favorite state, use a tested user-data replay flow first")
+    assert_all_user_state_clear(row["emby_item"], row["tmdb"])
     tree = tree_snapshot(old_dir)
     if tree["old_parent_id"] == "":
         raise RuntimeError("Teldrive old parent missing")
