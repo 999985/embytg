@@ -40,6 +40,22 @@ def log(connection, run, label):
     connection.execute('insert into task_log values(?,unixepoch(),?)', (run, label))
 
 
+def observation_progress(database, run):
+    """Return validated uploading progress from the latest task observation."""
+    try:
+        with reader(database) as source:
+            source.row_factory = sqlite3.Row
+            row = source.execute(
+                "select stage,ts,payload from task_observation where run_id=? order by ts desc,rowid desc limit 1",
+                (run,)).fetchone()
+        if not row or row["stage"] != "uploading": return {}
+        payload=json.loads(row["payload"] or "{}")
+        done,total=payload.get("done"),payload.get("total"); speed,eta=payload.get("speed"),payload.get("eta")
+        valid=(isinstance(done,(int,float)) and isinstance(total,(int,float)) and total>0 and 0<=done<=total and isinstance(speed,(int,float)) and speed>=0 and (eta is None or (isinstance(eta,(int,float)) and eta>=0)))
+        return dict(done=done,total=total,speed=speed,eta=eta,progress_source="task_observation",progress_updated=float(row["ts"] or 0)) if valid else {}
+    except (sqlite3.Error,TypeError,ValueError,json.JSONDecodeError): return {}
+
+
 def live_upload_evidence(run):
     """Return True only when the claimed run has a live upload process.
 
@@ -394,6 +410,12 @@ def report(database,params):
                 # runner's phase observation. An uploading observation is a
                 # more specific current execution fact for this same run.
                 inferred_phase, inferred_code, phase_source = '上传中（Telegram 分片）', 'uploading', '任务阶段上报'
+            _progress = observation_progress(database, ident)
+            _done = _progress.get('done', job.get('done') or 0)
+            _total = _progress.get('total', job.get('total') or 0)
+            _speed = _progress.get('speed', job.get('speed') or 0)
+            _eta = _progress.get('eta', job.get('eta'))
+            _progress_source = _progress.get('progress_source', 'job_claim')
             item.update(state=state,
                         state_label='已完成，领取记录待清理' if terminal else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'),
                         phase=inferred_phase or '已领取，尚未上报阶段', phase_source=phase_source,
@@ -401,8 +423,9 @@ def report(database,params):
                         title=title or (f'TMDB {ident_tmdb}' if ident_tmdb else '任务'), episode=job.get('episode') or (episode_match[0] if episode_match else ''),
                         heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
                         lease_expires=int(expires), lease_seconds=remaining,
-                        done=job.get('done') or 0, total=job.get('total') or 0,
-                        speed=job.get('speed') or 0, eta=job.get('eta'),
+                        done=_done, total=_total,
+                        speed=_speed, eta=_eta, progress_source=_progress_source,
+                        progress_updated=_progress.get('progress_updated', job.get('updated') or 0),
                         updated=job.get('updated') or 0, stages=stages,
                         source_label=task_source, source_size=task_size, source_mbps=task_mbps,
                         source_attempts=task_attempts, source_detail=task_detail,
