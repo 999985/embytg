@@ -37,10 +37,10 @@ def library_movies():
         try:
             for (t,) in con.execute(
                     "select distinct tmdb from resource_state "
-                    "where lib like 'Movies/%' and tmdb is not null"):
+                    "where kind='movie' and rel like 'Movies/%' and tmdb is not null"):
                 tmdb.add(str(t))
             for (r,) in con.execute(
-                    "select rel from resource_state where lib like 'Movies/%'"):
+                    "select rel from resource_state where kind='movie' and rel like 'Movies/%'"):
                 names.add(os.path.basename(str(r or ""))[:40])
         finally:
             con.close()

@@ -35,6 +35,7 @@ sys.path.insert(0, "/opt/embytg/pipeline")
 import chapanda as C
 import best_pick as BP
 import quality_gate as QG
+from movie_layout import movie_dir as canonical_movie_dir
 
 QUEUE = "/opt/embytg/pipeline/logs/chapanda_queue.json"
 DONE = "/opt/embytg/pipeline/logs/chapanda_done.json"
@@ -200,7 +201,7 @@ def main():
         return 3
 
     ext = os.path.splitext(path)[1]
-    folder = "Movies/%s/%s" % (gdir, anchor)
+    folder = canonical_movie_dir(anchor, metadata={"genre_lib": gdir})
     name = "%s - %s%s" % (anchor, tier, ext)
     cmd = [sys.executable, "/opt/embytg/pipeline/pt_ingest.py",
            "--file", path, "--folder", folder, "--name", name, "--apply"]

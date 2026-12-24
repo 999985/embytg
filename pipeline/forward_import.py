@@ -31,6 +31,7 @@ sys.path.insert(0, "/opt/embytg-runner")
 import tgpipe as TP                    # noqa: E402  (teldrive 登记)
 import emos_import as EI               # noqa: E402  (tg.db 登记 / NFO / 扫描)
 import gha_state as GS                 # noqa: E402
+from movie_layout import canonical_movie_folder
 import identity_notes as IDN           # noqa: E402  E656：「TMDB 无此片」唯一词表
 from telethon import TelegramClient    # noqa: E402
 from telethon.sessions import StringSession  # noqa: E402
@@ -128,6 +129,13 @@ def main():
     ap.add_argument("--force", action="store_true",
                     help="无 tmdb 也强行入库（会在台账留 identity_unknown，等于埋一条噪音）")
     a = ap.parse_args()
+
+    if a.dir.strip('/').startswith('Movies/'):
+        try:
+            a.dir = canonical_movie_folder(a.dir)
+        except ValueError as exc:
+            print(f"✘ 电影目标路径不符合布局策略: {exc}", flush=True)
+            return 2
 
     # 用户口径（2026-12-10）：「查不到 tmdb 的转存就算了」。
     # 没有 tmdb 就转发，等于往库里塞一条**无法判重、无法认片**的条目：

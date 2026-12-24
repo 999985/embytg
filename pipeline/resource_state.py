@@ -30,6 +30,11 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+from movie_layout import movie_lib
+
 import tgstore
 import identity_notes as IDN   # E656：「TMDB 无此片」唯一词表
 
@@ -542,11 +547,17 @@ def scan(c):
             continue
         full = os.path.join(MNT, rel)
         parts = rel.split("/")
-        lib = "/".join(parts[:2]) if len(parts) >= 2 else ""
         d = os.path.dirname(rel)
+        kind = "episode" if "/TV/" in full else "movie"
+        if kind == "movie":
+            try:
+                lib = movie_lib(rel)
+            except ValueError:
+                lib = "/".join(parts[:2]) if len(parts) >= 2 else ""
+        else:
+            lib = "/".join(parts[:2]) if len(parts) >= 2 else ""
         nfos = dir_nfo.get(d) or []
         arts = dir_art.get(d) or []
-        kind = "episode" if "/TV/" in full else "movie"
         if kind == "episode":
             # 侧车归属：只认本集同名 .nfo（见 episode_scraped_ts 的注释）。
             parent = os.path.dirname(d)

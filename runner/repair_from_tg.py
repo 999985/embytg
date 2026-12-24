@@ -31,6 +31,10 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIPE = "/opt/embytg/pipeline"
+import sys as _sys
+_sys.path.insert(0, PIPE)
+from movie_layout import canonical_movie_folder
+
 STORE_CH = 4413117262          # teldrive 内部裸 id（写库用）
 TG_CH = -1004413117262         # TG 侧 id（读消息用）
 WORK = os.path.join(HERE, "work", "repair-tg")
@@ -190,6 +194,8 @@ def main():
                     help="从别的频道取字节（如 yingji）：频道用户名或 id")
     ap.add_argument("--src-msg", type=int, default=0, help="该频道里的消息 id")
     a = ap.parse_args()
+    if a.folder.strip('/').startswith('Movies/'):
+        a.folder = canonical_movie_folder(a.folder)
 
     # 固定目录：按时间戳建目录会让「续传」永远失效（每次都是新目录、从 0 开始）。
     out_dir = os.path.join(WORK, "cache")

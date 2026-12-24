@@ -84,7 +84,7 @@ with recursive p as (
 )
 select p.path, string_agg(c.name, chr(31) order by c.name)
 from p join files c on c.parent_id=p.id
-where p.path like 'Movies/%/%' and p.d=2 and c.kind='file' and c.status='active'
+where p.path like 'Movies/%' and p.d in (1,2) and c.kind='file' and c.status='active'
   and c.name ~* '\\.(mkv|mp4|m4v|ts|mov)$'
 group by p.path having count(c.id) >= 2 order by 2 desc
 """

@@ -188,10 +188,14 @@ def unrecognized(limit=5):
         con.close()
     except Exception as e:                                     # noqa: BLE001
         line("  查询失败: %s" % str(e)[:60])
-    miss = glob.glob("/opt/embytg/mnt/embytg/Movies/*/*.mkv") + \
-        glob.glob("/opt/embytg/mnt/embytg/Movies/*/*.mp4")
-    if miss:
-        line("  磁盘可见电影文件: %d 个（抽样最大 %d）" % (len(miss), limit))
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=20)
+        rows = con.execute("select count(*) from resource_state where kind='movie' and rel like 'Movies/%'").fetchone()[0]
+        con.close()
+        if rows:
+            line("  台账电影文件: %d 个（布局无关）" % rows)
+    except Exception as e:
+        line("  电影文件计数失败: %s" % str(e)[:60])
 
 
 def _aid(rec):

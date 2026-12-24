@@ -18,6 +18,7 @@ import argparse, asyncio, json, os, re, subprocess, sys, time, unicodedata, urll
 
 from embytg_conf import cfg  # 统一配置真源: /opt/embytg/config.json
 from tg_common import GENRE_LIB_PRIO  # E215：类型→库 唯一真源
+from movie_layout import movie_dir as canonical_movie_dir
 
 API_ID = cfg("tg_api_id")
 API_HASH = cfg("tg_api_hash")
@@ -1945,13 +1946,14 @@ async def apply(items, state, dry=False, c=None, dst=None):
                       file=sys.stderr, flush=True)
                 continue
             if it["kind"] == "movie":
-                base_dir = ensure_folder(lib, MOVIES_DIR)
-                # 2026-12-09：电影一律落 per-title 目录（官方命名 + pertitle 迁移的目标形态）。
-                # 原来单文件电影直接落分类目录，naming_audit 每部都报 M_no_title_folder，
-                # 只能靠 pertitle 迁移事后追着搬（实测 21:19「重返心动圣诞」又平落一条）。
-                # 多段电影在上面已按「非秒转」跳过，这里 len(parts) 恒为 1。
-                parent = ensure_folder(folder, base_dir)
+                # The policy keeps the current genre/title layout by default and
+                # provides the single future switch for a root/title layout.
+                movie_folder = canonical_movie_dir(folder, metadata={"genre_lib": lib})
+                parent = MOVIES_DIR
+                for segment in movie_folder.split("/")[1:]:
+                    parent = ensure_folder(segment, parent)
             else:
+                movie_folder = ""
                 lib_dir = ensure_folder(lib, TV_DIR)
                 show = ensure_folder(folder, lib_dir)
                 parent = ensure_folder(f"Season {it['season']:02d}", show)
@@ -2001,8 +2003,8 @@ async def apply(items, state, dry=False, c=None, dst=None):
             print(f'  + {lib}/{fname}  {total/1e9:.2f}GB  parts={len(got)}  {it["src"]}={it.get("mid")}')
             # E008/P0-2: 记录精确落地路径（容器内口径 /mnt/embytg/...），供增量通知
             if it["kind"] == "movie":
-                # 与上面 parent 的 per-title 目录保持一致，否则 NFO/送扫路径指到不存在的平铺路径
-                it["_landed"] = [f"/mnt/embytg/Movies/{lib}/{folder}/{nm}" for nm in sent_names]
+                # Keep the notification path derived from the same canonical folder.
+                it["_landed"] = [f"/mnt/embytg/{movie_folder}/{nm}" for nm in sent_names]
             else:
                 it["_landed"] = [f"/mnt/embytg/TV/{lib}/{folder}/Season {it['season']:02d}/{fname}"]
             # 多版本「新的做默认卡」：回拨 mtime（兼容旧 Emby 的老口径）+ **批次末断言**。
