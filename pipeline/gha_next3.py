@@ -731,6 +731,41 @@ def _size_hint_samples(tmdbs):
     return out
 
 
+def _size_hint_episode_samples(tmdbs):
+    """Return recent real probe sizes keyed by work/season/episode/source.
+
+    This is advisory ordering only.  Runtime source resolution and all quality
+    and size gates remain authoritative in try_fill().
+    """
+    out = {}
+    if not tmdbs or not os.path.exists(SIZE_HINT_DB):
+        return out
+    con = None
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % SIZE_HINT_DB, uri=True, timeout=2.0)
+        cutoff = time.time() - SIZE_HINT_TTL_SEC
+        unique = sorted({int(x) for x in tmdbs if x})
+        for offset in range(0, len(unique), 400):
+            batch = unique[offset:offset + 400]
+            marks = ",".join("?" for _ in batch)
+            rows = con.execute(
+                "SELECT source_label,tmdb,season,ep,size FROM size_hint "
+                "WHERE observed_at>? AND probe_status=? AND tmdb IN (%s)" % marks,
+                [cutoff, "probed"] + batch)
+            for source, tmdb, season, ep, size in rows:
+                try:
+                    key = (int(tmdb), int(season), int(ep), str(source))
+                    out.setdefault(key, []).append(int(size))
+                except (TypeError, ValueError):
+                    continue
+    except Exception:
+        return {}
+    finally:
+        if con is not None:
+            con.close()
+    return out
+
+
 def order_fill_for_size(items, cap_bytes, resident, forced, priority_targets):
     """Prioritize seasons likely to fit a slow slot's measured byte cap."""
     if not items or cap_bytes <= 0:
@@ -758,6 +793,7 @@ def order_fill_for_size(items, cap_bytes, resident, forced, priority_targets):
     finally:
         con.close()
     hint_by_season = _size_hint_samples(tmdbs)
+    hint_by_episode = _size_hint_episode_samples(tmdbs)
     ranked = []
     eligible = 0
     for index, item in enumerate(items):
@@ -783,6 +819,29 @@ def order_fill_for_size(items, cap_bytes, resident, forced, priority_targets):
             # within the same Telegram budget and reduces lease occupancy.
             size_rank = (0, median) if median <= cap_bytes else (1, median)
             eligible += int(median <= cap_bytes)
+
+        # A season-level median cannot choose among the small batches produced
+        # by fill_batches(): try_fill() still examines the first two episodes
+        # in each batch. Use recent real probe sizes for the concrete missing
+        # episodes so a known 163MB episode is reached before unknown/large
+        # episodes in the same season. This changes ordering only; try_fill()
+        # still performs a fresh probe and all normal gates.
+        _source = str(item.get('source_label') or '')
+        episode_values = []
+        for _ep in item.get('missing') or []:
+            _vals = hint_by_episode.get((_tmdb, _season, int(_ep), _source), ()) if _source else ()
+            if not _vals:
+                _vals = [v for (_ht, _hs, _he, _hl), values in hint_by_episode.items()
+                         if _ht == _tmdb and _hs == _season and _he == int(_ep)
+                         for v in values]
+            episode_values.extend(_vals)
+        _fit_episode = [v for v in episode_values if v <= cap_bytes]
+        if _fit_episode:
+            episode_rank = (0, min(_fit_episode))
+        elif episode_values:
+            episode_rank = (1, min(episode_values))
+        else:
+            episode_rank = (2, 0)
         keep_rank = 0 if item_keep_eps(item, resident) else 1
         priority_rank = 0 if (str(item.get('tmdb')) in priority_targets or any(
             f"{item.get('tmdb')}:{item.get('season')}:{ep}" in forced
@@ -791,7 +850,7 @@ def order_fill_for_size(items, cap_bytes, resident, forced, priority_targets):
         # source that can be probed immediately. Dynamic-search items without
         # a label otherwise consume the slow slot's entire scan window.
         source_rank = 0 if item.get('source_label') else 1
-        ranked.append((keep_rank, priority_rank, source_rank, *size_rank, index, item))
+        ranked.append((keep_rank, priority_rank, source_rank, *episode_rank, *size_rank, index, item))
     if eligible:
         print('fill: slot%d 容量优先（可完成小集优先）%d / %d 季（cap=%.0fMB）'
               % (int(os.environ.get('EMBYTG_RUN_SLOT') or 0), eligible,
