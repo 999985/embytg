@@ -181,7 +181,22 @@ def run_one(migrator, row, env):
     if not migrator.os.path.exists(old_mount) and migrator.os.path.exists(root_mount):
         write_log("stale_skip", rel=rel, tmdb=row.get("tmdb"), reason="source_missing_root_target_present")
         return "skip"
-    write_log("start", rel=rel, tmdb=row.get("tmdb"), size=row.get("size"), old_item=row.get("emby_item"))
+    if migrator.os.path.exists(old_mount) and not migrator.os.path.exists(root_mount):
+        write_log("start", rel=rel, tmdb=row.get("tmdb"), size=row.get("size"), old_item=row.get("emby_item"))
+    elif not migrator.os.path.exists(old_mount) and not migrator.os.path.exists(root_mount):
+        write_log("stale_skip", rel=rel, tmdb=row.get("tmdb"), reason="source_and_root_missing")
+        return "skip"
+    else:
+        write_log("stale_skip", rel=rel, tmdb=row.get("tmdb"), reason="source_and_root_both_present")
+        return "skip"
+    try:
+        migrator.tree_snapshot(old_dir)
+    except RuntimeError as exc:
+        message = str(exc)
+        if "source folder not unique" in message and "(0)" in message:
+            write_log("stale_skip", rel=rel, tmdb=row.get("tmdb"), reason="teldrive_source_folder_missing")
+            return "skip"
+        raise
     proc = subprocess.run(
         [sys.executable, str(MIGRATION), "--rel", rel, "--apply"],
         cwd=HERE,
