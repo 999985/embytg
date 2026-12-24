@@ -31,6 +31,7 @@ PREFIX = "/mnt/embytg"
 RC_URL = "http://127.0.0.1:5572"
 BACKUPS = os.path.join(HERE, "backups")
 MIGRATION_LOCK = "/run/embytg-movie-root.lock"
+MOVIE_MUTATION_LOCK = "/run/embytg-movie-mutation.lock"
 PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
         "-d", "teldrive", "-Atq", "-F", "\x01", "-v", "ON_ERROR_STOP=1"]
 if HERE not in sys.path:
@@ -206,6 +207,20 @@ def wait_paths(old_file, new_file, old_exists, timeout=180):
             return True
         time.sleep(3)
     return False
+
+
+@contextlib.contextmanager
+def movie_mutation_lock():
+    if os.environ.get("EMBYTG_MOVIE_MUTATION_LOCK_HELD") == "1":
+        yield
+        return
+    fd = os.open(MOVIE_MUTATION_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 @contextlib.contextmanager
@@ -648,7 +663,10 @@ def main():
     if a.apply == a.dry_run:
         raise SystemExit("choose exactly one of --dry-run or --apply")
     with migration_lock():
-        return _run(a.rel, apply=a.apply)
+        if a.apply:
+            with movie_mutation_lock():
+                return _run(a.rel, apply=True)
+        return _run(a.rel, apply=False)
 
 
 if __name__ == "__main__":

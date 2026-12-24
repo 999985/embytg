@@ -231,6 +231,12 @@ def denied(tmdb, season, ep, ttl_days=TTL_DAYS):
     return (time.time() - ts) < ttl_days * 86400
 
 
+def record(tmdb, season, ep):
+    """只读返回一个 veto 记录，供 planner 审计使用。"""
+    v = _load().get(key_of(tmdb, season, ep))
+    return dict(v) if isinstance(v, dict) else ({"ts": int(v)} if v else None)
+
+
 def stats(ttl_days=TTL_DAYS):
     d = _load()
     now = time.time()

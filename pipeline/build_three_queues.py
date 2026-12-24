@@ -30,6 +30,7 @@ OUT_UPGRADE = os.path.join(HERE, ".gha_queue_upgrade.json")
 # 否则单测一跑就往生产 logs/lowq_repair_queue.json 上写（E584 同类事故）。
 REPAIR_QUEUE = os.path.join(HERE, "logs", "lowq_repair_queue.json")
 LOWQ_LIB = os.path.join(HERE, ".lowq_library.json")
+A2_VETO_AUDIT = os.path.join(HERE, "state", "a2_veto_audit.json")
 SE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,4})")
 ANCHOR = re.compile(r"\{tmdb=(\d+)\}", re.I)
 YEAR = re.compile(r"\((\d{4})\)")
@@ -374,6 +375,7 @@ def load_upgrade(limit):
     # 一条都没有），最长待修 256h。现在统一走 _std_mbps（best_pick.STD 单一真源），
     # 没有标准档的档位（1440p）按 best_pick 的既定语义退回 FLOOR 兜底。
     _veto_skip = 0
+    vetoed_a2 = []
     candidates = []
     _cur_mbps = {}
     for sid, s in series.items():
@@ -406,6 +408,19 @@ def load_upgrade(limit):
                 import veto as _VETO
                 if _VETO.denied(s.get("tmdb"), season, ep):
                     _veto_skip += 1
+                    if _fake4k:
+                        _rec = _VETO.record(s.get("tmdb"), season, ep) or {}
+                        _info = _rec.get("info") if isinstance(_rec, dict) else {}
+                        vetoed_a2.append({
+                            "tmdb": int(s.get("tmdb") or 0),
+                            "series": s.get("series"),
+                            "season": int(season),
+                            "ep": int(ep),
+                            "current_rel": v.get("rel"),
+                            "current_mbps": round(_mbps, 4),
+                            "veto_ts": _rec.get("ts"),
+                            "veto_info": _info or {},
+                        })
                     continue
             except Exception:
                 pass
@@ -495,6 +510,18 @@ def load_upgrade(limit):
         x.pop("_pinned", None)
         x.pop("a2", None)
     _sweep_repair_done(_cur_mbps)
+    if os.path.abspath(DB) == os.path.join(HERE, "tg.db"):
+        try:
+            os.makedirs(os.path.dirname(A2_VETO_AUDIT), exist_ok=True)
+            tmp = A2_VETO_AUDIT + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"generated_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+                           "count": len(vetoed_a2), "items": vetoed_a2}, fh, ensure_ascii=False, indent=1)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, A2_VETO_AUDIT)
+        except OSError:
+            pass
     return picked
 
 

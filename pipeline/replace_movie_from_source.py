@@ -17,6 +17,8 @@
       --rel "Movies/犯罪片/空枪 (2026)/空枪 (2026) - 2160p.mkv" --min-minutes 150 [--dry]
 """
 import argparse
+import atexit
+import fcntl
 import json
 import os
 import re
@@ -39,6 +41,22 @@ PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
         "-d", "teldrive", "-Atq", "-F", "\t"]
 MIME = {".mkv": "video/x-matroska", ".mp4": "video/mp4", ".avi": "video/x-msvideo",
         ".ts": "video/mp2t", ".m4v": "video/mp4", ".mov": "video/quicktime"}
+
+MOVIE_MUTATION_LOCK = "/run/embytg-movie-mutation.lock"
+
+
+def movie_mutation_lock():
+    if os.environ.get("EMBYTG_MOVIE_MUTATION_LOCK_HELD") == "1":
+        return None
+    fd = os.open(MOVIE_MUTATION_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def release_movie_mutation_lock(fd):
+    if fd is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def wait_for_playback_idle():
@@ -1846,7 +1864,12 @@ def main():
                     help="--coexist 时新文件的文件名（默认旧名版本段后加 HQ）")
     a = ap.parse_args()
 
-    if not a.dry and not (a.swap_only or a.swap_rollback):
+    _movie_lock_fd = None
+    if not a.dry and (a.swap_only or a.swap_rollback):
+        _movie_lock_fd = movie_mutation_lock()
+        if _movie_lock_fd is not None:
+            atexit.register(release_movie_mutation_lock, _movie_lock_fd)
+    if not a.dry:
         wait_for_playback_idle()
 
     # 换字节车道（E528）：不下载不上传，只对已并存的一对做改名 + 验收
