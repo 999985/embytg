@@ -248,6 +248,7 @@ CHARGE_FREE_WHY = {
     "hint_parked_source",                                 # 该源对这部剧已明确无集（E239）
     "hint_fetch_failed",                                  # 点名源当次取不到（30min 后重试）
     "ep_backoff",                                         # 按集失败记忆冷却中（E516）
+    "authoritative_episode_missing",                      # 源站列出的集不在权威季集表
 }
 NEW_BUILDER = os.path.join(HERE, "build_three_queues.py")
 NEW_REFRESH = os.path.join(HERE, ".gha_new_refresh.json")
@@ -4684,6 +4685,32 @@ def item_all_eps_cooled(item, hot):
     return True
 
 
+def authoritative_work_episode_exists(tmdb, season, ep):
+    """Return True/False when the local complete work structure is known.
+
+    None means no authoritative work_episode rows are available yet, so the
+    normal source-discovery path must remain unchanged for preloaded works that
+    have not been synchronized.
+    """
+    try:
+        tid, se, number = int(tmdb or 0), int(season), int(ep)
+    except (TypeError, ValueError):
+        return None
+    if not tid or se < 0 or number <= 0:
+        return None
+    try:
+        con = _tgdb_ro()
+        row = con.execute(
+            "select count(*) n, sum(season_number=? and episode_number=?) hit "
+            "from work_episode e join work_catalog w on w.work_id=e.work_id "
+            "where w.tmdb_id=? and w.kind='tv'", (se, number, tid)).fetchone()
+        total = int(row[0] or 0)
+        hit = int(row[1] or 0)
+        return (hit > 0) if total > 0 else None
+    except Exception:
+        return None
+
+
 def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
             store_ch, store_channels, slot, lane="new", leased_load=None, active=None, allowed=None):
     if item_parked(item):
@@ -4818,8 +4845,26 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
                       reason="no_source_probe")
         return None, "no_source"
     item2, chosen, why = pick_new_episode(item, sources, min_bytes, max_bytes)
+    if chosen:
+        # Once the local work catalogue has an authoritative episode structure,
+        # never create a task for a season/episode that TODB does not contain.
+        # This prevents specials such as Inuyasha S00E02/S00E03 from being
+        # invented by a source-side listing.  Unsynchronized works return None
+        # and retain the existing discovery behavior.
+        _known = authoritative_work_episode_exists(
+            item2.get('tmdb'), chosen.get('season'), chosen.get('ep'))
+        if _known is False:
+            print('new: authoritative episode missing %s S%sE%s; reject source listing' %
+                  (item2.get('series'), chosen.get('season'), chosen.get('ep')),
+                  file=sys.stderr, flush=True)
+            return item2, None, 'authoritative_episode_missing'
     if not chosen:
-        if why == "series_complete":
+        if why == "authoritative_episode_missing":
+            # Source-side episode listings can contain fabricated specials.
+            # The local work_episode table is authoritative once synchronized;
+            # keep the bad listing out for 24h without freezing the whole series.
+            mark_new_done(item["video_id"], days=1, reason="authoritative_episode_missing")
+        elif why == "series_complete":
             mark_new_done(item["video_id"], days=7, reason="series_complete")
         elif why == "series_partial_done":
             # 源站只列了部分集、其余全是已入库的重复：给短冷却等源站补集，
