@@ -88,6 +88,9 @@ def canonical_movie_folder(folder: str, metadata: Optional[Mapping[str, object]]
             return movie_dir(folder, metadata=metadata, mode=selected)
         return movie_dir(folder, metadata=metadata, mode=selected)
     if folder.count("/") == 1:
+        anchor = folder.split("/", 1)[1]
+        if selected == "root_title" and (_YEAR_RE.search(anchor) or _TMDB_RE.search(anchor)):
+            return folder
         if selected == "genre_title":
             return folder
         raise ValueError(f"movie title folder is required for {selected}: {folder}")

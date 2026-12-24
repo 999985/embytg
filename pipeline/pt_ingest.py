@@ -38,6 +38,7 @@ import ingest_quota as Q                                        # noqa: E402
 import quality_gate as QG                                       # noqa: E402  (E562 唯一判档口径)
 import read_verify as RV                                        # noqa: E402
 import replace_movie_from_source as R                           # noqa: E402
+from movie_layout import canonical_movie_folder
 
 # 存储频道**不写死**：走 embytg_conf.store_channel()（env → scale.json → config 三级回退）。
 # 写死一个 id 就是「加频道要改三个文件」的老毛病（E106）。
@@ -284,6 +285,9 @@ def main():
     ap.add_argument("--force", action="store_true",
                     help="忽略出口预算（默认预算不够就拒绝）")
     a = ap.parse_args()
+
+    if a.folder.strip('/').startswith('Movies/'):
+        a.folder = canonical_movie_folder(a.folder)
 
     if not os.path.exists(a.file):
         raise SystemExit("文件不存在：%s" % a.file)

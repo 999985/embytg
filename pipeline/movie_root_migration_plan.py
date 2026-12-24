@@ -79,9 +79,21 @@ def enrich_teldrive(plans):
     if not plans:
         return
     names = [p["old_folder"] for p in plans]
-    sql = "with recursive tree as ("           " select id,parent_id,name::text path,kind,size,status from files "           " where parent_id is null and kind='folder' and deleted_at is null"           " union all select f.id,f.parent_id,t.path||'/'||f.name,f.kind,f.size,f.status"           " from files f join tree t on f.parent_id=t.id where f.deleted_at is null)"           " select id,parent_id,path,kind,size,status from tree where path in (%s) " % ",".join(q(x) for x in names)
+    sql = "with recursive tree as ("           " select id,parent_id,name::text path,kind,size,status from files "           " where parent_id is null and kind='folder' and deleted_at is null"           " union all select f.id,f.parent_id,t.path||'/'||f.name,f.kind,f.size,f.status"           " from files f join tree t on f.parent_id=t.id where f.deleted_at is null) "           " select id,parent_id,path,kind,size,status from tree where path like 'Movies/%' "
     rows = psql(sql)
-    by_path = {r[2]: r for r in rows}
+    by_path = {r[2]: r for r in rows if r[2] in set(names)}
+    folder_ids = [r[0] for r in by_path.values()]
+    children_by_parent = defaultdict(list)
+    parts_by_file = defaultdict(list)
+    if folder_ids:
+        children = psql("select id,parent_id,name,kind,size,status from files where parent_id in (%s) order by parent_id,name" % ",".join(q(x) for x in folder_ids))
+        child_ids = [r[0] for r in children if r[3] == "file"]
+        for row in children:
+            children_by_parent[row[1]].append(row)
+        if child_ids:
+            parts = psql("select file_id,part_no,message_id,plain_size from file_parts where file_id in (%s) order by file_id,part_no" % ",".join(q(x) for x in child_ids))
+            for row in parts:
+                parts_by_file[row[0]].append(row)
     for plan in plans:
         folder = by_path.get(plan["old_folder"])
         plan["teldrive"] = {"folder_id": folder[0] if folder else "",
@@ -91,12 +103,12 @@ def enrich_teldrive(plans):
         if not folder:
             plan["blocked"] = ["teldrive_source_folder_missing"]
             continue
-        children = psql("select id,name,kind,size,status from files where parent_id=%s order by name" % q(folder[0]))
-        for child in children:
-            parts = psql("select part_no,message_id,plain_size from file_parts where file_id=%s order by part_no" % q(child[0])) if child[2] == "file" else []
+        for child in children_by_parent.get(folder[0], []):
             plan["teldrive"]["children"].append({
-                "id": child[0], "name": child[1], "kind": child[2], "size": int(child[3] or 0),
-                "status": child[4], "parts": [{"part_no": int(x[0]), "message_id": int(x[1]), "plain_size": int(x[2])} for x in parts],
+                "id": child[0], "name": child[2], "kind": child[3], "size": int(child[4] or 0),
+                "status": child[5],
+                "parts": [{"part_no": int(x[1]), "message_id": int(x[2]), "plain_size": int(x[3])}
+                          for x in parts_by_file.get(child[0], [])],
             })
 
 
