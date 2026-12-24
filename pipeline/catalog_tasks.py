@@ -301,6 +301,8 @@ def report(database,params):
             task_attempts = 0
             task_detail = ''
             observed_phase = ''
+            observation_progress = {}
+            observation_ts = 0
             try:
                 # ``task`` belongs to the operational database opened by
                 # reader(), while ``connection`` is the journal used for
@@ -330,6 +332,21 @@ def report(database,params):
                             'order by ts desc,rowid desc limit 1', (ident,)).fetchone()
                         if observation:
                             observed_phase = str(observation['stage'] or '')
+                            observation_ts = float(observation['ts'] or 0)
+                            if observed_phase == 'uploading':
+                                try:
+                                    payload = json.loads(observation['payload'] or '{}')
+                                    done = payload.get('done')
+                                    total = payload.get('total')
+                                    speed = payload.get('speed')
+                                    eta = payload.get('eta')
+                                    if (isinstance(done, (int, float)) and isinstance(total, (int, float))
+                                            and total > 0 and 0 <= done <= total
+                                            and isinstance(speed, (int, float)) and speed >= 0
+                                            and (eta is None or (isinstance(eta, (int, float)) and eta >= 0))):
+                                        observation_progress = dict(done=done, total=total, speed=speed, eta=eta)
+                                except (TypeError, ValueError, json.JSONDecodeError):
+                                    observation_progress = {}
                     except sqlite3.Error:
                         observed_phase = ''
             except sqlite3.Error:
@@ -394,6 +411,17 @@ def report(database,params):
                 # runner's phase observation. An uploading observation is a
                 # more specific current execution fact for this same run.
                 inferred_phase, inferred_code, phase_source = '上传中（Telegram 分片）', 'uploading', '任务阶段上报'
+            progress_done = job.get('done') or 0
+            progress_total = job.get('total') or 0
+            progress_speed = job.get('speed') or 0
+            progress_eta = job.get('eta')
+            progress_source = 'job_claim'
+            if worker != 'pc-bot' and observation_progress:
+                progress_done = observation_progress['done']
+                progress_total = observation_progress['total']
+                progress_speed = observation_progress['speed']
+                progress_eta = observation_progress['eta']
+                progress_source = 'task_observation'
             item.update(state=state,
                         state_label='已完成，领取记录待清理' if terminal else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'),
                         phase=inferred_phase or '已领取，尚未上报阶段', phase_source=phase_source,
@@ -401,8 +429,9 @@ def report(database,params):
                         title=title or (f'TMDB {ident_tmdb}' if ident_tmdb else '任务'), episode=job.get('episode') or (episode_match[0] if episode_match else ''),
                         heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
                         lease_expires=int(expires), lease_seconds=remaining,
-                        done=job.get('done') or 0, total=job.get('total') or 0,
-                        speed=job.get('speed') or 0, eta=job.get('eta'),
+                        done=progress_done, total=progress_total,
+                        speed=progress_speed, eta=progress_eta, progress_source=progress_source,
+                        progress_updated=observation_ts or job.get('updated') or 0,
                         updated=job.get('updated') or 0, stages=stages,
                         source_label=task_source, source_size=task_size, source_mbps=task_mbps,
                         source_attempts=task_attempts, source_detail=task_detail,
