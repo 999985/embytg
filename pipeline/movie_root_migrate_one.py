@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Transactional migration of one movie title folder to Movies/<title>/.
+
+This is intentionally separate from pertitle_migrate.py. It moves only the
+Teldrive folder parent_id, keeps every file and file_part ID, and refuses to
+run for an item with playback state until the user-data replay path is proven.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import glob
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DB = os.path.join(HERE, "tg.db")
+MNT = "/opt/embytg/mnt/embytg"
+PREFIX = "/mnt/embytg"
+RC_URL = "http://127.0.0.1:5572"
+BACKUPS = os.path.join(HERE, "backups")
+PSQL = ["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
+        "-d", "teldrive", "-Atq", "-F", "\x01", "-v", "ON_ERROR_STOP=1"]
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from movie_layout import parse_movie_rel
+
+
+def q(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def psql(sql, timeout=180):
+    proc = subprocess.run(PSQL, input=sql, capture_output=True, text=True, timeout=timeout)
+    if proc.returncode:
+        raise RuntimeError((proc.stderr or proc.stdout).strip()[:500])
+    return [line.split("\x01") for line in proc.stdout.splitlines() if line.strip()]
+
+
+def tg_connect():
+    con = sqlite3.connect(DB, timeout=60, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("pragma busy_timeout=60000")
+    return con
+
+
+def tg_tx(fn):
+    con = tg_connect()
+    try:
+        con.execute("begin immediate")
+        try:
+            out = fn(con)
+            con.execute("commit")
+            return out
+        except Exception:
+            con.execute("rollback")
+            raise
+    finally:
+        con.close()
+
+
+def emby_config():
+    import embytg_conf as C
+    return (C.cfg("emby_url", "http://127.0.0.1:8096") or "http://127.0.0.1:8096").rstrip("/"), (C.cfg("emby_api_key") or C.cfg("emby_token") or "")
+
+
+def emby_request(path, method="GET", body=None, timeout=60):
+    base, token = emby_config()
+    sep = "&" if "?" in path else "?"
+    url = base + path + sep + urllib.parse.urlencode({"api_key": token})
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, method=method, data=data,
+                                 headers={"X-Emby-Token": token, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as fh:
+            raw = fh.read()
+            return fh.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as exc:
+        return exc.code, None
+
+
+def emby_users():
+    code, data = emby_request("/Users")
+    if code != 200 or not data:
+        raise RuntimeError("Emby /Users failed: %s" % code)
+    return data
+
+
+def emby_item(item_id):
+    uid = emby_users()[0]["Id"]
+    code, data = emby_request("/Users/%s/Items/%s?Fields=Path,ProviderIds,Genres,ProductionYear,UserData,PresentationUniqueKey,ParentId" % (uid, item_id))
+    return data if code == 200 else None
+
+
+def emby_exact(path):
+    uid = emby_users()[0]["Id"]
+    params = urllib.parse.urlencode({"Recursive": "true", "IncludeItemTypes": "Movie",
+                                     "Fields": "Path,ProviderIds,Genres,ProductionYear,UserData,PresentationUniqueKey,ParentId",
+                                     "Path": path, "Limit": "20"})
+    code, data = emby_request("/Users/%s/Items?%s" % (uid, params))
+    if code != 200 or not data:
+        return []
+    return [x for x in (data.get("Items") or []) if x.get("Path") == path]
+
+
+def emby_scan(paths):
+    sys.path.insert(0, HERE)
+    import emby_scan as ES
+    return ES.scan_paths(paths)
+
+
+def emby_delete(item_id):
+    code, _ = emby_request("/Items/%s" % item_id, method="DELETE")
+    if code not in (200, 204):
+        raise RuntimeError("delete old Emby item %s -> %s" % (item_id, code))
+
+
+def wait_media_ready(item_id, timeout=180):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        data = emby_item(item_id) or {}
+        if data.get("MediaSources") and (data.get("RunTimeTicks") or 0) > 0:
+            return data
+        time.sleep(3)
+    return emby_item(item_id) or {}
+
+
+def stream_206(item_id, retries=5):
+    base, token = emby_config()
+    url = "%s/Videos/%s/stream?static=true&api_key=%s" % (base, item_id, urllib.parse.quote(token))
+    last = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers={"Range": "bytes=0-1023", "X-Emby-Token": token})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as fh:
+                fh.read(64)
+                if fh.status == 206:
+                    return True
+                last = "HTTP %s" % fh.status
+        except Exception as exc:
+            last = str(exc)[:160]
+        time.sleep(3 * (attempt + 1))
+    return False
+
+
+def rc_post(endpoint, body):
+    req = urllib.request.Request(RC_URL + "/" + endpoint, method="POST",
+                                 data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as fh:
+        return fh.read()
+
+
+def compare_tree(expected, folder):
+    actual = tree_snapshot(folder)
+    exp_children = {(x['id'], x['name'], x['kind'], x['size'], x['status'],
+                     tuple((p['part_no'], p['message_id'], p['plain_size']) for p in x['parts']))
+                    for x in expected['children']}
+    act_children = {(x['id'], x['name'], x['kind'], x['size'], x['status'],
+                     tuple((p['part_no'], p['message_id'], p['plain_size']) for p in x['parts']))
+                    for x in actual['children']}
+    if exp_children != act_children or expected['folder_size'] != actual['folder_size']:
+        raise RuntimeError("Teldrive child/file_parts snapshot mismatch")
+    return actual
+
+
+def refresh_dirs(*dirs):
+    for directory in dirs:
+        try:
+            rc_post("vfs/forget", {"dir": directory})
+        except Exception:
+            pass
+        try:
+            rc_post("vfs/refresh", {"dir": directory, "recursive": "true"})
+        except Exception:
+            pass
+
+
+def wait_paths(old_file, new_file, old_exists, timeout=180):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        old_ok = os.path.exists(old_file)
+        new_ok = os.path.exists(new_file)
+        if old_ok is old_exists and new_ok is (not old_exists):
+            return True
+        time.sleep(3)
+    return False
+
+
+def playback_allowed():
+    proc = subprocess.run([sys.executable, os.path.join(HERE, "playback_upload_gate.py")],
+                          capture_output=True, text=True, timeout=60)
+    try:
+        return bool(json.loads(proc.stdout).get("allow"))
+    except Exception:
+        return False
+
+
+def tree_snapshot(old_folder):
+    rows = psql("with recursive tree as ("
+                " select id,parent_id,name::text path,kind,size,status from files"
+                " where parent_id is null and kind='folder' and deleted_at is null"
+                " union all select f.id,f.parent_id,t.path||'/'||f.name,f.kind,f.size,f.status"
+                " from files f join tree t on f.parent_id=t.id where f.deleted_at is null)"
+                " select id,parent_id,path,kind,size,status from tree where path=%s" % q(old_folder))
+    if len(rows) != 1:
+        raise RuntimeError("source folder not unique: %s (%d)" % (old_folder, len(rows)))
+    folder = rows[0]
+    children = psql("select id,name,kind,size,status from files where parent_id=%s order by name" % q(folder[0]))
+    child_ids = [r[0] for r in children if r[2] == "file"]
+    parts = psql("select file_id,part_no,message_id,plain_size from file_parts where file_id in (%s) order by file_id,part_no" % ",".join(q(x) for x in child_ids)) if child_ids else []
+    parts_by = {}
+    for row in parts:
+        parts_by.setdefault(row[0], []).append({"part_no": int(row[1]), "message_id": int(row[2]), "plain_size": int(row[3])})
+    return {"folder_id": folder[0], "old_parent_id": folder[1], "folder_size": int(folder[4] or 0),
+            "children": [{"id": r[0], "name": r[1], "kind": r[2], "size": int(r[3] or 0),
+                          "status": r[4], "parts": parts_by.get(r[0], [])} for r in children]}
+
+
+def remap_path(value, old_dir, new_dir):
+    value = value or ""
+    old_prefix = old_dir + "/"
+    new_prefix = new_dir + "/"
+    for prefix in ("", PREFIX + "/", MNT + "/"):
+        p = prefix + old_prefix
+        if value.startswith(p):
+            return prefix + new_prefix + value[len(p):]
+    old_folderless = old_dir + " - "
+    new_folderless = new_dir + " - "
+    for prefix in ("", PREFIX + "/", MNT + "/"):
+        p = prefix + old_folderless
+        if value.startswith(p):
+            return prefix + new_folderless + value[len(p):]
+    return value
+
+
+def db_snapshot(old_dir, tmdb, old_item):
+    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=30)
+    con.row_factory = sqlite3.Row
+    try:
+        rs = [dict(x) for x in con.execute("select * from resource_state where kind='movie' and rel like ?", (old_dir + "/%",))]
+        rv = [dict(x) for x in con.execute("select * from read_verify where path=? or path like ?", (old_dir + "/%", old_dir + "/%"))]
+        cat = [dict(x) for x in con.execute("select * from catalog where kind='movie' and tmdb_id=?", (tmdb,))]
+        old_id = str(old_item.get("Id") if old_item else "-")
+        old_rel = rs[0]["rel"] if rs else old_dir
+        old_file_name = old_rel.rsplit("/", 1)[-1]
+        candidate_rels = {old_rel, PREFIX + "/" + old_rel, MNT + "/" + old_rel,
+                          PREFIX + "/" + old_dir + "/" + old_file_name,
+                          MNT + "/" + old_dir + "/" + old_file_name,
+                          old_dir + " - " + old_file_name.split(" - ", 1)[-1]}
+        placeholders = ",".join("?" for _ in candidate_rels)
+        subs = [dict(x) for x in con.execute(
+            "select * from subs_emb where item_id=? or rel in (%s)" % placeholders,
+            tuple([old_id] + sorted(candidate_rels)))]
+        return {"resource_state": rs, "read_verify": rv, "catalog": cat, "subs_emb": subs}
+    finally:
+        con.close()
+
+
+def sqlite_backup(path):
+    src = sqlite3.connect(DB)
+    dst = sqlite3.connect(path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close(); src.close()
+
+
+def stage1(old_dir, new_dir, snap, tmdb):
+    old_prefix = old_dir + "/"
+    new_prefix = new_dir + "/"
+    def apply(con):
+        for row in snap["resource_state"]:
+            old_rel = row["rel"]
+            new_rel = new_prefix + old_rel[len(old_prefix):]
+            con.execute("update resource_state set rel=?,path=?,lib=? where rel=?",
+                        (new_rel, MNT + "/" + new_rel, "Movies", old_rel))
+        for row in snap["read_verify"]:
+            p = row["path"]
+            np = new_prefix + p[len(old_prefix):] if p.startswith(old_prefix) else p
+            con.execute("update read_verify set path=? where path=?", (np, p))
+        for row in snap["catalog"]:
+            poster = row.get("poster") or ""
+            if poster.startswith("local:" + old_prefix):
+                con.execute("update catalog set poster=? where tmdb_id=? and kind='movie'",
+                            ("local:" + new_prefix + poster[len("local:" + old_prefix):], tmdb))
+        for row in snap["subs_emb"]:
+            rel = row.get("rel") or ""
+            np = rel
+            if rel.startswith(PREFIX + "/" + old_prefix):
+                np = PREFIX + "/" + new_prefix + rel[len(PREFIX + "/" + old_prefix):]
+            elif rel.startswith(MNT + "/" + old_prefix):
+                np = MNT + "/" + new_prefix + rel[len(MNT + "/" + old_prefix):]
+            con.execute("update subs_emb set rel=? where item_id=? and rel=?",
+                        (np, row["item_id"], rel))
+    tg_tx(apply)
+
+
+def stage2(new_rel, old_item_id, new_item_id):
+    new_abs = PREFIX + "/" + new_rel
+    def apply(con):
+        con.execute("update resource_state set emby_item=?,emby_at=? where rel=?",
+                    (str(new_item_id), int(time.time()), new_rel))
+        con.execute("update subs_emb set item_id=? where item_id=? or rel=?",
+                    (str(new_item_id), str(old_item_id), new_abs))
+    tg_tx(apply)
+
+
+def rollback_db(old_dir, snap):
+    old_prefix = old_dir + "/"
+    def root_rel(value):
+        rel = value or ""
+        for prefix in (MNT + "/", PREFIX + "/"):
+            if rel.startswith(prefix):
+                rel = rel[len(prefix):]
+                break
+        parts = rel.split("/")
+        if len(parts) >= 4 and parts[0] == "Movies":
+            return "/".join(["Movies", parts[2]] + parts[3:])
+        return rel
+    def root_path(value):
+        return MNT + "/" + root_rel(value)
+    def apply(con):
+        for row in snap["resource_state"]:
+            old_rel = row["rel"]
+            new_rel = root_rel(old_rel)
+            con.execute("delete from resource_state where rel=? or path=?", (new_rel, root_path(old_rel)))
+            cols = list(row.keys())
+            con.execute("insert or replace into resource_state(%s) values(%s)" %
+                        (",".join(cols), ",".join("?" for _ in cols)), tuple(row[c] for c in cols))
+        for row in snap["read_verify"]:
+            old_path = row["path"]
+            new_path = root_path(old_path.replace(MNT + "/", "", 1)) if old_path.startswith(MNT + "/") else old_path
+            con.execute("delete from read_verify where path=?", (new_path,))
+            cols = list(row.keys())
+            con.execute("insert or replace into read_verify(%s) values(%s)" %
+                        (",".join(cols), ",".join("?" for _ in cols)), tuple(row[c] for c in cols))
+        for row in snap["catalog"]:
+            con.execute("delete from catalog where tmdb_id=? and kind=?", (row["tmdb_id"], row["kind"]))
+            cols = list(row.keys())
+            con.execute("insert into catalog(%s) values(%s)" %
+                        (",".join(cols), ",".join("?" for _ in cols)), tuple(row[c] for c in cols))
+        for row in snap["subs_emb"]:
+            rel = row.get("rel") or ""
+            new_rel = rel.replace(PREFIX + "/" + old_prefix, PREFIX + "/Movies/", 1)
+            new_rel = new_rel.replace(MNT + "/" + old_prefix, MNT + "/Movies/", 1)
+            con.execute("delete from subs_emb where item_id=? or rel=?", (row["item_id"], new_rel))
+            cols = list(row.keys())
+            con.execute("insert into subs_emb(%s) values(%s)" %
+                        (",".join(cols), ",".join("?" for _ in cols)), tuple(row[c] for c in cols))
+    tg_tx(apply)
+
+
+def move_folder(folder_id, old_parent, new_parent):
+    rows = psql("begin; update files set parent_id=%s,updated_at=now(),generation=generation+1 "
+                "where id=%s and parent_id=%s and kind='folder' and status='active' returning id; commit;"
+                % (q(new_parent), q(folder_id), q(old_parent)))
+    if not rows:
+        raise RuntimeError("Teldrive folder parent update did not return the folder")
+
+
+def restore_folder(folder_id, old_parent, new_parent):
+    psql("begin; update files set parent_id=%s,updated_at=now(),generation=generation+1 "
+         "where id=%s and parent_id=%s and kind='folder' and status='active'; commit;"
+         % (q(old_parent), q(folder_id), q(new_parent)))
+
+
+def run(rel, apply=False):
+    parsed = parse_movie_rel(rel)
+    if not parsed or parsed["mode"] != "genre_title":
+        raise RuntimeError("--rel must be a legacy Movies/<genre>/<title>/<file> path")
+    old_dir = parsed["folder"]
+    new_dir = "Movies/" + parsed["anchor"]
+    old_file = MNT + "/" + rel
+    new_rel = new_dir + "/" + rel.rsplit("/", 1)[-1]
+    new_file = MNT + "/" + new_rel
+    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=30); con.row_factory = sqlite3.Row
+    row = con.execute("select * from resource_state where rel=?", (rel,)).fetchone(); con.close()
+    if row is None:
+        raise RuntimeError("resource_state row missing")
+    old_item = emby_item(row["emby_item"])
+    user_data = (old_item or {}).get("UserData") or {}
+    if user_data.get("PlaybackPositionTicks") or user_data.get("Played") or user_data.get("PlayCount") or user_data.get("IsFavorite"):
+        raise RuntimeError("movie has playback/favorite state, use a tested user-data replay flow first")
+    tree = tree_snapshot(old_dir)
+    if tree["old_parent_id"] == "":
+        raise RuntimeError("Teldrive old parent missing")
+    root_rows = psql("select id from files where parent_id is null and kind='folder' and name='Movies' and deleted_at is null")
+    if len(root_rows) != 1:
+        raise RuntimeError("Movies root is not unique")
+    snap = db_snapshot(old_dir, int(row["tmdb"]), old_item or {})
+    plan = {"old_dir": old_dir, "new_dir": new_dir, "old_rel": rel, "new_rel": new_rel,
+            "old_item": old_item, "tree": tree, "db": snap, "root_id": root_rows[0][0]}
+    if not apply:
+        print(json.dumps({"apply": False, "plan": plan}, ensure_ascii=False, indent=1))
+        return 0
+    if os.environ.get("EMBYTG_MOVIE_MIGRATION") != "enabled":
+        raise RuntimeError("apply disabled: set EMBYTG_MOVIE_MIGRATION=enabled after review")
+    if not playback_allowed():
+        raise RuntimeError("playback gate denied migration")
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    backup_dir = os.path.join(BACKUPS, "movie_root_one_%s_%s" % (stamp, int(row["tmdb"])))
+    os.makedirs(backup_dir, exist_ok=True)
+    sqlite_backup(os.path.join(backup_dir, "tg.db"))
+    with open(os.path.join(backup_dir, "snapshot.json"), "w", encoding="utf-8") as fh:
+        json.dump(plan, fh, ensure_ascii=False, indent=1)
+    moved = db1 = old_deleted = False
+    try:
+        move_folder(tree["folder_id"], tree["old_parent_id"], root_rows[0][0]); moved = True
+        refresh_dirs("/Movies/" + old_dir.split("/", 2)[1], "/Movies/" + old_dir, "/Movies")
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            if not os.path.exists(old_file) and os.path.exists(new_file): break
+            time.sleep(3)
+        if os.path.exists(old_file) or not os.path.exists(new_file): raise RuntimeError("VFS old/new visibility check failed")
+        stage1(old_dir, new_dir, snap, int(row["tmdb"])); db1 = True
+        result = emby_scan([PREFIX + "/" + new_dir, PREFIX + "/" + new_rel])
+        deadline = time.time() + 180; new_items = []
+        while time.time() < deadline:
+            new_items = emby_exact(PREFIX + "/" + new_rel)
+            if len(new_items) == 1: break
+            time.sleep(3)
+        if len(new_items) != 1: raise RuntimeError("new Emby item not unique after scan: %r" % result)
+        new_item = new_items[0]
+        if str(new_item.get("ProviderIds", {}).get("Tmdb")) != str(row["tmdb"]): raise RuntimeError("new Emby TMDB mismatch")
+        if not stream_206(new_item["Id"]): raise RuntimeError("new Emby Range did not return 206")
+        if old_item and old_item.get("Id") != new_item.get("Id"):
+            emby_delete(old_item["Id"]); old_deleted = True
+        stage2(new_rel, row["emby_item"], new_item["Id"])
+        print(json.dumps({"ok": True, "backup": backup_dir, "old_item": row["emby_item"], "new_item": new_item["Id"], "range": 206}, ensure_ascii=False, indent=1))
+        return 0
+    except Exception as exc:
+        rollback_error = None
+        try:
+            if moved:
+                current = tree_snapshot(new_dir)
+                expected = {x["id"] for x in tree["children"]}
+                actual = {x["id"] for x in current["children"]}
+                if expected != actual: raise RuntimeError("rollback child set changed")
+                restore_folder(tree["folder_id"], tree["old_parent_id"], root_rows[0][0])
+                refresh_dirs("/Movies/" + old_dir.split("/", 2)[1], "/Movies/" + old_dir, "/Movies")
+            if db1: rollback_db(old_dir, snap)
+            if old_deleted:
+                # Recreate the old item only after the old path is visible.
+                emby_scan([PREFIX + "/" + old_dir, PREFIX + "/" + snap["resource_state"][0]["rel"]])
+        except Exception as rb:
+            rollback_error = str(rb)
+        raise RuntimeError("migration failed: %s; rollback=%s" % (exc, rollback_error or "ok"))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rel", required=True)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--apply", action="store_true")
+    a = ap.parse_args()
+    if a.apply == a.dry_run:
+        raise SystemExit("choose exactly one of --dry-run or --apply")
+    return run(a.rel, apply=a.apply)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
