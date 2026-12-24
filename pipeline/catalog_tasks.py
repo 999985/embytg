@@ -416,7 +416,7 @@ def report(database,params):
             progress_speed = job.get('speed') or 0
             progress_eta = job.get('eta')
             progress_source = 'job_claim'
-            if worker != 'pc-bot' and observation_progress:
+            if observation_progress:
                 progress_done = observation_progress['done']
                 progress_total = observation_progress['total']
                 progress_speed = observation_progress['speed']
