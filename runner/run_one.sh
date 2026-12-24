@@ -757,7 +757,12 @@ PYPROG
     while :; do
       sleep "$_obs_sec" || exit 0
       [ -n "$_obs_run" ] || exit 0
-      ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$_obs_run' uploading" >>"$WORK/next.err" 2>&1 || true
+      _prog=$(upload_progress_json 2>/dev/null || true)
+      if [ -n "$_prog" ]; then
+        ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$_obs_run' uploading '$_prog'" >>"$WORK/next.err" 2>&1 || true
+      else
+        ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$_obs_run' uploading" >>"$WORK/next.err" 2>&1 || true
+      fi
     done
   ) &
   UPLOAD_OBS_PID=$!
