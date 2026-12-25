@@ -611,24 +611,31 @@ def _run(rel, apply=False):
         rollback_error = None
         cleanup_error = None
         try:
-            if new_item_id:
-                old_id = str((old_item or {}).get("Id") or row["emby_item"] or "")
-                candidate = emby_item(new_item_id) or {}
-                expected_path = PREFIX + "/" + new_rel
-                if str(new_item_id) == old_id:
-                    cleanup_error = "new Emby item id matches old item; deletion skipped"
-                elif candidate.get("Path") != expected_path:
-                    cleanup_error = "new Emby cleanup skipped because path is not exact target: %s" % (candidate.get("Path") or "")
-                else:
-                    try:
-                        emby_delete(new_item_id)
-                    except Exception as cleanup:
-                        cleanup_error = "new Emby cleanup failed: %s" % cleanup
+            # Restore the Teldrive source first.  Emby DELETE can trigger a
+            # backend cleanup of the newly scanned path, so deleting before
+            # restoring the folder can make the old tree unrecoverable.
             if moved:
                 current = tree_snapshot(new_dir)
                 compare_tree(tree, new_dir)
                 restore_folder(tree["folder_id"], tree["old_parent_id"], root_rows[0][0])
                 refresh_dirs("/Movies/" + old_dir.split("/", 2)[1], "/Movies/" + old_dir, "/Movies")
+            if new_item_id:
+                old_id = str((old_item or {}).get("Id") or row["emby_item"] or "")
+                candidate = emby_item(new_item_id) or {}
+                expected_path = PREFIX + "/" + new_rel
+                candidate_path = str(candidate.get("Path") or "")
+                # Delete only an item whose path is the exact target and whose
+                # id differs from the original. Unknown or missing path keeps
+                # the item for manual review and preserves rollback evidence.
+                if str(new_item_id) == old_id:
+                    cleanup_error = "new Emby item id matches old item; deletion skipped"
+                elif candidate_path != expected_path:
+                    cleanup_error = "new Emby cleanup skipped because path is not exact target: %s" % candidate_path
+                else:
+                    try:
+                        emby_delete(new_item_id)
+                    except Exception as cleanup:
+                        cleanup_error = "new Emby cleanup failed: %s" % cleanup
             if db1: rollback_db(old_dir, snap)
             if old_deleted:
                 # Recreate old item, wait for its exact path, then bind the new ID.

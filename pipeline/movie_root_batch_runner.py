@@ -69,7 +69,24 @@ def command_json(command, timeout=240, env=None):
 
 
 def playback_status():
-    return command_json([sys.executable, str(PLAYBACK_GATE)], timeout=90)
+    proc = subprocess.run([sys.executable, str(PLAYBACK_GATE)], cwd=HERE,
+                          capture_output=True, text=True, timeout=90)
+    if proc.returncode not in (0, 75):
+        raise RuntimeError("command failed rc=%d: %s\n%s" % (proc.returncode, " ".join([sys.executable, str(PLAYBACK_GATE)]), (proc.stderr or proc.stdout)[-2000:]))
+    text = proc.stdout.strip()
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    value = None
+    for line in reversed(lines):
+        try:
+            candidate = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(candidate, dict):
+            value = candidate
+            break
+    if value is None:
+        raise RuntimeError("playback gate returned no JSON: %s" % " ".join([sys.executable, str(PLAYBACK_GATE)]))
+    return value
 
 
 def played_tmdb(migrator):
