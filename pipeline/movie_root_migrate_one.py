@@ -84,14 +84,35 @@ def emby_request(path, method="GET", body=None, timeout=60):
     sep = "&" if "?" in path else "?"
     url = base + path + sep + urllib.parse.urlencode({"api_key": token})
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, method=method, data=data,
+    method_upper = (method or "GET").upper()
+    req = urllib.request.Request(url, method=method_upper, data=data,
                                  headers={"X-Emby-Token": token, "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as fh:
-            raw = fh.read()
-            return fh.status, (json.loads(raw) if raw else None)
-    except urllib.error.HTTPError as exc:
-        return exc.code, None
+    attempts = 3 if method_upper == "GET" else 1
+    delays = (1, 2)
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as fh:
+                raw = fh.read()
+                return fh.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as exc:
+            if method_upper == "GET" and exc.code in (502, 503, 504) and attempt + 1 < attempts:
+                time.sleep(delays[attempt])
+                continue
+            return exc.code, None
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if method_upper != "GET":
+                raise
+            reason = getattr(exc, "reason", exc)
+            reason_text = str(reason).lower()
+            transient = isinstance(exc, (TimeoutError, ConnectionError)) or isinstance(reason, (TimeoutError, ConnectionError))
+            transient = transient or any(token in reason_text for token in (
+                "timed out", "connection reset", "connection refused"))
+            if not transient:
+                raise
+            if attempt + 1 < attempts:
+                time.sleep(delays[attempt])
+                continue
+            raise
 
 
 def emby_users():
