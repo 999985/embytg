@@ -4711,6 +4711,39 @@ def authoritative_work_episode_exists(tmdb, season, ep):
         return None
 
 
+def _hint_source_has_persistent_failure(label, now=None):
+    """Return true only for active source-level failure evidence.
+
+    A queue hint normally stays authoritative because the source directory is
+    where the series identity was discovered.  Fallback search is allowed when
+    the named source is currently in a source-level circuit breaker or has an
+    explicit repeated-download cooldown.  A single item failure never enables
+    this path.
+    """
+    if not label:
+        return False
+    now = time.time() if now is None else float(now)
+    try:
+        rec = (SG._health_load() or {}).get(str(label)) or {}
+        cool_until = float(rec.get("cool_until") or 0)
+        last_status = int(rec.get("last_status") or 0)
+        if cool_until > now and (last_status == 0 or last_status in (401, 403, 429) or last_status >= 500):
+            return True
+    except (AttributeError, TypeError, ValueError):
+        pass
+    try:
+        budget_path = os.path.join(HERE, ".gha_src_budget.json")
+        with open(budget_path, encoding="utf-8") as fh:
+            rec = ((json.load(fh) or {}).get("sources") or {}).get(str(label)) or {}
+        if rec.get("disabled"):
+            return True
+        if float(rec.get("download_cooldown_until") or 0) > now:
+            return True
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        pass
+    return False
+
+
 def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
             store_ch, store_channels, slot, lane="new", leased_load=None, active=None, allowed=None):
     if item_parked(item):
@@ -4744,7 +4777,10 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
         # PC has an independent egress. A queue hint can be stale or tied to
         # a source cooling on another egress; let PC search the currently
         # allowed sources instead of discarding the whole series.
-        if _pc_hint_fallback:
+        # Oracle may use the same fallback only when the hint source has an
+        # active source-level breaker or repeated-download cooldown. A single
+        # item failure does not authorize a broad search.
+        if _pc_hint_fallback or _hint_source_has_persistent_failure(_hint_label):
             _hint_label = None
         else:
             return None, "hint_source_busy"

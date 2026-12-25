@@ -177,7 +177,7 @@ def prepare_faststart(src, folder):
         with open(output, 'rb') as stream:
             for chunk in iter(lambda: stream.read(1 << 20), b''):
                 digest.update(chunk)
-        optimized = os.path.join(folder, 'faststart-' + digest.hexdigest() + '.mp4')
+        optimized = os.path.join(folder, os.path.basename(src))
         os.replace(output, optimized)
         return optimized
 

@@ -5,6 +5,9 @@ PIPELINE_DIR="${EMBYTG_PIPELINE_DIR:-/opt/embytg/pipeline}"
 RUN_KEY="${1:?run id required}"
 WORK="${2:?work directory required}"
 TARGET_B64="${3:-}"
+FAIR_WINDOW="$BASE/fair_window.sh"
+[ -f "$FAIR_WINDOW" ] && . "$FAIR_WINDOW"
+FAIR_SLOT="$(printf '%s' "$RUN_KEY" | sed -n 's/.*slot\([0-9][0-9]*\).*/\1/p')"
 TARGET_REL="$(printf '%s' "$TARGET_B64" | base64 -d 2>/dev/null || true)"
 LOG="$WORK/finish.log"
 mkdir -p "$BASE/run" "$WORK"
@@ -44,5 +47,8 @@ for attempt in 1 2; do
 done
 if [ "$ok" != "1" ]; then echo "BACKGROUND_FINISH_FAILED run=$RUN_KEY" >>"$LOG"; touch "$WORK/finish.failed"; exit 1; fi
 if [ -n "$TARGET_REL" ]; then remote "cd '$PIPELINE_DIR' && python3 platform_ops.py report '$RUN_KEY' uploaded '$TARGET_REL'" >>"$LOG" 2>&1 || true; fi
+if [ -n "$FAIR_SLOT" ] && [ -n "$FAIR_WINDOW" ] && [ -f "$FAIR_WINDOW" ]; then
+  fair_window_mark_fill "$BASE" "$FAIR_SLOT" "$(printf '%s' "$RUN_KEY" | sed -n 's/.*slot[0-9][0-9]*-\([^ -]*\).*/\1/p')" || true
+fi
 touch "$WORK/finish.done"
 echo "BACKGROUND_FINISH_DONE run=$RUN_KEY" >>"$LOG"

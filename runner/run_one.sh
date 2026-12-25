@@ -10,6 +10,9 @@ POLICY="$BASE/lane_policy.py"
 SLOT="${RUNNER_SLOT:-1}"
 SYSTEM_LANE="${RUNNER_LANE:-}"
 WORKER_ID="${EMBYTG_WORKER:-slot$SLOT}"
+FAIR_WINDOW="$BASE/fair_window.sh"
+[ -f "$FAIR_WINDOW" ] && . "$FAIR_WINDOW"
+FAIR_WINDOW_STATE="$(fair_window_state_path "$BASE" "$SLOT")"
 # Finish reconciliation runs in a background worker by default.  Set
 # TG_FINISH_ASYNC=0 only for a deliberate legacy synchronous recovery run.
 TG_FINISH_ASYNC="${TG_FINISH_ASYNC:-1}"
@@ -305,7 +308,16 @@ if [ "$SLOT" = "1" ]; then
 fi
 
 if [ "$MODE" = "auto" ]; then
-  LANES_ORDER="$("$VENV" "$POLICY" next 2>/dev/null || echo new)"
+  FAIR_WINDOW_STATE="$(fair_window_state_path "$BASE" "$SLOT")"
+  if [ -f "$FAIR_WINDOW_STATE" ]; then
+    # A successfully completed fill gets one new-first attempt in the next
+    # unclaimed round. If new cannot claim, the normal fallback remains fill.
+    LANES_ORDER="new fill upgrade"
+    FAIR_NEW_FIRST=1
+  else
+    LANES_ORDER="$("$VENV" "$POLICY" next 2>/dev/null || echo new)"
+    FAIR_NEW_FIRST=0
+  fi
   # 2026-11-19（E183）：policy.next 返回的是**全局**推荐窗口（当前固定两格 new/fill），
   # 四条 lane 拿到同一份候选 → 前两条被别人 claim 走后，剩下的一律 LANE_BUSY → IDLE_NO_JOB。
   # 实测 slot2 连续 1389 次重启全是 `LANE_BUSY lane=new/fill` 后 exit 0。
@@ -511,6 +523,10 @@ PYKEEP
     fi
   fi
   if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_MIN_VIABLE_JOB_GB=${EMBYTG_MIN_VIABLE_JOB_GB:-0.25} EMBYTG_EXTERNAL=$EXTERNAL_CLAIM EMBYTG_WORKER='$WORKER_ID' EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 900 $SOURCE_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
+    if [ "$L" = "new" ] && [ "${FAIR_NEW_FIRST:-0}" = "1" ]; then
+      fair_window_consume_new "$BASE" "$SLOT" || true
+      FAIR_NEW_FIRST=0
+    fi
     log "CLAIM_TRANSPORT_FAILED lane=$L"
     sleep 2
     if ! ssh_o "pgrep -af 'gha_next3.py.*$RUN_KEY' >/dev/null 2>&1"; then
@@ -524,6 +540,10 @@ PYKEEP
   JOB_JSON="$(json_last "$JOB" 2>/dev/null || echo '{}')"
   OK=$($VENV -c 'import json,sys; print(1 if json.loads(sys.argv[1]).get("ok") else 0)' "$JOB_JSON" 2>/dev/null || echo 0)
   if [ "$OK" = "1" ]; then
+    if [ "$L" = "new" ] && [ "${FAIR_NEW_FIRST:-0}" = "1" ]; then
+      fair_window_consume_new "$BASE" "$SLOT" || true
+      FAIR_NEW_FIRST=0
+    fi
     # 2026-11-15：**job.json 必须只留一条对象。**
     # gha_next3 在扫描闸门重试时先 emit 一条 {"scan_gate_retry": ...} 再 emit 真正的 job，
     # 直接重定向到 job.json 就是两行 JSON —— 下游 gha_download.py 用 json.load()
@@ -538,6 +558,10 @@ PYKEEP
     break
   fi
   REASON=$($VENV -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("reason") or d.get("error") or "no_job")' "$JOB_JSON" 2>/dev/null || echo bad_json)
+  if [ "$L" = "new" ] && [ "${FAIR_NEW_FIRST:-0}" = "1" ]; then
+    fair_window_consume_new "$BASE" "$SLOT" || true
+    FAIR_NEW_FIRST=0
+  fi
   if [ "$L" != "upgrade2" ]; then
     policy note --lane "$(policy_lane "$L")" --result "$REASON"
   fi
@@ -906,6 +930,9 @@ fi
 CLAIM_ACTIVE=0
 if [ "$ACTIVE_LANE" != "upgrade2" ]; then
   policy note --lane "$(policy_lane "$ACTIVE_LANE")" --result done
+fi
+if [ "$ACTIVE_LANE" = "fill" ] && [ -f "$FAIR_WINDOW" ]; then
+  fair_window_mark_fill "$BASE" "$SLOT" "$ACTIVE_LANE" || true
 fi
 log "DONE $(tail -c 400 "$WORK/finish.log" | tr '\n' ' ')"
 rm -rf -- "$MEDIA_DIR"
