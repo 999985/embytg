@@ -4747,7 +4747,12 @@ def _hint_source_has_persistent_failure(label, now=None):
 
 def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
             store_ch, store_channels, slot, lane="new", leased_load=None, active=None, allowed=None):
-    if item_parked(item):
+    _persistent_hint = (
+        lane in ("new", "new2", "new3", "new4", "new5")
+        and bool(str(item.get("source_label") or ""))
+        and _hint_source_has_persistent_failure(str(item.get("source_label") or ""))
+    )
+    if item_parked(item) and not _persistent_hint:
         return None, "cooldown"
     # 该剧已有 claim 在跑（任意集）→ 整部跳过，别逐集重扫。
     # 见 series_has_active_claim() 的说明：亚托莉 E9 下载中时，E1..E8 每轮被
