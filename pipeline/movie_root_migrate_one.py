@@ -149,12 +149,14 @@ def emby_delete(item_id):
 
 
 def wait_media_ready(item_id, timeout=180):
-    deadline = time.time() + timeout
+    started = time.time()
+    deadline = started + timeout
     while time.time() < deadline:
         data = emby_item(item_id) or {}
         if data.get("MediaSources") and (data.get("RunTimeTicks") or 0) > 0:
             return data
-        time.sleep(3)
+        delay = 1 if time.time() - started < 10 else 3
+        time.sleep(min(delay, max(0, deadline - time.time())))
     return emby_item(item_id) or {}
 
 
@@ -211,12 +213,15 @@ def refresh_dirs(*dirs):
 
 def wait_paths(old_file, new_file, old_exists, timeout=180):
     deadline = time.time() + timeout
+    checks = 0
     while time.time() < deadline:
         old_ok = os.path.exists(old_file)
         new_ok = os.path.exists(new_file)
         if old_ok is old_exists and new_ok is (not old_exists):
             return True
-        time.sleep(3)
+        checks += 1
+        delay = 1 if checks <= 10 else 3
+        time.sleep(min(delay, max(0, deadline - time.time())))
     return False
 
 
@@ -395,6 +400,24 @@ def sqlite_backup(path):
         src.backup(dst)
     finally:
         dst.close(); src.close()
+
+
+def batch_db_backup_path():
+    if os.environ.get("EMBYTG_MOVIE_BATCH_BACKUP") != "1":
+        return ""
+    path = os.environ.get("EMBYTG_MOVIE_BATCH_DB_BACKUP", "").strip()
+    if not path:
+        return ""
+    if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+        raise RuntimeError("batch database backup is missing or empty: %s" % path)
+    return path
+
+
+def link_batch_db_backup(source, target):
+    try:
+        os.link(source, target)
+    except OSError as exc:
+        raise RuntimeError("cannot link batch database backup: %s" % exc) from exc
 
 
 def prune_old_db_backups(keep=1):
@@ -584,8 +607,17 @@ def _run(rel, apply=False):
     stamp = time.strftime("%Y%m%d_%H%M%S")
     backup_dir = os.path.join(BACKUPS, "movie_root_one_%s_%s" % (stamp, int(row["tmdb"])))
     os.makedirs(backup_dir, exist_ok=True)
-    sqlite_backup(os.path.join(backup_dir, "tg.db"))
-    prune_old_db_backups(keep=1)
+    item_db_backup = os.path.join(backup_dir, "tg.db")
+    batch_db_backup = batch_db_backup_path()
+    if batch_db_backup:
+        # The batch runner created one immutable baseline while holding the
+        # batch lock. Each item still gets a tg.db path for inspection, but it
+        # is a hard link to that baseline and consumes no second copy.
+        prune_old_db_backups(keep=0)
+        link_batch_db_backup(batch_db_backup, item_db_backup)
+    else:
+        sqlite_backup(item_db_backup)
+        prune_old_db_backups(keep=1)
     with open(os.path.join(backup_dir, "snapshot.json"), "w", encoding="utf-8") as fh:
         json.dump(plan, fh, ensure_ascii=False, indent=1)
     moved = db1 = old_deleted = False
@@ -594,13 +626,24 @@ def _run(rel, apply=False):
         move_folder(tree["folder_id"], tree["old_parent_id"], root_rows[0][0]); moved = True
         refresh_dirs("/Movies/" + old_dir.split("/", 2)[1], "/Movies/" + old_dir, "/Movies")
         deadline = time.time() + 180
+        visibility_checks = 0
         while time.time() < deadline:
             if not os.path.exists(old_file) and os.path.exists(new_file): break
-            time.sleep(3)
+            visibility_checks += 1
+            delay = 1 if visibility_checks <= 10 else 3
+            time.sleep(min(delay, max(0, deadline - time.time())))
         if os.path.exists(old_file) or not os.path.exists(new_file): raise RuntimeError("VFS old/new visibility check failed")
         stage1(old_dir, new_dir, snap, int(row["tmdb"])); db1 = True
         compare_tree(tree, new_dir)
-        result = emby_scan([PREFIX + "/" + new_dir, PREFIX + "/" + new_rel])
+        previous_scan_verify_media = os.environ.get("EMBYTG_SCAN_VERIFY_MEDIA")
+        os.environ["EMBYTG_SCAN_VERIFY_MEDIA"] = "0"
+        try:
+            result = emby_scan([PREFIX + "/" + new_dir, PREFIX + "/" + new_rel])
+        finally:
+            if previous_scan_verify_media is None:
+                os.environ.pop("EMBYTG_SCAN_VERIFY_MEDIA", None)
+            else:
+                os.environ["EMBYTG_SCAN_VERIFY_MEDIA"] = previous_scan_verify_media
         deadline = time.time() + 180; new_items = []
         while time.time() < deadline:
             new_items = emby_exact(PREFIX + "/" + new_rel)

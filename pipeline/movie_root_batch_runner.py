@@ -364,7 +364,7 @@ def finish_preflight(proc, rel, timeout=30):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--max-items", type=int, default=20)
-    parser.add_argument("--sleep-sec", type=int, default=30)
+    parser.add_argument("--sleep-sec", type=int, default=1)
     parser.add_argument("--wait-sec", type=int, default=60)
     args = parser.parse_args()
     RUN_LOCK.parent.mkdir(parents=True, exist_ok=True)
