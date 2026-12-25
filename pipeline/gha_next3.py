@@ -247,6 +247,7 @@ CHARGE_FREE_WHY = {
     "hint_no_episodes",                                   # 源成功列集但 0 集（E233）
     "hint_parked_source",                                 # 该源对这部剧已明确无集（E239）
     "hint_fetch_failed",                                  # 点名源当次取不到（30min 后重试）
+    "existing_series",                                     # new 候选已在库，交给 fill
     "ep_backoff",                                         # 按集失败记忆冷却中（E516）
     "authoritative_episode_missing",                      # 源站列出的集不在权威季集表
 }
@@ -3219,6 +3220,69 @@ def existing_dir(tmdb, series_name=None, year=0):
     return None, None, tmdb
 
 
+def new_series_existing(item):
+    """Return an existing TV-series match for a new-lane candidate.
+
+    TMDB numbers are shared by movie and TV namespaces.  A source Series row
+    must only be blocked by an existing episode resource or an explicit TV
+    catalog identity.  An existing movie with the same numeric id is allowed
+    to continue, since it is a different work.
+    """
+    if not isinstance(item, dict):
+        return False, ""
+    if item.get("priority_target") or item.get("manual"):
+        return False, ""
+    if str(item.get("lane") or item.get("queue_lane") or "") in ("fill", "upgrade", "upgrade2"):
+        return False, ""
+    if item.get("season") not in (None, "", 0) or item.get("ep") not in (None, "", 0):
+        return False, ""
+    try:
+        tmdb = int(item.get("tmdb") or 0)
+    except (TypeError, ValueError):
+        tmdb = 0
+    if not tmdb and not str(item.get("series") or "").strip():
+        return False, ""
+    # TMDB ids are shared by movie and TV namespaces.  A source Series
+    # candidate is a TV item, so an existing movie with the same number is
+    # not proof that this series is already stored.  Confirm the TV namespace
+    # when the local catalog has it.  If catalog metadata is absent, retain the
+    # episode ledger fallback.
+    if tmdb:
+        try:
+            row = _tgdb_ro().execute(
+                "select 1 from catalog where tmdb_id=? and kind='tv' limit 1",
+                (tmdb,)).fetchone()
+            if row:
+                return True, "tmdb_catalog_tv"
+            row = _tgdb_ro().execute(
+                "select 1 from resource_state where tmdb=? and kind='episode' "
+                "and rel is not null limit 1",
+                (tmdb,)).fetchone()
+        except Exception:
+            row = None
+        if row:
+            return True, "tmdb"
+        # The catalog is the metadata authority for TV-vs-movie identity.
+        # A movie-only match is deliberately ignored here.
+        try:
+            kinds = {str(r[0] or "").lower() for r in _tgdb_ro().execute(
+                "select kind from catalog where tmdb_id=?", (tmdb,))}
+        except Exception:
+            kinds = set()
+        if "tv" in kinds:
+            return True, "catalog_tv"
+    try:
+        lib, dirname, canonical = existing_dir(
+            tmdb, item.get("series"), item.get("year") or 0)
+    except Exception:
+        return False, ""
+    if not lib or not dirname:
+        return False, ""
+    if tmdb and int(canonical or tmdb) == tmdb:
+        return True, "tmdb"
+    return True, "series_identity"
+
+
 def _order_by_standard(good):
     """首收就取最好：new/fill 的候选也按 best_pick 的标准档优先排。
 
@@ -4803,6 +4867,17 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
     # 重复确认 8 次，一天能烧掉一个源的配额。
     if series_has_active_claim(item.get("tmdb"), active):
         return None, "series_active"
+    # A series-level new candidate that already has any authoritative episode
+    # belongs to fill.  Stop it before source discovery so a stale new queue
+    # cannot upload an old show again.  Episode priorities and fill-shaped
+    # rows are exempt and continue through their existing paths.
+    if lane in ("new", "new2", "new3", "new4", "new5"):
+        _already, _existing_why = new_series_existing(item)
+        if _already:
+            print("new: existing series skipped (%s) %s" %
+                  (_existing_why, str(item.get("series") or "")[:60]),
+                  file=sys.stderr, flush=True)
+            return None, "existing_series"
     # 队列里已经没有任何缺口（missing 为空）却在跑 new 车道：直接长冷却，
     # 不要为了「凑一条」去源站把整部剧已入库的集重扫一遍。
     # 必须排在源站预算闸门之前：源配额打满时也要能把这类残项关掉。
