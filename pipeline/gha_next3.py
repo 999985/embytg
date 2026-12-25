@@ -248,6 +248,7 @@ CHARGE_FREE_WHY = {
     "hint_parked_source",                                 # 该源对这部剧已明确无集（E239）
     "hint_fetch_failed",                                  # 点名源当次取不到（30min 后重试）
     "existing_series",                                     # new 候选已在库，交给 fill
+    "tmdb_kind_conflict",                                  # source Series 误用 movie TMDB
     "ep_backoff",                                         # 按集失败记忆冷却中（E516）
     "authoritative_episode_missing",                      # 源站列出的集不在权威季集表
 }
@@ -3283,6 +3284,32 @@ def new_series_existing(item):
     return True, "series_identity"
 
 
+def new_tmdb_movie_only(item):
+    """Whether a new series hint collides only with the movie namespace."""
+    if not isinstance(item, dict):
+        return False
+    try:
+        tmdb = int(item.get("tmdb") or 0)
+    except (TypeError, ValueError):
+        return False
+    if tmdb <= 0:
+        return False
+    try:
+        con = _tgdb_ro()
+        catalog_kinds = {str(row[0] or "").lower() for row in con.execute(
+            "select kind from catalog where tmdb_id=?", (tmdb,))}
+        if "tv" in catalog_kinds:
+            return False
+        if "movie" in catalog_kinds:
+            return True
+        resource_kinds = {str(row[0] or "").lower() for row in con.execute(
+            "select kind from resource_state where tmdb=? and rel is not null",
+            (tmdb,))}
+        return "movie" in resource_kinds and "episode" not in resource_kinds
+    except Exception:
+        return False
+
+
 def _order_by_standard(good):
     """首收就取最好：new/fill 的候选也按 best_pick 的标准档优先排。
 
@@ -4878,6 +4905,20 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
                   (_existing_why, str(item.get("series") or "")[:60]),
                   file=sys.stderr, flush=True)
             return None, "existing_series"
+        # A stale source catalog can reuse a movie TMDB id for a Series row.
+        # Do not guess a replacement title or ask sources with the wrong TV
+        # anchor.  Wait for the next queue rebuild to provide a verified TV ID.
+        if new_tmdb_movie_only(item):
+            print("new: movie-only tmdb conflict %s tmdb=%s" %
+                  (str(item.get("series") or "")[:60], item.get("tmdb")),
+                  file=sys.stderr, flush=True)
+            try:
+                _cool_h = float(os.environ.get("TMDB_KIND_CONFLICT_COOLDOWN_H", "24"))
+            except Exception:
+                _cool_h = 24.0
+            mark_new_done(item["video_id"], days=max(1.0, _cool_h / 24.0),
+                          reason="tmdb_kind_conflict")
+            return None, "tmdb_kind_conflict"
     # 队列里已经没有任何缺口（missing 为空）却在跑 new 车道：直接长冷却，
     # 不要为了「凑一条」去源站把整部剧已入库的集重扫一遍。
     # 必须排在源站预算闸门之前：源配额打满时也要能把这类残项关掉。
@@ -5007,6 +5048,25 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
         return None, "no_source"
     item2, chosen, why = pick_new_episode(item, sources, min_bytes, max_bytes)
     if chosen:
+        # A normal new candidate must point at a real TMDB TV record before
+        # make_job runs its source preflight.  The source listing and queue hint
+        # can carry a movie id in the TV namespace.  Only an explicit 404 is a
+        # hard conflict.  None means TMDB is unavailable and keeps the existing
+        # fail-open behavior.  Episode priorities are handled by their explicit
+        # season/episode path and keep the prior behavior.
+        _new_series_shape = (
+            lane in ("new", "new2", "new3", "new4", "new5")
+            and not item.get("priority_target")
+            and item.get("season") in (None, "", 0)
+            and item.get("ep") in (None, "", 0)
+        )
+        if _new_series_shape:
+            _tv_kind = tmdb_id_valid(item2.get("tmdb"), "tv")
+            if _tv_kind is False:
+                print("new: TMDB id is movie-only or missing TV record %s tmdb=%s" %
+                      (str(item2.get("series") or "")[:60], item2.get("tmdb")),
+                      file=sys.stderr, flush=True)
+                return item2, None, "tmdb_kind_conflict"
         # Once the local work catalogue has an authoritative episode structure,
         # never create a task for a season/episode that TODB does not contain.
         # This prevents specials such as Inuyasha S00E02/S00E03 from being
@@ -5079,6 +5139,16 @@ def try_new(item, available_labels, leased, min_bytes, max_bytes, run_id,
             except Exception:                              # noqa: BLE001
                 _h = 6.0
             mark_new_done(item["video_id"], days=_h / 24.0, reason="no_year")
+        elif why == "tmdb_kind_conflict":
+            # A source-side TV listing carried an id that is explicitly absent
+            # from TMDB TV namespace. Keep it charge-free and revisit after
+            # the cooldown without inventing a title or rebinding the id.
+            try:
+                _h = float(os.environ.get("TMDB_KIND_CONFLICT_COOLDOWN_H", "24"))
+            except Exception:
+                _h = 24.0
+            mark_new_done(item["video_id"], days=_h / 24.0,
+                          reason="tmdb_kind_conflict")
         return None, why
     # E519：同一个 (season, ep) 的首选源给出「不是视频」时，换 `alts` 里的下一个源，
     # 而不是把整条 item 放弃（fill 车道 E132c 早就是这个语义）。只有全试完才抛给
