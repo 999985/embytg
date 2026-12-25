@@ -505,6 +505,46 @@ def broadcast(msg):
         pass
 
 
+def dedupe_new_items(items):
+    """Deduplicate new-lane series without collapsing source identities."""
+    merged = {}
+    order = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        source = str(item.get("source_label") or "")
+        source_id = str(item.get("source_series_id") or "")
+        video_id = str(item.get("video_id") or "")
+        tmdb = str(item.get("tmdb") or "")
+        if source and source_id:
+            key = ("source", source, source_id)
+        elif video_id:
+            key = ("video", video_id)
+        elif tmdb:
+            key = ("episode", tmdb, str(item.get("season") or ""),
+                   str(item.get("ep") or ""),
+                   str(item.get("priority_target") or ""))
+        else:
+            key = ("title", str(item.get("series") or ""),
+                   str(item.get("year") or ""), str(item.get("lib") or ""))
+        if key not in merged:
+            merged[key] = item
+            order.append(key)
+            continue
+        current = merged[key]
+        if not current.get("source_label") and item.get("source_label"):
+            current["source_label"] = item["source_label"]
+        if not current.get("source_series_id") and item.get("source_series_id"):
+            current["source_series_id"] = item["source_series_id"]
+        old_missing = current.get("missing")
+        new_missing = item.get("missing")
+        if isinstance(old_missing, list) or isinstance(new_missing, list):
+            current["missing"] = sorted({int(ep) for ep in (old_missing or [])}
+                                         | {int(ep) for ep in (new_missing or [])})
+    return [merged[key] for key in order]
+
+
 def ingest_busy():
     try:
         p = subprocess.run(["pgrep", "-af", "autoingest.py --run|source_pull.py"],
@@ -2627,10 +2667,14 @@ def park_premise_ok(item, rec=None):
         except (TypeError, ValueError):
             return True
     if why == "no_missing":
+        # New-lane series rows intentionally omit missing until source
+        # resolution. A historical no_missing marker from the old dedupe bug
+        # must not park such a row. Only an explicit empty list proves the
+        # premise, while a non-empty list disproves it.
+        if "missing" not in item:
+            return False
         mf = item.get("missing")
-        if not isinstance(mf, list):
-            return True
-        return not mf
+        return isinstance(mf, list) and not mf
     return True
 
 
@@ -5567,7 +5611,7 @@ def main():
         # safeguards apply; they are removed by the normal reset/expiry path.
         try:
             _priority_items = catalog_controls.requested_priorities(catalog_controls.snapshot('new')[0])
-            items = A.dedupe_items(items + [GS.norm_job(item) for item in _priority_items])
+            items = dedupe_new_items(items + [GS.norm_job(item) for item in _priority_items])
         except Exception as _priority_error:
             print('priority rules unavailable: %s' % _priority_error, file=sys.stderr, flush=True)
     if _qkind == 'upgrade':
