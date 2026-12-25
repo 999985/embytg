@@ -238,6 +238,61 @@ def _stage2(plan, new_items):
     M.tg_tx(apply)
 
 
+def _restore_db(plan, new_items=None):
+    """Restore the complete pre-move snapshot without single-version path mapping."""
+    old_dir = plan["folder"]
+    new_dir = plan["new_dir"]
+    snap = plan["db"]
+    rows = plan["rows"]
+    def apply(con):
+        target_rels = [new_dir + "/" + str(row["rel"]).rsplit("/", 1)[-1] for row in rows]
+        for rel in target_rels:
+            con.execute("delete from resource_state where rel=?", (rel,))
+        for row in snap.get("resource_state") or []:
+            cols = list(row.keys())
+            con.execute("insert or replace into resource_state(%s) values(%s)" %
+                        (",".join(cols), ",".join("?" for _ in cols)),
+                        tuple(row[col] for col in cols))
+
+        old_paths = {str(row.get("path") or "") for row in snap.get("read_verify") or []}
+        new_paths = {M.remap_path(path, old_dir, new_dir) for path in old_paths}
+        for path in new_paths:
+            con.execute("delete from read_verify where path=?", (path,))
+        for row in snap.get("read_verify") or []:
+            cols = list(row.keys())
+            con.execute("insert or replace into read_verify(%s) values(%s)" %
+                        (",".join(cols), ",".join("?" for _ in cols)),
+                        tuple(row[col] for col in cols))
+
+        catalog_rows = snap.get("catalog") or []
+        for row in catalog_rows:
+            con.execute("delete from catalog where tmdb_id=? and kind=?",
+                        (row.get("tmdb_id"), row.get("kind")))
+        for row in catalog_rows:
+            cols = list(row.keys())
+            con.execute("insert into catalog(%s) values(%s)" %
+                        (",".join(cols), ",".join("?" for _ in cols)),
+                        tuple(row[col] for col in cols))
+
+        subs_rows = snap.get("subs_emb") or []
+        new_sub_rels = {M.remap_path(str(row.get("rel") or ""), old_dir, new_dir)
+                        for row in subs_rows if row.get("rel")}
+        new_sub_ids = set()
+        for item in (new_items or {}).values():
+            if item.get("Id"):
+                new_sub_ids.add(str(item["Id"]))
+        for rel in new_sub_rels:
+            con.execute("delete from subs_emb where rel=?", (rel,))
+        for item_id in new_sub_ids:
+            con.execute("delete from subs_emb where item_id=?", (item_id,))
+        for row in subs_rows:
+            cols = list(row.keys())
+            con.execute("insert into subs_emb(%s) values(%s)" %
+                        (",".join(cols), ",".join("?" for _ in cols)),
+                        tuple(row[col] for col in cols))
+    M.tg_tx(apply)
+
+
 def _run_checks():
     c1 = subprocess.run([sys.executable, str(HERE / "pertitle_c1_gate.py"), "--json"], cwd=HERE, capture_output=True, text=True, timeout=240)
     c1_text = (c1.stdout or "").strip().splitlines()
@@ -313,7 +368,18 @@ def apply_plan(plan):
         M.stage1(plan["folder"], plan["new_dir"], plan["db"], plan["tmdb"])
         db1 = True
         M.compare_tree(tree, plan["new_dir"])
-        M.emby_scan([PREFIX + "/" + plan["new_dir"]])
+        scan_paths = [PREFIX + "/" + plan["new_dir"]]
+        scan_paths.extend(PREFIX + "/" + plan["new_dir"] + "/" + str(row["rel"]).rsplit("/", 1)[-1]
+                          for row in plan["rows"])
+        previous_scan_verify_media = os.environ.get("EMBYTG_SCAN_VERIFY_MEDIA")
+        os.environ["EMBYTG_SCAN_VERIFY_MEDIA"] = "0"
+        try:
+            M.emby_scan(scan_paths)
+        finally:
+            if previous_scan_verify_media is None:
+                os.environ.pop("EMBYTG_SCAN_VERIFY_MEDIA", None)
+            else:
+                os.environ["EMBYTG_SCAN_VERIFY_MEDIA"] = previous_scan_verify_media
         deadline = time.time() + 240
         while time.time() < deadline:
             new_items = {}
@@ -336,7 +402,9 @@ def apply_plan(plan):
         if len(new_items) != len(plan["rows"]):
             raise RuntimeError("new Emby items were not unique after scan")
         _stage2(plan, new_items)
-        cleanup_offset = _append_cleanup(plan)
+        cleanup_offset = STATE.stat().st_size if STATE.exists() else 0
+        for item in plan["old_items"]:
+            M.record_cleanup_pending(item.get("Id"), item.get("Path"), plan["tmdb"], "old_item_after_root_move")
         c1, audit = _run_checks()
         serial = {"ok": True, "backup": str(backup_dir), "tmdb": plan["tmdb"],
                   "old_items": [str(x.get("Id")) for x in plan["old_items"]],
@@ -357,7 +425,7 @@ def apply_plan(plan):
             rollback_errors.append("teldrive=%s" % str(rb)[:300])
         try:
             if db1:
-                M.rollback_db(plan["folder"], plan["db"])
+                _restore_db(plan, new_items)
         except Exception as rb:
             rollback_errors.append("sqlite=%s" % str(rb)[:300])
         if cleanup_offset is not None:
