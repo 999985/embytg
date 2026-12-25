@@ -216,7 +216,12 @@ def run_one(migrator, row, env):
         # and let the next candidate proceed. Other migration failures retain
         # the existing stop and rollback behavior.
         migration_text = "\n".join((proc.stdout or "", proc.stderr or ""))
-        if "source folder not unique" in migration_text and "(0)" in migration_text:
+        # Only classify a direct migrator source-folder zero-row failure as
+        # stale.  If rollback later reports the same text after another
+        # failure, the primary failure must remain failed so it is retried and
+        # audited instead of being silently treated as a vanished source.
+        primary = migration_text.split("rollback=", 1)[0]
+        if "source folder not unique" in primary and "(0)" in primary:
             write_log("stale_skip", rel=rel, tmdb=row.get("tmdb"),
                       reason="teldrive_source_folder_missing_after_apply",
                       rc=proc.returncode)
@@ -227,6 +232,41 @@ def run_one(migrator, row, env):
     audit = layout_audit()
     write_log("success", rel=rel, tmdb=row.get("tmdb"), movie_c1=c1, layout=audit)
     return "success"
+
+
+def start_preflight(rel, env):
+    if not rel:
+        return None
+    try:
+        return subprocess.Popen(
+            [sys.executable, str(MIGRATION), "--rel", rel, "--preflight"],
+            cwd=HERE, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
+        )
+    except Exception as exc:
+        write_log("preflight_start_failed", rel=rel, error=str(exc)[:300])
+        return None
+
+
+def finish_preflight(proc, rel, timeout=30):
+    if proc is None:
+        return
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        write_log("preflight_timeout", rel=rel)
+        return
+    if proc.returncode == 0:
+        try:
+            value = json.loads(stdout.strip().splitlines()[-1])
+        except Exception:
+            value = {"output": (stdout or "")[-2000:]}
+        write_log("preflight_ready", rel=rel, result=value)
+    else:
+        write_log("preflight_failed", rel=rel, rc=proc.returncode,
+                  output=((stderr or stdout) or "")[-2000:])
 
 
 def main():
@@ -248,11 +288,27 @@ def main():
         env["EMBYTG_MOVIE_MIGRATION"] = "enabled"
         successes = 0
         waits = 0
+        preflight_proc = None
+        preflight_rel = ""
         while successes < args.max_items:
             rows = candidates(played_tmdb(migrator))
             if not rows:
+                if preflight_proc is not None:
+                    finish_preflight(preflight_proc, preflight_rel)
                 write_log("complete", successes=successes)
                 return 0
+            current_rel = rows[0]["rel"]
+            if preflight_proc is not None:
+                # Consume the preparation result before considering this title.
+                # It is advisory validation only. The apply path still performs
+                # its own fresh snapshot, full backup and transactional checks.
+                finish_preflight(preflight_proc, preflight_rel)
+                preflight_proc = None
+                preflight_rel = ""
+            if len(rows) > 1:
+                next_rel = rows[1]["rel"]
+                preflight_proc = start_preflight(next_rel, env)
+                preflight_rel = next_rel
             result = run_one(migrator, rows[0], env)
             if result == "success":
                 successes += 1

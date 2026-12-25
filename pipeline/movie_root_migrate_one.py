@@ -13,6 +13,7 @@ import contextlib
 import fcntl
 import glob
 import json
+from datetime import datetime, timezone
 import os
 import shutil
 import sqlite3
@@ -654,14 +655,75 @@ def _run(rel, apply=False):
         raise RuntimeError("migration failed: %s; rollback=%s" % (exc, rollback_error or "ok"))
 
 
+def preflight_plan(rel):
+    """Prepare one migration candidate without moving files or mutating ledgers.
+
+    This is safe to overlap with the current migration. It validates the exact
+    source tree, user state, Movies root and database snapshot, then writes a
+    small independent JSON rollback plan. The full SQLite backup is still made
+    immediately before apply, so preflight never consumes a second full-database
+    copy or changes the live migration transaction.
+    """
+    parsed = parse_movie_rel(rel)
+    if not parsed or parsed["mode"] != "genre_title":
+        raise RuntimeError("--rel must be a legacy Movies/<genre>/<title>/<file> path")
+    old_dir = parsed["folder"]
+    new_dir = "Movies/" + parsed["anchor"]
+    old_file = MNT + "/" + rel
+    new_rel = new_dir + "/" + rel.rsplit("/", 1)[-1]
+    new_file = MNT + "/" + new_rel
+    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=30)
+    con.row_factory = sqlite3.Row
+    try:
+        row = con.execute("select * from resource_state where rel=?", (rel,)).fetchone()
+    finally:
+        con.close()
+    if row is None:
+        raise RuntimeError("resource_state row missing")
+    if not os.path.exists(old_file):
+        raise RuntimeError("source media path missing: %s" % old_file)
+    if os.path.exists(new_file):
+        raise RuntimeError("root target already exists: %s" % new_file)
+    if not playback_allowed():
+        raise RuntimeError("playback gate denied preflight")
+    old_item = emby_item(row["emby_item"])
+    assert_all_user_state_clear(row["emby_item"], row["tmdb"])
+    tree = tree_snapshot(old_dir)
+    if not tree["old_parent_id"]:
+        raise RuntimeError("Teldrive old parent missing")
+    root_rows = psql("select id from files where parent_id is null and kind='folder' and name='Movies' and deleted_at is null")
+    if len(root_rows) != 1:
+        raise RuntimeError("Movies root is not unique")
+    snap = db_snapshot(old_dir, int(row["tmdb"]), old_item or {})
+    plan = {"old_dir": old_dir, "new_dir": new_dir, "old_rel": rel,
+            "new_rel": new_rel, "old_item": old_item, "tree": tree,
+            "db": snap, "root_id": root_rows[0][0],
+            "prepared_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "full_db_backup": "created_at_apply"}
+    stamp = time.strftime("%Y%m%d_%H%M%S") + "_%06d" % int((time.time() % 1) * 1000000)
+    backup_dir = os.path.join(BACKUPS, "movie_root_preflight_%s_%s" % (stamp, int(row["tmdb"])))
+    os.makedirs(backup_dir, exist_ok=True)
+    with open(os.path.join(backup_dir, "snapshot.json"), "w", encoding="utf-8") as fh:
+        json.dump(plan, fh, ensure_ascii=False, indent=1)
+    print(json.dumps({"ok": True, "preflight": True, "backup": backup_dir,
+                      "old_rel": rel, "new_rel": new_rel,
+                      "tree_files": len(tree.get("children") or []),
+                      "tmdb": int(row["tmdb"])}, ensure_ascii=False, indent=1))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rel", required=True)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--preflight", action="store_true")
     a = ap.parse_args()
-    if a.apply == a.dry_run:
-        raise SystemExit("choose exactly one of --dry-run or --apply")
+    modes = sum(bool(x) for x in (a.dry_run, a.apply, a.preflight))
+    if modes != 1:
+        raise SystemExit("choose exactly one of --dry-run, --preflight or --apply")
+    if a.preflight:
+        return preflight_plan(a.rel)
     with migration_lock():
         if a.apply:
             with movie_mutation_lock():

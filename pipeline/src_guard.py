@@ -130,6 +130,14 @@ RATE_STRIKE_TTL = int(os.getenv("EMBYTG_SRC_RATE_STRIKE_TTL", str(6 * 3600)))
 # 逐次翻倍 10m→20m→40m…，任何一次 200 立刻归零（源站恢复后一次探针即回轮转）。
 DOWN_COOL_MAX = int(os.getenv("EMBYTG_SRC_DOWN_COOL_MAX", str(3 * 3600)))
 DOWN_STRIKE_TTL = int(os.getenv("EMBYTG_SRC_DOWN_STRIKE_TTL", str(6 * 3600)))
+# 2026-12-25（产能）：403 是第四处同构缺陷。cf.sfcj.org 12-19~12-25 共 957 次请求
+# **100% 403**（Cloudflare WAF "Sorry, you have been blocked"，直连与 HK 代理皆然），
+# 2xx 为 0；探针间隔恰好 600s == FAIL_WINDOW，fails 每次被重置成 1 → cool_until 到期
+# 即重撞，一天 137 次白烧配额（还要在候选搜索的串行循环里占位）。
+# 403 = 源站明确拒绝（WAF 封 IP / 权限被收回），与 5xx 同级：单次即成击，
+# 6h 内连击逐次翻倍（10m→20m→…→3h 封顶），任何一次 200 立刻归零。
+FORBID_COOL_MAX = int(os.getenv("EMBYTG_SRC_FORBID_COOL_MAX", str(3 * 3600)))
+FORBID_STRIKE_TTL = int(os.getenv("EMBYTG_SRC_FORBID_STRIKE_TTL", str(6 * 3600)))
 # 2026-12-06（自醒，E369）：status==0（源站**压根没应答**：连接被拒/超时/TLS/代理挂）
 # 是第三处同构缺陷。实测 yuntv 11-29~12-06 共 1885 次 `/System/Info/Public` 探测
 # **全部 status=0、零成功**，跨进程健康表里 fails 恒 =1、cool_until 从未被设置：
@@ -473,6 +481,17 @@ def _health_fail(label, status):
             rec["cool_until"] = max(float(rec.get("cool_until") or 0),
                                     rec["token_stale_until"])
             return rec
+        if int(status or 0) == 403:
+            # 2026-12-25：403 单次即成击（与 E368/E369 同构：探针间隔 600s 恰好等于
+            # FAIL_WINDOW，「10 分钟内连续 2 次」永远凑不齐 → 死源永不被冷却）。
+            if now - float(rec.get("forbid_ts") or 0) > FORBID_STRIKE_TTL:
+                rec["forbid_strikes"] = 0
+            rec["forbid_strikes"] = int(rec.get("forbid_strikes") or 0) + 1
+            rec["forbid_ts"] = now
+            cool = min(COOLDOWN_FAIL * (2 ** (int(rec["forbid_strikes"]) - 1)), FORBID_COOL_MAX)
+            rec["cool_until"] = max(float(rec.get("cool_until") or 0), now + cool)
+            rec["fails"] = max(int(rec.get("fails") or 0), MAX_CONSEC_FAIL)
+            return rec
         if int(status or 0) >= 500:
             # E368：单次 5xx 即成击（「10 分钟内连续 2 次」在 15 分钟探测节奏 + 跨进程
             # 下等于不存在）；6h 内连击逐次翻倍，封顶 DOWN_COOL_MAX。
@@ -531,6 +550,7 @@ def _health_ok(label, status=200):
         rec["rate_strikes"] = 0        # E223：一次成功即清空 429 连击，恢复后在轮转里
         rec["down_strikes"] = 0        # E368：一次成功即清空 5xx 连击（源站真的回来了）
         rec["conn_strikes"] = 0        # E369：一次成功即清空"无应答"连击
+        rec["forbid_strikes"] = 0      # 2026-12-25：一次成功即清空 403 连击
         rec["last_status"] = int(status)
         rec["ok_streak"] = int(rec.get("ok_streak") or 0) + 1
         return rec
