@@ -338,6 +338,22 @@ def run_one(migrator, row, env):
             write_log("stale_skip", rel=rel, tmdb=row.get("tmdb"), reason="teldrive_source_folder_missing")
             return "skip"
         raise
+    # Emby's list endpoint UserData lags behind direct item reads (seen
+    # 2026-12-26: /Users/{id}/Items/207641 reported PlayCount=1 for admin while
+    # the movie list returned PlayCount=0), so played_tmdb() misses recently
+    # played titles and the migrator guard aborts the whole batch every tick.
+    # Verify fresh per-user state here and skip the title instead.
+    guard_item = str(current_row[2] or row.get("emby_item") or "")
+    if guard_item:
+        try:
+            migrator.assert_all_user_state_clear(guard_item, row.get("tmdb"))
+        except RuntimeError as exc:
+            message = str(exc)
+            if "playback/favorite state" in message:
+                write_log("stale_skip", rel=rel, tmdb=row.get("tmdb"),
+                          reason="emby_user_state_present", detail=message[:200])
+                return "skip"
+            raise
     proc = subprocess.run(
         [sys.executable, str(MIGRATION), "--rel", rel, "--apply"],
         cwd=HERE,
