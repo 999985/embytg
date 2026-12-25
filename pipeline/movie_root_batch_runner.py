@@ -44,9 +44,9 @@ def write_log(event, **fields):
     print(json.dumps(row, ensure_ascii=False), flush=True)
 
 
-def command_json(command, timeout=240, env=None):
+def command_json(command, timeout=240, env=None, ok_codes=(0,)):
     proc = subprocess.run(command, cwd=HERE, capture_output=True, text=True, timeout=timeout, env=env)
-    if proc.returncode:
+    if proc.returncode not in tuple(ok_codes):
         raise RuntimeError("command failed rc=%d: %s\n%s" % (proc.returncode, " ".join(command), (proc.stderr or proc.stdout)[-2000:]))
     text = proc.stdout.strip()
     try:

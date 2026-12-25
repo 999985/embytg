@@ -20,9 +20,12 @@
 """
 import argparse
 import json
+import os
 import sqlite3
 import sys
 import time
+import urllib.parse
+import urllib.request
 
 sys.path.insert(0, "/opt/embytg/pipeline")
 import integrity_contract as IC                                  # noqa: E402
@@ -46,6 +49,67 @@ def judge(res):
 # 在途搬家配对与契约共用同一实现（integrity_contract.pair_moves）：
 # 两边判据一旦分叉，就会出现「闸门放行、daily_ops 却红」的分裂。
 pair_moves = IC.pair_moves
+
+CLEANUP_PENDING = os.path.join("/opt/embytg/pipeline", "state", "movie_cleanup_pending.jsonl")
+
+
+def cleanup_pending_paths():
+    """Return queued movie paths whose current Emby item matches all fields.
+
+    The migration keeps the old Emby row until the reviewed library-db cleanup
+    worker runs. Only an exact item id, path and TMDB match can be exempted from
+    the movie C1 gate. Any lookup failure leaves the path in the real diff.
+    """
+    if not os.path.exists(CLEANUP_PENDING):
+        return set()
+    pending = []
+    try:
+        with open(CLEANUP_PENDING, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                item_id = str(row.get("item_id") or "")
+                path = IC.norm(str(row.get("path") or ""))
+                tmdb = str(row.get("tmdb") or "")
+                if item_id and path.startswith("Movies/") and tmdb.isdigit():
+                    pending.append((item_id, path, tmdb))
+    except OSError:
+        return set()
+    if not pending:
+        return set()
+    try:
+        import embytg_conf as C
+        base = (C.cfg("emby_url", "http://127.0.0.1:8096") or "http://127.0.0.1:8096").rstrip("/")
+        token = C.cfg("emby_api_key") or C.cfg("emby_token") or ""
+        req = urllib.request.Request(base + "/Users?api_key=" + urllib.parse.quote(token),
+                                     headers={"X-Emby-Token": token})
+        with urllib.request.urlopen(req, timeout=30) as fh:
+            users = json.loads(fh.read().decode())
+    except Exception:
+        return set()
+    matched = set()
+    for uid in users or []:
+        user_id = uid.get("Id") if isinstance(uid, dict) else None
+        if not user_id:
+            continue
+        for item_id, path, tmdb in pending:
+            try:
+                params = urllib.parse.urlencode({"Fields": "Path,ProviderIds"})
+                url = "%s/Users/%s/Items/%s?%s&api_key=%s" % (
+                    base, urllib.parse.quote(str(user_id)), urllib.parse.quote(item_id),
+                    params, urllib.parse.quote(token))
+                req = urllib.request.Request(url, headers={"X-Emby-Token": token})
+                with urllib.request.urlopen(req, timeout=30) as fh:
+                    item = json.loads(fh.read().decode())
+                got_path = IC.norm(str(item.get("Path") or ""))
+                got_tmdb = str((item.get("ProviderIds") or {}).get("Tmdb") or "")
+                if got_path == path and got_tmdb == tmdb:
+                    matched.add(path)
+            except Exception:
+                continue
+    return matched
 
 
 def compute():
@@ -79,6 +143,8 @@ def compute():
     # missing↔emby 是「台账已改、Emby 未刷」。真实损坏只会在配对后单侧残留。
     m_td, m_led, n_pair1 = pair_moves(m_td, m_led)
     m_mi, m_eb, n_pair2 = pair_moves(m_mi, m_eb)
+    cleanup_pending = m_eb & cleanup_pending_paths()
+    m_eb -= cleanup_pending
 
     res = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -86,9 +152,11 @@ def compute():
         "movie": {"only_td": len(m_td), "only_led": len(m_led),
                   "only_emby": len(m_eb), "missing_emby": len(m_mi),
                   "inflight_pairs": n_pair1 + n_pair2,
+                  "cleanup_pending": len(cleanup_pending),
                   "samples": {"only_td": sorted(m_td)[:10],
                               "only_led": sorted(m_led)[:10],
                               "only_emby": sorted(m_eb)[:10],
+                              "cleanup_pending": sorted(cleanup_pending)[:10],
                               "missing_emby": sorted(m_mi)[:10]}},
         "tv": {"only_td": len(t_td), "only_led": len(t_led),
                "only_emby": len(t_eb), "missing_emby": len(t_mi),
