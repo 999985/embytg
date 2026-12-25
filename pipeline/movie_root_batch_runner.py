@@ -252,7 +252,26 @@ def run_one(migrator, row, env):
     old_mount = migrator.MNT + "/" + rel
     root_mount = migrator.MNT + "/" + root_rel + "/" + rel.rsplit("/", 1)[-1]
     if not migrator.os.path.exists(old_mount) and migrator.os.path.exists(root_mount):
-        write_log("stale_skip", rel=rel, tmdb=row.get("tmdb"), reason="source_missing_root_target_present")
+        item_id = str(current_row[2] or row.get("emby_item") or "")
+        expected_path = migrator.PREFIX + "/" + rel
+        queued = False
+        mismatch = "missing_item_id"
+        if item_id:
+            try:
+                item = migrator.emby_item(item_id) or {}
+                item_path = str(item.get("Path") or "")
+                item_tmdb = str((item.get("ProviderIds") or {}).get("Tmdb") or "")
+                expected_tmdb = str(row.get("tmdb") or current_row[1] or "")
+                if item_path == expected_path and item_tmdb == expected_tmdb:
+                    migrator.record_cleanup_pending(item_id, item_path, int(expected_tmdb),
+                                                    "stale_root_target_present")
+                    queued = True
+                else:
+                    mismatch = "path_or_tmdb_mismatch"
+            except Exception as exc:
+                mismatch = "emby_lookup_failed:%s" % str(exc)[:160]
+        reason = "stale_root_target_present" if queued else                  "stale_root_target_present_mismatch:%s" % mismatch
+        write_log("stale_skip", rel=rel, tmdb=row.get("tmdb"), reason=reason)
         return "skip"
     if migrator.os.path.exists(old_mount) and not migrator.os.path.exists(root_mount):
         write_log("start", rel=rel, tmdb=row.get("tmdb"), size=row.get("size"), old_item=row.get("emby_item"))
