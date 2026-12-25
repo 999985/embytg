@@ -295,11 +295,12 @@ def _finish(a, path, total, t0):
                         "--path", rel, "--force"], capture_output=True, text=True)
     print("   " + " ".join((d.stdout or "").split())[-140:], flush=True)
 
+    import faststart_upload
     cmd = [sys.executable, os.path.join(HERE, "pc_upload.py"), path,
            "--name", a.name, "--chunk-mib", "64", "--jobs", str(a.jobs),
            "--session-slot", "1", "--store-ch", str(STORE_CH)]
     print("  上传（分片 64MiB，%d 并发）…" % a.jobs, flush=True)
-    r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True)
+    r = faststart_upload.run_pc_upload(cmd, path, cwd=HERE, capture_output=True, text=True)
     if r.returncode != 0:
         print((r.stdout or "")[-400:], flush=True)
         raise SystemExit("上传失败 rc=%d" % r.returncode)

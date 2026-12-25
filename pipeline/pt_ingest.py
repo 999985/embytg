@@ -32,6 +32,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNNER = "/opt/embytg-runner"
 sys.path.insert(0, HERE)
+sys.path.insert(0, RUNNER)
 
 import best_pick as BP                                          # noqa: E402
 import ingest_quota as Q                                        # noqa: E402
@@ -147,11 +148,12 @@ def upload(path, name, slot=None):
     _local, remote = R._upload_slot_for_this_machine()
     for n in remote:
         env.pop("TG_SESSION_STRING_%d" % n, None)
+    import faststart_upload
     cmd = [sys.executable, os.path.join(RUNNER, "pc_upload.py"), path,
            "--name", name, "--session-slot", str(slot),
            "--store-ch", str(STORE_CH)]
     print("  上传 slot=%d → %s" % (slot, name), flush=True)
-    r = subprocess.run(cmd, cwd=RUNNER, capture_output=True, text=True, env=env)
+    r = faststart_upload.run_pc_upload(cmd, path, cwd=RUNNER, capture_output=True, text=True, env=env)
     if r.returncode != 0:
         print((r.stdout or "")[-500:], (r.stderr or "")[-300:], flush=True)
         raise SystemExit("上传失败 rc=%d" % r.returncode)

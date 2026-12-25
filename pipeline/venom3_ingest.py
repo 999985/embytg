@@ -24,6 +24,7 @@ import urllib.error
 HERE = "/opt/embytg/pipeline"
 from movie_layout import movie_dir
 RUNNER = "/opt/embytg-runner"
+sys.path.insert(0, RUNNER)
 LOG = os.path.join(HERE, "logs", "venom3_ingest.log")
 PROD_LOG = LOG                      # 生产默认路径（E675/E692 测试进程守卫比较用）
 LOG_ENV = "TG_VENOM3_INGEST_LOG"    # 用例/排查把日志指到临时文件
@@ -138,6 +139,7 @@ def main():
     log("工作文件 %.2fGB" % (got / 1e9))
 
     # 上传分片
+    import faststart_upload
     import tg_common as Y
     uenv = os.environ.copy()
     for _k, _v in Y.load_env().items():
@@ -149,7 +151,7 @@ def main():
            # pc_upload 进程、租约 owner=localhost 算本机），避免双 IP 登录。
            "--session-slot", "2", "--store-ch", "4413117262"]
     log("上传分片…")
-    r = subprocess.run(cmd, cwd=RUNNER, capture_output=True, text=True, env=uenv)
+    r = faststart_upload.run_pc_upload(cmd, dst, cwd=RUNNER, capture_output=True, text=True, env=uenv)
     if r.returncode != 0:
         log((r.stdout or "")[-500:] + (r.stderr or "")[-300:])
         raise SystemExit("上传失败 rc=%d" % r.returncode)

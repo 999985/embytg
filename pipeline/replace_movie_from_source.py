@@ -76,6 +76,7 @@ def wait_for_playback_idle():
 HOLD = "_holding/replace"
 sys.path.insert(0, HERE)
 sys.path.insert(0, RUNNER)
+import faststart_upload
 
 
 def _q(s):
@@ -622,7 +623,7 @@ def _finish_staged(a, path, got, t0):
            "--session-slot", str(_slot),
            "--store-ch", str(R.STORE_CH)]
     print("  上传（暂存名 %s，%d 并发）…" % (tmp_name[-40:], a.jobs), flush=True)
-    r = subprocess.run(cmd, cwd=RUNNER, capture_output=True, text=True, env=uenv)
+    r = faststart_upload.run_pc_upload(cmd, path, cwd=RUNNER, capture_output=True, text=True, env=uenv)
     if r.returncode != 0:
         print((r.stdout or "")[-400:], (r.stderr or "")[-300:], flush=True)
         raise SystemExit("上传失败 rc=%d（旧片未动）" % r.returncode)
@@ -1168,7 +1169,7 @@ def _finish_coexist(a, path, got, t0):
            "--jobs", str(a.jobs), "--session-slot", str(_slot),
            "--store-ch", str(R.STORE_CH)]
     print("  上传（并存名 %s，%d 并发）…" % (new_name[-40:], a.jobs), flush=True)
-    r = subprocess.run(cmd, cwd=RUNNER, capture_output=True, text=True, env=uenv)
+    r = faststart_upload.run_pc_upload(cmd, path, cwd=RUNNER, capture_output=True, text=True, env=uenv)
     if r.returncode != 0:
         print((r.stdout or "")[-400:], (r.stderr or "")[-300:], flush=True)
         raise SystemExit("上传失败 rc=%d（旧片未动）" % r.returncode)
