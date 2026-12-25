@@ -295,16 +295,25 @@ def _restore_db(plan, new_items=None):
 
 def _run_checks():
     c1 = subprocess.run([sys.executable, str(HERE / "pertitle_c1_gate.py"), "--json"], cwd=HERE, capture_output=True, text=True, timeout=240)
-    c1_text = (c1.stdout or "").strip().splitlines()
     c1_value = None
-    for line in reversed(c1_text):
+    c1_output = (c1.stdout or "").strip()
+    if c1_output:
         try:
-            candidate = json.loads(line)
+            candidate = json.loads(c1_output)
         except json.JSONDecodeError:
-            continue
+            candidate = None
         if isinstance(candidate, dict):
             c1_value = candidate
-            break
+    if c1_value is None:
+        c1_text = c1_output.splitlines()
+        for line in reversed(c1_text):
+            try:
+                candidate = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(candidate, dict):
+                c1_value = candidate
+                break
     if not c1_value or not c1_value.get("pass"):
         raise RuntimeError("movie C1 failed: %s" % ((c1.stdout or c1.stderr)[-2000:]))
     audit = subprocess.run([sys.executable, str(HERE / "movie_layout_audit.py")], cwd=HERE, capture_output=True, text=True, timeout=240)
