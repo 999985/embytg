@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -36,6 +37,54 @@ def load_migrator():
     return module
 
 
+def prepare_batch_backup(migrator, max_items):
+    if os.environ.get("EMBYTG_MOVIE_BATCH_BACKUP") != "1":
+        return None
+    # Keep one stable baseline. A completed replacement is written through a
+    # temporary file, so a failed backup leaves the previous baseline intact
+    # and repeated oneshot runs do not accumulate 618MB directories.
+    # The baseline itself is outside movie_root_one_* and remains intact.
+    # Old per-item copies are pruned only after the new baseline is verified.
+    backup_dir = HERE / "backups" / "movie_root_batch_current"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    db_path = backup_dir / "tg.db"
+    manifest_path = backup_dir / "manifest.json"
+    temp_db = backup_dir / ("tg.db.tmp.%s" % os.getpid())
+    temp_manifest = backup_dir / ("manifest.json.tmp.%s" % os.getpid())
+    try:
+        for path in (temp_db, temp_manifest):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        migrator.sqlite_backup(str(temp_db))
+        digest = hashlib.sha256()
+        with temp_db.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        manifest = {
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "pid": os.getpid(),
+            "max_items": int(max_items),
+            "database": str(db_path),
+            "size": temp_db.stat().st_size,
+            "sha256": digest.hexdigest(),
+        }
+        temp_manifest.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=1) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temp_db, db_path)
+        os.replace(temp_manifest, manifest_path)
+        migrator.prune_old_db_backups(keep=0)
+    except Exception:
+        for path in (temp_db, temp_manifest):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+    return db_path
 def write_log(event, **fields):
     LOG.parent.mkdir(parents=True, exist_ok=True)
     row = {"ts": datetime.now(timezone.utc).isoformat(), "event": event, **fields}
@@ -378,6 +427,14 @@ def main():
         migrator = load_migrator()
         env = os.environ.copy()
         env["EMBYTG_MOVIE_MIGRATION"] = "enabled"
+        batch_backup = prepare_batch_backup(migrator, args.max_items)
+        if batch_backup is not None:
+            env["EMBYTG_MOVIE_BATCH_BACKUP"] = "1"
+            env["EMBYTG_MOVIE_BATCH_DB_BACKUP"] = str(batch_backup)
+            write_log("batch_backup_ready", path=str(batch_backup), size=batch_backup.stat().st_size)
+        else:
+            env.pop("EMBYTG_MOVIE_BATCH_BACKUP", None)
+            env.pop("EMBYTG_MOVIE_BATCH_DB_BACKUP", None)
         successes = 0
         waits = 0
         preflight_proc = None
