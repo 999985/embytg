@@ -4737,7 +4737,8 @@ def _hint_source_has_persistent_failure(label, now=None):
             rec = ((json.load(fh) or {}).get("sources") or {}).get(str(label)) or {}
         if rec.get("disabled"):
             return True
-        if float(rec.get("download_cooldown_until") or 0) > now:
+        if (float(rec.get("cooldown_until") or 0) > now
+                or float(rec.get("download_cooldown_until") or 0) > now):
             return True
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         pass
@@ -5925,8 +5926,19 @@ def main():
         # 2026-12-13：`_keep` 里有整集字节的条目**不受停泊限制** —— 它不需要源站，
         # 只缺一次上传；而它之所以被停泊，往往正是那次失败（no_source/无源冷却）。
         # 不做这个豁免，刚下好的字节永远轮不到被传。
+        # Keep a new-lane item whose source hint has an active source-level
+        # failure record.  It must reach the persistent-hint fallback below.
+        # Ordinary parked hints remain filtered exactly as before.
+        def _keep_persistent_hint(item):
+            if a.lane not in ("new", "new2", "new3", "new4", "new5"):
+                return False
+            label = str(item.get("source_label") or "")
+            return bool(label) and _hint_source_has_persistent_failure(label)
+
         items = [x for x in items
-                 if not item_parked(x, _hot) or item_keep_eps(x, _kall)]
+                 if not item_parked(x, _hot)
+                 or item_keep_eps(x, _kall)
+                 or _keep_persistent_hint(x)]
         # 2026-12-13：fill 里「每一集都在按集冷却」的死条目直接跳过，
         # 否则同一批条目每轮重走，attempts 被吃光 → 全 lane 空转。
         if a.lane == "fill":
@@ -5950,6 +5962,20 @@ def main():
             emit({"ok": False, "reason": "no_job", "lane": a.lane,
                   "detail": "all_cooldown:%d" % len(_hot)})
             return 0
+    # A queue source_label is a discovery hint.  Keep ordinary hints bound to
+    # their source, but allow a hint with active source-level failure evidence
+    # to enter try_new so it can search healthy sources with hint=(None,None).
+    # This is deliberately computed before _allowed_now is applied because a
+    # queue containing only a dead hinted source otherwise becomes no_job before
+    # the fallback path can run.
+    _persistent_hint_labels = set()
+    _persistent_hint_items = []
+    if _qkind == "new":
+        for _item in items:
+            _label = str(_item.get("source_label") or "")
+            if _label and _hint_source_has_persistent_failure(_label):
+                _persistent_hint_labels.add(_label)
+                _persistent_hint_items.append(_item)
     _qsrc = sorted({x.get("source_label") for x in items
                     if x.get("source_label")
                     and not item_parked(x, _hot)})
@@ -5964,6 +5990,25 @@ def main():
                         if _qsrc else [])
     except Exception:                                            # noqa: BLE001
         _allowed_now = []
+    if _qsrc and not _allowed_now and _persistent_hint_items:
+        # The hint source is unavailable, so derive a healthy global source
+        # order for only these persistent-hint items.  Ordinary hints remain
+        # filtered out and cannot silently switch identity to another source.
+        try:
+            _global_labels = sorted(SG.Guard(verbose=False).states)
+            if a.source_allow:
+                _allow = {x.strip() for x in a.source_allow.split(",") if x.strip()}
+                _global_labels = [x for x in _global_labels if x in _allow]
+            _global_allowed = (list(_global_labels) if _pc_independent
+                               else GS.eligible_sources(_global_labels, leased,
+                                                        load=leased_load))
+        except Exception:
+            _global_allowed = []
+        if _global_allowed:
+            _allowed_now = _global_allowed
+            items = list(_persistent_hint_items)
+            _qsrc = sorted({str(x.get("source_label") or "")
+                            for x in items if x.get("source_label")})
     # 2026-11-14：**不要回退到全量源**。
     # 旧行为：_qsrc 的槽位关着 → 回退到全量源 → 轮转选中
     # goemby（队列里 **0 条**）→ 排序后第一条就不匹配 → break
@@ -6100,7 +6145,13 @@ def main():
         #   平均 50 集/部 —— 说明 hint 本身可靠，失败都是"拿了错的源去试"造成的。）
         if item.get("source_label") in _skip_labels:
             continue
-        if _aset and item.get("source_label") not in _aset and not item_keep_eps(item, _kall):
+        _persistent_hint_item = (
+            _qkind == "new"
+            and str(item.get("source_label") or "") in _persistent_hint_labels
+        )
+        if (_aset and item.get("source_label") not in _aset
+                and not item_keep_eps(item, _kall)
+                and not _persistent_hint_item):
             if not sweep_path:
                 continue
             if item.get('source_label'):

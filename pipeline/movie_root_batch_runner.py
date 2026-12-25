@@ -210,6 +210,17 @@ def run_one(migrator, row, env):
     if proc.stderr:
         write_log("migration_stderr", rel=rel, output=proc.stderr[-4000:])
     if proc.returncode:
+        # The source folder may disappear from the Teldrive/VFS listing between
+        # the preflight snapshot above and the migrator subprocess.  This exact
+        # zero-row condition means the old resource is already gone, so skip it
+        # and let the next candidate proceed. Other migration failures retain
+        # the existing stop and rollback behavior.
+        migration_text = "\n".join((proc.stdout or "", proc.stderr or ""))
+        if "source folder not unique" in migration_text and "(0)" in migration_text:
+            write_log("stale_skip", rel=rel, tmdb=row.get("tmdb"),
+                      reason="teldrive_source_folder_missing_after_apply",
+                      rc=proc.returncode)
+            return "skip"
         write_log("failed", rel=rel, rc=proc.returncode)
         return "stop"
     c1 = movie_c1(migrator)
