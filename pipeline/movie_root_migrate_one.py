@@ -132,6 +132,16 @@ def emby_scan(paths):
     return ES.scan_paths(paths)
 
 
+def record_cleanup_pending(item_id, path, tmdb, reason):
+    pending = os.path.join(HERE, "state", "movie_cleanup_pending.jsonl")
+    os.makedirs(os.path.dirname(pending), exist_ok=True)
+    row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+           "item_id": str(item_id or ""), "path": str(path or ""),
+           "tmdb": int(tmdb or 0), "reason": str(reason or "")}
+    with open(pending, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
 def emby_delete(item_id):
     code, _ = emby_request("/Items/%s" % item_id, method="DELETE")
     if code not in (200, 204, 404):
@@ -603,7 +613,8 @@ def _run(rel, apply=False):
         if str(new_item.get("ProviderIds", {}).get("Tmdb")) != str(row["tmdb"]): raise RuntimeError("new Emby TMDB mismatch")
         if not stream_206(new_item_id): raise RuntimeError("new Emby Range did not return 206")
         if old_item and old_item.get("Id") != new_item_id:
-            emby_delete(old_item["Id"]); old_deleted = True
+            record_cleanup_pending(old_item.get("Id"), old_item.get("Path") or PREFIX + "/" + rel,
+                                   row["tmdb"], "old_item_after_root_move")
         stage2(old_dir, new_dir, new_rel, row["emby_item"], new_item_id, snap["subs_emb"])
         print(json.dumps({"ok": True, "backup": backup_dir, "old_item": row["emby_item"], "new_item": new_item["Id"], "range": 206}, ensure_ascii=False, indent=1))
         return 0
@@ -624,18 +635,14 @@ def _run(rel, apply=False):
                 candidate = emby_item(new_item_id) or {}
                 expected_path = PREFIX + "/" + new_rel
                 candidate_path = str(candidate.get("Path") or "")
-                # Delete only an item whose path is the exact target and whose
-                # id differs from the original. Unknown or missing path keeps
-                # the item for manual review and preserves rollback evidence.
-                if str(new_item_id) == old_id:
-                    cleanup_error = "new Emby item id matches old item; deletion skipped"
-                elif candidate_path != expected_path:
-                    cleanup_error = "new Emby cleanup skipped because path is not exact target: %s" % candidate_path
-                else:
-                    try:
-                        emby_delete(new_item_id)
-                    except Exception as cleanup:
-                        cleanup_error = "new Emby cleanup failed: %s" % cleanup
+                # Never delete from Emby during rollback.  Keep an exact cleanup
+                # request for a separate, reviewed worker after the source tree
+                # and SQLite state are fully restored.
+                cleanup_path = candidate_path or expected_path
+                reason = ("rollback_old_id_collision" if str(new_item_id) == old_id
+                          else "rollback_new_item_after_restore")
+                record_cleanup_pending(new_item_id, cleanup_path, row["tmdb"], reason)
+                cleanup_error = "new Emby cleanup queued without deletion: %s" % cleanup_path
             if db1: rollback_db(old_dir, snap)
             if old_deleted:
                 # Recreate old item, wait for its exact path, then bind the new ID.

@@ -24,6 +24,7 @@ LAYOUT = HERE / "movie_layout_audit.py"
 PLAYBACK_GATE = HERE / "playback_upload_gate.py"
 RUN_LOCK = Path("/run/embytg-movie-root-batch.lock")
 LOG = HERE / "logs" / "movie_root_batch_runner.jsonl"
+RETRY_COOLDOWN_SEC = 3600
 
 
 def load_migrator():
@@ -114,7 +115,36 @@ def played_tmdb(migrator):
     return result
 
 
-def candidates(played):
+def recent_rel_block(rel, now=None):
+    """Return a recent failure/stale block for this exact legacy rel."""
+    now = time.time() if now is None else float(now)
+    if not LOG.exists():
+        return ""
+    try:
+        lines = LOG.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines[-2000:]):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if row.get("rel") != rel:
+            continue
+        event = str(row.get("event") or "")
+        if event not in ("stale_skip", "failed"):
+            continue
+        try:
+            stamp = datetime.fromisoformat(str(row.get("ts")).replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError):
+            continue
+        if now - stamp < RETRY_COOLDOWN_SEC:
+            return event
+        return ""
+    return ""
+
+
+def candidates(played, retry_rel=""):
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
     con.row_factory = sqlite3.Row
     try:
@@ -140,8 +170,34 @@ def candidates(played):
         # old Emby item must not be used to bind several new items implicitly.
         if len(items) != 1:
             continue
+        if retry_rel and items[0].get("rel") == retry_rel:
+            # Explicit retry reaches run_one after a fresh source-tree check.
+            result.append(items[0])
+            continue
+        if recent_rel_block(items[0].get("rel"), now=time.time()):
+            continue
         result.append(items[0])
     return result
+
+
+def idempotent_root_state(row):
+    """True when this TMDB already has one completed root_title resource."""
+    tmdb = row.get("tmdb")
+    if tmdb in (None, ""):
+        return False
+    con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=30)
+    try:
+        rows = con.execute(
+            "select rel,stage from resource_state where kind='movie' and tmdb=?",
+            (int(tmdb),),
+        ).fetchall()
+    finally:
+        con.close()
+    if len(rows) != 1 or str(rows[0][1] or "") != "emby":
+        return False
+    rel = str(rows[0][0] or "")
+    parts = rel.split("/")
+    return len(parts) == 3 and parts[0] == "Movies"
 
 
 def movie_c1(migrator):
