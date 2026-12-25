@@ -359,6 +359,7 @@ def apply_plan(plan):
     db1 = False
     cleanup_offset = None
     new_items = {}
+    discovered_items = {}
     try:
         tree = plan["tree"]
         M.move_folder(tree["folder_id"], tree["old_parent_id"], plan["root_id"])
@@ -390,6 +391,7 @@ def apply_plan(plan):
                 if len(exact) != 1:
                     ready = False
                     break
+                discovered_items[new_rel] = exact[0]
                 item = M.wait_media_ready(str(exact[0]["Id"]))
                 if str((item.get("ProviderIds") or {}).get("Tmdb") or "") != str(plan["tmdb"]):
                     raise RuntimeError("new Emby TMDB mismatch for %s" % new_rel)
@@ -430,7 +432,14 @@ def apply_plan(plan):
             rollback_errors.append("sqlite=%s" % str(rb)[:300])
         if cleanup_offset is not None:
             _truncate_cleanup(STATE, cleanup_offset)
+        rollback_items = {}
+        for item in discovered_items.values():
+            if item.get("Id"):
+                rollback_items[str(item["Id"])] = item
         for item in new_items.values():
+            if item.get("Id"):
+                rollback_items[str(item["Id"])] = item
+        for item in rollback_items.values():
             try:
                 M.record_cleanup_pending(item.get("Id"), item.get("Path"), plan["tmdb"], "rollback_new_item_after_restore")
             except Exception as rb:
