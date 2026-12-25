@@ -82,6 +82,18 @@ def _q(s):
     return "'" + str(s).replace("'", "''") + "'"
 
 
+def replace_target_current(rel):
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=15)
+        try:
+            row = con.execute("select 1 from resource_state where kind=\"movie\" and rel=?", (rel,)).fetchone()
+        finally:
+            con.close()
+        return bool(row)
+    except sqlite3.Error:
+        return False
+
+
 def _psql(sql):
     r = subprocess.run(PSQL + ["-c", sql], capture_output=True, text=True)
     if r.returncode != 0:
@@ -2099,6 +2111,19 @@ def main():
     if not a.dry:
         # 下载和 ffprobe 可能持续很久，进入登记、扫描或换名前再次确认播放空闲。
         wait_for_playback_idle()
+        if _movie_lock_fd is None:
+            _movie_lock_fd = movie_mutation_lock()
+            if _movie_lock_fd is not None:
+                atexit.register(release_movie_mutation_lock, _movie_lock_fd)
+            # 可能在等待另一条电影 mutation 释放锁期间开始播放，拿锁后重新确认。
+            wait_for_playback_idle()
+        if not a.coexist and not replace_target_current(a.rel):
+            print("  ⛔ 目标已被其它电影 mutation 移走，跳过旧路径换片：%s" % a.rel, flush=True)
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+            return 15
 
     class _A:
         pass

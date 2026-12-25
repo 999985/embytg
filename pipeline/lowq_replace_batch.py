@@ -26,34 +26,9 @@ import sqlite3
 import subprocess
 import sys
 import time
-import fcntl
 
 import pt_reject
 import quality_gate as QG
-
-
-MOVIE_MUTATION_LOCK = "/run/embytg-movie-mutation.lock"
-
-
-def wait_for_movie_mutation_lock(timeout=900):
-    fd = os.open(MOVIE_MUTATION_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
-    deadline = time.time() + timeout
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fd
-        except BlockingIOError:
-            if time.time() >= deadline:
-                os.close(fd)
-                raise RuntimeError("movie mutation lock timeout")
-            time.sleep(5)
-
-
-def release_movie_mutation_lock(fd):
-    try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
 
 
 def wait_for_playback_idle():
@@ -428,16 +403,12 @@ def replace(rel, cand):
         os.path.basename(rel)[:46], cand["source"], cand["id"],
         cand.get("mbps") or 0, int((cand.get("size") or 0) / 1e9)))
     t0 = time.time()
-    lock_fd = wait_for_movie_mutation_lock()
     try:
-        r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=21600,
-                           env={**os.environ, "EMBYTG_MOVIE_MUTATION_LOCK_HELD": "1"})
+        r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=21600)
     except subprocess.TimeoutExpired:
         freed = _drop_dead_dst(rel)
         log("  FAIL timeout %.1fmin | 清残留 %.2fGB" % ((time.time() - t0) / 60, freed / 1e9))
         return False, -9, []
-    finally:
-        release_movie_mutation_lock(lock_fd)
     tail = (r.stdout or "").strip().splitlines()[-3:]
     ok = r.returncode == 0 and any("完成" in x or "OK" in x for x in tail)
     err = [x for x in (r.stderr or "").strip().splitlines() if x.strip()]
@@ -554,7 +525,11 @@ def main():
         wait_for_playback_idle()
         ok, rc, tail = replace(rel, best)
         if ok:
-            fixed, why = heal_cascade(rel)
+            lock_fd = wait_for_movie_mutation_lock()
+            try:
+                fixed, why = heal_cascade(rel)
+            finally:
+                release_movie_mutation_lock(lock_fd)
             log("  复核：%s %s" % (os.path.basename(rel)[:36], why))
             if not fixed:
                 ok = False
@@ -572,8 +547,12 @@ def main():
 
     if any(r["status"] == "done" for r in results) and not a.dry:
         log("重建台账（resource_state --scan）…")
-        subprocess.run([sys.executable, os.path.join(HERE, "resource_state.py"), "--scan"],
-                       cwd=HERE, timeout=3600)
+        lock_fd = wait_for_movie_mutation_lock()
+        try:
+            subprocess.run([sys.executable, os.path.join(HERE, "resource_state.py"), "--scan"],
+                           cwd=HERE, timeout=3600)
+        finally:
+            release_movie_mutation_lock(lock_fd)
         log("台账已重建")
 
     ok_n = sum(1 for r in results if r["status"] == "done")

@@ -86,7 +86,8 @@ def norm_title(s):
 
 def load_json(path, default):
     try:
-        return json.load(open(path, encoding="utf-8"))
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
     except Exception:  # noqa: BLE001
         return default
 
@@ -356,13 +357,14 @@ def load_upgrade(limit):
                 else:
                     lowq_any.add((_s, _e))
         try:
-            _feed_lowq(json.load(open(LOWQ_LIB, encoding="utf-8")))
+            with open(LOWQ_LIB, encoding="utf-8") as fh:
+                _feed_lowq(json.load(fh))
         except Exception:                                  # noqa: BLE001
             pass
         try:
-            _pending = [v for v in (json.load(open(
-                REPAIR_QUEUE, encoding="utf-8")) or {}).values()
-                if str((v or {}).get("state") or "").startswith("pending")]
+            with open(REPAIR_QUEUE, encoding="utf-8") as fh:
+                _pending = [v for v in (json.load(fh) or {}).values()
+                    if str((v or {}).get("state") or "").startswith("pending")]
             _feed_lowq(_pending)
         except Exception:                                  # noqa: BLE001
             pass
