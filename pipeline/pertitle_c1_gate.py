@@ -183,11 +183,12 @@ def main():
         return 2
 
     # 单部搬家的收尾窗口（删旧 Emby → 扫新路径）只有几秒，首采可能正好撞进去。
-    # 电影侧残差 ≤3 时等 60s 复采一次；复采仍 FAIL 才是真问题（宁停不错）。
+    # 电影侧少量残差可能与 Emby 扫描或账目采样同时发生。最多等 60s
+    # 复采一次，第二次仍严格按四方差集判定，不吞真正差异。
     def _left(r):
         return sum(int(r["movie"].get(k) or 0)
                    for k in ("only_td", "only_led", "only_emby", "missing_emby"))
-    if not res["pass"] and _left(res) <= 3:
+    if not res["pass"] and _left(res) <= 10:
         time.sleep(60)
         try:
             res2 = compute()
