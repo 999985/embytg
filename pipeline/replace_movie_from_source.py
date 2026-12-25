@@ -77,10 +77,65 @@ HOLD = "_holding/replace"
 sys.path.insert(0, HERE)
 sys.path.insert(0, RUNNER)
 import faststart_upload
+from movie_layout import canonical_movie_folder, layout_mode, parse_movie_rel
 
 
 def _q(s):
     return "'" + str(s).replace("'", "''") + "'"
+
+
+def normalize_movie_rel(rel):
+    """Normalize a movie target to root_title before any mutation or registration.
+
+    Legacy genre/title paths are converted only when the exact old path has one
+    resource_state movie row with a valid TMDB id. TV paths pass through.
+    """
+    rel = str(rel or "").replace("\\", "/").strip("/")
+    if not rel.startswith("Movies/"):
+        return rel
+    if layout_mode() != "root_title":
+        raise ValueError("movie layout must be root_title")
+    parsed = parse_movie_rel(rel)
+    if not parsed:
+        raise ValueError("movie target path is malformed: %s" % rel)
+    if parsed["mode"] == "root_title":
+        return rel
+    con = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=15)
+    try:
+        rows = con.execute(
+            "select rel,tmdb,title from resource_state where kind='movie' and rel=?",
+            (rel,),
+        ).fetchall()
+    finally:
+        con.close()
+    if len(rows) != 1:
+        raise ValueError(
+            "legacy movie path requires one resource_state row: %s (%d)"
+            % (rel, len(rows))
+        )
+    try:
+        tmdb = int(rows[0][1] or 0)
+    except (TypeError, ValueError):
+        tmdb = 0
+    if tmdb <= 0:
+        raise ValueError("legacy movie path has no valid TMDB: %s" % rel)
+    folder = canonical_movie_folder(
+        parsed["folder"],
+        metadata={"genre_lib": parsed.get("genre") or "其他片"},
+        mode="root_title",
+    )
+    normalized = folder + "/" + parsed["name"]
+    target_rows = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=15)
+    try:
+        conflicts = target_rows.execute(
+            "select tmdb from resource_state where kind='movie' and rel=?",
+            (normalized,),
+        ).fetchall()
+    finally:
+        target_rows.close()
+    if any(int(r[0] or 0) != tmdb for r in conflicts):
+        raise ValueError("root movie target TMDB conflict: %s" % normalized)
+    return normalized
 
 
 def replace_target_current(rel):
@@ -1876,6 +1931,11 @@ def main():
     ap.add_argument("--dst-name", default="",
                     help="--coexist 时新文件的文件名（默认旧名版本段后加 HQ）")
     a = ap.parse_args()
+    try:
+        a.rel = normalize_movie_rel(a.rel)
+    except ValueError as exc:
+        print("  ⛔ 目标路径拒绝：%s" % exc, flush=True)
+        return 16
 
     _movie_lock_fd = None
     if not a.dry and (a.swap_only or a.swap_rollback):
