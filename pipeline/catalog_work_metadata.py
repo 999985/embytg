@@ -84,16 +84,36 @@ def import_index(con, pages):
     return done, pages_total
 
 
-def import_tv_structure(con, limit, workers=12):
-    """Fetch TV structures concurrently and commit them serially to SQLite."""
+def import_tv_structure(con, limit, workers=12, only_work_ids=None):
+    """Fetch TV structures and only mark complete after a non-empty, consistent response.
+
+    A previous run marked a one-episode response complete and permanently skipped
+    the work. Selection therefore rechecks completed rows against their stored
+    counts and resource episode numbers. only_work_ids is used for a safe,
+    bounded repair of a known work without scanning or changing other rows.
+    """
     from concurrent.futures import ThreadPoolExecutor, as_completed
     now = int(time.time())
-    rows = con.execute("""select w.work_id from work_catalog w left join work_metadata_sync s on s.work_id=w.work_id
-        where w.kind='tv' and (s.structure_at is null or s.state='retry')
-          and coalesce(s.retry_after,0) < ?
-        order by exists(select 1 from catalog c where c.todb_id=w.work_id) desc,
-                 (select count(*) from resource_state r where r.tmdb=w.tmdb_id and r.kind='episode') desc,
-                 w.work_id desc limit ?""", (now, limit)).fetchall()
+    if only_work_ids:
+        wanted = sorted({int(value) for value in only_work_ids if int(value) > 0})
+        marks = ','.join('?' for _ in wanted)
+        rows = con.execute(f"""select w.work_id from work_catalog w
+            where w.kind='tv' and w.work_id in ({marks})""", wanted).fetchall()
+    else:
+        rows = con.execute("""select w.work_id from work_catalog w left join work_metadata_sync s on s.work_id=w.work_id
+            left join (select work_id,count(*) episode_count from work_episode
+                      where season_number>0 and episode_number>0 group by work_id) local_ep
+              on local_ep.work_id=w.work_id
+            left join (select tmdb,count(*) resource_count from resource_state
+                      where kind='episode' and tmdb>0 group by tmdb) resources
+              on resources.tmdb=w.tmdb_id
+            where w.kind='tv'
+              and (s.structure_at is null or s.state='retry'
+                   or coalesce(local_ep.episode_count,0) != coalesce(w.eps_total,0)
+                   or coalesce(resources.resource_count,0) > coalesce(local_ep.episode_count,0))
+              and coalesce(s.retry_after,0) < ?
+            order by exists(select 1 from catalog c where c.todb_id=w.work_id) desc,
+                     coalesce(resources.resource_count,0) desc,w.work_id desc limit ?""", (now, limit)).fetchall()
     def fetch_one(vid):
         try:
             seasons = request(f'/video/{vid}/season/all')
@@ -157,7 +177,8 @@ def main():
     parser.add_argument('--workers', type=int, default=12)
     parser.add_argument('--once', action='store_true')
     args = parser.parse_args()
-    con = sqlite3.connect(DB, timeout=30)
+    con = sqlite3.connect(DB, timeout=120)
+    con.execute('pragma busy_timeout=120000')
     con.execute('pragma journal_mode=WAL')
     ensure(con)
     index_done, index_total = import_index(con, args.index_pages)
