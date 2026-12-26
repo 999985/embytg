@@ -208,60 +208,61 @@ def query(database, params):
 
 
 def detail(database, work_id):
-    # Metadata is imported by catalog_work_metadata.py in the background. Keep
-    # requests local and fast so opening a detail page never waits on the API.
+    # Merge work, TODB, enriched episode metadata, and resource identities.
     con = sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=10)
     con.row_factory = sqlite3.Row
     try:
         row = con.execute('select * from work_catalog where work_id=?', (int(work_id),)).fetchone()
         if not row:
             return {'ok': False}
-        item = dict(row)
-        work_id = int(work_id)
-        if not item.get('genres') and item.get('tmdb_id'):
+        item = dict(row); work_id = int(work_id); tmdb_id = int(item.get('tmdb_id') or 0)
+        episode_map = {}
+        def merge(season, ep, name='', air_date='', priority=0):
+            try: key = (int(season), int(ep))
+            except (TypeError, ValueError): return
+            if key[0] < 0 or key[1] <= 0: return
+            value = episode_map.setdefault(key, {'season': key[0], 'ep': key[1], 'name': '', 'air_date': '', 'priority': -1})
+            if priority >= value['priority']:
+                value['name'] = name or value['name']; value['air_date'] = air_date or value['air_date']; value['priority'] = priority
+            else:
+                value['name'] = value['name'] or name or ''; value['air_date'] = value['air_date'] or air_date or ''
+        if not item.get('genres') and tmdb_id:
             try:
-                metadata = con.execute('select genres from catalog where tmdb_id=? and kind=?',
-                                       (int(item['tmdb_id']), item['kind'])).fetchone()
-                if metadata:
-                    item['genres'] = metadata['genres'] or ''
-            except sqlite3.OperationalError:
-                pass
-        seasons = con.execute('select season_id,season_number,episode_count,date_air from work_season where work_id=? order by season_number', (work_id,)).fetchall()
-        episodes = con.execute('select episode_id,season_number,episode_number,date_air,title,parts_count from work_episode where work_id=? order by season_number,episode_number', (work_id,)).fetchall()
-        # The preload job fills work_episode incrementally.  TODB already has
-        # the authoritative episode rows for the complete work catalogue, so
-        # use it as the immediate read path when a work has not reached the
-        # background structure queue yet.  This keeps resource and no-resource
-        # works on the same detail contract instead of showing a title/poster
-        # card with an empty season panel during the preload window.
-        if not episodes:
+                metadata = con.execute('select genres from catalog where tmdb_id=? and kind=?', (tmdb_id, item['kind'])).fetchone()
+                if metadata: item['genres'] = metadata['genres'] or ''
+            except sqlite3.OperationalError: pass
+        for value in con.execute('select season_number,episode_number,title,date_air from work_episode where work_id=?', (work_id,)):
+            merge(value['season_number'], value['episode_number'], value['title'], value['date_air'], 10)
+        try:
+            for value in con.execute('select season_number,episode_number,title,date_air from todb_episode where video_id=?', (work_id,)):
+                merge(value['season_number'], value['episode_number'], value['title'], value['date_air'], 20)
+        except sqlite3.OperationalError: pass
+        try:
+            for value in con.execute('select season,ep,name,air_date from catalog_ep where tmdb_id=? and kind=?', (tmdb_id, item['kind'])):
+                merge(value['season'], value['ep'], value['name'], value['air_date'], 30)
+        except sqlite3.OperationalError: pass
+        if item['kind'] == 'tv' and tmdb_id:
             try:
-                episodes = con.execute(
-                    'select episode_id,season_number,episode_number,date_air,title,parts_count '
-                    'from todb_episode where video_id=? order by season_number,episode_number',
-                    (work_id,)).fetchall()
-            except sqlite3.OperationalError:
-                episodes = []
-        if not seasons and episodes:
-            seasons = con.execute(
-                'select min(episode_id) season_id,season_number,count(*) episode_count,min(date_air) date_air '
-                'from todb_episode where video_id=? group by season_number order by season_number',
-                (work_id,)).fetchall()
-        item.update(work_id=work_id, tmdb=int(item.get('tmdb_id') or 0), todb_id=0,
-                    detailId=work_id, files=[], attempts=[], fills={}, upgrades={}, new_rules={})
-        item['poster_url'] = ('https://image.theotherdb.org/w500/' + item['poster_key']
-                              if item.get('poster_key') else '')
-        item['season_stats'] = [dict(season=r['season_number'], episodes=r['episode_count'],
-                                     date_air=r['date_air']) for r in seasons]
-        item['episodes'] = [dict(season=r['season_number'], ep=r['episode_number'], name=r['title'],
-                                 air_date=r['date_air']) for r in episodes]
+                for value in con.execute('select rel from resource_state where tmdb=? and kind=?', (tmdb_id, 'episode')):
+                    match = re.search(r'[Ss](\d+)[Ee](\d+)', value['rel'] or '')
+                    if match: merge(match.group(1), match.group(2), '第 %d 集' % int(match.group(2)))
+            except sqlite3.OperationalError: pass
+        episodes = sorted(episode_map.values(), key=lambda value: (value['season'], value['ep']))
+        by_season = {}
+        for value in episodes: by_season.setdefault(value['season'], []).append(value)
+        seasons = []
+        for number in sorted(by_season):
+            values = by_season[number]; dates = sorted(value['air_date'] for value in values if value['air_date'])
+            seasons.append({'season_number': number, 'episode_count': len(values), 'date_air': dates[0] if dates else ''})
+        if not seasons:
+            seasons = [dict(value) for value in con.execute('select season_number,episode_count,date_air from work_season where work_id=? order by season_number', (work_id,))]
+        item.update(work_id=work_id, tmdb=tmdb_id, todb_id=0, detailId=work_id, files=[], attempts=[], fills={}, upgrades={}, new_rules={})
+        item['poster_url'] = ('https://image.theotherdb.org/w500/' + item['poster_key'] if item.get('poster_key') else '')
+        item['season_stats'] = [dict(season=value['season_number'], episodes=value['episode_count'], date_air=value['date_air']) for value in seasons]
+        item['episodes'] = [dict(season=value['season'], ep=value['ep'], name=value['name'] or '第 %d 集' % value['ep'], air_date=value['air_date'] or '') for value in episodes]
         item['seasons'] = len(item['season_stats']) or int(item.get('seasons') or 0)
-        item['eps_total'] = sum(int(s['episodes'] or 0) for s in item['season_stats']) or int(item.get('eps_total') or 0)
-        item['have'] = 0
-        if item['tmdb']:
-            resource_kind = 'episode' if item['kind'] == 'tv' else 'movie'
-            item['have'] = con.execute('select count(*) from resource_state where tmdb=? and kind=?',
-                                       (item['tmdb'], resource_kind)).fetchone()[0]
+        item['eps_total'] = sum(int(value['episodes'] or 0) for value in item['season_stats']) or int(item.get('eps_total') or 0)
+        item['have'] = con.execute('select count(*) from resource_state where tmdb=? and kind=?', (tmdb_id, 'episode' if item['kind'] == 'tv' else 'movie')).fetchone()[0] if tmdb_id else 0
         return item
     finally:
         con.close()

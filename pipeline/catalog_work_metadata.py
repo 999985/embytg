@@ -124,6 +124,14 @@ def import_tv_structure(con, limit, workers=12, only_work_ids=None):
                 result = request(f'/video/{vid}/season/{number}/episode/all')
                 if not isinstance(result, list): raise ValueError(f'S{number} episode response is not a list')
                 episodes.extend(result)
+            expected = {int(s.get('season_number') or 0): int(s.get('episode_count') or 0) for s in seasons}
+            actual = {}
+            for episode in episodes:
+                season = int(episode.get('season_number') or 0)
+                number = int(episode.get('episode_number') or 0)
+                if season > 0 and number > 0: actual.setdefault(season, set()).add(number)
+            incomplete = [season for season, count in expected.items() if count > 0 and len(actual.get(season, set())) < count]
+            if not seasons or incomplete: raise ValueError(f'incomplete structure response seasons={len(seasons)} incomplete={incomplete}')
             return vid, seasons, episodes, None
         except Exception as exc:
             return vid, None, None, exc
@@ -175,6 +183,7 @@ def main():
     parser.add_argument('--index-pages', type=int, default=100)
     parser.add_argument('--tv-limit', type=int, default=2000)
     parser.add_argument('--workers', type=int, default=12)
+    parser.add_argument('--work-id', action='append', type=int, default=[])
     parser.add_argument('--once', action='store_true')
     args = parser.parse_args()
     con = sqlite3.connect(DB, timeout=120)
@@ -182,7 +191,7 @@ def main():
     con.execute('pragma journal_mode=WAL')
     ensure(con)
     index_done, index_total = import_index(con, args.index_pages)
-    tv_done, tv_retry, tv_total = import_tv_structure(con, max(1, args.tv_limit), max(1, args.workers))
+    tv_done, tv_retry, tv_total = import_tv_structure(con, max(1, args.tv_limit), max(1, args.workers), args.work_id)
     print(json.dumps({'index_rows': index_done, 'index_pages_total': index_total,
                       'tv_structure_done': tv_done, 'tv_structure_retry': tv_retry,
                       'tv_structure_batch': tv_total}, ensure_ascii=False), flush=True)

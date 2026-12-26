@@ -351,8 +351,14 @@ def _dead_replace_temps(min_age_s=7200):
             continue
         if now - st.st_mtime < min_age_s:
             continue
-        dead.append((p, st.st_size))
+        # 2026-12-26：按实际占用（st_blocks）计，varc 冷缓存是稀疏文件，st_size 会虚报 20 倍
+        dead.append((p, _dsk(st)))
     return dead
+
+
+def _dsk(st):
+    """磁盘实际占用字节（稀疏文件按 st_blocks，不用 st_size）。"""
+    return st.st_blocks * 512 if getattr(st, "st_blocks", 0) else st.st_size
 
 
 def fix_disk(apply, floor_gb=24):
@@ -411,7 +417,7 @@ def fix_disk(apply, floor_gb=24):
             if os.path.realpath(p) in open_fds:
                 continue
             try:
-                freed += os.path.getsize(p)
+                freed += _dsk(os.stat(p))
                 os.unlink(p)
             except OSError:
                 pass

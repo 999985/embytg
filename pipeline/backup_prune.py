@@ -18,10 +18,22 @@ import time
 import shutil
 
 BASE = os.environ.get("EMBYTG_BACKUP_DIR", "/opt/embytg/backup")
+# 2026-12-26：只扫 /opt/embytg/backup 漏了两处 ad-hoc 快照落点——
+# pipeline/backup/ 与 pipeline/backups/（改库脚本 tg.db.pre_<label>_<ts> 单文件 /
+# 目录，movie_root_* 目录，每天 5~8 份 × 0.7G = 3.5~5.6G/天，完全无保留策略）。
+# 三根统一按同一策略淘汰；EMBYTG_BACKUP_ROOTS 可覆盖（逗号分隔）。
+ROOTS = [x.strip() for x in os.environ.get(
+    "EMBYTG_BACKUP_ROOTS", "").split(",") if x.strip()]
+if not ROOTS:
+    ROOTS = [BASE]
+    if "EMBYTG_BACKUP_DIR" not in os.environ:
+        ROOTS += ["/opt/embytg/pipeline/backup", "/opt/embytg/pipeline/backups"]
+# 活文件：runner 的 working snapshot 与任何 *current*/*live* 永不删
+LIVE_RE = re.compile(r"(^|[-_.])(current|live)([-_.]|$)")
 LOG = os.environ.get("EMBYTG_BACKUP_PRUNE_LOG",
                      "/opt/embytg/pipeline/logs/backup_prune.log")
-KEEP_NEWEST = int(os.environ.get("BACKUP_PRUNE_KEEP_NEWEST", "6"))
-KEEP_MIN = int(os.environ.get("BACKUP_PRUNE_KEEP_MIN", "3"))
+KEEP_NEWEST = int(os.environ.get("BACKUP_PRUNE_KEEP_NEWEST", "3"))
+KEEP_MIN = int(os.environ.get("BACKUP_PRUNE_KEEP_MIN", "2"))
 RECENT_H = float(os.environ.get("BACKUP_PRUNE_RECENT_H", "2"))
 CAP_GB = float(os.environ.get("BACKUP_PRUNE_CAP_GB", "4.0"))
 SNAP_FILES = ("tg.db.before", "tg.db")
@@ -33,23 +45,44 @@ MEDIA_EXT = (".mp4", ".mkv", ".ts", ".avi", ".mov")
 MEDIA_GUARD_B = 100 * 1024 * 1024
 
 
-def snap_dirs():
+def _dsk(p):
+    try:
+        st = os.stat(p)
+        return st.st_blocks * 512 if st.st_blocks else st.st_size
+    except OSError:
+        return 0
+
+
+def snap_dirs(root=None):
+    """返回 root 下可淘汰的快照条目（目录 或 单文件 tg.db.*）。"""
+    base = root or BASE
     out = []
-    for n in os.listdir(BASE):
-        p = os.path.join(BASE, n)
+    if not os.path.isdir(base):
+        return out
+    for n in sorted(os.listdir(base)):
+        p = os.path.join(base, n)
+        if os.path.islink(p) or LIVE_RE.search(n):
+            continue
+        if os.path.isfile(p):
+            # 2026-12-26：单文件快照 tg.db.pre_* / tg.db.before_* 以前永远不被看见
+            if not n.startswith("tg.db."):
+                continue
+            out.append({"name": n, "path": p, "mtime": os.path.getmtime(p),
+                        "size": _dsk(p), "kind": "file"})
+            continue
         if not os.path.isdir(p):
             continue
         hit = False
         big_media = False
         sz = 0
-        for root, _dirs, files in os.walk(p):
+        for r, _dirs, files in os.walk(p):
             for f in files:
-                fp = os.path.join(root, f)
+                fp = os.path.join(r, f)
                 try:
                     st = os.stat(fp)
                 except OSError:
                     continue
-                sz += st.st_size
+                sz += st.st_blocks * 512 if st.st_blocks else st.st_size
                 if f in SNAP_FILES:
                     hit = True
                 if f.lower().endswith(MEDIA_EXT) and st.st_size >= MEDIA_GUARD_B:
@@ -57,36 +90,35 @@ def snap_dirs():
         if not hit or big_media:
             continue
         out.append({"name": n, "path": p, "mtime": os.path.getmtime(p),
-                    "size": sz})
+                    "size": sz, "kind": "dir"})
     out.sort(key=lambda x: x["mtime"])
     return out
 
 
-def main():
-    items = snap_dirs()
-    now = time.time()
+def _prefix(name):
+    pre = re.sub(r"[-_]\d{8}(?:_\d{6})?$", "", name)
+    pre = re.sub(r"[-_]\d{10,}$", "", pre)      # epoch 后缀 1798253041
+    pre = re.sub(r"-\d+$", "", pre)
+    return pre
+
+
+def plan(items, now):
     keep = set()
     keep |= {x["name"] for x in items[-KEEP_NEWEST:]}
     keep |= {x["name"] for x in items if x["mtime"] > now - RECENT_H * 3600}
     bypre = {}
     for x in items:
-        # 2026-12-19：原来 rsplit("-2026") —— todb-one-<id>-20261218_132930 去掉时间戳后
-        # 还带每次运行都不同的 id（todb-one-157704），"每前缀留 1 个" 退化成全留（6 个=2GB）；
-        # tg.db.pre_daily_20261219_040002 没有 "-2026"，前缀=全名也永远不重合。
-        pre = re.sub(r"[-_]\d{8}(?:_\d{6})?$", "", x["name"])
-        pre = re.sub(r"-\d+$", "", pre)
+        pre = _prefix(x["name"])
         if pre not in bypre or x["mtime"] > bypre[pre]["mtime"]:
             bypre[pre] = x
     keep |= {x["name"] for x in bypre.values()}
-
     kept = [x for x in items if x["name"] in keep]
     rest = [x for x in items if x["name"] not in keep]
-    # 前缀各留 1 条可能把 cap 撑破：从「保留集合里最旧的、且不是最新 KEEP_MIN 个」开始让位
     cap = CAP_GB * 2 ** 30
     total = sum(x["size"] for x in kept)
     newest_names = {x["name"] for x in items[-KEEP_MIN:]}
     evict = []
-    for x in kept:
+    for x in sorted(kept, key=lambda y: y["mtime"]):
         if total <= cap:
             break
         if x["name"] in newest_names:
@@ -96,27 +128,54 @@ def main():
     keep -= {x["name"] for x in evict}
     dele = rest + evict
     dele.sort(key=lambda x: x["mtime"])
+    return keep, dele
 
+
+def prune_root(root, now, apply):
+    items = snap_dirs(root)
+    keep, dele = plan(items, now)
     freed = 0
-    if APPLY:
+    if apply:
         for x in dele:
             try:
-                shutil.rmtree(x["path"])
+                if x["kind"] == "dir":
+                    shutil.rmtree(x["path"])
+                else:
+                    os.unlink(x["path"])
                 freed += x["size"]
             except OSError as e:
                 print("ERR rm %s: %s" % (x["path"], e), file=sys.stderr)
+    return items, keep, dele, freed
+
+
+def main():
+    now = time.time()
+    lines = []
+    tot_items = tot_keep = tot_dele = 0
+    tot_del_gb = tot_freed = 0.0
+    for root in ROOTS:
+        items, keep, dele, freed = prune_root(root, now, APPLY)
+        tot_items += len(items)
+        tot_keep += len(keep)
+        tot_dele += len(dele)
+        tot_del_gb += sum(x["size"] for x in dele) / 2 ** 30
+        tot_freed += freed / 2 ** 30
+        if len(ROOTS) > 1 and (items or dele):
+            lines.append("%s %s%s [%s] snap=%d keep=%d delete=%d delete_GB=%.2f freed_GB=%.2f" % (
+                time.strftime("%F %T"), "APPLY " if APPLY else "DRY ", "", root,
+                len(items), len(keep), len(dele),
+                sum(x["size"] for x in dele) / 2 ** 30, freed / 2 ** 30))
     msg = "snap=%d keep=%d delete=%d delete_GB=%.2f freed_GB=%.2f cap_GB=%.1f" % (
-        len(items), len(keep), len(dele), sum(x["size"] for x in dele) / 2 ** 30,
-        freed / 2 ** 30, CAP_GB)
-    line = "%s %s%s" % (time.strftime("%F %T"), "APPLY " if APPLY else "DRY ",
-                        msg)
-    print(line)
-    try:
-        os.makedirs(os.path.dirname(LOG), exist_ok=True)
-        with open(LOG, "a") as f:
-            f.write(line + "\n")
-    except OSError:
-        pass
+        tot_items, tot_keep, tot_dele, tot_del_gb, tot_freed, CAP_GB)
+    lines.append("%s %s%s" % (time.strftime("%F %T"), "APPLY " if APPLY else "DRY ", msg))
+    for line in lines:
+        print(line)
+        try:
+            os.makedirs(os.path.dirname(LOG), exist_ok=True)
+            with open(LOG, "a") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

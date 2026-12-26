@@ -1259,16 +1259,23 @@ def main():
                 print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
                 return P.PENDING_EXIT
             if emby_pending:
-                indexed_episode = None
-            else:
-                indexed_episode = verify_actual_emby(
-                    job, int(manifest["actual_width"]),
-                    int(manifest["actual_height"]), timeout=180)
-                if indexed_episode is None:
-                    print("  ⚠ Emby 验证被播放闸门推迟，保留 claim", file=sys.stderr)
-                    print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
-                    return P.PENDING_EXIT
-            record_stage('indexed' if indexed_episode is not None else 'index_pending', job)
+                # PENDING_EXIT also covers a strict Series identity/search failure.
+                # The media bytes and NFO may already be present, but that is not
+                # a usable library item. Stop here so no later resource scan or
+                # platform report can release the claim as indexed. A retry after
+                # Emby/reconcile has converged must pass post_ingest again.
+                print("  ⚠ post_ingest 未通过 Emby 可搜索/身份闸门，保留 claim", file=sys.stderr)
+                record_stage('index_pending', job)
+                print("INDEX_PENDING", file=sys.stderr)
+                return P.PENDING_EXIT
+            indexed_episode = verify_actual_emby(
+                job, int(manifest["actual_width"]),
+                int(manifest["actual_height"]), timeout=180)
+            if indexed_episode is None:
+                print("  ⚠ Emby 验证被播放闸门推迟，保留 claim", file=sys.stderr)
+                print("PLAYBACK_SCAN_PENDING", file=sys.stderr)
+                return P.PENDING_EXIT
+            record_stage('indexed', job)
 
             dup_rel = (old_rel + ".dup") if (job.get("pre_dup") and not _coexist()) else ""
             if job.get("upgrade"):
@@ -1373,6 +1380,14 @@ def main():
                 raise RuntimeError("resource_state 未写入：%s" % rel)
             if not rs[1]:
                 raise RuntimeError("resource_state.scraped_at 为空")
+            # Final release gate: a registered file is usable only after the
+            # resource ledger records Emby stage and a concrete Emby item.
+            # Keep the claim for reconcile when the scan has not converged.
+            if rs[0] != "emby" or not rs[2]:
+                record_stage('index_pending', job)
+                print("  ⚠ resource_state 尚未达到 Emby 可用证据，保留 claim", file=sys.stderr)
+                print("INDEX_PENDING", file=sys.stderr)
+                return P.PENDING_EXIT
             if old_rs:
                 raise RuntimeError("旧视频仍在 resource_state：%s" % old_rel)
 
