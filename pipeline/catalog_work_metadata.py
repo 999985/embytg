@@ -129,7 +129,7 @@ def import_tv_structure(con, limit, workers=12, only_work_ids=None):
             for episode in episodes:
                 season = int(episode.get('season_number') or 0)
                 number = int(episode.get('episode_number') or 0)
-                if season > 0 and number > 0: actual.setdefault(season, set()).add(number)
+                if number > 0: actual.setdefault(season, set()).add(number)
             incomplete = [season for season, count in expected.items() if count > 0 and len(actual.get(season, set())) < count]
             if not seasons or incomplete: raise ValueError(f'incomplete structure response seasons={len(seasons)} incomplete={incomplete}')
             return vid, seasons, episodes, None

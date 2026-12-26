@@ -232,6 +232,29 @@ def api_title(qs):
         return {"ok": False}
     (title, date, poster, overview, genres, vote, runtime, seasons, eps_total,
      status, lang, tagline, backdrop, todb_id) = r
+    # The work catalogue is the canonical identity used by the library/detail
+    # page.  A legacy catalog row may keep an old title/date or a partial
+    # episode count; prefer the matching work row whenever it exists so
+    # /title?tmdb= and /title?work= expose the same metadata.
+    work_row = con.execute(
+        "select work_id,title,date,overview,genres,vote,runtime,seasons,eps_total,poster,poster_key "
+        "from work_catalog where tmdb_id=? and kind=? order by (source='library') desc, work_id desc limit 1",
+        (tid, kind)).fetchone()
+    # webapp uses a plain sqlite row factory only in the outer handlers; keep
+    # this helper compatible with either tuple or sqlite3.Row connections.
+    work_values = tuple(work_row) if work_row else ()
+    work_id = int(work_values[0]) if work_values else 0
+    if work_values:
+        title = work_values[1] or title
+        date = work_values[2] or date
+        overview = work_values[3] or overview
+        genres = work_values[4] or genres
+        vote = work_values[5] if work_values[5] is not None else vote
+        runtime = work_values[6] or runtime
+        seasons = work_values[7] or seasons
+        eps_total = work_values[8] or eps_total
+        if (work_values[9] or '').startswith('local:'):
+            poster = work_values[9]
     eps = []
     hits = []
     like = "%%{tmdb=%d}%%" % tid
@@ -248,13 +271,36 @@ def api_title(qs):
     new_rules = {key.split(':',1)[1]:value for key,value in catalog_controls.snapshot('new')[0].items()
                  if key.startswith(f'{tid}:')}
     episodes = []
-    try:                       # 单集元数据（catalog_ep_backfill.py 落的）；老库没表也不报错
+    try:                       # 单集元数据（catalog_ep_backfill.py 落的）
         episodes = [{"season": s, "ep": e, "name": n or "", "air_date": a or ""}
                     for s, e, n, a in con.execute(
                         "select season,ep,name,air_date from catalog_ep where tmdb_id=? "
                         "order by season,ep", (tid,))]
     except sqlite3.OperationalError:
         pass
+    # Merge the canonical work episode structure as well. This preserves local
+    # TODB-only episodes (for example 29-34) while applying TMDB metadata where
+    # it exists. Work rows win over a partial legacy catalog_ep response.
+    if kind == "tv" and work_id:
+        try:
+            existing = {(int(x['season']), int(x['ep'])): x for x in episodes}
+            for s, e, n, a in con.execute(
+                    "select season_number,episode_number,title,date_air from work_episode "
+                    "where work_id=? order by season_number,episode_number", (work_id,)):
+                key = (int(s), int(e))
+                value = existing.get(key)
+                if value is None:
+                    existing[key] = {"season": key[0], "ep": key[1], "name": n or "", "air_date": a or ""}
+                else:
+                    if n and not (value.get("name") or '').strip().startswith('第 '):
+                        pass
+                    elif n:
+                        value["name"] = n
+                    if a:
+                        value["air_date"] = a
+            episodes = sorted(existing.values(), key=lambda x: (int(x["season"]), int(x["ep"])))
+        except sqlite3.OperationalError:
+            pass
     # TODB supplies the complete episode metadata, including Season 0 specials.
     # Merge it into the same episode list and keep the catalog row when both
     # sources describe the same season/episode.
