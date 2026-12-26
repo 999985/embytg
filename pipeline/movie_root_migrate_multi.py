@@ -216,7 +216,7 @@ def _stage2(plan, new_items):
             if not item:
                 raise RuntimeError("new Emby item missing for %s" % new_rel)
             result = con.execute(
-                "update resource_state set emby_item=?,emby_at=? where rel=?",
+                "update resource_state set emby_item=?,emby_at=?,stage='emby' where rel=?",
                 (str(item["Id"]), int(time.time()), new_rel),
             )
             if result.rowcount != 1:
@@ -297,13 +297,12 @@ def _run_checks():
     c1 = subprocess.run([sys.executable, str(HERE / "pertitle_c1_gate.py"), "--json"], cwd=HERE, capture_output=True, text=True, timeout=240)
     c1_value = None
     c1_output = (c1.stdout or "").strip()
-    if c1_output:
-        try:
-            candidate = json.loads(c1_output)
-        except json.JSONDecodeError:
-            candidate = None
-        if isinstance(candidate, dict):
-            c1_value = candidate
+    try:
+        candidate = json.loads((c1.stdout or "").strip())
+    except json.JSONDecodeError:
+        candidate = None
+    if isinstance(candidate, dict):
+        c1_value = candidate
     if c1_value is None:
         c1_text = c1_output.splitlines()
         for line in reversed(c1_text):
