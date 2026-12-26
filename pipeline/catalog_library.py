@@ -65,14 +65,30 @@ def query(database, params):
     tab = (params.get('tab') or ['all'])[0]
     state = (params.get('state') or ['all'])[0]
     q = (params.get('q') or [''])[0].strip()
+    # The search field is labelled “TMDB ID”; accept the human form users
+    # naturally paste ("TMDB 37858", "tmdb:37858", or "tmdb=37858") as
+    # the same exact-ID query as the bare number.
+    tmdb_query = re.fullmatch(r'(?i)tmdb\s*(?:[:=]\s*)?(\d+)', q)
+    if tmdb_query:
+        q = tmdb_query.group(1)
     sort = (params.get('sort') or ['landed'])[0]
     total_key = (database, tab, state, q)
+    # A catalog.todb_id link is useful for a preload row, but it is not a
+    # reason to hide a work that already owns real resources.  The old rule
+    # hid every lower work_id in a duplicate group, including the copy users
+    # actually needed to find and play.  Keep the duplicate suppression only
+    # for resource-less copies; resource-bearing works remain searchable.
     canonical_work = '''not exists (
         select 1 from catalog canonical
         join work_catalog primary_work on primary_work.work_id=canonical.todb_id
             and primary_work.kind=canonical.kind
         where canonical.tmdb_id=w.tmdb_id and canonical.kind=w.kind
           and canonical.todb_id<>w.work_id
+          and not exists (
+              select 1 from resource_state visible_resource
+              where visible_resource.tmdb=w.tmdb_id
+                and visible_resource.kind=case when w.kind='tv' then 'episode' else 'movie' end
+          )
     )'''
     where, args = [canonical_work], []
     if tab in ('movie', 'tv'):
