@@ -60,16 +60,11 @@ def tg_connect():
 
 
 def tg_tx(fn):
+    """Run one SQLite write transaction with the project-wide bounded retry policy."""
+    import tgstore
     con = tg_connect()
     try:
-        con.execute("begin immediate")
-        try:
-            out = fn(con)
-            con.execute("commit")
-            return out
-        except Exception:
-            con.execute("rollback")
-            raise
+        return tgstore._write_tx(con, fn)
     finally:
         con.close()
 
@@ -571,7 +566,7 @@ def resource_state_lock(fn):
             return fn(rel, apply=False)
         scan_lock = os.path.join(HERE, ".resource_state.lock")
         scan_fd = os.open(scan_lock, os.O_CREAT | os.O_RDWR, 0o644)
-        deadline = time.time() + 120
+        deadline = time.time() + 900
         try:
             while True:
                 try:
@@ -579,7 +574,7 @@ def resource_state_lock(fn):
                     break
                 except BlockingIOError:
                     if time.time() >= deadline:
-                        raise RuntimeError("resource_state scan/write lock is busy after 120s")
+                        raise RuntimeError("resource_state scan/write lock is busy after 900s")
                     time.sleep(2)
             return fn(rel, apply=True)
         finally:
