@@ -60,13 +60,27 @@ def tg_connect():
 
 
 def tg_tx(fn):
-    """Run one SQLite write transaction with the project-wide bounded retry policy."""
+    """Run one SQLite write transaction with layered bounded lock retries."""
     import tgstore
-    con = tg_connect()
-    try:
-        return tgstore._write_tx(con, fn)
-    finally:
-        con.close()
+    delay = 1.0
+    last = None
+    for attempt in range(12):
+        con = tg_connect()
+        try:
+            try:
+                return tgstore._write_tx(con, fn)
+            except sqlite3.OperationalError as exc:
+                last = exc
+                text = str(exc).lower()
+                if 'locked' not in text and 'busy' not in text:
+                    raise
+                if attempt >= 11:
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 2.0, 30.0)
+        finally:
+            con.close()
+    raise last or RuntimeError('SQLite write transaction failed')
 
 
 def emby_config():
