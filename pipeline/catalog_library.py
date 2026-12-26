@@ -13,6 +13,7 @@ def _join():
 
 _status_cache = {'ts': 0, 'data': {}}
 _query_cache = {}
+_total_cache = {}
 _query_cache_lock = threading.Lock()
 _QUERY_TTL = 30
 
@@ -66,6 +67,7 @@ def query(database, params):
     state = (params.get('state') or ['all'])[0]
     q = (params.get('q') or [''])[0].strip()
     sort = (params.get('sort') or ['landed'])[0]
+    total_key = (database, tab, state, q)
     canonical_work = '''not exists (
         select 1 from catalog canonical
         join work_catalog primary_work on primary_work.work_id=canonical.todb_id
@@ -100,14 +102,36 @@ def query(database, params):
         needs_status_index = state in heavy_states
         status_map = _status_index(con) if needs_status_index else None
         base = ' from work_catalog w ' + _join() + ' where ' + ' and '.join(where)
-        total = con.execute('select count(*)' + base, args).fetchone()[0]
-        sums = {
-            'all': con.execute('select count(*) from work_catalog w where ' + canonical_work).fetchone()[0],
-            'has_resource': con.execute('select count(*) from work_catalog w ' + _join() +
-                                        ' where ' + canonical_work + ' and coalesce(r.n,0)>0').fetchone()[0],
-            'no_resource': con.execute('select count(*) from work_catalog w ' + _join() +
-                                       ' where ' + canonical_work + ' and coalesce(r.n,0)=0').fetchone()[0],
-        }
+        # A normal page used to calculate all three global resource totals
+        # before fetching its first page. Those repeated aggregate joins added
+        # more than a second to every request. Calculate only the total needed
+        # by this request and expose the count for the selected state.
+        if status_map is not None:
+            total = None
+            sums = {}
+        elif state == 'all':
+            # There is no resource predicate in the unfiltered state, so the
+            # count does not need the grouped resource join.
+            count_source = ' from work_catalog w where ' + ' and '.join(where)
+            with _query_cache_lock:
+                cached_total = _total_cache.get(total_key)
+            if cached_total and now - cached_total[0] < _QUERY_TTL:
+                total = cached_total[1]
+            else:
+                total = con.execute('select count(*)' + count_source, args).fetchone()[0]
+                with _query_cache_lock:
+                    _total_cache[total_key] = (now, total)
+            sums = {'all': total} if tab == 'all' and not q else {}
+        else:
+            with _query_cache_lock:
+                cached_total = _total_cache.get(total_key)
+            if cached_total and now - cached_total[0] < _QUERY_TTL:
+                total = cached_total[1]
+            else:
+                total = con.execute('select count(*)' + base, args).fetchone()[0]
+                with _query_cache_lock:
+                    _total_cache[total_key] = (now, total)
+            sums = {state: total}
         if status_map is not None:
             for key in ('missing', 'unsynced', 'low_quality', 'multi_version', 'mixed_quality', 'probe', 'complete'):
                 sums[key] = sum(bool(status_map.get(int(row['work_id']), {}).get(key)) for row in con.execute(

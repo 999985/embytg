@@ -36,7 +36,6 @@ import catalog_infra
 import catalog_health
 import catalog_control_tower
 import catalog_library
-import catalog_todb_library
 import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
 
 PORT = 8899
@@ -530,7 +529,9 @@ class H(http.server.SimpleHTTPRequestHandler):
                     if section == 'work-library':
                         payload = catalog_library.query(DB, qs)
                     elif section == 'todb-library':
-                        payload = catalog_todb_library.query(DB, qs)
+                        # The legacy TODB-only catalogue was removed. The latest
+                        # product contract is work_catalog/work_episode only.
+                        return self.send_error(404)
                     elif section == 'library' and (qs.get('state') or [''])[0] == 'has_resource':
                         qs = dict(qs)
                         qs['tab'] = ['media']

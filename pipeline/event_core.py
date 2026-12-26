@@ -217,7 +217,9 @@ def connect(db=None):
     con = sqlite3.connect(path, timeout=60)
     con.row_factory = sqlite3.Row
     con.execute('PRAGMA foreign_keys=ON')
-    con.execute("PRAGMA busy_timeout=15000")
+    # Match sqlite3 timeout and tgstore's write policy so event writes wait
+    # through the same bounded lock window as other lifecycle writers.
+    con.execute("PRAGMA busy_timeout=60000")
     try:
         con.execute("PRAGMA journal_mode=WAL")
     except sqlite3.Error:
