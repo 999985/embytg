@@ -293,6 +293,23 @@ def _restore_db(plan, new_items=None):
     M.tg_tx(apply)
 
 
+def _stream_206_with_wait(item_id, dirs):
+    """Retry a cold Range probe while refreshing the mounted target directories."""
+    if M.stream_206(item_id):
+        return True
+    refresh_dirs = ["/Movies"]
+    for directory in dirs or []:
+        value = str(directory or "").strip().strip("/")
+        if value:
+            refresh_dirs.append("/" + value)
+    for _ in range(12):
+        M.refresh_dirs(*refresh_dirs)
+        time.sleep(10)
+        if M.stream_206(item_id):
+            return True
+    return False
+
+
 def _run_checks():
     c1 = subprocess.run([sys.executable, str(HERE / "pertitle_c1_gate.py"), "--json"], cwd=HERE, capture_output=True, text=True, timeout=240)
     c1_value = None
@@ -403,7 +420,7 @@ def apply_plan(plan):
                 item = M.wait_media_ready(str(exact[0]["Id"]))
                 if str((item.get("ProviderIds") or {}).get("Tmdb") or "") != str(plan["tmdb"]):
                     raise RuntimeError("new Emby TMDB mismatch for %s" % new_rel)
-                if not M.stream_206(str(item["Id"])):
+                if not _stream_206_with_wait(str(item["Id"]), [plan["new_dir"]]):
                     raise RuntimeError("new Emby Range did not return 206 for %s" % new_rel)
                 new_items[new_rel] = item
             if ready and len(new_items) == len(plan["rows"]):
