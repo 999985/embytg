@@ -71,6 +71,17 @@ CLOSE_GRACE_SEC = int(os.environ.get("EMBYTG_CLOSE_GRACE_SEC") or str(6 * 3600))
 HB_FRESH_SEC = int(os.environ.get("EMBYTG_HB_FRESH_SEC") or "600")
 # janitor：hb 缺失/过期且任务卡住的兜底判死时间
 STALL_SEC = int(os.environ.get("EMBYTG_STALL_SEC") or str(45 * 60))
+# SQLite 写锁的有界退避。多个 runner/reconcile/metadata 写 tg.db 时，
+# busy_timeout 只能覆盖单次等待；BEGIN IMMEDIATE 仍需在短暂竞争后重试。
+EVENT_WRITE_TRIES = int(os.environ.get("EMBYTG_EVENT_WRITE_TRIES") or "8")
+EVENT_WRITE_DELAY = float(os.environ.get("EMBYTG_EVENT_WRITE_DELAY") or "0.05")
+EVENT_WRITE_MAX_DELAY = float(os.environ.get("EMBYTG_EVENT_WRITE_MAX_DELAY") or "2.0")
+
+
+def _event_is_locked(error):
+    text = str(error).lower()
+    return ("database is locked" in text or "database is busy" in text
+            or "database table is locked" in text)
 
 
 class BadTransition(Exception):
@@ -243,9 +254,23 @@ def database(db=None):
 
 @contextlib.contextmanager
 def atomic(con):
-    """Serialize read/validate/append, keeping commit under caller control."""
+    """Serialize read/validate/append with bounded lock retry.
+
+    Nested calls keep the outer transaction and only create a savepoint.
+    A top-level BEGIN IMMEDIATE waits/retries on short SQLite write contention;
+    it never changes the state-machine or commit ownership of the caller.
+    """
     if not con.in_transaction:
-        con.execute("begin immediate")
+        delay = EVENT_WRITE_DELAY
+        for attempt in range(max(1, EVENT_WRITE_TRIES)):
+            try:
+                con.execute("begin immediate")
+                break
+            except sqlite3.OperationalError as error:
+                if not _event_is_locked(error) or attempt + 1 >= max(1, EVENT_WRITE_TRIES):
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 2, EVENT_WRITE_MAX_DELAY)
     con.execute("savepoint lifecycle")
     try:
         yield
