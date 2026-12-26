@@ -84,74 +84,84 @@ def import_index(con, pages):
     return done, pages_total
 
 
-def import_tv_structure(con, limit):
+def import_tv_structure(con, limit, workers=12):
+    """Fetch TV structures concurrently and commit them serially to SQLite."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     now = int(time.time())
-    rows = con.execute('''select w.work_id from work_catalog w left join work_metadata_sync s on s.work_id=w.work_id
+    rows = con.execute("""select w.work_id from work_catalog w left join work_metadata_sync s on s.work_id=w.work_id
         where w.kind='tv' and (s.structure_at is null or s.state='retry')
-          and coalesce(s.retry_after,0)<=?
+          and coalesce(s.retry_after,0) < ?
         order by exists(select 1 from catalog c where c.todb_id=w.work_id) desc,
                  (select count(*) from resource_state r where r.tmdb=w.tmdb_id and r.kind='episode') desc,
-                 w.work_id desc limit ?''', (now, limit)).fetchall()
-    done = errors = 0
-    for (vid,) in rows:
+                 w.work_id desc limit ?""", (now, limit)).fetchall()
+    def fetch_one(vid):
         try:
             seasons = request(f'/video/{vid}/season/all')
-            if not isinstance(seasons, list):
-                raise ValueError('season response is not a list')
+            if not isinstance(seasons, list): raise ValueError('season response is not a list')
             episodes = []
             for season in seasons:
                 number = int(season.get('season_number') or 0)
                 result = request(f'/video/{vid}/season/{number}/episode/all')
-                if not isinstance(result, list):
-                    raise ValueError(f'S{number} episode response is not a list')
+                if not isinstance(result, list): raise ValueError(f'S{number} episode response is not a list')
                 episodes.extend(result)
-            with con:
-                con.execute('delete from work_season where work_id=?', (vid,))
-                con.execute('delete from work_episode where work_id=?', (vid,))
-                stamp = int(time.time())
-                for season in seasons:
-                    con.execute('''insert or replace into work_season(season_id,work_id,season_number,
-                        episode_count,date_air,synced_at) values(?,?,?,?,?,?)''',
-                        (int(season.get('season_id') or 0), vid, int(season.get('season_number') or 0),
-                         int(season.get('episode_count') or 0), season.get('date_air') or '', stamp))
-                for episode in episodes:
-                    con.execute('''insert or replace into work_episode(episode_id,work_id,season_number,
-                        episode_number,date_air,title,parts_count) values(?,?,?,?,?,?,?)''',
-                        (int(episode.get('episode_id') or 0), vid, int(episode.get('season_number') or 0),
-                         int(episode.get('episode_number') or 0), episode.get('date_air') or '',
-                         episode.get('episode_title') or '', int(episode.get('parts_count') or 0)))
-                con.execute('update work_catalog set seasons=?,eps_total=?,updated=? where work_id=?',
-                             (len(seasons), sum(int(s.get('episode_count') or 0) for s in seasons), stamp, vid))
-                con.execute('''insert into work_metadata_sync(work_id,structure_at,state,attempts,updated)
-                    values(?,?,'complete',1,?) on conflict(work_id) do update set structure_at=excluded.structure_at,
-                    state='complete',attempts=work_metadata_sync.attempts+1,retry_after=null,error=null,updated=excluded.updated''',
-                    (vid, stamp, stamp))
-            done += 1
+            return vid, seasons, episodes, None
         except Exception as exc:
-            errors += 1
+            return vid, None, None, exc
+    done = errors = finished = 0
+    pool_size = max(1, min(int(workers), 24))
+    with ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix='todb-struct') as pool:
+        futures = [pool.submit(fetch_one, int(vid)) for (vid,) in rows]
+        for future in as_completed(futures):
+            vid, seasons, episodes, error = future.result()
+            finished += 1
             stamp = int(time.time())
-            with con:
-                con.execute('''insert into work_metadata_sync(work_id,state,attempts,retry_after,error,updated)
-                    values(?,'retry',1,?,?,?) on conflict(work_id) do update set state='retry',
-                    attempts=work_metadata_sync.attempts+1,retry_after=excluded.retry_after,
-                    error=excluded.error,updated=excluded.updated''',
-                    (vid, stamp + min(86400, 300 * 2 ** min(errors, 8)), str(exc)[:240], stamp))
-        if (done + errors) % 25 == 0 or done + errors == len(rows):
-            print(f'structure done={done} retry={errors} batch={done+errors}/{len(rows)}', flush=True)
+            if error is not None:
+                errors += 1
+                with con:
+                    con.execute("""insert into work_metadata_sync(work_id,state,attempts,retry_after,error,updated)
+                        values(?,'retry',1,?,?,?) on conflict(work_id) do update set state='retry',
+                        attempts=work_metadata_sync.attempts+1,retry_after=excluded.retry_after,
+                        error=excluded.error,updated=excluded.updated""",
+                        (vid, stamp + min(86400, 300 * 2 ** min(errors, 8)), str(error)[:240], stamp))
+            else:
+                with con:
+                    con.execute('delete from work_season where work_id=?', (vid,))
+                    con.execute('delete from work_episode where work_id=?', (vid,))
+                    for season in seasons:
+                        con.execute("""insert or replace into work_season(season_id,work_id,season_number,
+                            episode_count,date_air,synced_at) values(?,?,?,?,?,?)""",
+                            (int(season.get('season_id') or 0), vid, int(season.get('season_number') or 0),
+                             int(season.get('episode_count') or 0), season.get('date_air') or '', stamp))
+                    for episode in episodes:
+                        con.execute("""insert or replace into work_episode(episode_id,work_id,season_number,
+                            episode_number,date_air,title,parts_count) values(?,?,?,?,?,?,?)""",
+                            (int(episode.get('episode_id') or 0), vid, int(episode.get('season_number') or 0),
+                             int(episode.get('episode_number') or 0), episode.get('date_air') or '',
+                             episode.get('episode_title') or '', int(episode.get('parts_count') or 0)))
+                    con.execute('update work_catalog set seasons=?,eps_total=?,updated=? where work_id=?',
+                                 (len(seasons), sum(int(s.get('episode_count') or 0) for s in seasons), stamp, vid))
+                    con.execute("""insert into work_metadata_sync(work_id,structure_at,state,attempts,updated)
+                        values(?,?,'complete',1,?) on conflict(work_id) do update set structure_at=excluded.structure_at,
+                        state='complete',attempts=work_metadata_sync.attempts+1,retry_after=null,error=null,updated=excluded.updated""",
+                        (vid, stamp, stamp))
+                done += 1
+            if finished % 100 == 0 or finished == len(rows):
+                print(f'structure done={done} retry={errors} batch={finished}/{len(rows)} workers={pool_size}', flush=True)
     return done, errors, len(rows)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--index-pages', type=int, default=100)
-    parser.add_argument('--tv-limit', type=int, default=300)
+    parser.add_argument('--tv-limit', type=int, default=2000)
+    parser.add_argument('--workers', type=int, default=12)
     parser.add_argument('--once', action='store_true')
     args = parser.parse_args()
     con = sqlite3.connect(DB, timeout=30)
     con.execute('pragma journal_mode=WAL')
     ensure(con)
     index_done, index_total = import_index(con, args.index_pages)
-    tv_done, tv_retry, tv_total = import_tv_structure(con, max(1, args.tv_limit))
+    tv_done, tv_retry, tv_total = import_tv_structure(con, max(1, args.tv_limit), max(1, args.workers))
     print(json.dumps({'index_rows': index_done, 'index_pages_total': index_total,
                       'tv_structure_done': tv_done, 'tv_structure_retry': tv_retry,
                       'tv_structure_batch': tv_total}, ensure_ascii=False), flush=True)

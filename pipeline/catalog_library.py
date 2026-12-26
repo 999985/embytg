@@ -24,7 +24,6 @@ def _status_index(con):
     expected = {}
     for r in con.execute("select work_id,season_number,episode_number from work_episode where season_number>0 and episode_number>0"):
         expected.setdefault(int(r['work_id']), set()).add((int(r['season_number']), int(r['episode_number'])))
-    tmdb_to_work = {int(r['tmdb_id']): int(r['work_id']) for r in con.execute("select work_id,tmdb_id from work_catalog where tmdb_id>0")}
     resources = {}
     for r in con.execute("select tmdb,kind,rel,size,width,height,dur_sec,emby_at from resource_state where tmdb>0"):
         resources.setdefault((int(r['tmdb']), 'tv' if r['kind']=='episode' else 'movie'), []).append(r)
@@ -106,6 +105,7 @@ def query(database, params):
         # before fetching its first page. Those repeated aggregate joins added
         # more than a second to every request. Calculate only the total needed
         # by this request and expose the count for the selected state.
+        state_work_ids = None
         if status_map is not None:
             total = None
             sums = {}
@@ -133,13 +133,30 @@ def query(database, params):
                     _total_cache[total_key] = (now, total)
             sums = {state: total}
         if status_map is not None:
-            for key in ('missing', 'unsynced', 'low_quality', 'multi_version', 'mixed_quality', 'probe', 'complete'):
-                sums[key] = sum(bool(status_map.get(int(row['work_id']), {}).get(key)) for row in con.execute(
-                    'select w.work_id from work_catalog w where ' + canonical_work))
-        if status_map is not None and state in heavy_states:
-            where_state = state
-        else:
-            where_state = ''
+            state_keys = ('missing', 'unsynced', 'low_quality', 'multi_version',
+                          'mixed_quality', 'probe', 'complete')
+            sums.update({key: 0 for key in state_keys})
+            canonical_ids = con.execute(
+                'select w.work_id from work_catalog w where ' + canonical_work
+            ).fetchall()
+            state_work_ids = []
+            for row in canonical_ids:
+                work_id = int(row['work_id'])
+                flags = status_map.get(work_id, {})
+                for key in state_keys:
+                    sums[key] += bool(flags.get(key))
+                if flags.get(state):
+                    state_work_ids.append((work_id,))
+            # The status index is computed in Python because it combines
+            # episode expectations with media probes. Materialize only the
+            # selected work IDs in a connection-local temp table so the final
+            # SQL fetches one page instead of loading the whole catalogue.
+            con.execute('create temp table _catalog_state_ids(work_id integer primary key)')
+            con.executemany('insert into _catalog_state_ids(work_id) values (?)', state_work_ids)
+            where.append('w.work_id in (select work_id from _catalog_state_ids)')
+            base = ' from work_catalog w ' + _join() + ' where ' + ' and '.join(where)
+            total = con.execute('select count(*)' + base, args).fetchone()[0]
+        where_state = ''
         row_limit = 1000000 if where_state else size
         row_offset = 0 if where_state else page * size
         rows = con.execute('''select w.work_id,w.kind,w.title,w.orig_title,w.date,
