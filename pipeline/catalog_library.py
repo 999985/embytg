@@ -92,7 +92,13 @@ def query(database, params):
     con = sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=10)
     con.row_factory = sqlite3.Row
     try:
-        status_map = _status_index(con)
+        # Building this index walks the complete episode and resource tables.
+        # Keep the normal catalogue page fast and build it only when the user
+        # explicitly asks for a resource-state filter.
+        heavy_states = {'missing', 'unsynced', 'low_quality', 'multi_version',
+                        'mixed_quality', 'probe', 'complete'}
+        needs_status_index = state in heavy_states
+        status_map = _status_index(con) if needs_status_index else None
         base = ' from work_catalog w ' + _join() + ' where ' + ' and '.join(where)
         total = con.execute('select count(*)' + base, args).fetchone()[0]
         sums = {
@@ -102,10 +108,11 @@ def query(database, params):
             'no_resource': con.execute('select count(*) from work_catalog w ' + _join() +
                                        ' where ' + canonical_work + ' and coalesce(r.n,0)=0').fetchone()[0],
         }
-        for key in ('missing', 'unsynced', 'low_quality', 'multi_version', 'mixed_quality', 'probe', 'complete'):
-            sums[key] = sum(bool(status_map.get(int(row['work_id']), {}).get(key)) for row in con.execute(
-                'select w.work_id from work_catalog w where ' + canonical_work))
-        if state in sums and state not in ('all','has_resource','no_resource'):
+        if status_map is not None:
+            for key in ('missing', 'unsynced', 'low_quality', 'multi_version', 'mixed_quality', 'probe', 'complete'):
+                sums[key] = sum(bool(status_map.get(int(row['work_id']), {}).get(key)) for row in con.execute(
+                    'select w.work_id from work_catalog w where ' + canonical_work))
+        if status_map is not None and state in heavy_states:
             where_state = state
         else:
             where_state = ''
