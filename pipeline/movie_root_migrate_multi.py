@@ -15,6 +15,8 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -293,9 +295,35 @@ def _restore_db(plan, new_items=None):
     M.tg_tx(apply)
 
 
-def _stream_206_with_wait(item_id, dirs):
+def stream_206_explicit(item_id, media_source_id):
+    """Probe one exact Emby media source with a Range request."""
+    base, token = M.emby_config()
+    params = urllib.parse.urlencode({
+        "static": "true",
+        "MediaSourceId": str(media_source_id),
+        "api_key": token,
+    })
+    url = "%s/Videos/%s/stream?%s" % (
+        base,
+        urllib.parse.quote(str(item_id)),
+        params,
+    )
+    request = urllib.request.Request(
+        url,
+        headers={"Range": "bytes=0-1023", "X-Emby-Token": token},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            response.read(64)
+            return response.status == 206
+    except Exception:
+        return False
+
+
+def _stream_206_with_wait(item_id, dirs, probe=None):
     """Retry a cold Range probe while refreshing the mounted target directories."""
-    if M.stream_206(item_id):
+    probe = probe or (lambda: M.stream_206(item_id))
+    if probe():
         return True
     refresh_dirs = ["/Movies"]
     for directory in dirs or []:
@@ -305,9 +333,27 @@ def _stream_206_with_wait(item_id, dirs):
     for _ in range(12):
         M.refresh_dirs(*refresh_dirs)
         time.sleep(10)
-        if M.stream_206(item_id):
+        if probe():
             return True
     return False
+
+
+def _stream_206_for_item(item, dirs):
+    """Use the media source whose path exactly matches the Emby item path."""
+    item_id = str(item.get("Id") or "")
+    item_path = str(item.get("Path") or "")
+    matches = [
+        source for source in (item.get("MediaSources") or [])
+        if str(source.get("Path") or "") == item_path and source.get("Id")
+    ]
+    if len(matches) != 1 or not item_id:
+        return False
+    source_id = str(matches[0]["Id"])
+    return _stream_206_with_wait(
+        item_id,
+        dirs,
+        probe=lambda: stream_206_explicit(item_id, source_id),
+    )
 
 
 def _run_checks():
@@ -420,7 +466,7 @@ def apply_plan(plan):
                 item = M.wait_media_ready(str(exact[0]["Id"]))
                 if str((item.get("ProviderIds") or {}).get("Tmdb") or "") != str(plan["tmdb"]):
                     raise RuntimeError("new Emby TMDB mismatch for %s" % new_rel)
-                if not _stream_206_with_wait(str(item["Id"]), [plan["new_dir"]]):
+                if not _stream_206_for_item(item, [plan["new_dir"]]):
                     raise RuntimeError("new Emby Range did not return 206 for %s" % new_rel)
                 new_items[new_rel] = item
             if ready and len(new_items) == len(plan["rows"]):
