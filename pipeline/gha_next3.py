@@ -4308,7 +4308,19 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
             # 只有在「有源确实答过、并且答的是没有」时才落集级冷却。
             _all_err = (int(_st_stats.get("errors") or 0)
                         >= max(1, int(_st_stats.get("sources") or 0)))
-            if (str(why2 or "").startswith("no_valid_source") and _all_err
+            # A parked source was not queried this round. Treat an all-parked
+            # set like temporary source unavailability; counting parked sources
+            # in sources while excluding them from errors used to turn this
+            # case into a false six-hour no-source cooldown.
+            _src_total = int(_st_stats.get("sources") or 0)
+            _parked = int(_st_stats.get("parked_skip") or 0)
+            _errors = int(_st_stats.get("errors") or 0)
+            _listed = int(_st_stats.get("listed") or 0)
+            _empty = int(_st_stats.get("empty") or 0)
+            _all_unavailable = (_src_total > 0 and _listed == 0 and _empty == 0
+                                and _errors + _parked >= _src_total)
+            if (str(why2 or "").startswith("no_valid_source")
+                    and (_all_err or _all_unavailable)
                     and not _is_policy_skip):
                 # 2026-12-13（E557）：原来这里「不落集级冷却」= 零退避，
                 # 于是源站一抖，同一集被下一条 lane 立刻重撞（今日 aaa 25s 超时
@@ -4323,7 +4335,7 @@ def try_fill(item, available_labels, leased, min_bytes, max_bytes, run_id,
                         pass
                 print("fill: 全部源本轮失败/坏应答（非缺片），短退避 %.0f 分钟 %s S%dE%d（%d/%d）"
                       % (SOFT_FAIL_COOL_MIN, item.get("series"), _season, ep,
-                         int(_st_stats.get("errors") or 0), int(_st_stats.get("sources") or 0)),
+                         _errors, _src_total),
                       file=sys.stderr, flush=True)
                 continue
             # 2026-11-28（E234）：**「列集成功但候选被过滤」≠「源说没有这一集」。**
