@@ -93,7 +93,10 @@ def candidates(database):
         if item['state'] in (1,2):
             add(name,'读回失败' if item['state']==2 else '尚未读回','verify',key,'#health')
         elif item['difference']==3:
-            add(name,'仅 Emby 存在','manual',key,'#health?tab=extra','请核对路径')
+            # Emby-only entries are observation data. They are excluded from
+            # the administrator queue because no safe delete or path decision
+            # can be inferred automatically.
+            continue
         elif not item['tmdb'] and not IDN.is_no_tmdb(item.get('note')):
             with closing(health.reader(database)) as source:
                 row = source.execute('select kind,lib,rel,size,landed_at,note from resource_state where rel=?',(item['rel'],)).fetchone()
