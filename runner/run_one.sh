@@ -461,11 +461,14 @@ for L in $LANES_ORDER; do
   JOB="$WORK/job.json"
   mkdir -p "$WORK"
   MAX_ATTEMPTS=8
-  [ "$L" = "new" ] && MAX_ATTEMPTS=30
-  [ "$L" = "new2" ] && MAX_ATTEMPTS=30
-  [ "$L" = "new3" ] && MAX_ATTEMPTS=30
-  [ "$L" = "new4" ] && MAX_ATTEMPTS=30
-  [ "$L" = "new5" ] && MAX_ATTEMPTS=30
+  # New-series discovery is a slow source search. Keep its per-round budget
+  # small so a discovery scan cannot hold a TG session while fill waits for it;
+  # fill remains at 120 bounded attempts and gets the next round quickly.
+  [ "$L" = "new" ] && MAX_ATTEMPTS="${EMBYTG_NEW_MAX_ATTEMPTS:-8}"
+  [ "$L" = "new2" ] && MAX_ATTEMPTS="${EMBYTG_NEW_MAX_ATTEMPTS:-8}"
+  [ "$L" = "new3" ] && MAX_ATTEMPTS="${EMBYTG_NEW_MAX_ATTEMPTS:-8}"
+  [ "$L" = "new4" ] && MAX_ATTEMPTS="${EMBYTG_NEW_MAX_ATTEMPTS:-8}"
+  [ "$L" = "new5" ] && MAX_ATTEMPTS="${EMBYTG_NEW_MAX_ATTEMPTS:-8}"
   [ "$L" = "fill" ] && MAX_ATTEMPTS="${EMBYTG_FILL_MAX_ATTEMPTS:-120}"
   if [ "$SLOT" = "2" ] && [ "$L" = "fill" ]; then
     # Slot2 is rate-limited to 0.15GB uploads; scanning the regular 0.25GB
@@ -604,6 +607,14 @@ PYKEEP
       # runner and repeatedly pay startup/SSH/scan costs without increasing
       # throughput.
       log "SCAN_PENDING lane=$L reason=$REASON; short retry"
+      # Fill is the primary lane.  Once its bounded sweep is still pending,
+      # continuing into upgrade/new in this same round lets long source scans
+      # occupy the shared source selectors while fill has not had a chance to
+      # retry.  End this round and let runner_loop retry fill shortly.
+      if [ "$L" = "fill" ]; then
+        log "SCAN_PENDING_FILL_STOP remaining_lanes_skipped=1"
+        break
+      fi
       ;;
     session_too_slow|source_budget|worker_probation)
       # Expected back-pressure states.  They mean this slot should retry

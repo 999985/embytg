@@ -203,7 +203,12 @@ def main():
         row["last_result"] = a.result
         row["last_attempt"] = int(time.time())
         if a.result in ("no_job", "empty_queue", "no_queue"):
-            cooldown = {"new": 600, "fill": 900, "upgrade": 600}.get(a.lane, 600)
+            # Fill is the correctness lane.  A bounded scan can return no_job
+            # after source/candidate filtering while thousands of true gaps
+            # remain; waiting 15 minutes starves the data plane.  Retry fill
+            # after two minutes and let the existing selector locks/backoff
+            # protect the control plane.
+            cooldown = {"new": 600, "fill": 120, "upgrade": 600}.get(a.lane, 600)
             row["backoff_until"] = int(time.time()) + cooldown
         elif a.result == "done":
             row["last_success"] = int(time.time())
