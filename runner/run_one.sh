@@ -12,6 +12,13 @@ SYSTEM_LANE="${RUNNER_LANE:-}"
 WORKER_ID="${EMBYTG_WORKER:-slot$SLOT}"
 FAIR_WINDOW="$BASE/fair_window.sh"
 [ -f "$FAIR_WINDOW" ] && . "$FAIR_WINDOW"
+# 2026-12-27 E707：部分 BASE（新节点/最小测试 BASE）没有 fair_window.sh，缺函数会让
+# set -u 在领活前直接 rc=1 → unit Restart=always 45s 崩溃循环（E383 同款）。缺文件按无标记降级。
+if ! command -v fair_window_state_path >/dev/null 2>&1; then
+  fair_window_state_path() { printf '%s/run/fair-fill-slot%s.pending' "$1" "$2"; }
+fi
+command -v fair_window_consume_new >/dev/null 2>&1 || fair_window_consume_new() { return 0; }
+command -v fair_window_mark_fill >/dev/null 2>&1 || fair_window_mark_fill() { return 0; }
 FAIR_WINDOW_STATE="$(fair_window_state_path "$BASE" "$SLOT")"
 # Finish reconciliation runs in a background worker by default.  Set
 # TG_FINISH_ASYNC=0 only for a deliberate legacy synchronous recovery run.
@@ -115,6 +122,7 @@ flock -n 9 || { echo "runner slot $SLOT already active"; exit 0; }
 
 # 2026-11-14（E082）：自动判定「是否在控制面本机运行」。
 # 是 → ssh_o 直接本地执行，消除 SSH 失败吞错的僵尸 claim。
+ORACLE_HOST="${ORACLE_HOST:-}"
 _my_ips="$(hostname -I 2>/dev/null) $(hostname -f 2>/dev/null) $(hostname 2>/dev/null)"
 case " $_my_ips " in
   *" $ORACLE_HOST "*) export EMBYTG_LOCAL_CONTROL=1 ;;

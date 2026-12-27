@@ -26,6 +26,9 @@ PLAYBACK_GATE = HERE / "playback_upload_gate.py"
 RUN_LOCK = Path("/run/embytg-movie-root-batch.lock")
 LOG = HERE / "logs" / "movie_root_batch_runner.jsonl"
 RETRY_COOLDOWN_SEC = 3600
+# 2026-12-27 E707: 单部迁移失败不再打死整批/定时器——失败 rel 由 recent_rel_block 冷却 1h，
+# 继续下一部；连续 N 部失败才停（防整站故障热循环）。
+MAX_CONSECUTIVE_FAILURES = int(os.environ.get("EMBYTG_MOVIE_MAX_CONSECUTIVE_FAILURES", "3"))
 
 
 def load_migrator():
@@ -453,6 +456,7 @@ def main():
             env.pop("EMBYTG_MOVIE_BATCH_DB_BACKUP", None)
         successes = 0
         waits = 0
+        failures = 0
         preflight_proc = None
         preflight_rel = ""
         while successes < args.max_items:
@@ -478,6 +482,7 @@ def main():
             if result == "success":
                 successes += 1
                 waits = 0
+                failures = 0
                 if successes < args.max_items:
                     time.sleep(max(0, args.sleep_sec))
                 continue
@@ -488,8 +493,14 @@ def main():
                 waits += 1
                 time.sleep(max(5, args.wait_sec))
                 continue
-            write_log("stopped", successes=successes, reason="migration_failed")
-            return 1
+            failures += 1
+            write_log("failure_isolated", successes=successes, failures=failures,
+                      max_consecutive=MAX_CONSECUTIVE_FAILURES, rel=rows[0].get("rel"))
+            if failures >= MAX_CONSECUTIVE_FAILURES:
+                write_log("stopped", successes=successes, reason="migration_failed")
+                return 1
+            time.sleep(max(0, args.sleep_sec))
+            continue
         write_log("max_items_reached", successes=successes)
         return 0
     finally:
