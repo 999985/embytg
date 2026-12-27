@@ -1078,7 +1078,14 @@ def _yield_band(rec, cap):
     """
     ok = int(rec.get("ok") or 0)
     if ok > 0:
-        return max(cap, ok * YIELD_REQ_PER_EP)
+        # A source that has already produced media must retain a small
+        # recovery window after its penalized cap.  Without this headroom,
+        # day >= cap permanently excludes the source for the rest of the
+        # day, so the failure penalty prevents the successful source from
+        # proving recovery (same-day self-lock).
+        day = int(rec.get("day") or 0)
+        headroom = max(1, int(YIELD_REQ_PER_EP))
+        return max(int(cap), day + headroom, ok * YIELD_REQ_PER_EP)
     return min(cap, ZERO_YIELD_PROBE)
 
 
