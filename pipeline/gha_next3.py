@@ -700,15 +700,26 @@ def sweep_key(item):
 def fill_batches(items, limit, hot, resident, forced=()):
     limit = max(1, limit)
     forced = set(forced or ())
+    # Build each series' batches first, then interleave one batch per series.
+    # This prevents a long-running series from consuming the whole bounded scan.
+    per_series = []
     for item in items:
         kept = item_keep_eps(item, resident)
         episodes = sorted({int(ep) for ep in item.get('missing') or []}, reverse=True)
         pending = [ep for ep in episodes if ep in kept or f"{item.get('tmdb')}:{item.get('season')}:{ep}" in forced or not ep_cooled(hot, item, item['season'], ep)]
         pending.sort(key=lambda ep: ep not in kept)
+        batches = []
         for offset in range(0, len(pending), limit):
             batch = pending[offset:offset + limit]
-            yield dict(item, missing=batch, _partial_season=len(batch) < len(episodes),
-                       _forced_fill=any(f"{item.get('tmdb')}:{item.get('season')}:{ep}" in forced for ep in batch))
+            batches.append(dict(item, missing=batch,
+                                _partial_season=len(batch) < len(episodes),
+                                _forced_fill=any(f"{item.get('tmdb')}:{item.get('season')}:{ep}" in forced for ep in batch)))
+        if batches:
+            per_series.append(batches)
+    for round_index in range(max((len(batches) for batches in per_series), default=0)):
+        for batches in per_series:
+            if round_index < len(batches):
+                yield batches[round_index]
 
 
 SIZE_HINT_DB = os.environ.get("EMBYTG_SIZE_HINT_DB") or os.path.join(HERE, ".size_hint.db")
