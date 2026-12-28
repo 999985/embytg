@@ -367,6 +367,10 @@ def main():
     _all_rows = []
     for path in lane_logs():
         _all_rows.extend(parse_log(path, 0))
+    # 多份 lane 日志合并后必须按时间排序：runner-N 目录里可能残留别的 slot 的
+    # 历史行（如 runner-4/logs/runner.log 里有 slot3 旧行），文件顺序会把
+    # 旧失败排在最新 DONE 之后 → failed_since_done 永远清不掉。
+    _all_rows.sort(key=lambda r: r[0])
     _rows = [r for r in _all_rows if r[0] >= since]
     lanes = summarize(_rows, _remote, order_rows=_all_rows)
 

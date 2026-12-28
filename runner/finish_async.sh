@@ -45,10 +45,18 @@ for attempt in 1 2; do
   fi
   [ "$attempt" -eq 1 ] && sleep 30
 done
-if [ "$ok" != "1" ]; then echo "BACKGROUND_FINISH_FAILED run=$RUN_KEY" >>"$LOG"; touch "$WORK/finish.failed"; exit 1; fi
+if [ "$ok" != "1" ]; then
+  echo "BACKGROUND_FINISH_FAILED run=$RUN_KEY" >>"$LOG"
+  # E###：后台收尾的终态必须写回 runner.log —— client_probe 只认那里的
+  # `DONE` / `FINISH failed`，否则 done 恒 0、failed_since_done 永不清零
+  # （2026-12-25 起 TG_FINISH_ASYNC=1 后 slot 明明在落片仍反复 claim_no_done）。
+  printf '%s [slot%s] FINISH failed background run=%s\n' "$(date '+%F %T')" "${FAIR_SLOT:-?}" "$RUN_KEY" >>"$BASE/logs/runner.log"
+  touch "$WORK/finish.failed"; exit 1
+fi
 if [ -n "$TARGET_REL" ]; then remote "cd '$PIPELINE_DIR' && python3 platform_ops.py report '$RUN_KEY' uploaded '$TARGET_REL'" >>"$LOG" 2>&1 || true; fi
 if [ -n "$FAIR_SLOT" ] && [ -n "$FAIR_WINDOW" ] && [ -f "$FAIR_WINDOW" ]; then
   fair_window_mark_fill "$BASE" "$FAIR_SLOT" "$(printf '%s' "$RUN_KEY" | sed -n 's/.*slot[0-9][0-9]*-\([^ -]*\).*/\1/p')" || true
 fi
 touch "$WORK/finish.done"
 echo "BACKGROUND_FINISH_DONE run=$RUN_KEY" >>"$LOG"
+printf '%s [slot%s] DONE background run=%s %s\n' "$(date '+%F %T')" "${FAIR_SLOT:-?}" "$RUN_KEY" "$(tail -c 400 "$LOG" | tr '\n' ' ')" >>"$BASE/logs/runner.log"

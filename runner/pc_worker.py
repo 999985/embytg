@@ -228,7 +228,7 @@ async def main():
             # send_file 的**响应**解析不了，但消息通常已经落到频道里。
             # 盲目重试 = 同一区段再传一份（频道里两份字节、台账只认一份）。
             # 所以不重试，先回查频道：同名同大小且在最近 30 分钟内 → 认这条。
-            _mid = await _recover_sent(peer, a.name, a.length)
+            _mid = await _recover_sent(c, peer, a.name, a.length)
             if _mid:
                 print("MSG=%d" % _mid, flush=True)
                 break
