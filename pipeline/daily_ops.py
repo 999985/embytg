@@ -652,11 +652,18 @@ def movie_dup_key(path):
     return key, ql
 
 
-def teldrive_manage_verdict(disc, pend, ageh, trash):
-    """6.58 teldrive 管理会话判据：近 48h 无 River 丢弃 且 deletion_pending 最老 <48h。"""
-    ok = disc == 0 and ageh < 48
-    if ok:
+def teldrive_manage_verdict(disc, pend, ageh, trash, done_after_disc=False):
+    """6.58 teldrive 管理会话判据：近 48h 无 River 丢弃 且 deletion_pending 最老 <48h。
+
+    2026-12-28 修：重登后 48h 内仍残留旧的 discarded 行，判据会假红两天。
+    若最新一条 completed 清理任务晚于最新一条 discarded（done_after_disc），视为已恢复。
+    """
+    ok = ageh < 48 and (disc == 0 or done_after_disc)
+    if ok and disc == 0:
         msg = ("48h 丢弃 %d 条；deletion_pending %d（最老 %dh）；trashed %d"
+               % (disc, pend, ageh, trash))
+    elif ok:
+        msg = ("48h 丢弃 %d 条但之后已有成功清理；deletion_pending %d（最老 %dh）；trashed %d"
                % (disc, pend, ageh, trash))
     else:
         msg = ("River 丢弃 %d 条/48h，deletion_pending %d（最老 %dh），trashed %d → "
@@ -2346,14 +2353,21 @@ select count(*) from tree
                 "(select count(*) from files where status='deletion_pending'), "
                 "(select coalesce(max(extract(epoch from (now()-updated_at))/3600),0)::int "
                 "from files where status='deletion_pending'), "
-                "(select count(*) from files where status='trashed');")
+                "(select count(*) from files where status='trashed'), "
+                "(select coalesce((select max(finalized_at) from river_job where state='completed' "
+                "and kind in ('teldrive_purge_pending_files','teldrive_cleanup_uploads',"
+                "'teldrive_cleanup_orphaned_telegram_parts') and created_at > now() - interval '48 hours') > "
+                "(select max(finalized_at) from river_job where state='discarded' "
+                "and kind in ('teldrive_purge_pending_files','teldrive_cleanup_uploads',"
+                "'teldrive_cleanup_orphaned_telegram_parts') and created_at > now() - interval '48 hours'), false));")
         _r58 = subprocess.run(["docker", "exec", "teldrive-postgres", "psql", "-U", "teldrive",
                                "-d", "teldrive", "-t", "-A", "-F", "|", "-c", _q58],
                               capture_output=True, text=True, timeout=60)
         _p58 = (_r58.stdout or "").strip().split("|")
-        if len(_p58) == 4:
+        if len(_p58) == 5:
             _ok58, _msg58 = teldrive_manage_verdict(
-                int(_p58[0]), int(_p58[1]), int(_p58[2]), int(_p58[3]))
+                int(_p58[0]), int(_p58[1]), int(_p58[2]), int(_p58[3]),
+                done_after_disc=(_p58[4] == "t"))
             line(_ok58, "管理会话", _msg58)
         else:
             line(None, "管理会话", "psql 无输出")
