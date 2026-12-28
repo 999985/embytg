@@ -35,7 +35,7 @@ LOG = os.environ.get("EMBYTG_BACKUP_PRUNE_LOG",
 KEEP_NEWEST = int(os.environ.get("BACKUP_PRUNE_KEEP_NEWEST", "3"))
 KEEP_MIN = int(os.environ.get("BACKUP_PRUNE_KEEP_MIN", "2"))
 RECENT_H = float(os.environ.get("BACKUP_PRUNE_RECENT_H", "2"))
-CAP_GB = float(os.environ.get("BACKUP_PRUNE_CAP_GB", "4.0"))
+CAP_GB = float(os.environ.get("BACKUP_PRUNE_CAP_GB", "2.0"))
 SNAP_FILES = ("tg.db.before", "tg.db")
 APPLY = "--apply" in sys.argv
 # 2026-12-23：dev 快照把库放在 <dir>/db/tg.db（子目录），旧逻辑只看顶层 →
