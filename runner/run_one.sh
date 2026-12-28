@@ -745,7 +745,33 @@ if [ "${TG_RESUME_SCAN_MODE:-strict}" = "skip" ]; then
   RESUME_ARGS="--resume --skip-resume-scan"
   log "RESUME_SCAN_SKIP name=$MEDIA_NAME (bot session, fresh name)"
 fi
-ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' downloading" >>"$WORK/next.err" 2>&1 || exit 1
+# Lifecycle can race with claim cleanup (especially external ready_fill/old selectors).
+# A clear Inactive run must stop before download; otherwise the same _keep file is
+# reclaimed in a tight loop and wastes a whole slot.
+REPORT_DOWNLOADING_OUT=""
+if ! REPORT_DOWNLOADING_OUT=$(ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' downloading" 2>&1); then
+  printf '%s\\n' "$REPORT_DOWNLOADING_OUT" >>"$WORK/next.err"
+  if printf '%s' "$REPORT_DOWNLOADING_OUT" | grep -Eqi 'Inactive run|BadTransition'; then
+    log "INACTIVE_RUN run=$RUN_KEY name=$MEDIA_NAME"
+    # Keep one retry for a transient lifecycle race. If the same bytes hit
+    # the same inactive-run condition twice, use existing KEEP_DROP policy.
+    _inactive_key=$(printf '%s\\t%s\\n' "$MEDIA_NAME" "$HAVE_SIZE" | sha256sum | awk '{print $1}')
+    _inactive_mark="$BASE/run/.inactive_keep.$_inactive_key"
+    mkdir -p "$BASE/run"
+    if [ -n "$MEDIA_NAME" ] && [ -f "$KEEP_DIR/$MEDIA_NAME" ] && [ -f "$_inactive_mark" ]; then
+      rm -f -- "$KEEP_DIR/$MEDIA_NAME" "$_inactive_mark"
+      log "KEEP_DROP name=$MEDIA_NAME (same bytes inactive-run twice)"
+    elif [ -n "$MEDIA_NAME" ] && [ -f "$KEEP_DIR/$MEDIA_NAME" ]; then
+      : >"$_inactive_mark"
+      log "KEEP_INACTIVE_BACKOFF name=$MEDIA_NAME (first inactive-run)"
+    fi
+    cancel_claim inactive_run
+    CLAIM_ACTIVE=0
+    exit 0
+  fi
+  log "PLATFORM_FAILED_REPORT downloading; proceeding"
+fi
+
 timeout "$TG_DOWNLOAD_TIMEOUT" "$VENV" "$BASE/gha_download.py" --job "$JOB" --out-dir "$MEDIA_DIR" $RESUME_ARGS --chunk-mib 128 >"$WORK/download.log" 2>&1
 DOWNLOAD_RC=$?
 if [ "$DOWNLOAD_RC" -ne 0 ]; then
