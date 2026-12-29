@@ -285,6 +285,7 @@ if [ "$SLOT" = "1" ]; then
     fi
     log "RESUME_FINISH $CLAIM_RUN lane=$CLAIM_LANE"
     FINISH_OK=0
+    FINISH_RC=0
     mkdir -p "$BASE/work/$CLAIM_RUN"
     # 2026-11-15：**收尾重试必须有上限。**
     # 原来失败就 exit 1 + 保留 claim，靠 systemd/timer 再拉起来重跑 —— 于是
@@ -310,13 +311,35 @@ if [ "$SLOT" = "1" ]; then
     : >"$BASE/work/$CLAIM_RUN/resume.log"
     for attempt in 1 2; do
       printf '\n=== resume finish attempt %s ===\n' "$attempt" >>"$BASE/work/$CLAIM_RUN/resume.log"
-      if ssh_o "cd /opt/embytg/pipeline && timeout 3600 python3 gha_finish.py --run-id '$CLAIM_RUN' --manifest '$MANIFEST'" >>"$BASE/work/$CLAIM_RUN/resume.log" 2>&1; then
+      ssh_o "cd /opt/embytg/pipeline && timeout 3600 python3 gha_finish.py --run-id '$CLAIM_RUN' --manifest '$MANIFEST'" >>"$BASE/work/$CLAIM_RUN/resume.log" 2>&1
+      FINISH_RC=$?
+      if [ "$FINISH_RC" -eq 0 ]; then
         FINISH_OK=1
         break
       fi
-      log "RESUME_FINISH attempt $attempt failed; see $BASE/work/$CLAIM_RUN/resume.log"
+      [ "$FINISH_RC" -eq 43 ] && break
+      [ "$FINISH_RC" -eq 44 ] && break
+      log "RESUME_FINISH attempt $attempt failed (rc=$FINISH_RC); see $BASE/work/$CLAIM_RUN/resume.log"
       [ "$attempt" -eq 1 ] && sleep 30
     done
+    if [ "$FINISH_OK" != "1" ] && [ "$FINISH_RC" -eq 43 ]; then
+      log "RESUME_REJECT_PERMANENT $CLAIM_RUN (deterministic finish rejection; no retry)"
+      policy note --lane "$(policy_lane "$CLAIM_LANE")" --result failed
+      cancel_claim quality_reject || true
+      CLAIM_ACTIVE=0
+      rm -rf -- "$MEDIA_DIR"
+      exit 0
+    fi
+    if [ "$FINISH_OK" != "1" ] && [ "$FINISH_RC" -eq 44 ]; then
+      log "RESUME_REGISTRATION_CONFLICT $CLAIM_RUN (deterministic owner mismatch; bytes preserved)"
+      policy note --lane "$(policy_lane "$CLAIM_LANE")" --result failed
+      cancel_claim registration_conflict || true
+      ROUND_RESULT=ok
+      ROUND_REASON=registration_conflict
+      CLAIM_ACTIVE=0
+      rm -rf -- "$MEDIA_DIR"
+      exit 0
+    fi
     if [ "$FINISH_OK" = "1" ]; then
       policy note --lane "$(policy_lane "$CLAIM_LANE")" --result done
       log "RESUME_FINISH DONE $CLAIM_RUN"
@@ -969,15 +992,36 @@ fi
 
 : >"$WORK/finish.log"
 FINISH_OK=0
+FINISH_RC=0
 for attempt in 1 2; do
   printf '\n=== finish attempt %s ===\n' "$attempt" >>"$WORK/finish.log"
-  if ssh_o "cd /opt/embytg/pipeline && timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest /opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >>"$WORK/finish.log" 2>&1; then
+  ssh_o "cd /opt/embytg/pipeline && timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest /opt/embytg/pipeline/_gha_manifests/$RUN_KEY.json" >>"$WORK/finish.log" 2>&1
+  FINISH_RC=$?
+  if [ "$FINISH_RC" -eq 0 ]; then
     FINISH_OK=1
     break
   fi
-  log "FINISH attempt $attempt failed; see $WORK/finish.log"
+  [ "$FINISH_RC" -eq 43 ] && break
+  [ "$FINISH_RC" -eq 44 ] && break
+  log "FINISH attempt $attempt failed (rc=$FINISH_RC); see $WORK/finish.log"
   [ "$attempt" -eq 1 ] && sleep 30
 done
+if [ "$FINISH_OK" != "1" ] && [ "$FINISH_RC" -eq 43 ]; then
+  log "FINISH_REJECT_PERMANENT $RUN_KEY (deterministic finish rejection; no retry)"
+  cancel_claim quality_reject || true
+  CLAIM_ACTIVE=0
+  rm -rf -- "$MEDIA_DIR"
+  exit 0
+fi
+if [ "$FINISH_OK" != "1" ] && [ "$FINISH_RC" -eq 44 ]; then
+  log "FINISH_REGISTRATION_CONFLICT $RUN_KEY (deterministic owner mismatch; bytes preserved)"
+  cancel_claim registration_conflict || true
+  ROUND_RESULT=ok
+  ROUND_REASON=registration_conflict
+  CLAIM_ACTIVE=0
+  rm -rf -- "$MEDIA_DIR"
+  exit 0
+fi
 if [ "$FINISH_OK" != "1" ]; then
   log "FINISH failed; claim kept for safe recovery"
   KEEP_CLAIM=1
@@ -991,9 +1035,8 @@ fi
 # backfills the legacy claim file when this is the first lifecycle report.
 TARGET_REL=$($VENV -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); j=d.get("job") if d.get("ok") else d; print(j.get("target_rel") or "")' "$JOB" 2>/dev/null || echo "")
 if [ -n "$TARGET_REL" ]; then
-  if ! ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' uploaded '$TARGET_REL'" >>"$WORK/finish.log" 2>&1; then
-    log "PLATFORM_REPORT_FAILED run=$RUN_KEY; media finish already passed"
-  fi
+  ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' uploaded '$TARGET_REL'" \
+    >>"$WORK/finish.log" 2>&1 || log "PLATFORM_REPORT_FAILED run=$RUN_KEY; media finish already passed"
 fi
 
 CLAIM_ACTIVE=0
@@ -1006,3 +1049,4 @@ fi
 log "DONE $(tail -c 400 "$WORK/finish.log" | tr '\n' ' ')"
 rm -rf -- "$MEDIA_DIR"
 exit 0
+

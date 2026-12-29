@@ -40,6 +40,11 @@ JOURNAL_DIR = os.path.join(HERE, ".gha_upgrade_journal")
 # 允许用 EMBYTG_REJECT_LOG 覆盖，测试用临时文件，不污染生产账。
 REJECT_LOG = os.environ.get("EMBYTG_REJECT_LOG") or os.path.join(
     HERE, "logs", "quality_reject.jsonl")
+# A registration conflict means the Telegram parts already belong to another
+# file identity.  Keep it separate from quality/source rejects: the bytes are
+# evidence and must never be passed to drop_old.py.
+REGISTRATION_CONFLICT_LOG = os.environ.get("EMBYTG_REGISTRATION_CONFLICT_LOG") or os.path.join(
+    HERE, "logs", "registration_conflict.jsonl")
 # 记录器自身的失败账（同上，测试可用 EMBYTG_AGENTLOG_ERR 指到临时文件）。
 AGENT_LOG_ERR = os.environ.get("EMBYTG_AGENTLOG_ERR") or os.path.join(
     HERE, "logs", "agent_log_errors.log")
@@ -60,6 +65,10 @@ class QualityReject(RuntimeError):
     P1（实测 20261212_053216-slot7-new2-25d08c）。这类结论不需要重试，
     也不需要人 —— 独立成 rc=43，由 runner 就地收尾（见 run_one.sh 同名注释）。
     """
+
+
+class IdentityConflict(RuntimeError):
+    """Deterministic registration conflict: Telegram parts have another owner."""
 
 
 
@@ -1034,7 +1043,10 @@ def register_from_manifest(job, manifest):
                "--lib", job["lib"]]
         r = run(cmd, data=json.dumps(manifest, ensure_ascii=False))
         if r.returncode != 0:
-            raise RuntimeError("pc_register 补登记失败 rc=%d" % r.returncode)
+            detail = _last_line(r)
+            if "分片已登记到别的文件" in detail or "分片已属于多行 files" in detail:
+                raise IdentityConflict(detail)
+            raise RuntimeError("pc_register 补登记失败 rc=%d；%s" % (r.returncode, detail))
         fid = existing
     else:
         cmd = [sys.executable, os.path.join(HERE, "pc_register.py"),
@@ -1042,7 +1054,10 @@ def register_from_manifest(job, manifest):
                "--tmdb", str(job["tmdb"]), "--lib", job["lib"]]
         r = run(cmd, data=json.dumps(manifest, ensure_ascii=False))
         if r.returncode != 0:
-            raise RuntimeError("pc_register 登记失败 rc=%d" % r.returncode)
+            detail = _last_line(r)
+            if "分片已登记到别的文件" in detail or "分片已属于多行 files" in detail:
+                raise IdentityConflict(detail)
+            raise RuntimeError("pc_register 登记失败 rc=%d；%s" % (r.returncode, detail))
         fid = td_file_id(rel, force=True)
         if not fid:
             raise RuntimeError("登记后仍找不到 teldrive 文件：%s" % rel)
@@ -1135,6 +1150,41 @@ def reject_quality(job, err, claim_path=None):
     print(json.dumps({"ok": False, "permanent": True, "reject": msg,
                       "rel": rel, "drop": note}, ensure_ascii=False))
     return 43
+
+
+def reject_identity_conflict(job, err, claim_path=None):
+    """Record an owner mismatch and retain the Telegram bytes."""
+    msg = str(err)[:500]
+    if claim_path:
+        try:
+            with open(claim_path, encoding="utf-8") as fh:
+                d = json.load(fh)
+            d["reject_reason"] = msg
+            d["reject_kind"] = "registration_conflict"
+            d["rejected_at"] = int(time.time())
+            save_claim(claim_path, d)
+        except Exception:                                # noqa: BLE001
+            pass
+    try:
+        os.makedirs(os.path.dirname(REGISTRATION_CONFLICT_LOG), exist_ok=True)
+        with open(REGISTRATION_CONFLICT_LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "ts": int(time.time()), "event": "registration_conflict",
+                "reason": msg, "lane": job.get("lane"), "run_id": job.get("run_id"),
+                "key": job.get("key"), "tmdb": job.get("tmdb"),
+                "target_rel": job.get("target_rel"), "folders": job.get("folders"),
+                "preserved_bytes": True,
+            }, ensure_ascii=False) + "\n")
+    except Exception as e:                                 # noqa: BLE001
+        _log_failure("registration_conflict_ledger", e)
+    record_stage("registration_conflict", job)
+    log_agent("abort", "登记身份冲突（确定性，不重试，不删字节）：%s；rel=%s" % (
+        msg, job.get("target_rel") or ""))
+    print(json.dumps({"ok": False, "permanent": True,
+                      "reject_kind": "registration_conflict", "error": msg,
+                      "preserved_bytes": True,
+                      "rel": job.get("target_rel")}, ensure_ascii=False))
+    return 44
 
 
 def main():
@@ -1465,6 +1515,10 @@ def main():
     except QualityReject as e:                             # 确定性拒绝，rc=43
         record_stage('quality_rejected', job)
         return reject_quality(job, e, claim_path)
+    except IdentityConflict as e:                          # 确定性身份冲突，rc=44
+        if pre_dup_renamed:
+            e = IdentityConflict("%s；pre_dup 已回滚：%s" % (e, rollback_pre_dup(job, e)))
+        return reject_identity_conflict(job, e, claim_path)
     except Exception as e:                                 # noqa: BLE001
         rollback = ""
         if pre_dup_renamed:

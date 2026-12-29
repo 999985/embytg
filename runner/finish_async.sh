@@ -35,11 +35,23 @@ for attempt in 1 2; do
   printf '\n=== background finish attempt %s ===\n' "$attempt" >>"$LOG"
   before_lines=$(wc -l < "$LOG")
   if remote "cd '$PIPELINE_DIR' && timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest '$PIPELINE_DIR/_gha_manifests/$RUN_KEY.json'" >>"$LOG" 2>&1; then ok=1; break; fi
+  if tail -n +$((before_lines + 1)) "$LOG" | grep -q '"reject_kind": "registration_conflict"'; then
+    remote "cd '$PIPELINE_DIR' && python3 platform_ops.py report '$RUN_KEY' failed registration_conflict >/dev/null 2>&1 || true; python3 gha_cancel.py --run-id '$RUN_KEY' --reason registration_conflict" >>"$LOG" 2>&1 || true
+    echo "BACKGROUND_FINISH_REGISTRATION_CONFLICT run=$RUN_KEY" >>"$LOG"
+    touch "$WORK/finish.done"
+    exit 0
+  fi
   if tail -n +$((before_lines + 1)) "$LOG" | grep -q 'PLAYBACK_SCAN_PENDING'; then
     while :; do
       sleep 45
       before_lines=$(wc -l < "$LOG")
       if remote "cd '$PIPELINE_DIR' && timeout 3600 python3 gha_finish.py --run-id '$RUN_KEY' --manifest '$PIPELINE_DIR/_gha_manifests/$RUN_KEY.json'" >>"$LOG" 2>&1; then ok=1; break 2; fi
+      if tail -n +$((before_lines + 1)) "$LOG" | grep -q '"reject_kind": "registration_conflict"'; then
+        remote "cd '$PIPELINE_DIR' && python3 platform_ops.py report '$RUN_KEY' failed registration_conflict >/dev/null 2>&1 || true; python3 gha_cancel.py --run-id '$RUN_KEY' --reason registration_conflict" >>"$LOG" 2>&1 || true
+        echo "BACKGROUND_FINISH_REGISTRATION_CONFLICT run=$RUN_KEY" >>"$LOG"
+        touch "$WORK/finish.done"
+        exit 0
+      fi
       tail -n +$((before_lines + 1)) "$LOG" | grep -q 'PLAYBACK_SCAN_PENDING' || break
     done
   fi
