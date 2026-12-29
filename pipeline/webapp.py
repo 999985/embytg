@@ -13,6 +13,8 @@
 """
 import http.server
 import hmac
+import html
+import ipaddress
 import json
 import os
 import re
@@ -55,6 +57,11 @@ SECRET_FILE = "/opt/embytg/config/.catalog_secret"
 AUTH_COOKIE = "cvg_auth"
 CSRF_COOKIE = "cvg_csrf"
 AUTH_MAX_AGE = 30 * 86400          # 30 天滑动窗口：每次访问都续期
+LOGIN_FAIL_LIMIT = 5
+LOGIN_FAIL_WINDOW = 15 * 60
+LOGIN_FAIL_MAX_IPS = 4096
+_login_failures: dict[str, list[int]] = {}
+_login_failures_lock = threading.Lock()
 
 
 def _secret():
@@ -129,6 +136,53 @@ def _secure_cookie(headers):
     return forwarded == "https" or host not in {"127.0.0.1", "localhost", "::1"}
 
 
+def _client_ip(headers, peer: str = "") -> str:
+    """Return the proxy-supplied client address, never an untrusted chain."""
+    candidate = str(headers.get("X-Real-IP") or "").strip()
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        try:
+            return str(ipaddress.ip_address(str(peer).strip()))
+        except ValueError:
+            return "unknown"
+
+
+def _login_blocked(ip: str, now: int | None = None) -> tuple[bool, int]:
+    current = int(time.time() if now is None else now)
+    cutoff = current - LOGIN_FAIL_WINDOW
+    with _login_failures_lock:
+        recent = [stamp for stamp in _login_failures.get(ip, []) if stamp > cutoff]
+        if recent:
+            _login_failures[ip] = recent
+        else:
+            _login_failures.pop(ip, None)
+        if len(recent) < LOGIN_FAIL_LIMIT:
+            return False, 0
+        retry = max(1, recent[0] + LOGIN_FAIL_WINDOW - current)
+        return True, retry
+
+
+def _record_login_failure(ip: str, now: int | None = None) -> None:
+    current = int(time.time() if now is None else now)
+    cutoff = current - LOGIN_FAIL_WINDOW
+    with _login_failures_lock:
+        if ip not in _login_failures and len(_login_failures) >= LOGIN_FAIL_MAX_IPS:
+            oldest = min(
+                _login_failures,
+                key=lambda item: _login_failures[item][-1] if _login_failures[item] else 0,
+            )
+            _login_failures.pop(oldest, None)
+        recent = [stamp for stamp in _login_failures.get(ip, []) if stamp > cutoff]
+        recent.append(current)
+        _login_failures[ip] = recent[-LOGIN_FAIL_LIMIT:]
+
+
+def _clear_login_failures(ip: str) -> None:
+    with _login_failures_lock:
+        _login_failures.pop(ip, None)
+
+
 def _set_cookie(name, value, headers, *, http_only=False, max_age=AUTH_MAX_AGE):
     flags = [f"{name}={value}", "Path=/", f"Max-Age={int(max_age)}", "SameSite=Lax"]
     if _secure_cookie(headers):
@@ -147,10 +201,22 @@ box-shadow:0 10px 30px rgba(20,30,50,.07)}h1{font-size:17px;margin:0 0 4px}
 p{color:#7a8089;font-size:13px;margin:0 0 18px}input{width:100%;box-sizing:border-box;padding:11px 12px;
 border:1px solid #dfe2e7;border-radius:9px;font-size:16px;letter-spacing:2px}
 button{margin-top:14px;width:100%;padding:11px;border:0;border-radius:9px;background:#111;color:#fff;
-font-size:15px;cursor:pointer}.err{color:#c0392b;font-size:13px;margin-top:10px}</style></head><body>
-<form class="box" method="POST" action="/login"><h1>片库</h1><p>请输入访问密码</p>
-<input name="p" type="password" inputmode="numeric" autofocus autocomplete="current-password" placeholder="密码">
+font-size:15px;cursor:pointer}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;
+overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.err{color:#c0392b;font-size:13px;margin-top:10px}</style></head><body>
+<form class="box" method="POST" action="/login"><h1>片库</h1><p id="access-help">请输入访问密码</p>
+<label class="sr-only" for="access-password">访问密码</label>
+<input id="access-password" name="p" type="password" inputmode="numeric" autofocus autocomplete="current-password" aria-describedby="access-help" placeholder="密码">
 <button type="submit">进入</button>__ERR__</form></body></html>"""
+
+
+def _login_page(message: str = "") -> str:
+    error = (
+        f'<div class="err" role="alert">{html.escape(str(message))}</div>'
+        if message else ""
+    )
+    return LOGIN_HTML.replace("__ERR__", error).replace(
+        'action="/login"', 'action="/login?next=home"'
+    )
 
 _sync_lock = threading.Lock()
 _last_sync = [0.0]
@@ -544,9 +610,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             if _auth_error():
                 self.send_error(503, "authentication is not configured")
                 return
-            login = LOGIN_HTML.replace("__ERR__", "")
-            login = login.replace('action="/login"', 'action="/login?next=home"')
-            body = login.encode()
+            body = _login_page().encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -669,6 +733,19 @@ class H(http.server.SimpleHTTPRequestHandler):
         qs = urllib.parse.parse_qs(u.query)
         if u.path == "/login":
             next_path = (qs.get("next") or ["home"])[0]
+            client_ip = _client_ip(self.headers, self.client_address[0])
+            blocked, retry_after = _login_blocked(client_ip)
+            if blocked:
+                message = f"尝试次数过多，请 {max(1, (retry_after + 59) // 60)} 分钟后再试"
+                body = _login_page(message).encode()
+                self.send_response(429)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Retry-After", str(retry_after))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             ln = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(ln).decode("utf-8", "ignore") if ln else ""
             form = urllib.parse.parse_qs(raw)
@@ -676,6 +753,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             config, auth_error = _auth_config()
             password = config[1] if config else ""
             if config and hmac.compare_digest(given, password):
+                _clear_login_failures(client_ip)
                 csrf = secrets.token_urlsafe(32)
                 self.send_response(302)
                 self.send_header('Location', '/')
@@ -685,10 +763,9 @@ class H(http.server.SimpleHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
+            _record_login_failure(client_ip)
             message = auth_error or "密码不对"
-            login = LOGIN_HTML.replace("__ERR__", f'<div class="err">{message}</div>')
-            login = login.replace('action="/login"', 'action="/login?next=home"')
-            body = login.encode()
+            body = _login_page(message).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))

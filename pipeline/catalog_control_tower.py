@@ -202,14 +202,6 @@ def aggregate(snapshots, now=None, stale_after=STALE_AFTER):
                 f'有 {review_total} 项资源缺少可确认的 TMDB 编号。',
                 review_total, 'review', '#review?panel=identity')
 
-    # Navigation-only suggestions. No action here writes a rule or launches a
-    # task; an administrator must review and confirm on the destination page.
-    if not blockers:
-        actions.append(dict(id='review-issues', label='查看异常', href='#review',
-                            reason='检查待处理异常和当前资源状态。', priority='normal'))
-        actions.append(dict(id='review-health', label='查看资源健康', href='#health',
-                            reason='核对最近的资源读回和媒体库对账结果。', priority='normal'))
-
     result = dict(generated_at=now, stale_after=STALE_AFTER, sources=sources,
                   sections=sections, jobs=jobs, active_jobs=jobs,
                   blockers=blockers, actions=actions)

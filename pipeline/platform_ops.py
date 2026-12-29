@@ -190,6 +190,16 @@ def backfill_claims(con=None, now=None):
     return {"tasks_new": n_new, "claim_events": n_ev, "skipped": skipped}
 
 
+def active_pc_legacy_claim(con, run_id):
+    """Return whether a live PC-bot claim exists only in the legacy registry."""
+    row = con.execute(
+        "select worker from job_claim"
+        " where run_id=? and ts+ttl>unixepoch() limit 1",
+        (run_id,),
+    ).fetchone()
+    return bool(row and row['worker'] == 'pc-bot')
+
+
 # ---------------------------------------------------------------- 心跳推断
 
 def infer_downloading(con=None, now=None):
@@ -606,6 +616,21 @@ def main(argv):
             # between claim and download.  This keeps old runners compatible
             # without changing their claim or upload behavior.
             backfill_claims(con)
+            task_run = con.execute(
+                'select 1 from task_run where run_id=? and released_at is null',
+                (run_id,),
+            ).fetchone()
+            if task_run is None and active_pc_legacy_claim(con, run_id):
+                # PC-bot claims intentionally live only in the legacy claim
+                # registry. The task centre reads that registry and worker
+                # telemetry directly, so lifecycle reports are not applicable.
+                # Returning success avoids cancelling a valid download merely
+                # because no platform task_run row exists for this worker.
+                print(json.dumps(
+                    dict(changed=False, skipped='pc_legacy_claim'),
+                    ensure_ascii=False,
+                ))
+                return 0
             argument = argv[4] if len(argv) == 5 else None
             if state == 'uploading':
                 # Uploading is an execution phase, not a lifecycle state. Keep

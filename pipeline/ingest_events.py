@@ -81,9 +81,11 @@ def runner_timeline(job, folder=ROOT):
         return 0
 
 
-def lifecycle(stage, job, folder=ROOT):
+def lifecycle(stage, job, folder=ROOT, reason=None):
     row = {key: job.get(key) for key in ('run_id', 'worker', 'lane', 'tmdb', 'season', 'ep',
                                          'quality', 'target_rel', 'size', 'source_label')}
+    if reason is not None:
+        row['reason'] = str(reason)[:120]
     if stage == 'claimed' and job.get('sweep_owner'):
         row['sweep_owner'] = job['sweep_owner']
     row['ts'] = int(time.time())
