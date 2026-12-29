@@ -80,6 +80,14 @@ def episode_number(name):
     return (int(match[1]), int(match[2])) if match else None
 
 
+def _connection_database(connection):
+    try:
+        row = connection.execute('pragma database_list').fetchone()
+        return os.path.normcase(os.path.abspath(row[2])) if row and row[2] else ''
+    except (sqlite3.Error, IndexError, TypeError):
+        return ''
+
+
 def schedule(connection, start, end, ident=None):
     extra = ' and catalog.tmdb_id=?' if ident is not None else ''
     args = (start, end, ident) if ident is not None else (start, end)
@@ -106,13 +114,10 @@ def build_index(connection, now):
         number = episode_number(row['rel'])
         if number and key[1] == 'tv':
             owned[key[0]].add(number)
-    items = rows(connection, '''select tmdb_id tmdb,kind,title,orig_title,date,poster,vote,status,genres,eps_total
-        from catalog''')
     catalog_columns={row[1] for row in connection.execute('pragma table_info(catalog)')}
-    for item in items:
-        item['todb_id'] = connection.execute('select todb_id from catalog where tmdb_id=? and kind=?',
-                                              (item['tmdb'],item['kind'])).fetchone()[0] if 'todb_id' in catalog_columns else 0
-        item['todb_id'] = item['todb_id'] or 0
+    todb_column = 'todb_id' if 'todb_id' in catalog_columns else '0'
+    items = rows(connection, f'''select tmdb_id tmdb,kind,title,orig_title,date,poster,vote,status,genres,eps_total,
+        coalesce({todb_column},0) todb_id from catalog''')
     new_rules = catalog_controls.snapshot('new')[0]
     for item in items:
         files = resources[item['tmdb'], item['kind']]
@@ -155,9 +160,13 @@ def build_index(connection, now):
 
 
 def library(connection, params, now, section):
+    database_key = _connection_database(connection)
     with _lock:
-        if now-_index.get('timestamp',0)>=100:
+        if (now-_index.get('timestamp',0)>=100 or
+                _index.get('database') != database_key):
+            _index.clear()
             _index.update(build_index(connection,now))
+            _index['database'] = database_key
         index = _index.copy()
     if section == 'calendar':
         start = datetime.date.fromisoformat(params.get('start',[index['today']])[0])
@@ -1113,7 +1122,7 @@ def query(database, section, params):
         return identity_lookup(database,params)
     if section == 'maintenance':
         with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro',uri=True)) as connection:
-            return dict(catalog_maintenance.dashboard(),sync=sync_report(connection))
+            return dict(catalog_maintenance.dashboard(database),sync=sync_report(connection))
     if section == 'watchlist':
         return read_watchlist()
     with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=3)) as connection:

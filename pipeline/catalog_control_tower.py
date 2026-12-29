@@ -156,9 +156,21 @@ def aggregate(snapshots, now=None, stale_after=STALE_AFTER):
         actions.append(dict(id='review-health', label='查看资源健康', href='#health',
                             reason='核对最近的资源读回和媒体库对账结果。', priority='normal'))
 
-    return dict(generated_at=now, stale_after=stale_after, sources=sources,
-                sections=sections, jobs=jobs, active_jobs=jobs,
-                blockers=blockers, actions=actions)
+    result = dict(generated_at=now, stale_after=stale_after, sources=sources,
+                  sections=sections, jobs=jobs, active_jobs=jobs,
+                  blockers=blockers, actions=actions)
+    # Additive object-oriented projection.  Keep the original tower contract
+    # stable for existing clients while exposing one attention queue for the
+    # operator workbench.  Import lazily to avoid a module cycle: the
+    # attention module's collect() entry point calls this module's collect().
+    try:
+        from catalog_attention import from_tower
+        result.update(from_tower(result, now=now))
+    except (ImportError, TypeError, ValueError):
+        # A control-tower read must remain available if an optional projection
+        # is unavailable during a staged rollout.
+        result.update(attention=[], cases=[])
+    return result
 
 
 def _read_health(database, now):
@@ -243,11 +255,28 @@ def collect(database, now=None):
     capture('review', review_summary)
 
     snapshots['health'] = _read_health(database, now)
+    # Maintenance is included in the additive workspace payload.  It is read
+    # once here so the workspace endpoint does not fan out and re-query the
+    # same control-plane state after collecting the tower.
+    try:
+        snapshots['maintenance'] = catalog_v2.catalog_maintenance.dashboard(database)
+    except TypeError:
+        try:
+            snapshots['maintenance'] = catalog_v2.catalog_maintenance.dashboard()
+        except (OSError, sqlite3.Error, ValueError, TypeError) as error:
+            snapshots['maintenance'] = {'_error': type(error).__name__ + ': ' + str(error)[:120]}
+    except (OSError, sqlite3.Error, ValueError, TypeError) as error:
+        snapshots['maintenance'] = {'_error': type(error).__name__ + ': ' + str(error)[:120]}
     try:
         queue_file = Path(database).parent / '.gha_queue_new.json'
         data = json.loads(queue_file.read_text(encoding='utf-8'))
         snapshots['queue'] = {'generated': data.get('generated_at')}
     except (OSError, ValueError, TypeError):
         snapshots['queue'] = {'_error': '无法读取候选队列生成时间'}
-    return aggregate(snapshots, now)
+    result = aggregate(snapshots, now)
+    # Additive raw section payloads are consumed by catalog_workspace.  Keep
+    # them under one namespaced key so the legacy tower contract remains
+    # unchanged and a workspace request never repeats these reads.
+    result['snapshot_data'] = snapshots
+    return result
 

@@ -19,6 +19,20 @@ def journal(database):
             id integer primary key, ts integer not null, actor text not null,
             area text not null, action text not null, target text not null,
             status integer, result text)''')
+        # Durable job state is kept in the same admin sidecar as actions.
+        # The table is additive: existing action/audit callers continue to
+        # use the journal context without needing to know about jobs.
+        connection.execute('''create table if not exists jobs(
+            id text primary key, kind text not null, scope text not null,
+            metadata text not null default '{}', state text not null,
+            revision integer not null default 0, created_at integer not null,
+            updated_at integer not null, started_at integer, finished_at integer,
+            next_retry_at integer, error text, result text)''')
+        connection.execute('''create table if not exists job_events(
+            id integer primary key, job_id text not null, ts integer not null,
+            from_state text, to_state text not null, revision integer not null,
+            detail text)''')
+        connection.execute('create index if not exists job_events_job on job_events(job_id,id)')
         yield connection
 
 
@@ -91,8 +105,16 @@ def snapshot(database):
                 jobs = catalog_v2.active_jobs(connection, now)
             with journal(database) as connection:
                 revision = connection.execute('select coalesce(max(id),0) from actions where status is not null').fetchone()[0]
-            data = json.dumps(dict(jobs=jobs,timestamp=now,revision=revision),ensure_ascii=False)
-            _cache.update(database=database,until=time.monotonic()+0.9,frame=f'data: {data}\n\n'.encode())
+            event_id = f'{now}-{revision}'
+            data = json.dumps(dict(
+                schema='embytg.task-snapshot', version=1, event_id=event_id,
+                jobs=jobs, timestamp=now, revision=revision,
+            ), ensure_ascii=False, separators=(',', ':'))
+            frame = (f'id: {event_id}\n'
+                     'event: task.snapshot\n'
+                     f'data: {data}\n\n').encode()
+            _cache.update(database=database,until=time.monotonic()+0.9,
+                          event_id=event_id,frame=frame)
         return _cache['frame']
 
 

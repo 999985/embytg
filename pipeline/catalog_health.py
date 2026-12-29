@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 
 import catalog_admin
+import admin_jobs
 
 
 ROOT = Path('/opt/embytg/mnt/embytg')
@@ -22,6 +23,11 @@ def prepare(connection):
         create table if not exists health_runs(id integer primary key, action text, started integer,
             finished integer, total integer, done integer default 0, failed integer default 0, status text);
     ''')
+    columns = {row[1] for row in connection.execute('pragma table_info(health_runs)')}
+    if 'job_id' not in columns:
+        connection.execute('alter table health_runs add column job_id text')
+    if 'recovery_state' not in columns:
+        connection.execute('alter table health_runs add column recovery_state text')
 
 
 def token(rel, size, landed):
@@ -59,7 +65,7 @@ def report(database, params):
         runs = [dict(row) for row in connection.execute('select * from health_runs order by id desc limit 8')]
         for run in runs:
             if not run['finished'] and database not in ACTIVE:
-                run['status'] = '已中断，请重新提交'
+                run['status'] = '服务重启，等待重新提交' if run.get('recovery_state') == 'resumed_candidate' else '已中断，请重新提交'
         stamp = connection.execute("select max(started) from health_runs where action='compare' and status='完成'").fetchone()[0]
         source = '''with base as (
             select r.rel,r.title,coalesce(r.tmdb,0) tmdb,case when r.kind='episode' then 'tv' else 'movie' end kind,
@@ -135,8 +141,13 @@ def probe(rel):
     return passed
 
 
-def run(database, number, files):
+def run(database, number, files, job_id=None):
     status = '执行异常，请检查挂载或 Emby 服务'
+    if job_id:
+        try:
+            admin_jobs.transition(database, job_id, 'running', expected_revision=0, detail='health worker started')
+        except (LookupError, ValueError):
+            pass
     try:
         if not files:
             inventory = fetch_inventory()
@@ -145,6 +156,7 @@ def run(database, number, files):
                 journal.executemany('insert into inventory values(?,?)',inventory.items())
                 journal.execute("update health_runs set total=?,done=?,finished=?,status='完成' where id=?",
                                 (len(inventory),len(inventory),int(time.time()),number))
+            status = '完成'
             return
         for key,rel in files:
             resolve(database,[key])
@@ -159,11 +171,20 @@ def run(database, number, files):
         status = '挂载繁忙，未完成的文件请稍后复验'
     except (OSError,ValueError,sqlite3.Error):
         pass
+    except Exception as error:
+        status = '执行异常：' + type(error).__name__
     finally:
         try:
             with catalog_admin.journal(database) as journal:
-                journal.execute('update health_runs set status=?,finished=? where id=? and finished is null',
-                                (status,int(time.time()),number))
+                final_state = 'succeeded' if status == '完成' else 'failed'
+                journal.execute('update health_runs set status=?,recovery_state=?,finished=? where id=? and finished is null',
+                                (status,final_state,int(time.time()),number))
+            if job_id:
+                try:
+                    state = 'succeeded' if status == '完成' else 'failed'
+                    admin_jobs.transition(database, job_id, state, result={'number': number, 'status': status}, detail=status)
+                except (LookupError, ValueError):
+                    pass
         finally:
             with LOCK:
                 ACTIVE.discard(database)
@@ -185,8 +206,13 @@ def launch(database, body):
             prepare(journal)
             if journal.execute('select 1 from health_runs where action=? and started>?',(action,now-(60 if not files else 5))).fetchone():
                 raise LookupError
-            number = journal.execute("insert into health_runs(action,started,total,status) values(?,?,?,'执行中')",
+            number = journal.execute("insert into health_runs(action,started,total,status,recovery_state) values(?,?,?,'执行中','live')",
                                      (action,now,len(files))).lastrowid
+        job = admin_jobs.enqueue(database, 'health', f'health-run:{number}',
+                                 {'action': action, 'ids': targets, 'health_run': number})
+        with catalog_admin.journal(database) as journal:
+            journal.execute('update health_runs set job_id=?, recovery_state=? where id=?',
+                            (job['id'], job['state'], number))
         ACTIVE.add(database)
-        threading.Thread(target=run,args=(database,number,files),daemon=True).start()
-    return dict(submitted=True,number=number)
+        threading.Thread(target=run,args=(database,number,files,job['id']),daemon=True).start()
+    return dict(submitted=True,number=number,job_id=job['id'])

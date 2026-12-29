@@ -1,4 +1,5 @@
 """Local media-work catalogue API backed by the local metadata tables."""
+import os
 import sqlite3
 import re
 import threading
@@ -11,15 +12,21 @@ def _join():
             "where tmdb>0 group by tmdb,k) r "
             "on r.tmdb=coalesce(w.tmdb_id,0) and r.k=w.kind")
 
-_status_cache = {'ts': 0, 'data': {}}
+_status_cache = {'database': None, 'ts': 0, 'data': {}}
 _query_cache = {}
 _total_cache = {}
 _query_cache_lock = threading.Lock()
 _QUERY_TTL = 30
 
-def _status_index(con):
+def _database_key(database):
+    return os.path.normcase(os.path.abspath(os.fspath(database)))
+
+
+def _status_index(con, database=None):
     now = time.time()
-    if now - _status_cache['ts'] < 60 and _status_cache['data']:
+    database_key = _database_key(database) if database is not None else None
+    if (database_key is not None and _status_cache.get('database') == database_key and
+            now - _status_cache['ts'] < 60 and _status_cache['data']):
         return _status_cache['data']
     expected = {}
     for r in con.execute("select work_id,season_number,episode_number from work_episode where season_number>0 and episode_number>0"):
@@ -49,7 +56,7 @@ def _status_index(con):
                  'multi_version': duplicate, 'mixed_quality': len(qualities) > 1,
                  'probe': probe, 'complete': bool(have) and have == synced and not miss}
         out[work_id] = flags
-    _status_cache.update(ts=now, data=out)
+    _status_cache.update(database=database_key, ts=now, data=out)
     return out
 
 
@@ -115,7 +122,7 @@ def query(database, params):
         heavy_states = {'missing', 'unsynced', 'low_quality', 'multi_version',
                         'mixed_quality', 'probe', 'complete'}
         needs_status_index = state in heavy_states
-        status_map = _status_index(con) if needs_status_index else None
+        status_map = _status_index(con, database) if needs_status_index else None
         base = ' from work_catalog w ' + _join() + ' where ' + ' and '.join(where)
         # A normal page used to calculate all three global resource totals
         # before fetching its first page. Those repeated aggregate joins added

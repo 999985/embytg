@@ -9,9 +9,10 @@
   /api/fav               → POST {tmdb,kind} 收藏（落 cat_fav）
   /api/sync               → 触发一次 TMDB 目录同步（后台，60s 冷却）
 
-token：?t=xxx 或 cookie cvg_token（首次带 t 就种 cookie，方便点链接不乱跳）。
+认证使用 HttpOnly 会话 cookie；写请求同时需要独立 CSRF cookie/header。
 """
 import http.server
+import hmac
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import secrets
 
 _PIPE = os.path.dirname(os.path.abspath(__file__))
 if _PIPE not in sys.path:
@@ -35,7 +37,10 @@ import catalog_repairs
 import catalog_infra
 import catalog_health
 import catalog_control_tower
+import catalog_workspace
 import catalog_library
+import catalog_todb_library
+import admin_jobs
 import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
 
 PORT = 8899
@@ -43,39 +48,93 @@ ROOT = "/opt/embytg/www"
 PIPE = "/opt/embytg/pipeline"
 DB = os.path.join(PIPE, "tg.db")
 TOKEN_FILE = "/opt/embytg/config/coverage_token.txt"
-# 2026-12-09（用户）：进片库要密码 5261，30 天不活动自动失效。
-PASS_CODE = os.environ.get("CVG_PASS") or "5261"
+# 认证配置必须由运行环境提供。缺少配置时服务拒绝认证，不回退到可猜的固定口令。
+PASS_CODE = os.environ.get("CVG_PASS")
 SECRET_FILE = "/opt/embytg/config/.catalog_secret"
 AUTH_COOKIE = "cvg_auth"
+CSRF_COOKIE = "cvg_csrf"
 AUTH_MAX_AGE = 30 * 86400          # 30 天滑动窗口：每次访问都续期
 
 
 def _secret():
     try:
         return Path(SECRET_FILE).read_text(encoding="utf-8").strip()
-    except Exception:                                          # noqa: BLE001
-        pass
-    try:
-        import secrets as _sec
-        v = _sec.token_hex(32)
-        os.makedirs(os.path.dirname(SECRET_FILE), exist_ok=True)
-        with open(SECRET_FILE, "w", encoding="utf-8") as f:
-            f.write(v)
-        os.chmod(SECRET_FILE, 0o600)
-        return v
-    except Exception:                                          # noqa: BLE001
-        return "cvg-fallback-secret"
+    except (OSError, UnicodeError):                            # noqa: BLE001
+        return ""
+
+
+def _auth_config():
+    """Return the configured password/secret pair or an explicit error.
+
+    Password configuration is intentionally read from the process environment
+    (or an explicit test/runtime override of PASS_CODE). A missing password or
+    unreadable secret is an authentication outage, never a fallback credential.
+    """
+    password = PASS_CODE
+    if not isinstance(password, str) or not password:
+        return None, "CVG_PASS 未配置，认证已停用"
+    secret = _secret()
+    if not isinstance(secret, str) or len(secret) < 32:
+        return None, "管理密钥不可用，认证已停用"
+    return (secret, password), None
+
+
+def _auth_error():
+    _config, error = _auth_config()
+    return error
 
 
 def _auth_value():
     import hashlib
-    return hashlib.sha256((_secret() + "|" + PASS_CODE).encode()).hexdigest()[:40]
+    config, _error = _auth_config()
+    if not config:
+        return None
+    secret, password = config
+    return hashlib.sha256((secret + "|" + password).encode()).hexdigest()[:40]
 
 
 def _cookie_auth(headers):
+    expected = _auth_value()
+    if not expected:
+        return False
     ck = headers.get("Cookie") or ""
     m = re.search(r"(?:^|;\s*)" + AUTH_COOKIE + r"=([0-9a-f]{40})", ck)
-    return bool(m) and m.group(1) == _auth_value()
+    return bool(m) and hmac.compare_digest(m.group(1), expected)
+
+
+def _cookie_value(headers, name):
+    ck = headers.get("Cookie") or ""
+    match = re.search(r"(?:^|;\s*)" + re.escape(name) + r"=([^;\s]+)", ck)
+    return match.group(1) if match else ""
+
+
+def _csrf_token(headers):
+    return _cookie_value(headers, CSRF_COOKIE)
+
+
+def _csrf_valid(headers, body=None):
+    cookie = _csrf_token(headers)
+    supplied = headers.get("X-CSRF-Token") or headers.get("X-CSRFToken")
+    if not supplied and isinstance(body, dict):
+        supplied = body.get("csrf_token")
+    return bool(cookie and isinstance(supplied, str) and hmac.compare_digest(cookie, supplied))
+
+
+def _secure_cookie(headers):
+    # Production is HTTPS behind the proxy. Keep local HTTP fixtures usable
+    # while making every non-local/forwarded production response Secure.
+    host = (headers.get("Host") or "").split(":", 1)[0].lower()
+    forwarded = (headers.get("X-Forwarded-Proto") or "").lower()
+    return forwarded == "https" or host not in {"127.0.0.1", "localhost", "::1"}
+
+
+def _set_cookie(name, value, headers, *, http_only=False, max_age=AUTH_MAX_AGE):
+    flags = [f"{name}={value}", "Path=/", f"Max-Age={int(max_age)}", "SameSite=Lax"]
+    if _secure_cookie(headers):
+        flags.append("Secure")
+    if http_only:
+        flags.append("HttpOnly")
+    return "; ".join(flags)
 
 
 LOGIN_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -232,29 +291,6 @@ def api_title(qs):
         return {"ok": False}
     (title, date, poster, overview, genres, vote, runtime, seasons, eps_total,
      status, lang, tagline, backdrop, todb_id) = r
-    # The work catalogue is the canonical identity used by the library/detail
-    # page.  A legacy catalog row may keep an old title/date or a partial
-    # episode count; prefer the matching work row whenever it exists so
-    # /title?tmdb= and /title?work= expose the same metadata.
-    work_row = con.execute(
-        "select work_id,title,date,overview,genres,vote,runtime,seasons,eps_total,poster,poster_key "
-        "from work_catalog where tmdb_id=? and kind=? order by (source='library') desc, work_id desc limit 1",
-        (tid, kind)).fetchone()
-    # webapp uses a plain sqlite row factory only in the outer handlers; keep
-    # this helper compatible with either tuple or sqlite3.Row connections.
-    work_values = tuple(work_row) if work_row else ()
-    work_id = int(work_values[0]) if work_values else 0
-    if work_values:
-        title = work_values[1] or title
-        date = work_values[2] or date
-        overview = work_values[3] or overview
-        genres = work_values[4] or genres
-        vote = work_values[5] if work_values[5] is not None else vote
-        runtime = work_values[6] or runtime
-        seasons = work_values[7] or seasons
-        eps_total = work_values[8] or eps_total
-        if (work_values[9] or '').startswith('local:'):
-            poster = work_values[9]
     eps = []
     hits = []
     like = "%%{tmdb=%d}%%" % tid
@@ -271,36 +307,13 @@ def api_title(qs):
     new_rules = {key.split(':',1)[1]:value for key,value in catalog_controls.snapshot('new')[0].items()
                  if key.startswith(f'{tid}:')}
     episodes = []
-    try:                       # 单集元数据（catalog_ep_backfill.py 落的）
+    try:                       # 单集元数据（catalog_ep_backfill.py 落的）；老库没表也不报错
         episodes = [{"season": s, "ep": e, "name": n or "", "air_date": a or ""}
                     for s, e, n, a in con.execute(
                         "select season,ep,name,air_date from catalog_ep where tmdb_id=? "
                         "order by season,ep", (tid,))]
     except sqlite3.OperationalError:
         pass
-    # Merge the canonical work episode structure as well. This preserves local
-    # TODB-only episodes (for example 29-34) while applying TMDB metadata where
-    # it exists. Work rows win over a partial legacy catalog_ep response.
-    if kind == "tv" and work_id:
-        try:
-            existing = {(int(x['season']), int(x['ep'])): x for x in episodes}
-            for s, e, n, a in con.execute(
-                    "select season_number,episode_number,title,date_air from work_episode "
-                    "where work_id=? order by season_number,episode_number", (work_id,)):
-                key = (int(s), int(e))
-                value = existing.get(key)
-                if value is None:
-                    existing[key] = {"season": key[0], "ep": key[1], "name": n or "", "air_date": a or ""}
-                else:
-                    if n and not (value.get("name") or '').strip().startswith('第 '):
-                        pass
-                    elif n:
-                        value["name"] = n
-                    if a:
-                        value["air_date"] = a
-            episodes = sorted(existing.values(), key=lambda x: (int(x["season"]), int(x["ep"])))
-        except sqlite3.OperationalError:
-            pass
     # TODB supplies the complete episode metadata, including Season 0 specials.
     # Merge it into the same episode list and keep the catalog row when both
     # sources describe the same season/episode.
@@ -515,14 +528,10 @@ class H(http.server.SimpleHTTPRequestHandler):
         super().__init__(*a, directory=ROOT, **kw)
 
     def _tok_ok(self, qs, headers):
-        want = token()
-        if not want:
-            return True
-        given = (qs.get("t") or [""])[0]
-        if given == want:
-            return True
-        ck = headers.get("Cookie") or ""
-        return ("cvg_token=%s" % want) in ck
+        # URL tokens are deliberately unsupported: they leak through browser
+        # history, proxy logs and referrers. Use the authenticated HttpOnly
+        # cookie issued by /login instead.
+        return False
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
@@ -531,6 +540,9 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_error(404)
             return
         if u.path in ("/", "") and not _cookie_auth(self.headers):
+            if _auth_error():
+                self.send_error(503, "authentication is not configured")
+                return
             login = LOGIN_HTML.replace("__ERR__", "")
             login = login.replace('action="/login"', 'action="/login?next=home"')
             body = login.encode()
@@ -541,7 +553,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if not (_cookie_auth(self.headers) or self._tok_ok(qs, self.headers)):
+        if not _cookie_auth(self.headers):
             self.send_error(403, "password required")
             return
         path = u.path
@@ -571,13 +583,12 @@ class H(http.server.SimpleHTTPRequestHandler):
                                'title': (lambda params: catalog_library.detail(DB, (params.get('work') or ['0'])[0]) if params.get('work') else api_title(params)), 'meta': lambda params: api_meta(), 'coverage': api_coverage,
                                'health': lambda params: catalog_health.report(DB, params),
                                'audit': lambda params: catalog_admin.audit(DB, params),
-                               'control-tower': lambda params: catalog_control_tower.collect(DB)}
+                               'control-tower': lambda params: catalog_control_tower.collect(DB),
+                               'workspace-snapshot': lambda params: catalog_workspace.collect(DB)}
                     if section == 'work-library':
                         payload = catalog_library.query(DB, qs)
                     elif section == 'todb-library':
-                        # The legacy TODB-only catalogue was removed. The latest
-                        # product contract is work_catalog/work_episode only.
-                        return self.send_error(404)
+                        payload = catalog_todb_library.query(DB, qs)
                     elif section == 'library' and (qs.get('state') or [''])[0] == 'has_resource':
                         qs = dict(qs)
                         qs['tab'] = ['media']
@@ -639,13 +650,11 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
             self.send_header("Pragma", "no-cache")
             self.send_header("Expires", "0")
-            if qs.get("t"):
-                self.send_header("Set-Cookie", "cvg_token=%s; Path=/; Max-Age=2592000" % qs["t"][0])
             if _cookie_auth(self.headers):
                 # 每次访问都续期：30 天不活动才失效
-                self.send_header("Set-Cookie",
-                                 "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
-                                 % (AUTH_COOKIE, _auth_value(), AUTH_MAX_AGE))
+                self.send_header("Set-Cookie", _set_cookie(AUTH_COOKIE, _auth_value(), self.headers, http_only=True))
+                if not _csrf_token(self.headers):
+                    self.send_header("Set-Cookie", _set_cookie(CSRF_COOKIE, secrets.token_urlsafe(32), self.headers))
             self.end_headers()
             self.wfile.write(body)
             return
@@ -660,17 +669,20 @@ class H(http.server.SimpleHTTPRequestHandler):
             raw = self.rfile.read(ln).decode("utf-8", "ignore") if ln else ""
             form = urllib.parse.parse_qs(raw)
             given = (form.get("p") or [""])[0].strip()
-            if given == PASS_CODE:
+            config, auth_error = _auth_config()
+            password = config[1] if config else ""
+            if config and hmac.compare_digest(given, password):
+                csrf = secrets.token_urlsafe(32)
                 self.send_response(302)
                 self.send_header('Location', '/')
                 # 30 天滑动：每次登录/访问都续期，超过 30 天不活动才失效
-                self.send_header("Set-Cookie",
-                                 "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
-                                 % (AUTH_COOKIE, _auth_value(), AUTH_MAX_AGE))
+                self.send_header("Set-Cookie", _set_cookie(AUTH_COOKIE, _auth_value(), self.headers, http_only=True))
+                self.send_header("Set-Cookie", _set_cookie(CSRF_COOKIE, csrf, self.headers))
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            login = LOGIN_HTML.replace("__ERR__", '<div class="err">密码不对</div>')
+            message = auth_error or "密码不对"
+            login = LOGIN_HTML.replace("__ERR__", f'<div class="err">{message}</div>')
             login = login.replace('action="/login"', 'action="/login?next=home"')
             body = login.encode()
             self.send_response(200)
@@ -680,11 +692,11 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if not (_cookie_auth(self.headers) or self._tok_ok(qs, self.headers)):
+        if not _cookie_auth(self.headers):
             self.send_error(403)
             return
         if u.path.startswith('/api/') or u.path == '/api/fav':
-            if self.headers.get('Sec-Fetch-Site') in ('cross-site','same-site'):
+            if not _csrf_valid(self.headers):
                 self.send_error(403)
                 return
             # Older same-origin clients omitted Content-Type for JSON bodies;
@@ -822,6 +834,13 @@ class H(http.server.SimpleHTTPRequestHandler):
 def main():
     socketserver.TCPServer.allow_reuse_address = True
     with socketserver.ThreadingTCPServer(("127.0.0.1", PORT), H) as srv:
+        # Mark interrupted work for an explicit supervisor handoff. This is a
+        # read/write state marker only; it never starts health or maintenance
+        # work inside the web process.
+        try:
+            admin_jobs.resume_pending(DB)
+        except (OSError, sqlite3.Error, ValueError):
+            pass
         threading.Thread(target=catalog_repairs.automatic_loop,args=(DB,),daemon=True).start()
         print("  webapp on :%d" % PORT)
         sys.stdout.flush()
