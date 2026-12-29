@@ -67,8 +67,36 @@ def overview(connection, now):
         from source_stat where ts>=? group by src order by attempts desc''', (start,))
     hours = rows(connection, '''select strftime('%H',landed_at,'unixepoch','+8 hours') label,count(*) amount
         from resource_state where landed_at>=? group by label order by label''', (start,))
+    uploads = {}
+    try:
+        import catalog_upload_stats
+        ledger = LEDGER
+        try:
+            databases = connection.execute('pragma database_list').fetchall()
+            for row in databases:
+                if row[1] == 'main' and row[2]:
+                    ledger = Path(row[2]).parent / '.landings' / 'events.sqlite3'
+                    break
+        except sqlite3.Error:
+            pass
+        uploads = catalog_upload_stats.report(ledger, now=now, count=30)
+    except (ImportError, OSError, sqlite3.Error, TypeError, ValueError):
+        uploads = {'schema': 'embytg.upload-stats', 'version': 1,
+                   'timezone': 'Asia/Shanghai', 'workers': ['slot1', 'slot2',
+                   'slot3', 'slot4', 'slot5', 'slot6', 'slot7', 'pc-bot'],
+                   'days': [], 'totals': {}, 'generated_at': now}
+    uploads_by_day = {row['day']: row for row in uploads.get('days', [])}
+    for day in days:
+        upload_day = uploads_by_day.get(day['day'], {})
+        day['uploads'] = {
+            key: upload_day.get(key, 0)
+            for key in ('success', 'success_bytes', 'upload_failed',
+                        'source_failed', 'finish_failed', 'cancelled',
+                        'open', 'failed_bytes')
+        }
+        day['upload_workers'] = upload_day.get('workers', {})
     return dict(days=days, totals=totals, video=video, codecs=codecs, recent=recent, timestamp=now,
-                ranking=ranking, sources=sources, hours=hours)
+                ranking=ranking, sources=sources, hours=hours, upload_stats=uploads)
 
 
 def quality(width, height):
