@@ -70,6 +70,12 @@ def _health_snapshot(database):
             return None
         with catalog_admin.journal(database) as journal:
             catalog_health.prepare(journal)
+            if journal.execute(
+                """select 1 from health_runs
+                   where action='compare' and finished is null
+                   and started>unixepoch()-600 limit 1"""
+            ).fetchone():
+                return None
             number = journal.execute(
                 """insert into health_runs(action,started,finished,total,done,failed,status)
                    values('compare',unixepoch(),null,0,0,0,'执行中')"""

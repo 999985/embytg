@@ -43,25 +43,78 @@ def ledger_paths():
 
 
 def emby_items():
-    import urllib.parse
-    import urllib.request
     tok = C.cfg("emby_api_key") or C.cfg("emby_token") or ""
     base = (C.cfg("emby_url") or "http://127.0.0.1:8096").rstrip("/")
+    return _inventory_from_pages(
+        lambda start: _inventory_page(base, tok, start, 5000)
+    )
+
+
+def _inventory_page(base, token, start, limit):
+    import urllib.parse
+    import urllib.request
+
+    query = urllib.parse.urlencode({
+        "Recursive": "true", "IncludeItemTypes": "Movie,Episode",
+        "Fields": "Path,MediaSources", "Limit": str(limit), "StartIndex": str(start),
+        "EnableTotalRecordCount": "true",
+    })
+    request = urllib.request.Request(
+        base + "/Items?" + query, headers={"X-Emby-Token": token},
+    )
+    return json.loads(urllib.request.urlopen(request, timeout=60).read().decode())
+
+
+def _item_path(item):
+    path = str(item.get("Path") or "")
+    if path:
+        return path
+    for source in item.get("MediaSources") or []:
+        candidate = str(source.get("Path") or "")
+        if candidate:
+            return candidate
+    return ""
+
+
+def _inventory_from_pages(page):
+    """Read until the reported total, and reject a partial index snapshot.
+
+    Emby can return a short final page even when its reported total has more
+    entries. Stopping merely because len(items) < page_size can therefore omit
+    newly indexed media. Keep paging by the actual returned count; an empty
+    page or a short final inventory is an error rather than proof of absence.
+    """
     out = {}
+    seen_ids = set()
     start = 0
+    total = None
+    pages = 0
     while True:
-        q = urllib.parse.urlencode({"Recursive": "true", "IncludeItemTypes": "Movie,Episode",
-                                    "Fields": "Path", "Limit": "5000",
-                                    "StartIndex": str(start)})
-        req = urllib.request.Request(base + "/Items?" + q, headers={"X-Emby-Token": tok})
-        d = json.loads(urllib.request.urlopen(req, timeout=60).read().decode())
-        items = d.get("Items") or []
-        for it in items:
-            p = it.get("Path") or ""
-            out[p] = it.get("Id")
-        if len(items) < 5000:
+        data = page(start)
+        if not isinstance(data, dict) or not isinstance(data.get("Items"), list):
+            raise RuntimeError("invalid Emby item page")
+        if total is None:
+            total = int(data.get("TotalRecordCount") or 0)
+        items = data["Items"]
+        if not items:
             break
+        for item in items:
+            path = _item_path(item)
+            item_id = str(item.get("Id") or "")
+            if not path or not item_id:
+                continue
+            out[path] = item_id
+            seen_ids.add(item_id)
         start += len(items)
+        pages += 1
+        if total and start >= total:
+            break
+        if pages > 10000:
+            raise RuntimeError("Emby item pagination exceeded safety limit")
+    if total is not None and (len(seen_ids) < total or start < total):
+        raise RuntimeError(
+            f"incomplete Emby item inventory: {len(seen_ids)} / {total} at {start}"
+        )
     return out
 
 

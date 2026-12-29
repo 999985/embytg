@@ -90,7 +90,10 @@ def renew(session_id):
     out = db("update sessions set expires_at = now() + interval '%d hours' "
              "where id='%s' and revoked_at is null "
              "returning extract(epoch from expires_at)::bigint;" % (hours, session_id))
-    return int(out) if out else None
+    # psql 在 RETURNING 行之后还会吐一行命令标签（"UPDATE 1"），不能整段 int()。
+    vals = [x.strip() for x in out.splitlines()
+            if x.strip() and not x.strip().upper().startswith(("UPDATE", "INSERT", "DELETE"))]
+    return int(vals[0]) if vals else None
 
 
 def verify():

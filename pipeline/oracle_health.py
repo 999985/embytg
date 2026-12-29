@@ -64,6 +64,32 @@ def aggregate(checks: dict[str, dict[str, Any]]) -> str:
     return "healthy"
 
 
+def classify_git_status(status_text: str) -> dict[str, Any]:
+    """Group git changes so expected work is visible without hiding dirty state."""
+    groups = {"source_code": [], "docs_or_web": [], "runtime_or_reports": [],
+              "untracked_generated": [], "other": []}
+    for raw in (status_text or "").splitlines():
+        if not raw.strip():
+            continue
+        untracked = raw[:2] == "??"
+        path = raw[3:].strip() if len(raw) > 3 else raw.strip()
+        path = path.split(" -> ", 1)[-1]
+        if untracked:
+            groups["untracked_generated"].append(path)
+        elif (path.startswith(("docs/", "web-v2/", "www/")) or
+              path.endswith((".md", ".html", ".css", ".ts", ".vue"))):
+            groups["docs_or_web"].append(path)
+        elif (path.startswith(("logs/", "health/", "backup/", "cache/")) or
+              "/logs/" in path or "/backup/" in path):
+            groups["runtime_or_reports"].append(path)
+        elif path.endswith((".py", ".sh", ".service", ".timer", ".yaml", ".yml", ".json")):
+            groups["source_code"].append(path)
+        else:
+            groups["other"].append(path)
+    return {"dirty": any(groups.values()), "counts": {key: len(value) for key, value in groups.items()},
+            "samples": {key: value[:8] for key, value in groups.items() if value}}
+
+
 def command(args: list[str], timeout: int = 20) -> tuple[int, str]:
     try:
         result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
@@ -244,8 +270,10 @@ def collect(root: Path | None, now: float | None = None, *, run: Callable[..., t
         git_present = (root / ".git").exists()
         rc, git_status = run(["git", "-C", str(root), "status", "--short"])
         dirty = bool(git_status.strip()) if rc == 0 else None
-        checks["baseline"] = {"status": "healthy" if git_present and dirty is False else "degraded",
-                               "git_present": git_present, "dirty": dirty}
+        baseline = classify_git_status(git_status) if rc == 0 else {"dirty": None}
+        checks["baseline"] = {"status": "healthy" if git_present else "unknown",
+                               "git_present": git_present, "dirty": dirty,
+                               "classification": baseline}
     else:
         checks["baseline"] = {"status": "unknown", "error": "root_not_provided"}
     checks["control"]["queue"] = {"status": "healthy" if rc == 0 else "degraded", "pending": _parse_pending(status_output)}

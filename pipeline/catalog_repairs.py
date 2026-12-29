@@ -391,10 +391,20 @@ def report(database, params):
         pass
     buckets = []
     for item in payload['items']:
-        if item.get('operation') == 'verify' and item.get('cause') == '尚未读回':
-            buckets.append('automatic')
-        elif (item.get('self_heal') or {}).get('status') == 'escalated':
+        heal_status = (item.get('self_heal') or {}).get('status')
+        if heal_status == 'failed':
+            buckets.append('decision')
+        elif heal_status == 'escalated':
             buckets.append('agent')
+        elif item.get('operation') == 'verify' and item.get('cause') == '尚未读回':
+            buckets.append('automatic')
+        elif heal_status in ('auto_ready', 'observing'):
+            buckets.append('waiting')
+        elif heal_status == 'repairing':
+            buckets.append('working')
+        elif (item.get('operation') == 'manual'
+              and item.get('cause') == '索引或媒体信息异常'):
+            buckets.append('automatic')
         else:
             buckets.append(item.get('status') or _workflow_status(item))
     payload['summary'] = {
