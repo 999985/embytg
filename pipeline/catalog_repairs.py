@@ -38,13 +38,30 @@ def _health_issues(database):
     """Read every health issue instead of only the first UI page."""
     rows = []
     total = 0
+    limit = 200
     for page in range(50):
-        report = health.report(database, {'tab': ['issues'], 'page': [str(page)]})
+        report = health.report(database, {
+            'tab': ['issues'], 'page': [str(page)], 'limit': [str(limit)],
+        })
         rows.extend(report.get('items') or [])
         total = int((report.get('counts') or {}).get('issues') or 0)
-        if len(rows) >= total or len(report.get('items') or []) < 30:
+        if len(rows) >= total or len(report.get('items') or []) < limit:
             break
     return rows
+
+
+def _automatic_budget(journal):
+    rows = journal.execute(
+        """select ts,coalesce(json_extract(result,'$.changed'),0) changed from actions
+        where area='repairs' and actor='system' and status=200
+        and ts>unixepoch()-86400 and coalesce(json_extract(result,'$.changed'),0)>0
+        order by ts,id""").fetchall()
+    used = sum(max(0, int(row['changed'] or 0)) for row in rows)
+    limit = max(0, int(os.environ.get('EMBYTG_AUTO_REPAIR_LIMIT', '50')))
+    remaining = max(0, limit - used)
+    next_release = int(rows[0]['ts']) + 86400 if not remaining and rows else None
+    return dict(limit=limit, used=min(limit, max(0, used)), remaining=remaining,
+                next_release=next_release, window_hours=24)
 
 
 def candidates(database):
@@ -161,6 +178,7 @@ def check(source, row):
 def report(database, params):
     items = candidates(database)
     with store(database) as journal:
+        automatic = _automatic_budget(journal)
         last = journal.execute('select * from repairs order by id desc limit 30').fetchall()
         for row in journal.execute(
                 'select distinct target from repairs where updated>unixepoch()-300'):
@@ -179,7 +197,7 @@ def report(database, params):
     return dict(
         items=[dict({key: value for key, value in item.items() if key != 'details'},
                     priority=priority(item)) for item in items.values()],
-        history=history, busy=database in health.ACTIVE)
+        history=history, busy=database in health.ACTIVE, automatic=automatic)
 
 
 def apply_one(database, item):
@@ -293,10 +311,7 @@ def automatic_once(database):
             cooldown = 300 if result in retryable else 86400
             if now - int(updated or 0) < cooldown:
                 recent.add(target)
-        used = journal.execute(
-            """select coalesce(sum(json_extract(result,'$.changed')),0) from actions
-            where area='repairs' and actor='system' and status=200
-            and ts>unixepoch()-86400""").fetchone()[0]
+        automatic = _automatic_budget(journal)
     eligible = [item for item in candidates(database).values()
                 if item['operation'] in ('fill', 'upgrade', 'rescan', 'verify')
                 and not item['block'] and item['target'] not in recent]
@@ -307,7 +322,7 @@ def automatic_once(database):
     elif upgrades:
         targets = upgrades[:10]
     else:
-        budget = max(0, int(os.environ.get('EMBYTG_AUTO_REPAIR_LIMIT', '50'))) - used
+        budget = automatic['remaining']
         targets = [item['target'] for item in eligible
                    if item['operation'] in ('rescan', 'verify')][:min(10, budget)]
     if targets:

@@ -503,6 +503,30 @@ def night_window_verdict(last, run_ts, fix_ts, held):
     return False, "最近一轮 0 集成功：%s" % last
 
 
+def emos_log_stale_verdict(age_h, timer_enabled, timer_active, next_ts,
+                           now=None, first_window_max_s=12 * 3600):
+    """区分新启用定时器等待首轮和真正失效。"""
+    if not timer_enabled or not timer_active:
+        return False, "日志 %.0f 小时未更新，定时器可能失效" % age_h
+    now = time.time() if now is None else float(now)
+    if next_ts and now < next_ts <= now + first_window_max_s:
+        return None, ("日志 %.0f 小时未更新；定时器已启用，首个窗口将在 %s 触发，"
+                      "待首轮验证" % (age_h, time.strftime("%F %H:%M", time.localtime(next_ts))))
+    return False, "日志 %.0f 小时未更新，定时器可能失效" % age_h
+
+
+def emos_log_stale_verdict(age_h, timer_enabled, timer_active, next_ts,
+                           now=None, first_window_max_s=12 * 3600):
+    """Distinguish a newly enabled timer awaiting its first window from a dead one."""
+    if not timer_enabled or not timer_active:
+        return False, "日志 %.0f 小时未更新，定时器可能失效" % age_h
+    now = time.time() if now is None else float(now)
+    if next_ts and now < next_ts <= now + first_window_max_s:
+        return None, ("日志 %.0f 小时未更新；定时器已启用，首个窗口将在 %s 触发，"
+                      "待首轮验证" % (age_h, time.strftime("%F %H:%M", time.localtime(next_ts))))
+    return False, "日志 %.0f 小时未更新，定时器可能失效" % age_h
+
+
 def emby(path, method="GET", body=None, timeout=120):
     req = urllib.request.Request(EMBY + path,
                                 data=json.dumps(body).encode() if body is not None else None,
@@ -1273,6 +1297,20 @@ def main():
                 capture_output=True, text=True, timeout=15).stdout or "").strip()
         except Exception:                                      # noqa: BLE001
             _tm_state = "?"
+        _tm_active = False
+        _tm_next = 0.0
+        try:
+            _props = subprocess.run(
+                ["systemctl", "show", "embytg-emos-night.timer",
+                 "-p", "ActiveState", "-p", "NextElapseUSecRealtime"],
+                capture_output=True, text=True, timeout=15).stdout or ""
+            _kv = dict(line.split("=", 1) for line in _props.splitlines() if "=" in line)
+            _tm_active = _kv.get("ActiveState") == "active"
+            _raw_next = (_kv.get("NextElapseUSecRealtime") or "").strip()
+            if _raw_next:
+                _tm_next = time.mktime(time.strptime(_raw_next, "%a %Y-%m-%d %H:%M:%S %Z"))
+        except Exception:                                      # noqa: BLE001
+            _tm_active = False
         if _mu_txt:
             line(True, "夜间4K补版",
                  "emos 源暂停至 %s（维护），窗口按预期不开%s" % (
@@ -1294,7 +1332,9 @@ def main():
                     last_i = i
             after = "\n".join(tl[last_i + 1:]) if last_i >= 0 else ""
             if age_h > 26:                     # 超过一天没动 = 定时器/服务挂了
-                line(False, "夜间4K补版", "日志 %.0f 小时未更新，定时器可能失效" % age_h)
+                _stale_ok, _stale_txt = emos_log_stale_verdict(
+                    age_h, _tm_state in ("enabled", ""), _tm_active, _tm_next)
+                line(_stale_ok, "夜间4K补版", _stale_txt)
             elif last and "完成 0/" in last:
                 # 2026-11-25（E206）：0 集有两种完全不同的原因，必须先分开再判：
                 #   a) 窗口/脚本坏了 → 真故障，要修；

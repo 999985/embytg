@@ -226,6 +226,7 @@
     "disk_watch.sh",
     "drop_old.py",
     "emby_gap_fix.py",
+    "emby_prune.py",
     "embytg_server.py",
     "emos_import.py",
     "emos_night.py",

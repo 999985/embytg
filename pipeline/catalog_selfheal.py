@@ -35,6 +35,14 @@ STATUS_LABELS = {
 }
 
 ACTIVE_JOB_STATES = {"queued", "running", "resumed_candidate", "retryable"}
+PERSISTENT_REPAIR_BLOCKS = (
+    "调度规则已生效",
+    "本集仍在冷却",
+    "整剧已暂停",
+    "执行器已领取",
+    "正在人工处理",
+    "刚执行过，5 分钟内不重复提交",
+)
 
 
 def _journal(database: str):
@@ -96,11 +104,15 @@ def policy_for(item: Mapping[str, Any]) -> str:
         return "queue_rebuild"
     if kind == "task" or blocker == "stale_task":
         return "observe_task"
+    if kind == "repair" and blocker in {"请核对资源健康记录", "索引或媒体信息异常"}:
+        return "health_compare"
     if kind == "health" and blocker == "health_failed":
         return "health_compare"
     if kind == "health" and blocker == "waiting":
         return "observe_health"
     if blocker in {"paused", "waiting", "cooldown", "budget", "source"}:
+        return "observe"
+    if kind == "repair" and blocker.startswith(PERSISTENT_REPAIR_BLOCKS):
         return "observe"
     return "agent"
 
@@ -515,7 +527,11 @@ def run_once(
         if policy in {"health_compare", "queue_rebuild"}:
             if existing and attempts >= MAX_DIRECT_ATTEMPTS:
                 policy = "agent"
-            elif existing and int(existing.get("next_attempt_at") or 0) > current:
+            elif (
+                existing
+                and int(existing.get("next_attempt_at") or 0) > current
+                and existing.get("status") not in {"escalated", "failed"}
+            ):
                 decisions.append(
                     {
                         "case_id": case_id,
@@ -561,6 +577,31 @@ def run_once(
                 continue
 
         if policy in {"observe_task", "observe", "observe_health"}:
+            if (
+                item.get("object_kind") == "repair"
+                and str(item.get("blocker") or "").startswith(PERSISTENT_REPAIR_BLOCKS)
+            ):
+                decisions.append(
+                    {
+                        "case_id": case_id,
+                        "policy": policy,
+                        "action": "observe",
+                        "status": "observing",
+                        "next_attempt_at": current + INTERVAL_SECONDS,
+                    }
+                )
+                if not dry_run:
+                    _put_state(
+                        database,
+                        item,
+                        now=current,
+                        status="observing",
+                        detail="现有调度仍在安全等待窗口，不交给代理。",
+                        action="observe",
+                        attempts=attempts,
+                        next_attempt_at=current + INTERVAL_SECONDS,
+                    )
+                continue
             wait_for = TASK_ESCALATE_AFTER if policy == "observe_task" else GENERAL_ESCALATE_AFTER
             evidence_age = _evidence_age(item)
             if policy == "observe_task" and (

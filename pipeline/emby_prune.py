@@ -22,11 +22,19 @@ DEFAULT_MOUNT = '/opt/embytg/mnt/embytg'
 
 
 def plan(ledger, inventory):
-    """Return video inventory rows that have no current storage-ledger row."""
-    return sorted(
-        (rel, item) for rel, item in inventory.items()
-        if rel not in ledger and Path(rel).suffix.lower() in VIDEO_EXTENSIONS
-    )
+    """Return stale video rows while preserving an unfinished path migration."""
+    ledger_names = {}
+    for rel in ledger:
+        ledger_names.setdefault(Path(rel).name.casefold(), []).append(rel)
+    candidates = []
+    for rel, item in inventory.items():
+        if rel in ledger or Path(rel).suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
+        replacements = ledger_names.get(Path(rel).name.casefold()) or []
+        if replacements and not any(replacement in inventory for replacement in replacements):
+            continue
+        candidates.append((rel, item))
+    return sorted(candidates)
 
 
 def guard_count(count, inventory_size, limit=100, max_ratio=0.2):
@@ -57,13 +65,20 @@ def _health_snapshot(database):
     import catalog_admin
     import catalog_health
 
-    with catalog_admin.journal(database) as journal:
-        catalog_health.prepare(journal)
-        number = journal.execute(
-            """insert into health_runs(action,started,finished,total,done,failed,status)
-               values('compare',unixepoch(),null,0,0,0,'执行中')"""
-        ).lastrowid
-    catalog_health.run(database, number, [])
+    with catalog_health.LOCK:
+        if database in catalog_health.ACTIVE:
+            return None
+        with catalog_admin.journal(database) as journal:
+            catalog_health.prepare(journal)
+            number = journal.execute(
+                """insert into health_runs(action,started,finished,total,done,failed,status)
+                   values('compare',unixepoch(),null,0,0,0,'执行中')"""
+            ).lastrowid
+        catalog_health.ACTIVE.add(database)
+    try:
+        catalog_health.run(database, number, [])
+    finally:
+        catalog_health.ACTIVE.discard(database)
     return number
 
 
@@ -76,7 +91,10 @@ def run(database=DEFAULT_DATABASE, mount=DEFAULT_MOUNT, apply=False,
     import emby_scan
 
     with sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=10) as connection:
-        ledger = {row[0] for row in connection.execute('select distinct rel from resource_state')}
+        ledger = {
+            row[0]: str(row[1] or '')
+            for row in connection.execute('select rel,emby_item from resource_state')
+        }
 
     inventory = {
         emby_reconcile.rel_of(path): str(item)

@@ -83,6 +83,7 @@ def reader(database):
 
 def report(database, params):
     page = max(0,min(100000,int(params.get('page',['0'])[0])))
+    limit = max(1,min(500,int(params.get('limit',['30'])[0])))
     search = params.get('q',[''])[0].strip().lower()[:120]
     group = params.get('tab',['issues'])[0]
     kind = params.get('kind',[''])[0]
@@ -128,12 +129,14 @@ def report(database, params):
             where (:search='' or instr(lower(rel||' '||coalesce(title,'')||' '||tmdb),:search)>0)
                 and (:episode='' or episode_key(rel)=:episode)
         ) '''
-        args = dict(stamp=stamp or 0,ident=ident,kind='episode' if kind=='tv' else kind,search=search,offset=page*30,episode=episode)
+        args = dict(stamp=stamp or 0,ident=ident,kind='episode' if kind=='tv' else kind,
+                    search=search,offset=page*limit,limit=limit,episode=episode)
         counts = ','.join(f'count(*) filter(where {condition}) as "{key}"' for key,condition in filters.items())
         totals = dict(connection.execute(source+'select '+counts+' from files',args).fetchone())
         items = []
         for row in connection.execute(source+f'''select * from files where {filters[group]}
-                order by state=2 desc,difference desc,synced,state desc,landed desc,rel limit 30 offset :offset''',args):
+                order by state=2 desc,difference desc,synced,state desc,landed desc,rel
+                limit :limit offset :offset''',args):
             item = dict(row)
             match = re.search(r'S(\d+)E(\d+)',Path(item['rel']).name,re.I)
             if match:
