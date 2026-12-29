@@ -42,6 +42,13 @@ set +a
 if [ "$SLOT" = "2" ]; then export EMBYTG_MIN_VIABLE_JOB_GB=0.05; fi
 
 MODE="${SYSTEM_LANE:-${LANE:-auto}}"
+# A runner with an explicit idle backoff must retry queue selection quickly;
+# this never interrupts an active upload because the branch is reached only
+# after all lanes returned without a claim.
+IDLE_NOJOB_SEC="${EMBYTG_IDLE_NOJOB_SEC:-0}"
+case "$IDLE_NOJOB_SEC" in
+  ''|*[!0-9]*) IDLE_NOJOB_SEC=0 ;;
+esac
 # 2026-11-15（E105）：默认交给池子决定，不再写死 3。
 # gha_next3 会用 min(传入值, 可用账号槽位数) 作为真正的并发上限 ——
 # 加账号自动扩容、减账号自动收敛。这里给一个大数当"天花板"，
@@ -752,6 +759,11 @@ if [ "$SELECTED" != "1" ]; then
       # 60~119 秒随机，几轮内就会错开。
       sleep $((60 + RANDOM % 60))
     else
+      if [ "$IDLE_NOJOB_SEC" -gt 0 ]; then
+        log "IDLE_BACKOFF wait=${IDLE_NOJOB_SEC}s reason=${REASON:-no_job}"
+        sleep "$IDLE_NOJOB_SEC"
+        exit 0
+      fi
       # 2026-11-14：原来这里写的是
       #   elif [ "$MODE" = "new" ] || [ "new3" ] || [ "new4" ] || [ "new5" ]; then sleep 600
       #   else sleep 900

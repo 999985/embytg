@@ -76,7 +76,12 @@ def unhandled_alerts():
                 continue
             key = "%s|%s|%s" % (r.get("ts"), r.get("code"), r.get("msg"))
             i = hashlib.sha1(key.encode("utf-8", "ignore")).hexdigest()[:12]
-            if i not in handled:
+            handled_state = handled.get(i)
+            if (
+                not handled_state
+                or isinstance(handled_state, dict)
+                and handled_state.get("state") == "escalated"
+            ):
                 ids.append(i)
     except Exception:                                          # noqa: BLE001
         pass
@@ -104,7 +109,14 @@ def _urgent_pairs():
                 continue
             legacy = "%s|%s|%s" % (r.get("ts"), r.get("code"), r.get("msg"))
             legacy_id = hashlib.sha1(legacy.encode("utf-8", "ignore")).hexdigest()[:12]
-            if legacy_id in handled:
+            handled_state = handled.get(legacy_id)
+            if (
+                handled_state
+                and (
+                    not isinstance(handled_state, dict)
+                    or handled_state.get("state") != "escalated"
+                )
+            ):
                 continue
             extra = r.get("extra") if isinstance(r.get("extra"), dict) else {}
             subject = next((f"{k}={str(extra[k]).strip().casefold()}" for k in identity_fields if extra.get(k) is not None and str(extra[k]).strip()), None)

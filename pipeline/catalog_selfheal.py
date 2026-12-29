@@ -171,11 +171,16 @@ def annotate(
             continue
         state = states.get(str(item.get("case_id")))
         if state and state.get("status") != "healed":
+            status = str(state.get("status") or "")
+            if (
+                status == "repairing"
+                and not _active_job(database, state.get("job_id"))
+            ):
+                status = "observing"
             projected = {
                 key: state.get(key)
                 for key in (
                     "policy",
-                    "status",
                     "attempts",
                     "first_seen_at",
                     "last_seen_at",
@@ -185,16 +190,15 @@ def annotate(
                     "last_result",
                 )
             }
+            projected["status"] = status
             projected["next_attempt_at"] = (
                 None
-                if str(state.get("status") or "") in {"escalated", "failed"}
+                if status in {"escalated", "failed"}
                 else state.get("next_attempt_at")
             )
-            projected["label"] = STATUS_LABELS.get(
-                str(state.get("status")), str(state.get("status") or "")
-            )
+            projected["label"] = STATUS_LABELS.get(status, status)
             if (
-                str(state.get("status") or "") == "escalated"
+                status == "escalated"
                 and str(state.get("last_result") or "").startswith("{")
             ):
                 projected.update(policy="agent", label=STATUS_LABELS["escalated"])
@@ -219,7 +223,12 @@ def annotate_repairs(
         state = states.get(case_id("repair", item.get("target")))
         if state:
             stored_status = str(state.get("status") or "")
-            status = stored_status
+            status = (
+                "observing"
+                if stored_status == "repairing"
+                and not _active_job(database, state.get("job_id"))
+                else stored_status
+            )
             stored_result = str(state.get("last_result") or "")
             try:
                 result_data = json.loads(stored_result) if stored_status == "escalated" and stored_result.startswith("{") else None

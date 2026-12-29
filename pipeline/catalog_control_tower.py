@@ -121,8 +121,12 @@ def aggregate(snapshots, now=None, stale_after=STALE_AFTER):
         sections[key] = status
 
     task_data = snapshots.get('tasks') or {}
-    jobs = [_job_projection(item, now) for item in task_data.get('jobs', [])
-            if isinstance(item, dict)]
+    jobs = [
+        _job_projection(item, now)
+        for item in task_data.get('jobs', [])
+        if isinstance(item, dict)
+        and not str(item.get('worker') or '').startswith('ready-')
+    ]
     blockers = []
     actions = []
 
