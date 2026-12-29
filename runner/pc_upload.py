@@ -473,6 +473,20 @@ def eta_budget_sec(env=None):
 
 
 
+def eta_gate_enabled(session_slot):
+    """Fixed-session lanes keep uploading once they have progress.
+
+    A bound runner cannot hand a slow upload to another Telegram session.
+    Applying the pool ETA early-stop there only kills useful progress and makes
+    the outer retry start the same slow session again. Zero-progress stall
+    detection and the outer wall-clock timeout remain active.
+    """
+    try:
+        return int(session_slot or 0) <= 0
+    except (TypeError, ValueError):
+        return True
+
+
 def feasible_weights(slots, weights, chunk_bytes, mbps_by_slot,
                      floor_timeout=1800, safety=0.9, min_rate_floor=0.0):
     """E173：把「一个区段在 floor 预算内物理上跑不完」的会话权重压到 0。
@@ -2019,11 +2033,15 @@ def main():
     # E216 / E466：整单早停预算 = 真实墙钟 − 余量（见 eta_budget_sec 的注释）。
     # 注意与 gha_next3.rate_limited_max_gb 的「领片预算」是**两个问题**，不再共用 6000。
     # 0 = 关闭早停（只跑不判）。
-    _eta_budget = eta_budget_sec()
-    if _eta_budget > 0:
-        print("  整单早停预算=%ds（墙钟 TG_UPLOAD_TIMEOUT=%ss − 余量 %ds）"
-              % (_eta_budget, os.getenv("TG_UPLOAD_TIMEOUT") or "7200",
-                 ETA_BUDGET_GUARD_SEC), flush=True)
+    _eta_budget = eta_budget_sec() if eta_gate_enabled(a.session_slot) else 0
+    if eta_gate_enabled(a.session_slot):
+        if _eta_budget > 0:
+            print("  整单早停预算=%ds（墙钟 TG_UPLOAD_TIMEOUT=%ss − 余量 %ds）"
+                  % (_eta_budget, os.getenv("TG_UPLOAD_TIMEOUT") or "7200",
+                     ETA_BUDGET_GUARD_SEC), flush=True)
+    else:
+        print("  固定 session slot%s：关闭整单 ETA 早停；保留零进展僵死闸门，有进度持续上传"
+              % a.session_slot, flush=True)
     _eta_parts = 0            # 本轮（不含历史 manifest）落地的区段数
     # 样本门槛：默认「至少 300s 且至少 2 段」才判；测试/调试可用环境变量收紧。
     try:

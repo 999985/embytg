@@ -170,7 +170,7 @@ def annotate(
         if not isinstance(item, dict):
             continue
         state = states.get(str(item.get("case_id")))
-        if state:
+        if state and state.get("status") != "healed":
             projected = {
                 key: state.get(key)
                 for key in (
@@ -180,12 +180,16 @@ def annotate(
                     "first_seen_at",
                     "last_seen_at",
                     "last_attempt_at",
-                    "next_attempt_at",
                     "job_id",
                     "agent_escalated_at",
                     "last_result",
                 )
             }
+            projected["next_attempt_at"] = (
+                None
+                if str(state.get("status") or "") in {"escalated", "failed"}
+                else state.get("next_attempt_at")
+            )
             projected["label"] = STATUS_LABELS.get(
                 str(state.get("status")), str(state.get("status") or "")
             )
@@ -505,6 +509,7 @@ def run_once(
             continue
         seen.add(case_id)
         existing = _existing_state(database, case_id)
+        force_agent = False
         if (
             existing
             and existing.get("status") == "repairing"
@@ -515,27 +520,8 @@ def run_once(
             # otherwise a successful run leaves a permanent "repairing" chip.
             terminal_time = int(existing.get("last_seen_at") or 0)
             if current - terminal_time >= INTERVAL_SECONDS:
-                policy = "agent"
-                if not dry_run:
-                    _put_state(
-                        database,
-                        item,
-                        now=current,
-                        status="agent",
-                        detail="本地自愈任务已结束但问题仍在，转交代理复核。",
-                        action="agent_escalate",
-                        attempts=existing.get("attempts") or 0,
-                        next_attempt_at=current,
-                        agent_escalated_at=None,
-                    )
-                decisions.append({
-                    "case_id": case_id,
-                    "policy": "agent",
-                    "action": "agent_escalate",
-                    "status": "escalated",
-                })
-                continue
-        policy = policy_for(item)
+                force_agent = True
+        policy = "agent" if force_agent else policy_for(item)
         if policy == "observe_health" and (
             _evidence_age(item) or 0
         ) >= HEALTH_STUCK_AFTER:
@@ -647,8 +633,39 @@ def run_once(
                         next_attempt_at=current + INTERVAL_SECONDS,
                     )
                 continue
-            wait_for = TASK_ESCALATE_AFTER if policy == "observe_task" else GENERAL_ESCALATE_AFTER
             evidence_age = _evidence_age(item)
+            if policy == "observe_health":
+                # "Health compare is running" is fresh positive evidence, not
+                # a stuck item. The case id can survive an earlier healed
+                # window, so first_seen is unsafe for this transient state.
+                if evidence_age is None or evidence_age >= HEALTH_STUCK_AFTER:
+                    policy = "agent"
+                else:
+                    decisions.append(
+                        {
+                            "case_id": case_id,
+                            "policy": policy,
+                            "action": "observe",
+                            "status": "observing",
+                            "next_attempt_at": current + INTERVAL_SECONDS,
+                        }
+                    )
+                    if not dry_run:
+                        _put_state(
+                            database,
+                            item,
+                            now=current,
+                            status="observing",
+                            detail=(
+                                "资源健康任务仍在正常执行，"
+                                f"证据已持续 {evidence_age} 秒，继续自动观察。"
+                            ),
+                            action="observe",
+                            attempts=attempts,
+                            next_attempt_at=current + INTERVAL_SECONDS,
+                        )
+                    continue
+            wait_for = TASK_ESCALATE_AFTER if policy == "observe_task" else GENERAL_ESCALATE_AFTER
             if policy == "observe_task" and (
                 evidence_age is None or evidence_age >= wait_for
             ):
@@ -730,7 +747,7 @@ def run_once(
                 detail=detail,
                 action="agent_escalate",
                 attempts=attempts + 1,
-                next_attempt_at=current + 3600,
+                next_attempt_at=None if status in {"escalated", "failed"} else current + 3600,
                 agent_escalated_at=current if status == "escalated" else None,
                 state_detail=state_payload,
             )

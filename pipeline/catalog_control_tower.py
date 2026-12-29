@@ -74,14 +74,26 @@ def _job_projection(job, now):
     stages = job.get('stages') or []
     latest = max((stage for stage in stages if isinstance(stage, dict)),
                  key=lambda stage: stage.get('ts') or 0, default={})
-    terminal_labels = {'已登记', '等待索引', '索引完成', '已收尾', '上传结束', '分片核验', '分片已核验'}
-    terminal = latest.get('label') in terminal_labels or latest.get('stage') in {'registered', 'index_pending', 'indexed', 'closed', 'uploaded', 'manifest_verified'}
+    terminal_labels = {'已登记', '等待索引', '索引完成', '已收尾'}
+    complete_payload = (
+        isinstance(job.get('total'), (int, float))
+        and job.get('total') > 0
+        and isinstance(job.get('done'), (int, float))
+        and job.get('done') >= job.get('total')
+    )
+    terminal = complete_payload or latest.get('label') in terminal_labels or latest.get('stage') in {
+        'registered', 'index_pending', 'indexed', 'closed',
+    }
     result = {key: job.get(key) for key in ('taskId', 'title', 'worker', 'episode', 'tmdb', 'kind',
                                              'done', 'total', 'eta')}
     result.update(stage=latest.get('label'), updated=updated, age_seconds=age,
                   terminal=terminal, heartbeat=job.get('heartbeat'), heartbeat_updated=heartbeat_updated,
                   heartbeat_age_seconds=heartbeat_age, heartbeat_fresh=heartbeat_fresh,
-                  progress_stale=bool(not terminal and not heartbeat_fresh and (age is None or age > STALE_AFTER)))
+                  progress_stale=bool(
+                      not terminal and (
+                          age > STALE_AFTER if age is not None else not heartbeat_fresh
+                      )
+                  ))
     if heartbeat_fresh:
         result['stage']=result['stage'] or '执行器心跳正常'
     return result

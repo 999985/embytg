@@ -83,8 +83,8 @@ def unhandled_alerts():
     return sorted(ids)
 
 
-def urgent_alerts():
-    """Return stable P0/P1 event keys; legacy ids remain only for handled lookup."""
+def _urgent_pairs():
+    """[(stable key, alert code)]：同一 code 的多个 subject 要能在唤醒层聚合。"""
     p = os.path.join(LOGS, "alerts_agent_queue.jsonl")
     h = os.path.join(LOGS, "alerts_handled.json")
     try:
@@ -93,7 +93,7 @@ def urgent_alerts():
         handled = {}
     import hashlib
     identity_fields = ("unit", "service", "systemd_unit", "slot", "lane", "node", "worker", "job_id", "task_key", "tmdb", "asset_id", "path", "rel")
-    keys = set()
+    pairs: dict[str, str] = {}
     try:
         for line in open(p, encoding="utf-8", errors="ignore"):
             try:
@@ -112,12 +112,28 @@ def urgent_alerts():
                 msg = re.sub(r"\s+", " ", str(r.get("msg") or "").strip()).casefold()
                 subject = "message=" + msg
             code = str(r.get("code") or "unknown").strip().casefold()
-            keys.add(hashlib.sha256((code + "\x1f" + subject).encode("utf-8", "ignore")).hexdigest()[:24])
+            key = hashlib.sha256((code + "\x1f" + subject).encode("utf-8", "ignore")).hexdigest()[:24]
+            pairs[key] = code
     except Exception:
         pass
-    return sorted(keys)
+    return sorted(pairs.items())
+
+
+def urgent_alerts():
+    """Return stable P0/P1 event keys; legacy ids remain only for handled lookup."""
+    return sorted(k for k, _ in _urgent_pairs())
+
+
+def urgent_alert_codes():
+    """{stable key: alert code}（给唤醒层做「同 code 聚合」用）。"""
+    return dict(_urgent_pairs())
+
 
 COOLDOWN_SECONDS = int(os.environ.get("WAKE_COOLDOWN_SECONDS", "1800"))
+# 同一 alert code 的**其他 subject**在这个窗口内不再单独叫醒（2026-12-29 教训：
+# attention_selfheal_stalled 63 个不同片名 = 63 个新 subject → 每 30 分钟叫一次，
+# 其实是一件事）。聚合而不是静默：窗口过后仍有未处置的会再叫一次。
+CODE_COOLDOWN_SECONDS = int(os.environ.get("WAKE_CODE_COOLDOWN_SECONDS", "3600"))
 COOLDOWN_STATE = os.environ.get("WAKE_COOLDOWN_STATE", os.path.join(HERE, "state", "wake_cooldown.json"))
 
 def _cooldown_load(path=None):
@@ -139,18 +155,38 @@ def _cooldown_save(value, path=None):
     except Exception:
         pass
 
-def _cooldown_filter(urgent, now=None, state_path=None):
+def _cooldown_filter(urgent, now=None, state_path=None, codes=None, code_cooldown=None):
+    """按事件冷却 + 按 alert code 聚合。
+
+    codes: {event_id: code}（缺省不聚合，保持旧行为）。
+    同一 code 在 code_cooldown 窗口内已经叫醒过一次 → 其他 subject 不再叫醒。
+    被聚合掉的事件不写 event 冷却（下次窗口到期还会被看到），只记 code 冷却。
+    """
     now = now or time.time()
     old = _cooldown_load(state_path)
+    codes = codes or {}
+    cd = COOLDOWN_SECONDS if code_cooldown is None else int(code_cooldown)
     active = {}
     fresh = []
+    for k, v in old.items():
+        try:
+            if str(k).startswith("code:") and float(v or 0) > now:
+                active[k] = float(v)
+        except Exception:
+            pass
     for event_id in sorted(set(urgent or [])):
         until = float(old.get(event_id, 0) or 0)
-        if now >= until:
-            fresh.append(event_id)
-            active[event_id] = now + COOLDOWN_SECONDS
-        else:
+        if now < until:
             active[event_id] = until
+            continue
+        code = str(codes.get(event_id) or "").strip()
+        ckey = ("code:" + code) if code else ""
+        if ckey and now < float(old.get(ckey, 0) or 0):
+            continue                              # 同 code 刚叫过 → 聚合，不叫
+        fresh.append(event_id)
+        active[event_id] = now + cd
+        if ckey:
+            active[ckey] = now + CODE_COOLDOWN_SECONDS
     _cooldown_save(active, state_path)
     return fresh
 
@@ -321,7 +357,9 @@ def note_benign(benign, state=None, log=None):
 
 
 def main(state=None, log=None):
-    a = unhandled_alerts(); urgent = _cooldown_filter(urgent_alerts())
+    a = unhandled_alerts()
+    _codes = urgent_alert_codes()
+    urgent = _cooldown_filter(urgent_alerts(), codes=_codes)
     u, benign = real_failed(); note_benign(benign, state, log)
     mount = mount_state(); disk = disk_state(); claims = stale_claims()
     wake = should_wake(urgent, u, mount, disk, claims)
