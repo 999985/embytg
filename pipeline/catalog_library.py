@@ -17,6 +17,85 @@ _query_cache = {}
 _total_cache = {}
 _query_cache_lock = threading.Lock()
 _QUERY_TTL = 30
+_multi_version_cache = {'database': None, 'ts': 0, 'data': set()}
+
+
+def _quality_label(height):
+    height = int(height or 0)
+    return '2160p' if height >= 1800 else '1080p' if height >= 900 else '720p' if height >= 600 else 'SD'
+
+
+def _enrich_items(connection, items):
+    """Attach page-local resource aggregates without scanning the whole catalogue."""
+    tmdb_ids = sorted({
+        int(item.get('tmdb') or 0)
+        for item in items
+        if int(item.get('tmdb') or 0) > 0
+    })
+    if not tmdb_ids:
+        return
+    placeholders = ','.join('?' for _ in tmdb_ids)
+    grouped = {}
+    for row in connection.execute(
+        'select tmdb,kind,rel,width,height,lib,vcodec from resource_state'
+        f' where tmdb in ({placeholders}) and kind in (?,?)',
+        [*tmdb_ids, 'episode', 'movie'],
+    ):
+        key = (int(row['tmdb']), 'tv' if row['kind'] == 'episode' else 'movie')
+        grouped.setdefault(key, []).append(row)
+    quality_order = {'SD': 0, '720p': 1, '1080p': 2, '2160p': 3}
+    for item in items:
+        tmdb = int(item.get('tmdb') or 0)
+        resources = grouped.get((tmdb, item.get('kind') or ''), [])
+        episodes = set()
+        qualities = set()
+        codecs = set()
+        libs = set()
+        for row in resources:
+            match = re.search(r'[Ss](\d+)[Ee](\d+)', row['rel'] or '')
+            if match and item.get('kind') == 'tv':
+                episodes.add((int(match[1]), int(match[2])))
+            if row['height']:
+                qualities.add(_quality_label(row['height']))
+            if row['vcodec']:
+                codecs.add(str(row['vcodec']).upper())
+            if row['lib']:
+                libs.add(str(row['lib']).split('/')[-1])
+        eps_total = int(item.get('eps_total') or 0)
+        collected = len(episodes) if item.get('kind') == 'tv' else 0
+        item['collected_eps'] = collected
+        item['missing_eps'] = max(0, eps_total - collected) if eps_total else 0
+        item['qualities'] = sorted(qualities, key=lambda value: quality_order.get(value, -1))
+        item['codecs'] = sorted(codecs)
+        item['libs'] = sorted(libs)
+
+
+def _multi_version_tmdb_ids(connection, database):
+    """Return TV TMDB IDs with at least two files for the same episode."""
+    now = time.time()
+    database_key = _database_key(database)
+    with _query_cache_lock:
+        if (_multi_version_cache.get('database') == database_key and
+                now - _multi_version_cache['ts'] < _QUERY_TTL):
+            return set(_multi_version_cache['data'])
+    seen = {}
+    duplicates = set()
+    for row in connection.execute(
+            "select tmdb,rel from resource_state where tmdb>0 and kind='episode' and rel is not null"):
+        match = re.search(r'[Ss](\d+)[Ee](\d+)', row['rel'] or '')
+        if not match:
+            continue
+        tmdb = int(row['tmdb'])
+        episode = (int(match[1]), int(match[2]))
+        known = seen.setdefault(tmdb, set())
+        if episode in known:
+            duplicates.add(tmdb)
+        else:
+            known.add(episode)
+    with _query_cache_lock:
+        _multi_version_cache.update(database=database_key, ts=now, data=duplicates)
+    return duplicates
+
 
 def _database_key(database):
     return os.path.normcase(os.path.abspath(os.fspath(database)))
@@ -121,15 +200,30 @@ def query(database, params):
         # explicitly asks for a resource-state filter.
         heavy_states = {'missing', 'unsynced', 'low_quality', 'multi_version',
                         'mixed_quality', 'probe', 'complete'}
-        needs_status_index = state in heavy_states
+        needs_status_index = state in heavy_states and state != 'multi_version'
         status_map = _status_index(con, database) if needs_status_index else None
         base = ' from work_catalog w ' + _join() + ' where ' + ' and '.join(where)
+        multi_version_tmdbs = None
+        if state == 'multi_version':
+            multi_version_tmdbs = _multi_version_tmdb_ids(con, database)
+            con.execute('create temp table _catalog_multi_version_tmdb(tmdb integer primary key)')
+            con.executemany(
+                'insert into _catalog_multi_version_tmdb(tmdb) values (?)',
+                [(tmdb,) for tmdb in sorted(multi_version_tmdbs)],
+            )
+            where.append(
+                "w.kind='tv' and w.tmdb_id in (select tmdb from _catalog_multi_version_tmdb)"
+            )
+            base = ' from work_catalog w ' + _join() + ' where ' + ' and '.join(where)
         # A normal page used to calculate all three global resource totals
         # before fetching its first page. Those repeated aggregate joins added
         # more than a second to every request. Calculate only the total needed
         # by this request and expose the count for the selected state.
         state_work_ids = None
-        if status_map is not None:
+        if multi_version_tmdbs is not None:
+            total = con.execute('select count(*)' + base, args).fetchone()[0]
+            sums = {'multi_version': total}
+        elif status_map is not None:
             total = None
             sums = {}
         elif state == 'all':
@@ -182,12 +276,37 @@ def query(database, params):
         where_state = ''
         row_limit = 1000000 if where_state else size
         row_offset = 0 if where_state else page * size
+        has_catalog_ep = bool(con.execute(
+            "select 1 from sqlite_master where type='table' and name='catalog_ep'"
+        ).fetchone())
+        if has_catalog_ep:
+            seasons_expr = (
+                'coalesce(nullif((select count(distinct e.season) from catalog_ep e '
+                'where e.tmdb_id=w.tmdb_id and e.kind=w.kind and e.season>0),0),'
+                'nullif(w.seasons,0),'
+                '(select count(distinct e.season_number) from todb_episode e where e.video_id=w.work_id),0)'
+            )
+            episodes_expr = (
+                'case when w.kind=\'tv\' then '
+                'coalesce(nullif((select count(*) from catalog_ep e '
+                'where e.tmdb_id=w.tmdb_id and e.kind=w.kind),0),'
+                'nullif(w.eps_total,0),'
+                '(select count(*) from todb_episode e where e.video_id=w.work_id),0) '
+                'else coalesce(w.eps_total,0) end'
+            )
+        else:
+            seasons_expr = (
+                'coalesce(nullif(w.seasons,0),'
+                '(select count(distinct e.season_number) from todb_episode e where e.video_id=w.work_id),0)'
+            )
+            episodes_expr = (
+                'coalesce(nullif(w.eps_total,0),'
+                '(select count(*) from todb_episode e where e.video_id=w.work_id),0)'
+            )
         rows = con.execute('''select w.work_id,w.kind,w.title,w.orig_title,w.date,
                 w.tmdb_id tmdb,w.poster,w.poster_key,w.overview,w.genres,w.vote,
-                coalesce(nullif(w.seasons,0),
-                    (select count(distinct e.season_number) from todb_episode e where e.video_id=w.work_id),0) seasons,
-                coalesce(nullif(w.eps_total,0),
-                    (select count(*) from todb_episode e where e.video_id=w.work_id),0) eps_total,
+                ''' + seasons_expr + ''' seasons,
+                ''' + episodes_expr + ''' eps_total,
                 coalesce(r.n,0) have,coalesce(r.synced,0) synced
             from work_catalog w ''' + _join() + ' where ' + ' and '.join(where) +
             f' order by {order},w.work_id desc limit ? offset ?', args + [row_limit, row_offset]).fetchall()
@@ -206,6 +325,7 @@ def query(database, params):
             items = [item for item in items if status_map.get(item['work_id'], {}).get(where_state)]
             total = len(items)
             items = items[page * size:(page + 1) * size]
+        _enrich_items(con, items)
         result = {'items': items, 'total': total, 'page': page, 'states': sums, 'facets': {}}
         with _query_cache_lock:
             _query_cache[cache_key] = (now, result)
