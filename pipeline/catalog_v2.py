@@ -424,11 +424,22 @@ def job_stages(entries, detailed=False):
     try:
         with contextlib.closing(sqlite3.connect(LEDGER.as_uri()+'?mode=ro',uri=True,timeout=0.2)) as ledger:
             placeholders = ','.join('?' for run in runs)
-            for run,stage,stamp in ledger.execute(f'select run_id,stage,ts from events where run_id in ({placeholders}) order by ts,rowid',tuple(runs)):
+            for run,stage,stamp,payload in ledger.execute(
+                f'select run_id,stage,ts,payload from events where run_id in ({placeholders}) order by ts,rowid',
+                tuple(runs)):
                 if stage in STAGES:
                     event = dict(label=STAGES[stage],ts=stamp)
                     if detailed:
                         event.update(taskId=run,stage=stage)
+                    if stage in ('upload_failed','source_download_failed',
+                                 'download_stage_failed','finish_failed',
+                                 'cancelled') and payload:
+                        try:
+                            reason = json.loads(payload).get('reason')
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            reason = None
+                        if reason:
+                            event['detail'] = str(reason)[:120]
                     result[run].append(event)
     except sqlite3.Error:
         result.clear()

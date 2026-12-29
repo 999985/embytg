@@ -612,6 +612,12 @@ def report(database,params):
         label = catalog_v2.STAGES.get(entry['stage'],entry['stage'])
         if re.fullmatch(r'[\w.-]{1,40}',source):
             label += ' · '+source
+        reason = data.get('reason')
+        if reason and entry['stage'] in (
+            'cancelled', 'source_download_failed', 'download_stage_failed',
+            'upload_failed', 'finish_failed',
+        ):
+            label += ' · ' + str(reason)[:100]
         lines.append(dict(ts=entry['ts'],label=label))
     budget = {}
     try:

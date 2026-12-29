@@ -38,7 +38,10 @@ def append(database, stage, record):
     if not isinstance(run, str) or not run.strip() or type(stamp) is not int or stamp <= 0:
         raise ValueError('invalid run_id or timestamp')
     payload = json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False)
-    return database.execute('INSERT INTO events VALUES (?,?,?,?)', (run, stage, stamp, payload)).rowcount
+    return database.execute(
+        'INSERT INTO events (run_id, stage, ts, payload) VALUES (?,?,?,?)',
+        (run, stage, stamp, payload),
+    ).rowcount
 
 
 def record_event(stage, record, folder=ROOT):
