@@ -25,6 +25,11 @@ FAILURE_STAGES = {
     "download_stage_failed": "source_failed",
     "finish_failed": "finish_failed",
 }
+UPLOAD_START_STAGES = (
+    "uploading_1", "uploading_2", "upload_attempt_1_failed",
+    "upload_attempt_2_failed", "uploaded", "manifest_verified",
+    "upload_failed", "finish_failed",
+)
 OUTCOME_PRIORITY = {
     SUCCESS_STAGE: 5,
     "finish_failed": 4,
@@ -79,12 +84,13 @@ def _empty_day(day: str) -> dict[str, Any]:
         "source_failed": 0,
         "finish_failed": 0,
         "cancelled": 0,
+        "claim_cancelled": 0,
         "open": 0,
         "failed_bytes": 0,
         "workers": {worker: {
             "success": 0, "success_bytes": 0, "upload_failed": 0,
             "source_failed": 0, "finish_failed": 0, "cancelled": 0,
-            "open": 0, "failed_bytes": 0,
+            "claim_cancelled": 0, "open": 0, "failed_bytes": 0,
         } for worker in WORKERS},
     }
 
@@ -187,6 +193,23 @@ def days(
                    order by ts, rowid""",
                 (start, end),
             ).fetchall()
+            upload_started_runs = {
+                str(row[0])
+                for row in connection.execute(
+                    f"""
+                    with cancelled as (
+                        select run_id from events
+                        where ts>=? and ts<? and stage='cancelled'
+                    )
+                    select distinct event.run_id
+                    from events event
+                    join cancelled on cancelled.run_id=event.run_id
+                    where event.stage in
+                    ({','.join('?' for _ in UPLOAD_START_STAGES)})
+                    """,
+                    (start, end, *UPLOAD_START_STAGES),
+                )
+            }
             ledger_since = connection.execute(
                 """select min(ts) from events
                    where stage in
@@ -217,7 +240,12 @@ def days(
         worker = row["workers"][entry["worker"]]
         outcome = entry["stage"]
         if outcome == "cancelled":
-            counter, size_field = "cancelled", "failed_bytes"
+            counter = (
+                "cancelled"
+                if entry["run_id"] in upload_started_runs
+                else "claim_cancelled"
+            )
+            size_field = None
         elif outcome == SUCCESS_STAGE:
             continue
         else:
@@ -237,7 +265,8 @@ def days(
 def totals(rows: Iterable[dict[str, Any]], workers: Iterable[str] = WORKERS) -> dict[str, Any]:
     workers = tuple(workers)
     result = dict(success=0, success_bytes=0, upload_failed=0, source_failed=0,
-                  finish_failed=0, cancelled=0, open=0, failed_bytes=0)
+                  finish_failed=0, cancelled=0, claim_cancelled=0,
+                  open=0, failed_bytes=0)
     per_worker = {worker: _empty_day("")["workers"][worker] for worker in workers}
     for row in rows:
         for key in result:
@@ -257,7 +286,7 @@ def report(
     rows = days(ledger, now, count)
     return {
         "schema": "embytg.upload-stats",
-        "version": 1,
+        "version": 2,
         "timezone": "Asia/Shanghai",
         "workers": list(WORKERS),
         "days": rows,
