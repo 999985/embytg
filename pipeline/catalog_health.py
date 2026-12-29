@@ -30,44 +30,65 @@ def prepare(connection):
         connection.execute('alter table health_runs add column recovery_state text')
 
 
-def reconcile_interrupted(database, now=None):
-    """Close health runs left in flight by a previous web process.
+def reconcile_interrupted(database, now=None, *, only_job=None):
+    """Reconcile health runs with their durable job after a web restart.
 
-    Called before new request threads start, so any unfinished row necessarily
-    belongs to the replaced process. The durable job is failed explicitly; no
-    automatic-success claim is made.
+    A worker may finish after its job was moved to resumed_candidate but before
+    the replacement process begins serving requests. A completed health row is
+    therefore reconciled to succeeded. Unfinished rows belong to the replaced
+    worker and are failed explicitly; no automatic-success claim is made.
     """
     stamp = int(time.time() if now is None else now)
-    jobs = []
+    jobs = {}
     with catalog_admin.journal(database) as journal:
         prepare(journal)
-        jobs = [
-            row[0]
-            for row in journal.execute(
-                "select job_id from health_runs where finished is null and job_id is not null"
+        if only_job:
+            rows = journal.execute(
+                "select id,job_id,finished,status from health_runs where job_id=?"
+                " order by id desc",
+                (str(only_job),),
+            ).fetchall()
+            jobs = {str(only_job): rows} if rows else {}
+            journal.execute(
+                "update health_runs set finished=?,status=?,recovery_state='failed'"
+                " where finished is null and job_id=?",
+                (stamp, '服务重启，健康任务已中止', str(only_job)),
             )
-        ]
-        journal.execute(
-            "update health_runs set finished=?,status=?,recovery_state='failed'"
-            " where finished is null",
-            (stamp, '服务重启，健康任务已中止'),
-        )
-    for job_id in jobs:
+        else:
+            rows = journal.execute(
+                "select id,job_id,finished,status from health_runs"
+                " where job_id is not null order by id desc"
+            ).fetchall()
+            for row in rows:
+                jobs.setdefault(row['job_id'], []).append(row)
+            journal.execute(
+                "update health_runs set finished=?,status=?,recovery_state='failed'"
+                " where finished is null",
+                (stamp, '服务重启，健康任务已中止'),
+            )
+    for job_id, runs in jobs.items():
+        finished = [run for run in runs if run['finished']]
+        succeeded = bool(finished) and all(run['status'] == '完成' for run in finished)
+        state = 'succeeded' if succeeded else 'failed'
+        status = finished[0]['status'] if finished else '服务重启，健康任务已中止'
+        number = finished[0]['id'] if finished else runs[0]['id']
         try:
             job = admin_jobs.get(database, job_id)
             if job and job.get('state') not in ('succeeded', 'cancelled', 'failed'):
                 admin_jobs.transition(
                     database,
                     job_id,
-                    'failed',
+                    state,
                     expected_revision=job.get('revision'),
-                    error='web service restarted during health run',
-                    detail='health run interrupted by restart',
+                    result={'number': number, 'status': status},
+                    error=None if succeeded else 'web service restarted during health run',
+                    detail='health run completed before restart reconciliation'
+                    if succeeded else 'health run interrupted by restart',
                     now=stamp,
                 )
         except (LookupError, ValueError):
             continue
-    return jobs
+    return list(jobs)
 
 
 def token(rel, size, landed):
@@ -103,10 +124,28 @@ def report(database, params):
         connection.execute('attach database ? as admin',(f'file:{database}.admin.sqlite3?mode=ro',))
         connection.execute('begin')
         connection.create_function('episode_key',1,episode_key,deterministic=True)
-        runs = [dict(row) for row in connection.execute('select * from health_runs order by id desc limit 8')]
+        rows = [dict(row) for row in connection.execute(
+            'select * from health_runs order by id desc limit 8'
+        )]
+        runs = rows[:1] + [run for run in rows[1:] if run.get('finished')]
+        job_ids = [run.get('job_id') for run in runs if run.get('job_id')]
+        job_states = {}
+        if job_ids:
+            placeholders = ','.join('?' for _ in job_ids)
+            job_states = dict(connection.execute(
+                f'select id,state from admin.jobs where id in ({placeholders})',
+                job_ids,
+            ))
         for run in runs:
-            if not run['finished'] and database not in ACTIVE:
-                run['status'] = '服务重启，等待重新提交' if run.get('recovery_state') == 'resumed_candidate' else '已中断，请重新提交'
+            if not run['finished']:
+                state = job_states.get(run.get('job_id'))
+                run['status'] = {
+                    'queued': '排队中',
+                    'running': '执行中',
+                    'resumed_candidate': '服务重启，等待恢复确认',
+                    'failed': '已中断，请重新提交',
+                    'cancelled': '已取消',
+                }.get(state, '状态待确认')
         stamp = connection.execute("select max(started) from health_runs where action='compare' and status='完成'").fetchone()[0]
         source = '''with base as (
             select r.rel,r.title,coalesce(r.tmdb,0) tmdb,case when r.kind='episode' then 'tv' else 'movie' end kind,
@@ -212,8 +251,8 @@ def run(database, number, files, job_id=None):
         status = '资源已变化，剩余文件未检查'
     except BlockingIOError:
         status = '挂载繁忙，未完成的文件请稍后复验'
-    except (OSError,ValueError,sqlite3.Error):
-        pass
+    except (OSError,ValueError,sqlite3.Error) as error:
+        status = '执行异常：' + type(error).__name__
     except Exception as error:
         status = '执行异常：' + type(error).__name__
     finally:
@@ -225,7 +264,12 @@ def run(database, number, files, job_id=None):
             if job_id:
                 try:
                     state = 'succeeded' if status == '完成' else 'failed'
-                    admin_jobs.transition(database, job_id, state, result={'number': number, 'status': status}, detail=status)
+                    admin_jobs.transition(
+                        database, job_id, state,
+                        result={'number': number, 'status': status},
+                        detail=status,
+                        error=None if state == 'succeeded' else status,
+                    )
                 except (LookupError, ValueError):
                     pass
         finally:

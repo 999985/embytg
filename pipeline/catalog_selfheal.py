@@ -189,6 +189,11 @@ def annotate(
             projected["label"] = STATUS_LABELS.get(
                 str(state.get("status")), str(state.get("status") or "")
             )
+            if (
+                str(state.get("status") or "") == "escalated"
+                and str(state.get("last_result") or "").startswith("{")
+            ):
+                projected.update(policy="agent", label=STATUS_LABELS["escalated"])
         else:
             projected = _default_state(item, current)
         result.append(dict(item, self_heal=projected))
@@ -209,7 +214,15 @@ def annotate_repairs(
         projected = dict(item)
         state = states.get(case_id("repair", item.get("target")))
         if state:
-            status = str(state.get("status") or "")
+            stored_status = str(state.get("status") or "")
+            status = stored_status
+            stored_result = str(state.get("last_result") or "")
+            try:
+                result_data = json.loads(stored_result) if stored_status == "escalated" and stored_result.startswith("{") else None
+            except (TypeError, ValueError):
+                result_data = None
+            if isinstance(result_data, dict) and result_data.get("reason"):
+                status = "agent"
             projected["self_heal"] = {
                 "status": status,
                 "label": STATUS_LABELS.get(status, status),
@@ -249,6 +262,7 @@ def _put_state(
     attempts: int | None = None,
     next_attempt_at: int | None = None,
     agent_escalated_at: int | None = None,
+    state_detail: str | None = None,
 ) -> dict[str, Any]:
     case_id = str(item.get("case_id") or "")
     policy = policy_for(item)
@@ -270,6 +284,7 @@ def _put_state(
             first_seen = now
             count = 0 if attempts is None else attempts
             escalated = agent_escalated_at
+        stored_detail = str(detail if state_detail is None else state_detail)[:2000]
         connection.execute(
             """
             insert into selfheal_cases(
@@ -300,7 +315,7 @@ def _put_state(
                 next_attempt_at,
                 job_id,
                 escalated,
-                detail[:2000],
+                stored_detail,
                 now,
             ),
         )
@@ -312,7 +327,7 @@ def _put_state(
         changed = (
             not row
             or row["status"] != status
-            or row["last_result"] != detail[:2000]
+            or row["last_result"] != stored_detail
             or row["job_id"] != job_id
         )
         if changed:
@@ -490,6 +505,36 @@ def run_once(
             continue
         seen.add(case_id)
         existing = _existing_state(database, case_id)
+        if (
+            existing
+            and existing.get("status") == "repairing"
+            and not _active_job(database, existing.get("job_id"))
+        ):
+            # A starting job may wait briefly between queued and running.  Only
+            # treat a recorded job as abandoned after one observation interval;
+            # otherwise a successful run leaves a permanent "repairing" chip.
+            terminal_time = int(existing.get("last_seen_at") or 0)
+            if current - terminal_time >= INTERVAL_SECONDS:
+                policy = "agent"
+                if not dry_run:
+                    _put_state(
+                        database,
+                        item,
+                        now=current,
+                        status="agent",
+                        detail="本地自愈任务已结束但问题仍在，转交代理复核。",
+                        action="agent_escalate",
+                        attempts=existing.get("attempts") or 0,
+                        next_attempt_at=current,
+                        agent_escalated_at=None,
+                    )
+                decisions.append({
+                    "case_id": case_id,
+                    "policy": "agent",
+                    "action": "agent_escalate",
+                    "status": "escalated",
+                })
+                continue
         policy = policy_for(item)
         if policy == "observe_health" and (
             _evidence_age(item) or 0
@@ -634,7 +679,7 @@ def run_once(
                 continue
 
         if policy == "agent":
-            if existing and existing.get("agent_escalated_at"):
+            if existing and existing.get("agent_escalated_at") and existing.get("status") == "escalated":
                 decisions.append(
                     {
                         "case_id": case_id,
@@ -666,6 +711,17 @@ def run_once(
                     "detail": detail,
                 }
             )
+            state_payload = detail
+            if status == "escalated":
+                state_payload = json.dumps(
+                    {
+                        "reason": item.get("blocker") or item.get("state") or "unsafe",
+                        "detail": detail,
+                        "job_id": None,
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
             _put_state(
                 database,
                 item,
@@ -676,6 +732,7 @@ def run_once(
                 attempts=attempts + 1,
                 next_attempt_at=current + 3600,
                 agent_escalated_at=current if status == "escalated" else None,
+                state_detail=state_payload,
             )
 
     if not dry_run:

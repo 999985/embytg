@@ -844,9 +844,9 @@ def main():
         # work inside the web process.
         try:
             admin_jobs.resume_pending(DB)
-        except (OSError, sqlite3.Error, ValueError):
-            pass
-        try:
+            # Reconcile every health job that has a durable run row. This also
+            # closes candidates created by an earlier restart; those jobs are
+            # no longer returned by resume_pending and would otherwise linger.
             catalog_health.reconcile_interrupted(DB)
         except (OSError, sqlite3.Error, ValueError):
             pass

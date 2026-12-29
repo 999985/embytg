@@ -108,7 +108,7 @@ def transition(database: str, job_id: str, state: str, *, expected_revision: int
             "queued": {"running", "failed", "cancelled", "retryable", "resumed_candidate"},
             "running": {"succeeded", "failed", "retryable", "cancelled", "resumed_candidate"},
             "retryable": {"queued", "running", "cancelled", "resumed_candidate"},
-            "resumed_candidate": {"queued", "running", "failed", "cancelled"},
+            "resumed_candidate": {"queued", "running", "succeeded", "failed", "cancelled"},
             "failed": {"retryable", "queued", "cancelled"},
             "succeeded": set(), "cancelled": set(),
         }
