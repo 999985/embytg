@@ -57,7 +57,11 @@ def _automatic_budget(journal):
         and ts>unixepoch()-86400 and coalesce(json_extract(result,'$.changed'),0)>0
         order by ts,id""").fetchall()
     used = sum(max(0, int(row['changed'] or 0)) for row in rows)
-    limit = max(0, int(os.environ.get('EMBYTG_AUTO_REPAIR_LIMIT', '50')))
+    # One verification corresponds to one newly landed file.  Daily ingestion
+    # is routinely in the hundreds, so a 50-file window guarantees a growing
+    # backlog.  The loop still launches at most ten probes every five minutes;
+    # this daily ceiling is a safety cap, not a burst size.
+    limit = max(0, int(os.environ.get('EMBYTG_AUTO_REPAIR_LIMIT', '300')))
     remaining = max(0, limit - used)
     next_release = int(rows[0]['ts']) + 86400 if not remaining and rows else None
     return dict(limit=limit, used=min(limit, max(0, used)), remaining=remaining,

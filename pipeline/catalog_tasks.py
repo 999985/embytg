@@ -440,48 +440,53 @@ def report(database,params):
                            updated=stamp, evidence='独立 pc-bot 在线 · 当前没有 job_claim · 最近心跳 %d 秒前' % (now-stamp))
     except (OSError, ValueError, IndexError):
         pass
-    if pc_item['heartbeat'] == 'missing':
-        try:
-            with reader(database) as heartbeat_source:
-                heartbeat_source.row_factory = sqlite3.Row
-                columns = {r[1] for r in heartbeat_source.execute('pragma table_info(worker_stat)')}
-                progress_columns = ''
-                if 'run_id' in columns:
-                    progress_columns = ',run_id,progress_done,progress_total,progress_speed,progress_eta,progress_title,progress_episode'
-                    if 'prefetch_count' in columns:
-                        progress_columns += ',prefetch_count,prefetch_target'
-                row = heartbeat_source.execute("select last_ts,last_reason" + progress_columns + " from worker_stat where worker='pc-bot'").fetchone()
-            stamp = int(row['last_ts']) if row and row['last_ts'] else 0
-            if now - stamp <= 90:
-                reason = str(row['last_reason'] or 'pc-bot-online') if row else 'pc-bot-online'
-                phase_map = {
-                    'pc-uploading': ('running', '上传中', '上传进程'),
-                    'pc-downloading': ('running', '下载中', '下载进程'),
-                    'pc-scanning': ('running', '扫描候选', 'PC loop 日志'),
-                    'pc-prefetching': ('running', '预取中', 'ready-fill 预取'),
-                    'pc-prefetch-ready': ('idle', '预取就绪', '本机 _keep 缓存'),
-                    'pc-idle-no-job': ('idle', '在线，空闲', '未找到可领取任务'),
-                }
-                state, label, phase_source = phase_map.get(reason, ('idle', '在线，空闲', 'PC bot worker_stat'))
-                pc_item.update(state=state, state_label=label, phase=label if state == 'running' else '未领取任务',
-                               phase_code=reason, phase_source=phase_source, heartbeat='fresh', heartbeat_label='心跳正常',
-                               updated=stamp, evidence='独立 pc-bot · %s · 最近心跳 %d 秒前' % (phase_source, now-stamp))
-                if 'run_id' in columns and 'run_id' in row.keys() and row['run_id']:
-                    pc_item.update(run=row['run_id'], title=row['progress_title'] or 'PC bot 任务',
-                                   episode=row['progress_episode'] or '', done=row['progress_done'] or 0,
-                                   total=row['progress_total'] or 0, speed=row['progress_speed'] or 0,
-                                   eta=row['progress_eta'], updated=stamp,
-                                   evidence='独立 pc-bot · 上传进度来自本机 upload.log · 最近心跳 %d 秒前' % (now-stamp))
-                if 'prefetch_count' in columns and 'prefetch_count' in row.keys():
-                    pc_item.update(prefetch_count=row['prefetch_count'] or 0,
-                                   prefetch_target=row['prefetch_target'] or 2)
-        except (sqlite3.Error, TypeError, ValueError):
-            pass
+    # ``pc-bot.status`` only proves that the worker is alive.  The worker_stat
+    # row also carries the friendly title and transfer progress for the current
+    # PC-side job.  Read it even when the status file already supplied a fresh
+    # heartbeat; otherwise a missing remote catalogue row leaves the task card
+    # stuck on a bare ``TMDB 46234`` label while the correct title is available.
+    try:
+        with reader(database) as heartbeat_source:
+            heartbeat_source.row_factory = sqlite3.Row
+            columns = {r[1] for r in heartbeat_source.execute('pragma table_info(worker_stat)')}
+            progress_columns = ''
+            if 'run_id' in columns:
+                progress_columns = ',run_id,progress_done,progress_total,progress_speed,progress_eta,progress_title,progress_episode'
+                if 'prefetch_count' in columns:
+                    progress_columns += ',prefetch_count,prefetch_target'
+            row = heartbeat_source.execute("select last_ts,last_reason" + progress_columns + " from worker_stat where worker='pc-bot'").fetchone()
+        stamp = int(row['last_ts']) if row and row['last_ts'] else 0
+        if now - stamp <= 90:
+            reason = str(row['last_reason'] or 'pc-bot-online') if row else 'pc-bot-online'
+            phase_map = {
+                'pc-uploading': ('running', '上传中', '上传进程'),
+                'pc-downloading': ('running', '下载中', '下载进程'),
+                'pc-scanning': ('running', '扫描候选', 'PC loop 日志'),
+                'pc-prefetching': ('running', '预取中', 'ready-fill 预取'),
+                'pc-prefetch-ready': ('idle', '预取就绪', '本机 _keep 缓存'),
+                'pc-idle-no-job': ('idle', '在线，空闲', '未找到可领取任务'),
+            }
+            state, label, phase_source = phase_map.get(reason, ('idle', '在线，空闲', 'PC bot worker_stat'))
+            pc_item.update(state=state, state_label=label, phase=label if state == 'running' else '未领取任务',
+                           phase_code=reason, phase_source=phase_source, heartbeat='fresh', heartbeat_label='心跳正常',
+                           updated=stamp, evidence='独立 pc-bot · %s · 最近心跳 %d 秒前' % (phase_source, now-stamp))
+            if 'run_id' in columns and 'run_id' in row.keys() and row['run_id']:
+                pc_item.update(run=row['run_id'], title=row['progress_title'] or 'PC bot 任务',
+                               episode=row['progress_episode'] or '', done=row['progress_done'] or 0,
+                               total=row['progress_total'] or 0, speed=row['progress_speed'] or 0,
+                               eta=row['progress_eta'], updated=stamp,
+                               evidence='独立 pc-bot · 上传进度来自本机 upload.log · 最近心跳 %d 秒前' % (now-stamp))
+            if 'prefetch_count' in columns and 'prefetch_count' in row.keys():
+                pc_item.update(prefetch_count=row['prefetch_count'] or 0,
+                               prefetch_target=row['prefetch_target'] or 2)
+    except (sqlite3.Error, TypeError, ValueError):
+        pass
     if pc_claim:
         ident, expires = pc_claim['run_id'], pc_claim['ts'] + pc_claim['ttl']
         job = jobs_by_run.get(ident) or {}
         stages = slot_stage_map.get(ident) or []
         last = stages[-1] if stages else {}
+        progress_matches_claim = pc_item.get('run') == ident
         heartbeat = gha_state.hb_state(ident)
         labels = {'fresh':'心跳正常','stale':'心跳过期','missing':'心跳缺失'}
         heartbeat_updated = 0
@@ -495,7 +500,7 @@ def report(database,params):
         # shared job snapshot can remain 0/0 while the upload is active.  Keep
         # the progress that the heartbeat reader already published instead of
         # overwriting it with the empty control-plane snapshot.
-        if not total and pc_item.get('total'):
+        if not total and progress_matches_claim and pc_item.get('total'):
             done, total = pc_item.get('done') or 0, pc_item.get('total') or 0
         # PC's local upload log is not on the control-plane filesystem.  The
         # dedicated heartbeat publishes the phase, so prefer that fact over a
@@ -545,7 +550,11 @@ def report(database,params):
                        state_label=pc_label,
                        phase=pc_phase_text,
                        phase_code=pc_code or last.get('stage') or pc_reason or 'claimed', phase_source=pc_source,
-                       run=ident, title=job.get('title') or pc_item.get('title') or 'PC bot 任务', episode=job.get('episode') or pc_item.get('episode') or '',
+                       run=ident,
+                       title=(pc_item.get('title') if progress_matches_claim else '')
+                             or job.get('title') or 'PC bot 任务',
+                       episode=(pc_item.get('episode') if progress_matches_claim else '')
+                               or job.get('episode') or '',
                        heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
                        heartbeat_updated=heartbeat_updated,
                        lease_expires=int(expires), lease_seconds=remaining, done=done, total=total,
