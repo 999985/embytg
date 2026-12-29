@@ -182,6 +182,33 @@ def _is_running_claim(claim):
     return str((claim or {}).get("status") or "").lower() == "running"
 
 
+def _settled_failed_claim(claim):
+    """Return True only when a failed claim has independent landed evidence.
+
+    A stale failed file is usually a retry artifact, but it can also mean a
+    real unfinished ingest.  The read-only resource ledger and state_key must
+    both agree before it stops affecting health; any read error stays unsafe.
+    """
+    if str((claim or {}).get("status") or "").lower() != "failed":
+        return False
+    rel = str((claim or {}).get("target_rel") or "")
+    key = str((claim or {}).get("key") or "")
+    if not rel or not key:
+        return False
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % os.path.join(HERE, "tg.db"),
+                             uri=True, timeout=10)
+        try:
+            resource = con.execute(
+                "select stage,emby_item from resource_state where rel=?", (rel,)).fetchone()
+            state = con.execute("select 1 from state_key where k=?", (key,)).fetchone()
+        finally:
+            con.close()
+        return bool(resource and resource[0] == "emby" and resource[1] and state)
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
 def lane_of(run_id):
     """run_id 形如 20261112_213559-slot3-new5-da8003 → runner lane。"""
     parts = str(run_id or "").split("-")
@@ -805,6 +832,8 @@ def main():
                            "series": j.get("series") or "",
                            "status": j.get("status") or "",
                            "error": str(j.get("error") or "")[:60],
+                           "target_rel": j.get("target_rel") or "",
+                           "key": j.get("key") or "",
                            "ts": float(j.get("ts") or 0)})
     # 2026-11-15：有活进程的 claim 不算卡单（慢上传 ≠ 卡死）。
     # 必须在孤儿判定**之前**算 live —— 2026-11-23 巡检实测：
@@ -818,6 +847,7 @@ def main():
             c["hb"] = GS.hb_state(c.get("run_id") or "")
         except Exception:                                      # noqa: BLE001
             c["hb"] = "missing"
+        c["settled"] = _settled_failed_claim(c)
     # 3.0) 孤儿 claim：同一 runner lane 上已有更新 claim **且本机已无活进程**。
     # 不能按物理 slot 分组：不同云电脑会重复使用 slot3。
     # 2026-11-30：**判据必须和 claim_reap 用同一个阈值、同一套证据。**
@@ -860,6 +890,8 @@ def main():
     rep["failed_claims"] = [c for c in claims
                             if c["status"] == "failed"
                             and c.get("age_min", 0) > FAILED_GRACE_MIN]
+    rep["unresolved_failed_claims"] = [c for c in rep["failed_claims"]
+                                       if not c.get("settled")]
     rep["slow_claims"] = []
 
     # 4) 源配额
@@ -1003,12 +1035,12 @@ def main():
     if rep["stale_claims"]:
         problems.append("%d 个 claim 超过 %d 分钟待核对（年龄不是卡单证据；先查对应远端 job/manifest，不自动清理）"
                         % (len(rep["stale_claims"]), STALE_CLAIM_MIN))
-    if rep.get("failed_claims"):
+    if rep.get("unresolved_failed_claims"):
         problems.append("失败 claim 超过 %d 分钟仍未释放（占着 lane 不出片，需 gha_cancel --run-id 释放）：%s"
                         % (FAILED_GRACE_MIN,
                            ", ".join("%s/%s(%s)" % (c["lane"], c["series"][:10],
                                                     c["error"][:24] or "failed")
-                                     for c in rep["failed_claims"][:3])))
+                                     for c in rep["unresolved_failed_claims"][:3])))
     if q.get("fill", 0) == 0 and rep["done_today"]:
         problems.append("fill lane 队列已空（需要补队列，否则 fill 停摆）")
     if rep["budget"]["saturated"]:
