@@ -60,29 +60,31 @@ def unhandled_alerts():
     p = os.path.join(LOGS, "alerts_agent_queue.jsonl")
     h = os.path.join(LOGS, "alerts_handled.json")
     try:
-        handled = json.load(open(h, encoding="utf-8")) or {}
+        with open(h, encoding="utf-8") as connection:
+            handled = json.load(connection) or {}
     except Exception:                                          # noqa: BLE001
         handled = {}
     import hashlib
     ids = []
     try:
-        for line in open(p, encoding="utf-8", errors="ignore"):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                r = json.loads(line)
-            except Exception:                                  # noqa: BLE001
-                continue
-            key = "%s|%s|%s" % (r.get("ts"), r.get("code"), r.get("msg"))
-            i = hashlib.sha1(key.encode("utf-8", "ignore")).hexdigest()[:12]
-            handled_state = handled.get(i)
-            if (
-                not handled_state
-                or isinstance(handled_state, dict)
-                and handled_state.get("state") == "escalated"
-            ):
-                ids.append(i)
+        with open(p, encoding="utf-8", errors="ignore") as connection:
+            for line in connection:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:                              # noqa: BLE001
+                    continue
+                key = "%s|%s|%s" % (r.get("ts"), r.get("code"), r.get("msg"))
+                i = hashlib.sha1(key.encode("utf-8", "ignore")).hexdigest()[:12]
+                handled_state = handled.get(i)
+                if (
+                    not handled_state
+                    or isinstance(handled_state, dict)
+                    and handled_state.get("state") == "escalated"
+                ):
+                    ids.append(i)
     except Exception:                                          # noqa: BLE001
         pass
     return sorted(ids)
@@ -93,39 +95,41 @@ def _urgent_pairs():
     p = os.path.join(LOGS, "alerts_agent_queue.jsonl")
     h = os.path.join(LOGS, "alerts_handled.json")
     try:
-        handled = json.load(open(h, encoding="utf-8")) or {}
+        with open(h, encoding="utf-8") as connection:
+            handled = json.load(connection) or {}
     except Exception:
         handled = {}
     import hashlib
     identity_fields = ("unit", "service", "systemd_unit", "slot", "lane", "node", "worker", "job_id", "task_key", "tmdb", "asset_id", "path", "rel")
     pairs: dict[str, str] = {}
     try:
-        for line in open(p, encoding="utf-8", errors="ignore"):
-            try:
-                r = json.loads(line.strip())
-            except Exception:
-                continue
-            if str(r.get("level", "")).upper() not in ("P0", "P1"):
-                continue
-            legacy = "%s|%s|%s" % (r.get("ts"), r.get("code"), r.get("msg"))
-            legacy_id = hashlib.sha1(legacy.encode("utf-8", "ignore")).hexdigest()[:12]
-            handled_state = handled.get(legacy_id)
-            if (
-                handled_state
-                and (
-                    not isinstance(handled_state, dict)
-                    or handled_state.get("state") != "escalated"
-                )
-            ):
-                continue
-            extra = r.get("extra") if isinstance(r.get("extra"), dict) else {}
-            subject = next((f"{k}={str(extra[k]).strip().casefold()}" for k in identity_fields if extra.get(k) is not None and str(extra[k]).strip()), None)
-            if subject is None:
-                msg = re.sub(r"\s+", " ", str(r.get("msg") or "").strip()).casefold()
-                subject = "message=" + msg
-            code = str(r.get("code") or "unknown").strip().casefold()
-            key = hashlib.sha256((code + "\x1f" + subject).encode("utf-8", "ignore")).hexdigest()[:24]
-            pairs[key] = code
+        with open(p, encoding="utf-8", errors="ignore") as connection:
+            for line in connection:
+                try:
+                    r = json.loads(line.strip())
+                except Exception:                              # noqa: BLE001
+                    continue
+                if str(r.get("level", "")).upper() not in ("P0", "P1"):
+                    continue
+                legacy = "%s|%s|%s" % (r.get("ts"), r.get("code"), r.get("msg"))
+                legacy_id = hashlib.sha1(legacy.encode("utf-8", "ignore")).hexdigest()[:12]
+                handled_state = handled.get(legacy_id)
+                if (
+                    handled_state
+                    and (
+                        not isinstance(handled_state, dict)
+                        or handled_state.get("state") != "escalated"
+                    )
+                ):
+                    continue
+                extra = r.get("extra") if isinstance(r.get("extra"), dict) else {}
+                subject = next((f"{k}={str(extra[k]).strip().casefold()}" for k in identity_fields if extra.get(k) is not None and str(extra[k]).strip()), None)
+                if subject is None:
+                    msg = re.sub(r"\s+", " ", str(r.get("msg") or "").strip()).casefold()
+                    subject = "message=" + msg
+                code = str(r.get("code") or "unknown").strip().casefold()
+                key = hashlib.sha256((code + "\x1f" + subject).encode("utf-8", "ignore")).hexdigest()[:24]
+                pairs[key] = code
     except Exception:
         pass
     return sorted(pairs.items())

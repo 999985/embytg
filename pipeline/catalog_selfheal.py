@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -19,6 +20,8 @@ from typing import Any, Callable, Mapping
 
 INTERVAL_SECONDS = 300
 TASK_ESCALATE_AFTER = 600
+TASK_FORCE_RELEASE_AFTER = 1200
+TASK_FORCE_RELEASE_COOLDOWN = 600
 GENERAL_ESCALATE_AFTER = 900
 HEALTH_STUCK_AFTER = 600
 ACTION_COOLDOWN = 300
@@ -28,7 +31,7 @@ STATUS_LABELS = {
     "auto_ready": "等待自动修复",
     "observing": "自动观察中",
     "repairing": "自愈执行中",
-    "escalated": "已交给代理",
+    "escalated": "已进入代理队列",
     "failed": "自愈未成功",
     "manual": "需要人工处理",
     "healed": "已恢复",
@@ -323,7 +326,12 @@ def _put_state(
                 first_seen,
                 now,
                 now
-                if action in {"health_compare", "queue_rebuild", "agent_escalate"}
+                if action in {
+                    "health_compare",
+                    "queue_rebuild",
+                    "agent_escalate",
+                    "force_release",
+                }
                 else None,
                 next_attempt_at,
                 job_id,
@@ -462,6 +470,40 @@ def _evidence_age(item: Mapping[str, Any]) -> int | None:
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             ages.append(int(value))
     return max(ages) if ages else None
+
+
+def _release_stale_task(item: Mapping[str, Any]) -> tuple[bool, str]:
+    """Force-release a task whose stage never reaches the next gate."""
+    run = str(item.get("object_key") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,149}", run):
+        return False, "任务编号格式无效，未执行自动释放"
+    script = Path(__file__).with_name("gha_cancel.py")
+    if not script.exists():
+        return False, "受控释放脚本不可用"
+    command = [
+        sys.executable,
+        str(script),
+        "--run-id",
+        run,
+        "--reason",
+        "selfheal_stale_progress",
+        "--force",
+    ]
+    try:
+        completed = subprocess.run(
+            command, capture_output=True, text=True, timeout=20, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, f"{type(error).__name__}: {str(error)[:120]}"
+    try:
+        payload = json.loads(completed.stdout)
+    except (TypeError, ValueError):
+        payload = {}
+    if completed.returncode == 0 and payload.get("ok") is True:
+        released = str(payload.get("released") or "")[:80]
+        return True, f"已释放停滞领取 {released}".strip()
+    detail = completed.stderr or completed.stdout or "受控释放被拒绝"
+    return False, str(detail).strip()[:300]
 
 
 def run_once(
@@ -616,6 +658,61 @@ def run_once(
                 )
                 continue
 
+        evidence_age = _evidence_age(item)
+        if (
+            policy == "observe_task"
+            and evidence_age is not None
+            and evidence_age >= TASK_FORCE_RELEASE_AFTER
+        ):
+            if (
+                existing
+                and existing.get("last_attempt_at")
+                and current - int(existing["last_attempt_at"])
+                < TASK_FORCE_RELEASE_COOLDOWN
+            ):
+                decisions.append(
+                    {
+                        "case_id": case_id,
+                        "policy": policy,
+                        "action": "force_release_cooldown",
+                        "status": "observing",
+                    }
+                )
+                continue
+            if dry_run:
+                decisions.append(
+                    {
+                        "case_id": case_id,
+                        "policy": policy,
+                        "action": "force_release",
+                        "status": "auto_ready",
+                    }
+                )
+                continue
+            released, detail = _release_stale_task(item)
+            if released:
+                decisions.append(
+                    {
+                        "case_id": case_id,
+                        "policy": policy,
+                        "action": "force_release",
+                        "status": "observing",
+                        "detail": detail,
+                    }
+                )
+                _put_state(
+                    database,
+                    item,
+                    now=current,
+                    status="observing",
+                    detail=detail,
+                    action="force_release",
+                    attempts=attempts + 1,
+                    next_attempt_at=current + INTERVAL_SECONDS,
+                )
+                continue
+            item = dict(item, _release_failure=detail)
+
         if policy in {"observe_task", "observe", "observe_health"}:
             if (
                 item.get("object_kind") == "repair"
@@ -642,7 +739,6 @@ def run_once(
                         next_attempt_at=current + INTERVAL_SECONDS,
                     )
                 continue
-            evidence_age = _evidence_age(item)
             if policy == "observe_health":
                 # "Health compare is running" is fresh positive evidence, not
                 # a stuck item. The case id can survive an earlier healed
@@ -727,7 +823,7 @@ def run_once(
                 continue
             result = (escalator or _escalate)(item, attempts, current)
             status = "escalated" if result.get("queued") else "failed"
-            detail = str(result.get("detail") or "")
+            detail = str(result.get("detail") or item.get("_release_failure") or "")
             decisions.append(
                 {
                     "case_id": case_id,
