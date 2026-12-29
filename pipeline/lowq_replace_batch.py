@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -61,6 +62,37 @@ FLOOR = QG.STOCK_MIN_MBPS   # E592：达标线唯一真源
 REJ = pt_reject.Store(os.path.join(HERE, "state", "lowq_reject.json"), ttl_days=7,
                       stem="lowq_reject")
 REJ_TTL = {"no_candidate": 7, "no_better": 7, "dead_links": 1, "fail": 1}
+
+
+def upload_priority_gate():
+    """Return (allowed, reason); lowq must yield to every upload lane."""
+    if os.environ.get("EMBYTG_LOWQ_ALLOW") == "1":
+        return True, "explicit_override"
+    systemctl = shutil.which("systemctl")
+    if systemctl and os.path.isdir("/run/systemd/system"):
+        for unit in ("embytg-runner.service", "embytg-runner@2.service"):
+            try:
+                r = subprocess.run([systemctl, "is-active", "--quiet", unit],
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                return False, "runner_state_unknown"
+            if r.returncode == 0:
+                return False, "runner_active:%s" % unit
+    try:
+        import slot_lease as SL
+        con = SL.conn()
+        try:
+            row = con.execute(
+                "select 1 from cred_leases where expires>? limit 1",
+                (time.time(),)).fetchone()
+        finally:
+            con.close()
+        if row:
+            return False, "cred_lease_active"
+    except Exception:  # noqa: BLE001
+        return False, "cred_lease_unknown"
+    return True, "idle"
 
 
 def tier_of(w, h):
@@ -432,6 +464,10 @@ def main():
                     help="忽略死胡同名单，全部重探（名单丢了/源站大更新后用）")
     a = ap.parse_args()
 
+    allowed, gate_reason = upload_priority_gate()
+    if not allowed:
+        log("=== 延期低码维护：上传优先（%s）===" % gate_reason)
+        return 0
     if not a.dry:
         wait_for_playback_idle()
     items = low_movies()

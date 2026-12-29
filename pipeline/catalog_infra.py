@@ -148,15 +148,38 @@ def logs(name):
     entries = []
     for line in raw.splitlines():
         row = json.loads(line)
-        message = str(row.get('MESSAGE','')).lower()
+        raw_message = str(row.get('MESSAGE',''))
+        message = raw_message.lower()
         label = next((title for pattern,title in [('timed out','超时'),('timeout','超时'),
             ('failed','执行失败'),('error','错误'),('warning','警告'),('stopped','已停止'),
             ('starting','正在启动'),('started','已启动'),('finished','执行结束'),
             ('deactivated successfully','正常退出'),('heartbeat','心跳'),('upload','上传事件'),
             ('scan','扫描事件')] if pattern in message),'运行记录')
         entries.append(dict(ts=int(row['__REALTIME_TIMESTAMP'])//1000000,
-                            level=int(row.get('PRIORITY',6)),label=label))
+                            level=int(row.get('PRIORITY',6)),label=label,
+                            message=safe_log_message(raw_message)))
     return entries[::-1]
+
+
+def safe_log_message(value):
+    """Keep a diagnostic snippet without returning credentials to the browser."""
+    text = re.sub(r'\x1b\[[0-9;]*m', '', str(value or ''))
+    text = re.sub(
+        r'^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}'
+        r'(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+',
+        '',
+        text,
+    )
+    text = re.sub(r'(?i)(authorization\s*:\s*bearer\s+)[^\s,;]+',
+                  r'\1[redacted]', text)
+    text = re.sub(
+        r'(?i)\b(api[_-]?key|access[_-]?token|token|secret|password|'
+        r'session(?:[_-]?id)?|authorization)\b(\s*[:=]\s*)([^\s,;&]+)',
+        r'\1\2[redacted]', text)
+    text = re.sub(r'(https?://)[^/\s@]+@', r'\1[redacted]@', text)
+    text = re.sub(r'\b\d{6,12}:[A-Za-z0-9_-]{20,}\b', '[redacted]', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text[:240] or '无摘要'
 
 
 def hermes_usage():

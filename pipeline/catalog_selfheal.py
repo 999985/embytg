@@ -506,6 +506,45 @@ def _release_stale_task(item: Mapping[str, Any]) -> tuple[bool, str]:
     return False, str(detail).strip()[:300]
 
 
+def _record_force_release(
+    database: str,
+    item: Mapping[str, Any],
+    released: bool,
+    detail: str,
+) -> None:
+    """Mirror a self-heal release into the administrator-facing audit."""
+    try:
+        import catalog_admin
+
+        with catalog_admin.journal(database) as connection:
+            connection.execute(
+                "insert into actions(ts,actor,area,action,target,status,result)"
+                " values(?,?,?,?,?,?,?)",
+                (
+                    int(time.time()),
+                    "selfheal",
+                    "repairs",
+                    "force_release",
+                    str(item.get("object_key") or "")[:1500],
+                    200 if released else 503,
+                    json.dumps(
+                        {
+                            "changed": int(released),
+                            "ok": released,
+                            "detail": detail[:500],
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                ),
+            )
+        catalog_admin.invalidate()
+    except (ImportError, OSError, sqlite3.Error, TypeError, ValueError):
+        # The release result is also retained in selfheal_events; a failed
+        # audit projection must not cause a second destructive cancellation.
+        return
+
+
 def run_once(
     database: str,
     now: int | None = None,
@@ -690,6 +729,7 @@ def run_once(
                 )
                 continue
             released, detail = _release_stale_task(item)
+            _record_force_release(database, item, released, detail)
             if released:
                 decisions.append(
                     {

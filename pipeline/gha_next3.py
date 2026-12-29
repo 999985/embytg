@@ -1206,9 +1206,16 @@ def session_slot(active, run_id=None):
         except Exception:                                  # noqa: BLE001
             _cool0 = {}
         if _mine in _cool0:
-            print("session_slot: 自己的槽 slot%d 在池冷却中（剩 %d 分，不借号）"
+            # Upload priority: fill may use a cooled slow account for jobs
+            # that the later rate gate proves can finish. Upgrade/new still
+            # wait for cooldown so large work never re-enters this lane.
+            _lane = str(os.environ.get("RUNNER_LANE") or "").lower()
+            if _lane != "fill" and not _lane.startswith("fill"):
+                print("session_slot: 自己的槽 slot%d 在池冷却中（剩 %d 分，不借号）"
+                      % (_mine, round(_cool0[_mine] / 60.0)), file=sys.stderr)
+                return 0
+            print("session_slot: fill 允许冷却槽 slot%d 试小片（剩 %d 分，后续吞吐闸限体积）"
                   % (_mine, round(_cool0[_mine] / 60.0)), file=sys.stderr)
-            return 0
         if GS.slot_lease(_mine, run_id or ("next3-%d" % os.getpid())):
             return _mine
         _no_slot_diag([_mine], run_id)
