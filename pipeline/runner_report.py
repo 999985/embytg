@@ -172,6 +172,16 @@ def claim_meta(path):
     return j if isinstance(j, dict) else {}
 
 
+def _is_running_claim(claim):
+    """Only an active lease can be an orphan/stale running claim.
+
+    Terminal files are reported by failed_claims or terminal TTL cleanup;
+    mixing them into orphan/stale makes one historical failure produce two
+    alerts and falsely says claim_reap will release it immediately.
+    """
+    return str((claim or {}).get("status") or "").lower() == "running"
+
+
 def lane_of(run_id):
     """run_id 形如 20261112_213559-slot3-new5-da8003 → runner lane。"""
     parts = str(run_id or "").split("-")
@@ -826,13 +836,14 @@ def main():
     for c in claims:
         if c["lane"] and c["ts"] > newest.get(c["lane"], 0):
             newest[c["lane"]] = c["ts"]
-    rep["orphan_claims"] = [c for c in claims if c["lane"] and not c["live"]
+    rep["orphan_claims"] = [c for c in claims if _is_running_claim(c) and c["lane"] and not c["live"]
                             and not c.get("hb") == "fresh"
                             and (c.get("hb") == "stale"
                                  or c["age_min"] > SAFE_AGE_MIN)]
     # Oracle cannot directly inspect every runner's work directory. Age alone is
     # not proof of a stale job, so report candidates for remote job/manifest review.
-    old = [c for c in claims if c["age_min"] > STALE_CLAIM_MIN and not c["live"]]
+    old = [c for c in claims if _is_running_claim(c)
+           and c["age_min"] > STALE_CLAIM_MIN and not c["live"]]
     rep["live_claims"] = [c for c in claims if c["live"]]
     rep["stale_claims"] = old
     # 3.1) 失败 claim：status=failed 的文件没人释放就一直占着 lane。
