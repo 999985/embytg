@@ -474,6 +474,20 @@ def main():
             results.append({**it, "status": "deferred"})
             continue
         rel = it["rel"]
+        # 2026-12-29（E710）：先看有没有别的电影 mutation 正在动这部片（探源前就问，省掉整段探测+下载）。
+        # 现场：12-29 那轮 死无对证 2.6GB / 好东西 6.2GB 下载校验都过了，到登记时
+        # 才发现目标已被 movie_root 迁移移走 → rc=15，两笔下载全白费（迁移那边早就
+        # 有 active_movie_mutation 守卫，换片这边只在最后才拦）。命中就跳过本轮，
+        # 不记死胡同（下一轮迁移跑完自然会做）；rc=15 那道闸继续当最后防线。
+        try:
+            import movie_root_migrate_one as _MR
+            _blk = _MR.active_movie_mutation(rel)
+        except Exception:                                      # noqa: BLE001
+            _blk = ""
+        if _blk:
+            log("  跳过：另一条电影 mutation 正在动这部（%s），本轮不下载" % str(_blk)[:60])
+            results.append({**it, "status": "mutation_wait", "why": str(_blk)[:120]})
+            continue
         log("[%d/%d] %s  现 %.2f Mbps（兜底 %.1f）" % (n, len(items),
                                                     os.path.basename(rel)[:48],
                                                     it["mbps"], it["floor"]))

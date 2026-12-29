@@ -272,6 +272,11 @@ def real_landing_rels(hours=24, now=None):
     return out
 
 
+# 码率低到物理不可能（≥1080p 的片子 <0.15Mbps）→ dur 不可信，不是片源差。
+# 2026-12-29（E710）：从 classify_bitrate 局部变量提到模块级，全库扫描与 24h 判定共用这一份。
+DUR_SUSPECT_MBPS = 0.15
+
+
 def classify_bitrate(rows, fb_index, tol=0.12):
     """把低于码率线的条目分成「兜底已记账」「容器时长异常」与「漏网」。
 
@@ -288,7 +293,6 @@ def classify_bitrate(rows, fb_index, tol=0.12):
     0.15Mbps 连静态画面都糊成块）。低于它就认为 dur 不可信，单列一档，
     并要求修容器（remux / 换源），既不当漏网也不当兜底。
     """
-    DUR_SUSPECT_MBPS = 0.15
     fb_hit = 0
     leak = []
     suspect = []
@@ -314,6 +318,70 @@ def classify_bitrate(rows, fb_index, tol=0.12):
     rate = (1 - len(leak) / den) * 100 if den else 100.0
     return dict(total=len(rows), fb_hit=fb_hit, leak=leak, dur_suspect=suspect,
                 rate=rate)
+
+
+def dur_suspect_library(db_path, before=None):
+    """全库扫「容器时长不可信」的条目 —— 判据与 classify_bitrate 同一把尺子
+    （DUR_SUSPECT_MBPS：≥1080p 的片子不可能低于 0.15Mbps，低到那就是 dur 坏了）。
+
+    2026-12-29（E710）：4.51 那条只扫近 24h 落地，历史坏容器永远沉默。
+    实测冬至 S01E07（landed 11-28）video 流声明 83732s ≈ 36× 实际 2327s
+    → 台账码率 0.06Mbps、Emby 显示 23.3 小时，从来没有任何巡检报过它。
+    返回 [(rel, mbps)]，按 mbps 升序。
+    """
+    out = []
+    con = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True, timeout=10)
+    try:
+        q = ("select rel,size,dur_sec from resource_state "
+             "where dur_sec>0 and size>0 and landed_at>0 "
+             "and (width>=1200 or height>=600)")
+        args = ()
+        if before:
+            q += " and landed_at<?"
+            args = (int(before),)
+        for rel, size, dur in con.execute(q, args):
+            m = float(size) * 8 / float(dur) / 1e6
+            if m < DUR_SUSPECT_MBPS:
+                out.append((rel, round(m, 3)))
+    finally:
+        con.close()
+    out.sort(key=lambda x: x[1])
+    return out
+
+
+def enqueue_remux_suspects(items, queue_path):
+    """把时长异常的条目幂等写进低码率待修队列（state=pending_remux）。
+
+    与家事法庭 S01E02 同一种状态（容器混进假流 / 流时长字段坏 → 需 remux 或换源）。
+    幂等：key 已存在就不动（不覆盖别人写进去的 pending/done 状态）。返回新增条数。
+    """
+    try:
+        with open(queue_path, encoding="utf-8") as fh:
+            q = json.load(fh)
+        if not isinstance(q, dict):
+            q = {}
+    except (OSError, ValueError):
+        q = {}
+    added = 0
+    for rel, mb in items:
+        series, season, ep = episode_key_of(rel)
+        if not series or not ep:
+            continue
+        k = "%s|S%dE%d" % (series, season, ep)
+        if k in q:
+            continue
+        q[k] = {"series": series, "season": str(season), "ep": str(ep), "rel": rel,
+                "queued_at": str(int(time.time())), "state": "pending_remux",
+                "mbps": mb, "size": "0", "source": "daily_ops_dur",
+                "note": "容器时长字段坏（码率低于物理下限）→ 需 remux 或换源"}
+        added += 1
+    if added:
+        tmp = queue_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(q, fh, ensure_ascii=False, indent=1)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, queue_path)
+    return added
 
 
 def upload_breaker_holds(sw_path, hours=3, now=None):
@@ -1030,6 +1098,14 @@ def main():
             line(None, "容器时长异常",
                  "%d 条：%s（码率低到物理不可能 → dur 不可信，需 remux/换源）"
                  % (len(_v3["dur_suspect"]), "; ".join(_v3["dur_suspect"][:3])))
+        # E710：同一条尺子扫全库（不限 24h 窗口）+ 幂等入队 pending_remux。
+        _ds = dur_suspect_library(_db3, before=int(_now3) - 86400)
+        if _ds:
+            line(None, "存量容器时长异常",
+                 "%d 条：%s（dur 不可信 → 需 remux/换源）"
+                 % (len(_ds), "; ".join("%s(%.2fMbps)" % (r.split("/")[-1][:24], m)
+                                        for r, m in _ds[:3])))
+            enqueue_remux_suspects(_ds, os.path.join(_base3, "logs", "lowq_repair_queue.json"))
         # 补记账不等于修好：低码率待修队列必须天天露脸，否则「已记账」会变成垃圾桶
         try:
             _qj = json.load(open(os.path.join(_base3, "logs", "lowq_repair_queue.json"),

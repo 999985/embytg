@@ -284,6 +284,34 @@ def migration_lock():
         os.close(fd)
 
 
+ACTIVE_DIR = os.path.join(HERE, "state", "movie_mutation_active")
+
+
+@contextlib.contextmanager
+def active_mutation_marker(rel, tmdb=None):
+    """在「真正动文件」的那段窗口里挂一块牌子：哪部片正在被我搬。
+
+    2026-12-29（E710）：搬家和低码率换片是两条都会动电影路径的流水线。
+    换片 12-29 那轮 死无对证 2.6GB / 好东西 6.2GB 下载校验都过了，到登记时
+    才发现目标已被搬家移走 → rc=15，下载全白费。搬家这边只在最后一道锁上
+    串行，窗口外没有任何「这部片正在被搬」的标记，换片开下载前无从判断。
+    牌子里带 status=running + rel，active_movie_mutation() 会读到它。
+    """
+    os.makedirs(ACTIVE_DIR, exist_ok=True)
+    path = os.path.join(ACTIVE_DIR, "migrate.%d.json" % os.getpid())
+    payload = {"status": "running", "rel": rel, "pid": os.getpid(),
+               "tmdb": tmdb, "ts": time.time()}
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        yield path
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def active_movie_mutation(rel):
     """Block concurrent writes that name this exact movie path or folder.
 
@@ -317,6 +345,31 @@ def active_movie_mutation(rel):
             if value in targets or value.startswith(old_dir + "/") or value.startswith(new_dir + "/"):
                 return True
         return False
+
+    for path in glob.glob(os.path.join(ACTIVE_DIR, "*.json")):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        # 进程没了就是残留牌子，别让它把一部片永久判成「正在被搬」
+        try:
+            pid = int(data.get("pid") or 0)
+            age = time.time() - float(data.get("ts") or 0)
+        except Exception:
+            pid, age = 0, 999999
+        if pid and pid == os.getpid():
+            # E710 自锁：apply 路径先挂 migrate.<pid>.json 再进 _run 检查，
+            # 不跳过自己就会永远报 active claim touches movie。
+            continue
+        if (pid and not os.path.exists("/proc/%d" % pid)) or age > 3600:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            continue
+        if matches(data):
+            return path
 
     for path in glob.glob(os.path.join(HERE, ".gha_claims", "*.json")):
         try:
@@ -814,7 +867,8 @@ def main():
     with migration_lock():
         if a.apply:
             with movie_mutation_lock():
-                return _run(a.rel, apply=True)
+                with active_mutation_marker(a.rel):
+                    return _run(a.rel, apply=True)
         return _run(a.rel, apply=False)
 
 

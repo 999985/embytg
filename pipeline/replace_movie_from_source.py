@@ -1962,6 +1962,22 @@ def main():
     if _rc:
         return _rc
 
+    # 2026-12-29（E710）：另一条电影 mutation 正在搬这部片 → 连下载都别开始。
+    # 现场：12-29 那轮 死无对证 2.6GB / 好东西 6.2GB 下载校验全过，到登记时才发现
+    # 目标已被 movie_root 迁移移走 → rc=15，两笔下载全白费。搬家现在在动手期间
+    # 会挂 state/movie_mutation_active/ 的牌子（见 movie_root_migrate_one），
+    # 这里在探源/下载之前先问一声；rc=15 那道闸继续当最后防线。
+    if not a.dry:
+        try:
+            import movie_root_migrate_one as _MR
+            _blk = _MR.active_movie_mutation(a.rel)
+        except Exception:                                      # noqa: BLE001
+            _blk = ""
+        if _blk:
+            print("  ⛔ 这部片正被另一条电影 mutation 搬动（%s），不下载" % str(_blk)[:80],
+                  flush=True)
+            return 17
+
     import movie_source_probe as P
     src = next((s for s in P.sources() if s.get("label") == a.src), None)
     if not src:
