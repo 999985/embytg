@@ -15,6 +15,7 @@
 """
 import argparse
 import json
+import os
 import ssl
 import time
 import urllib.parse
@@ -33,14 +34,37 @@ def load():
     return d.get("by_label") or {}
 
 
+def _proxy_for(base):
+    """config/source_proxy.json 里该源配的 SOCKS（2026-12-29 cf.imetyou.top 需要）。"""
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        srcs = json.load(open(os.path.join(here, "config", "sources.json"), encoding="utf-8"))
+        px = json.load(open(os.path.join(here, "config", "source_proxy.json"), encoding="utf-8"))
+        for s in srcs:
+            if any(str(u).rstrip("/") == base.rstrip("/") for u in (s.get("urls") or [])):
+                return px.get(s.get("label"))
+    except Exception:                                       # noqa: BLE001
+        pass
+    return None
+
+
 def get(base, path, token, timeout=25):
     url = base.rstrip("/") + path
-    req = urllib.request.Request(url, headers={
+    headers = {
         "User-Agent": HILLS,
         "X-Emby-Token": token,
         "Accept": "application/json",
-    })
+    }
     time.sleep(_SLEEP)
+    px = _proxy_for(base)
+    if px:
+        import src_guard as SG
+        status, body = SG._https_get_via_socks5(px, url, headers, timeout)
+        if status != 200:
+            raise RuntimeError("HTTP %s" % status)
+        raw = body.decode("utf-8", "ignore")
+        return json.loads(raw) if raw.strip().startswith(("{", "[")) else raw
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout, context=_ctx) as r:
         raw = r.read().decode("utf-8", "ignore")
     return json.loads(raw) if raw.strip().startswith(("{", "[")) else raw

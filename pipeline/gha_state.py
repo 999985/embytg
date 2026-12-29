@@ -83,6 +83,19 @@ def _egress_key(egress=None):
     return str(egress or _CURRENT_EGRESS or "").strip()
 
 
+def _egress_allowed(label, egress=None):
+    """source_policy.egress_allow：该源在**这个出口**是否允许领（2026-12-29）。
+
+    cf.imetyou.top 被 Cloudflare 按出口 IP 封（本机 403 / node2 200）：
+    本机 lane 不领它的单，否则 403 → download_throttled 单次成击把源全局冷却。
+    """
+    try:
+        import source_policy as _SP
+        return _SP.allows_egress(label, _egress_key(egress) or None)
+    except Exception:                                      # noqa: BLE001
+        return True
+
+
 def _read_json(path, default):
     try:
         with open(path, encoding="utf-8") as f:
@@ -1153,7 +1166,8 @@ def cooled_sources(labels, egress=None):
         return set()
     now = time.time()
     _ek = _egress_key(egress)
-    out = set()
+    # 2026-12-29：该出口不许用的源（egress_allow）同样算「冷却」→ 候选层直接剔除
+    out = {l for l in labels if not _egress_allowed(l, egress)}
     with _budget_lock():
         d = _load_budget_unlocked()
         for label in labels:
@@ -1180,6 +1194,8 @@ def eligible_sources(labels, leased=None, load=None, egress=None):
     处于冷却中时，这个出口不选它 —— 别的出口（如 oracle 用 emos）不受影响。
     """
     labels = [str(x) for x in labels if x]
+    # 2026-12-29：按出口白名单剔除（source_policy.egress_allow）
+    labels = [x for x in labels if _egress_allowed(x, egress)]
     leased = {str(x) for x in (leased or set()) if x}
     load = {str(k): int(v or 0) for k, v in (load or {}).items()}
     now = time.time()

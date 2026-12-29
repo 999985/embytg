@@ -83,6 +83,43 @@ def max_hosts(label):
         return 0
 
 
+def current_egress():
+    """当前进程的出口身份：sshd 给的对端 IP（SSH_CLIENT 第一段），本机跑=local。"""
+    parts = (os.environ.get("SSH_CLIENT") or "").split()
+    ip = parts[0] if parts else ""
+    return "local" if ip in ("", "127.0.0.1", "::1") else ip
+
+
+_POL_CACHE = {"key": None, "data": {}}
+
+
+def _load_cached():
+    """按 (PATH, mtime) 缓存的策略表 —— eligible_sources 每个条目都会查一次。"""
+    try:
+        key = (PATH, os.path.getmtime(PATH))
+    except OSError:
+        return {}
+    if _POL_CACHE["key"] != key:
+        _POL_CACHE["data"] = load()
+        _POL_CACHE["key"] = key
+    return _POL_CACHE["data"]
+
+
+def allows_egress(label, egress=None):
+    """egress_allow：该源只允许从这些出口访问（缺省/空 = 所有出口都能用）。
+
+    2026-12-29（cf.imetyou.top）：Cloudflare WAF 按出口 IP 封 —— 甲骨文本机 403、
+    node2 出口 200（API 走 config/source_proxy.json 的 SOCKS 隧道，下载只能在
+    node2 做）。所以**选源领活**按出口过滤：本机 lane 不去领这个源的下载单
+    （否则 403 → download_throttled 单次成击会把源全局冷却，node2 也用不了）。
+    """
+    allow = (_load_cached().get(label) or {}).get("egress_allow") or []
+    if not allow:
+        return True
+    ek = str(egress or "").strip() or current_egress()
+    return ek in [str(x).strip() for x in allow if str(x).strip()]
+
+
 def report():
     d = load()
     rows = []
