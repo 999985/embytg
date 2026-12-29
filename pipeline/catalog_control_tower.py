@@ -77,7 +77,11 @@ def _job_projection(job, now):
     stages = job.get('stages') or []
     latest = max((stage for stage in stages if isinstance(stage, dict)),
                  key=lambda stage: stage.get('ts') or 0, default={})
-    terminal_labels = {'已登记', '等待索引', '索引完成', '已收尾'}
+    # A run that already reached manifest verification or registration has
+    # finished its transfer.  Such a run normally has no shared shard
+    # manifest left and its runner removes the heartbeat file during
+    # cleanup, so without this the tower would report it as a stalled task.
+    terminal_labels = {'已登记', '等待索引', '索引完成', '已收尾', '分片已核验', '上传结束'}
     complete_payload = (
         isinstance(job.get('total'), (int, float))
         and job.get('total') > 0
@@ -86,6 +90,7 @@ def _job_projection(job, now):
     )
     terminal = complete_payload or latest.get('label') in terminal_labels or latest.get('stage') in {
         'registered', 'index_pending', 'indexed', 'closed',
+        'manifest_verified', 'uploaded',
     }
     result = {key: job.get(key) for key in ('taskId', 'title', 'worker', 'episode', 'tmdb', 'kind',
                                              'done', 'total', 'eta')}
@@ -95,8 +100,10 @@ def _job_projection(job, now):
                   phase_age_seconds=phase_age, phase_fresh=phase_fresh,
                   progress_stale=bool(
                       not terminal and (
-                          (age is not None and age > STALE_AFTER and not phase_fresh)
-                          or (age is None and not phase_fresh)
+                          not phase_fresh and (
+                              (age is not None and age > STALE_AFTER)
+                              or (age is None and not heartbeat_fresh)
+                          )
                       )
                   ))
     if heartbeat_fresh:

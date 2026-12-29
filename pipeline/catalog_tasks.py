@@ -410,7 +410,7 @@ def report(database,params):
                     inferred_phase, inferred_code, phase_source = '已领取，等待获取来源', 'claimed', '心跳与领取记录'
                 else:
                     inferred_phase, inferred_code, phase_source = '已领取，阶段未上报', 'claimed', '领取记录'
-            if task_state == 'downloading' and observed_phase == 'uploading':
+            if not terminal and task_state == 'downloading' and observed_phase == 'uploading':
                 # The event ledger's downloading label may be newer than the
                 # runner's phase observation. An uploading observation is a
                 # more specific current execution fact for this same run.

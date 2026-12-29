@@ -461,7 +461,8 @@ def active_jobs(connection, now):
         pass
     for entry in entries:
         entry['stages'] = stages[entry['run_id']]
-        terminal={'索引完成','获取失败','上传失败','登记收尾中','已取消'}
+        terminal={'分片已核验','已登记','索引完成','已收尾',
+                  '获取失败','上传失败','登记收尾中','已取消'}
         last_stage=entry['stages'][-1].get('label') if entry['stages'] else ''
         if last_stage in terminal:
             continue
