@@ -872,8 +872,13 @@ def main():
                                  or c["age_min"] > SAFE_AGE_MIN)]
     # Oracle cannot directly inspect every runner's work directory. Age alone is
     # not proof of a stale job, so report candidates for remote job/manifest review.
+    # A fresh heartbeat is the only control-plane proof available for a
+    # remote runner whose process tree is invisible here.  claim_reap gives
+    # the same evidence precedence; do not report the same live upload as
+    # stale merely because its wall clock age exceeds 150 minutes.
     old = [c for c in claims if _is_running_claim(c)
-           and c["age_min"] > STALE_CLAIM_MIN and not c["live"]]
+           and c["age_min"] > STALE_CLAIM_MIN and not c["live"]
+           and c.get("hb") != "fresh"]
     rep["live_claims"] = [c for c in claims if c["live"]]
     rep["stale_claims"] = old
     # 3.1) 失败 claim：status=failed 的文件没人释放就一直占着 lane。
