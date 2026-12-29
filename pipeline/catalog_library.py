@@ -264,6 +264,16 @@ def detail(database, work_id):
         if not seasons:
             seasons = [dict(value) for value in con.execute('select season_number,episode_count,date_air from work_season where work_id=? order by season_number', (work_id,))]
         item.update(work_id=work_id, tmdb=tmdb_id, todb_id=0, detailId=work_id, files=[], attempts=[], fills={}, upgrades={}, new_rules={})
+        # Work based detail routes must expose the same current series rules as
+        # TMDB based routes, otherwise the UI submits revision 0 and a valid
+        # existing priority rule is rejected as a stale write.
+        try:
+            import catalog_controls
+            item['new_rule'] = catalog_controls.snapshot('new')[0].get(str(tmdb_id))
+            item['fill_rule'] = catalog_controls.snapshot('fill')[0].get(str(tmdb_id))
+        except (ImportError, OSError, sqlite3.Error):
+            item['new_rule'] = None
+            item['fill_rule'] = None
         item['poster_url'] = ('https://image.theotherdb.org/w500/' + item['poster_key'] if item.get('poster_key') else '')
         item['season_stats'] = [dict(season=value['season_number'], episodes=value['episode_count'], date_air=value['date_air']) for value in seasons]
         item['episodes'] = [dict(season=value['season'], ep=value['ep'], name=value['name'] or '第 %d 集' % value['ep'], air_date=value['air_date'] or '') for value in episodes]

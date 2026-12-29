@@ -40,6 +40,7 @@ import catalog_control_tower
 import catalog_workspace
 import catalog_library
 import catalog_todb_library
+import catalog_selfheal
 import admin_jobs
 import quality_gate as QG       # noqa: E402  E592：兜底线唯一真源
 
@@ -584,6 +585,7 @@ class H(http.server.SimpleHTTPRequestHandler):
                                'health': lambda params: catalog_health.report(DB, params),
                                'audit': lambda params: catalog_admin.audit(DB, params),
                                'control-tower': lambda params: catalog_control_tower.collect(DB),
+                               'self-heal': lambda params: catalog_selfheal.report(DB),
                                'workspace-snapshot': lambda params: catalog_workspace.collect(DB)}
                     if section == 'work-library':
                         payload = catalog_library.query(DB, qs)
@@ -653,8 +655,10 @@ class H(http.server.SimpleHTTPRequestHandler):
             if _cookie_auth(self.headers):
                 # 每次访问都续期：30 天不活动才失效
                 self.send_header("Set-Cookie", _set_cookie(AUTH_COOKIE, _auth_value(), self.headers, http_only=True))
-                if not _csrf_token(self.headers):
-                    self.send_header("Set-Cookie", _set_cookie(CSRF_COOKIE, secrets.token_urlsafe(32), self.headers))
+                # Always refresh the readable CSRF cookie on an authenticated
+                # page response. This repairs sessions that received the old
+                # proxy-added HttpOnly flag before the Nginx fix.
+                self.send_header("Set-Cookie", _set_cookie(CSRF_COOKIE, secrets.token_urlsafe(32), self.headers))
             self.end_headers()
             self.wfile.write(body)
             return
@@ -710,6 +714,7 @@ class H(http.server.SimpleHTTPRequestHandler):
                     'resources':catalog_v2.resource_action,
                     'repairs':catalog_repairs.launch,
                     'infra':catalog_infra.change,
+                    'self-heal':lambda database, data: catalog_selfheal.run_once(database),
                     'identity':catalog_v2.identity_action, 'maintenance':catalog_v2.catalog_maintenance.launch,
                     'watchlist':lambda database, data: catalog_v2.watchlist(data),
                     'fav':lambda database, data: api_toggle('fav', data)}
@@ -841,7 +846,12 @@ def main():
             admin_jobs.resume_pending(DB)
         except (OSError, sqlite3.Error, ValueError):
             pass
+        try:
+            catalog_health.reconcile_interrupted(DB)
+        except (OSError, sqlite3.Error, ValueError):
+            pass
         threading.Thread(target=catalog_repairs.automatic_loop,args=(DB,),daemon=True).start()
+        threading.Thread(target=catalog_selfheal.loop,args=(DB,),daemon=True).start()
         print("  webapp on :%d" % PORT)
         sys.stdout.flush()
         srv.serve_forever()

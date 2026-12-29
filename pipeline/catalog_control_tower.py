@@ -14,6 +14,14 @@ import time
 from pathlib import Path
 
 STALE_AFTER = 300
+SECTION_STALE_AFTER = {
+    'overview': 300,
+    'tasks': 120,
+    'infra': 300,
+    'review': 900,
+    'health': 6 * 60 * 60,
+    'queue': 3 * 60 * 60,
+}
 CORE_SERVICES = {
     'embytg-web.service': '管理后台',
     'embytg-mount.service': '媒体挂载',
@@ -88,7 +96,8 @@ def aggregate(snapshots, now=None, stale_after=STALE_AFTER):
             payload = None
         stamp_field = {'overview': 'timestamp', 'tasks': 'timestamp', 'infra': 'ts',
                        'review': 'timestamp', 'health': 'generated_at', 'queue': 'generated'}[key]
-        status = _source(key, payload, stamp_field, now, stale_after, error)
+        threshold = stale_after.get(key, STALE_AFTER) if isinstance(stale_after, dict) else stale_after
+        status = _source(key, payload, stamp_field, now, threshold, error)
         sources.append(status)
         sections[key] = status
 
@@ -156,7 +165,7 @@ def aggregate(snapshots, now=None, stale_after=STALE_AFTER):
         actions.append(dict(id='review-health', label='查看资源健康', href='#health',
                             reason='核对最近的资源读回和媒体库对账结果。', priority='normal'))
 
-    result = dict(generated_at=now, stale_after=stale_after, sources=sources,
+    result = dict(generated_at=now, stale_after=STALE_AFTER, sources=sources,
                   sections=sections, jobs=jobs, active_jobs=jobs,
                   blockers=blockers, actions=actions)
     # Additive object-oriented projection.  Keep the original tower contract
@@ -185,8 +194,10 @@ def _read_health(database, now):
                 return dict(_error='尚无资源健康任务记录')
             details = connection.execute('''select started,finished,status,total,done,failed
                 from health_runs where action='compare' order by id desc limit 1''').fetchone()
+            success = connection.execute('''select max(finished) from health_runs
+                where action='compare' and status='完成' and finished is not null''').fetchone()[0]
         if details:
-            return dict(generated_at=details[1] or details[0], busy=details[1] is None,
+            return dict(generated_at=success, busy=details[1] is None,
                         status=details[2], total=details[3] or 0,
                         done=details[4] or 0, failed=details[5] or 0)
         return dict(generated_at=None, busy=False, status=None, total=0, done=0, failed=0)
@@ -281,7 +292,14 @@ def collect(database, now=None):
         snapshots['queue'] = {'generated': data.get('generated_at')}
     except (OSError, ValueError, TypeError):
         snapshots['queue'] = {'_error': '无法读取候选队列生成时间'}
-    result = aggregate(snapshots, now)
+    result = aggregate(snapshots, now, stale_after=SECTION_STALE_AFTER)
+    try:
+        import catalog_selfheal
+        annotated = catalog_selfheal.annotate(database, result.get('attention', []), now=now)
+        result['attention'] = annotated
+        result['cases'] = annotated
+    except (ImportError, OSError, ValueError, sqlite3.Error):
+        pass
     # Additive raw section payloads are consumed by catalog_workspace.  Keep
     # them under one namespaced key so the legacy tower contract remains
     # unchanged and a workspace request never repeats these reads.

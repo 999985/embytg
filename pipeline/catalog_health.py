@@ -30,6 +30,46 @@ def prepare(connection):
         connection.execute('alter table health_runs add column recovery_state text')
 
 
+def reconcile_interrupted(database, now=None):
+    """Close health runs left in flight by a previous web process.
+
+    Called before new request threads start, so any unfinished row necessarily
+    belongs to the replaced process. The durable job is failed explicitly; no
+    automatic-success claim is made.
+    """
+    stamp = int(time.time() if now is None else now)
+    jobs = []
+    with catalog_admin.journal(database) as journal:
+        prepare(journal)
+        jobs = [
+            row[0]
+            for row in journal.execute(
+                "select job_id from health_runs where finished is null and job_id is not null"
+            )
+        ]
+        journal.execute(
+            "update health_runs set finished=?,status=?,recovery_state='failed'"
+            " where finished is null",
+            (stamp, '服务重启，健康任务已中止'),
+        )
+    for job_id in jobs:
+        try:
+            job = admin_jobs.get(database, job_id)
+            if job and job.get('state') not in ('succeeded', 'cancelled', 'failed'):
+                admin_jobs.transition(
+                    database,
+                    job_id,
+                    'failed',
+                    expected_revision=job.get('revision'),
+                    error='web service restarted during health run',
+                    detail='health run interrupted by restart',
+                    now=stamp,
+                )
+        except (LookupError, ValueError):
+            continue
+    return jobs
+
+
 def token(rel, size, landed):
     return hashlib.sha256(f'{rel}\0{size}\0{landed}'.encode()).hexdigest()
 
