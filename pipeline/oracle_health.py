@@ -148,6 +148,15 @@ def public_listener_summary(raw: str) -> dict[str, Any]:
             "unknown_ports": [port for port in unique if port not in required and port not in review]}
 
 
+def classify_public_ports(summary: dict[str, Any], reachable: set[int] | None) -> dict[str, Any]:
+    """Separate listening review ports from ports reachable through the firewall."""
+    review = set(summary.get("review_ports") or [])
+    if reachable is None:
+        return dict(summary, reachable_review_ports=sorted(review), firewall_reachability="unknown")
+    return dict(summary, reachable_review_ports=sorted(review & set(reachable)),
+                firewall_reachability="known")
+
+
 def group_disk_usage(root: Path, *, run: Callable[..., tuple[int, str]] = command) -> dict[str, dict[str, Any]]:
     paths = {"backup": root / "backup", "cache": root / "cache", "pipeline": root / "pipeline",
              "logs": root / "logs", "runner_keep": root / "../embytg-runner" / "_keep",
@@ -214,7 +223,20 @@ def collect(root: Path | None, now: float | None = None, *, run: Callable[..., t
     rc, listeners = run(["ss", "-lntup"])
     checks["edge"]["listeners"] = len(listeners.splitlines()) if rc == 0 else None
     checks["edge"]["public"] = public_listener_summary(listeners) if rc == 0 else {"status": "unknown"}
-    if rc == 0 and checks["edge"]["public"].get("review_ports"):
+    if rc == 0:
+        rc_fw, fw = run(["ufw", "status"])
+        if rc_fw == 0:
+            reachable = set()
+            for line in fw.splitlines():
+                if "ALLOW IN" not in line:
+                    continue
+                match = re.search(r"\b(\d+)/(?:tcp|udp)\b", line)
+                if match:
+                    reachable.add(int(match.group(1)))
+            checks["edge"]["public"] = classify_public_ports(checks["edge"]["public"], reachable)
+        else:
+            checks["edge"]["public"] = classify_public_ports(checks["edge"]["public"], None)
+    if rc == 0 and checks["edge"]["public"].get("reachable_review_ports"):
         checks["edge"]["status"] = "degraded"
     if rc != 0:
         errors.append({"check": "listeners", "rc": rc})
