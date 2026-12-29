@@ -99,6 +99,28 @@ def _job_projection(job, now):
     return result
 
 
+def _merge_task_slot_identity(payload, report):
+    """Apply task-center identity and heartbeat evidence to telemetry jobs."""
+    slots = {
+        str(slot.get('run')): slot
+        for slot in report.get('slots', [])
+        if isinstance(slot, dict) and slot.get('run')
+    }
+    for job in payload.get('jobs', []):
+        if not isinstance(job, dict):
+            continue
+        slot = slots.get(str(job.get('taskId') or ''))
+        if not slot:
+            continue
+        for key in ('title', 'episode'):
+            if slot.get(key):
+                job[key] = slot[key]
+        if not job.get('heartbeat_updated'):
+            for key in ('heartbeat', 'heartbeat_updated'):
+                job[key] = slot.get(key)
+    return payload
+
+
 def aggregate(snapshots, now=None, stale_after=STALE_AFTER):
     """Purely combine existing read-model payloads into a stable UI contract.
 
@@ -279,18 +301,7 @@ def collect(database, now=None):
             for key, value in telemetry.items():
                 if key in ('jobs', 'channels') or key not in payload:
                     payload[key] = value
-        slot_heartbeats = {
-            str(slot.get('run')): slot
-            for slot in report.get('slots', [])
-            if isinstance(slot, dict) and slot.get('run')
-        }
-        for job in payload.get('jobs', []):
-            if not isinstance(job, dict):
-                continue
-            slot = slot_heartbeats.get(str(job.get('taskId') or ''))
-            if slot and not job.get('heartbeat_updated'):
-                for key in ('heartbeat', 'heartbeat_updated'):
-                    job[key] = slot.get(key)
+        _merge_task_slot_identity(payload, report)
         payload.setdefault('timestamp', now)
         for key in ('jobs', 'workers', 'channels', 'changes', 'history',
                     'failures', 'resolutions'):

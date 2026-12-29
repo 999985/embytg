@@ -145,6 +145,8 @@ def candidates(database):
                     '#review?panel=identity&q=' + quote(name),
                     '请核对候选，或标记待补编号')
                 items[next(reversed(items))]['state'] = state
+        elif item['difference'] == 1:
+            add(name, '缺少 Emby 索引', 'scan', key, '#health')
         elif not item['synced'] or item['difference'] or item['incomplete']:
             add(name, '索引或媒体信息异常', 'manual', key, '#health',
                 '请核对资源健康记录')
@@ -153,7 +155,7 @@ def candidates(database):
 
 
 def priority(item):
-    if item['cause'] in ('读回失败', '登记后缺索引') or item['operation'] == 'fill':
+    if item['cause'] in ('读回失败', '登记后缺索引', '缺少 Emby 索引') or item['operation'] in ('fill', 'scan'):
         return 1
     if item['operation'] == 'verify' or item['cause'] in (
             '缺少 TMDB 编号', '入库登记', '媒体库同步'):
@@ -163,6 +165,11 @@ def priority(item):
 
 def check(source, row):
     details = json.loads(row['evidence'])
+    if row['operation'] == 'scan':
+        found = source.execute(
+            'select emby_at from resource_state where rel=? and token(rel,size,landed_at)=?',
+            (details['rel'], details['token'])).fetchone()
+        return '已同步' if found and found[0] else '待同步'
     if row['operation'] == 'rescan':
         found = source.execute(
             'select emby_at from resource_state where rel=? and token(rel,size,landed_at)=?',
@@ -218,6 +225,19 @@ def apply_one(database, item):
     if operation == 'rescan':
         result = tasks.rescan(database, details['run'], details['revision'])
         return 'submitted' if result['ok'] else '补扫未命中或处于去重窗口'
+    if operation == 'scan':
+        rel = details.get('rel')
+        if not isinstance(rel, str) or not rel or Path(rel).is_absolute() or '..' in Path(rel).parts:
+            raise LookupError
+        with closing(health.reader(database)) as source:
+            row = source.execute(
+                'select rel,size,landed_at from resource_state where rel=?', (rel,),
+            ).fetchone()
+        if not row or health.token(*row) != details.get('token'):
+            raise LookupError
+        import emby_scan
+        result = emby_scan.scan_paths(['/mnt/embytg/' + rel], timeout=30)
+        return 'submitted' if result.get('Created') or result.get('Refreshed') else '补扫未命中或处于去重窗口'
     if operation not in ('fill', 'upgrade'):
         raise ValueError
     catalog_v2.control_action(database, dict(
@@ -317,7 +337,7 @@ def automatic_once(database):
                 recent.add(target)
         automatic = _automatic_budget(journal)
     eligible = [item for item in candidates(database).values()
-                if item['operation'] in ('fill', 'upgrade', 'rescan', 'verify')
+                if item['operation'] in ('fill', 'upgrade', 'rescan', 'scan', 'verify')
                 and not item['block'] and item['target'] not in recent]
     fills = [item['target'] for item in eligible if item['operation'] == 'fill']
     upgrades = [item['target'] for item in eligible if item['operation'] == 'upgrade']
@@ -328,7 +348,7 @@ def automatic_once(database):
     else:
         budget = automatic['remaining']
         targets = [item['target'] for item in eligible
-                   if item['operation'] in ('rescan', 'verify')][:min(10, budget)]
+                   if item['operation'] in ('rescan', 'scan', 'verify')][:min(10, budget)]
     if targets:
         catalog_admin.execute(database, 'system', 'repairs',
                               dict(action='repair', ids=targets, retries=0), launch)
@@ -373,6 +393,8 @@ def _recommendation(item):
         return '系统自动读取文件头、中段和尾部；资源繁忙时自动延后重试。'
     if operation == 'rescan':
         return '提交单集补扫，让 Emby 重新发现已经落盘的文件。'
+    if operation == 'scan':
+        return '提交文件路径补扫，让 Emby 重建缺失的媒体索引。'
     if cause in ('画质检查', '媒体库同步'):
         return '已有文件，请先确认是否接受当前版本；需要更高画质时重新打开并升级。'
     return (item.get('block') or '打开详情核对资源状态，再选择处理方式。') + '。'
@@ -400,7 +422,8 @@ def report(database, params):
             buckets.append('decision')
         elif heal_status == 'escalated':
             buckets.append('agent')
-        elif item.get('operation') == 'verify' and item.get('cause') == '尚未读回':
+        elif item.get('operation') in ('verify', 'scan') and item.get('cause') in (
+                '尚未读回', '缺少 Emby 索引'):
             buckets.append('automatic')
         elif heal_status in ('auto_ready', 'observing'):
             buckets.append('waiting')

@@ -439,6 +439,15 @@ def active_jobs(connection, now):
     jobs = []
     entries = rows(connection, 'select key,worker,ts,run_id from job_claim where ts+ttl>? order by ts desc', (now,))
     stages = job_stages(entries, detailed=True)
+    pc_progress = {}
+    try:
+        row = connection.execute(
+            "select run_id,progress_title from worker_stat where worker='pc-bot'"
+        ).fetchone()
+        if row and row[0]:
+            pc_progress = {'run_id': str(row[0]), 'title': str(row[1] or '')}
+    except sqlite3.Error:
+        pass
     for entry in entries:
         entry['stages'] = stages[entry['run_id']]
         terminal={'索引完成','获取失败','上传失败','登记收尾中','已取消'}
@@ -454,7 +463,11 @@ def active_jobs(connection, now):
         kind = 'tv' if key.startswith('tv|') else 'movie'
         ident = int(match[1]) if match else 0
         title = connection.execute('select title from catalog where tmdb_id=? and kind=?', (ident, kind)).fetchone()
-        jobs.append(dict(entry, title=title[0] if title else f'TMDB {ident}' if ident else '待匹配',
+        display_title = title[0] if title else f'TMDB {ident}' if ident else '待匹配'
+        if (entry.get('worker') == 'pc-bot' and pc_progress.get('run_id') == run
+                and pc_progress.get('title')):
+            display_title = pc_progress['title']
+        jobs.append(dict(entry, title=display_title,
                          episode=episode[0] if episode else '', tmdb=ident, kind=kind))
     return jobs
 

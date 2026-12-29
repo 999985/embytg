@@ -180,6 +180,31 @@ def events(run):
         return [dict(row) for row in ledger.execute('select * from events where run_id=? order by ts,rowid',(run,))]
 
 
+def claim_title(database, key):
+    """Resolve a friendly claim title from the canonical work catalogue."""
+    match = re.search(r'id:(\d+)', key or '')
+    if not match:
+        return ''
+    ident = int(match[1])
+    kind = 'tv' if str(key).startswith('tv|') else 'movie'
+    try:
+        with reader(database) as source:
+            for sql in (
+                    "select coalesce(nullif(title,''),orig_title,'') from work_catalog "
+                    "where tmdb_id=? and kind=? limit 1",
+                    "select coalesce(nullif(title,''),orig_title,'') from catalog "
+                    "where tmdb_id=? and kind=? limit 1"):
+                try:
+                    row = source.execute(sql, (ident, kind)).fetchone()
+                except sqlite3.Error:
+                    continue
+                if row and row[0]:
+                    return str(row[0])
+    except sqlite3.Error:
+        pass
+    return ''
+
+
 def pending(database, run, entries):
     stages = {entry['stage']:entry for entry in entries}
     if not {'registered','index_pending','closed','verified'} <= stages.keys() or 'indexed' in stages or lease(database,run):
@@ -355,13 +380,7 @@ def report(database,params):
             match = re.search(r'id:(\d+)', key)
             ident_tmdb = int(match[1]) if match else 0
             kind = 'tv' if key.startswith('tv|') else 'movie'
-            title = job.get('title') or ''
-            if not title and ident_tmdb:
-                try:
-                    title_row = connection.execute('select title from catalog where tmdb_id=? and kind=?',(ident_tmdb,kind)).fetchone()
-                    title = title_row['title'] if title_row else ''
-                except sqlite3.Error:
-                    pass
+            title = job.get('title') or claim_title(database, key)
             episode_match = re.search(r'S\d+E\d+', key, re.I)
             inferred_phase = last.get('label') or ''
             inferred_code = last.get('stage') or ''
@@ -486,6 +505,11 @@ def report(database,params):
         job = jobs_by_run.get(ident) or {}
         stages = slot_stage_map.get(ident) or []
         last = stages[-1] if stages else {}
+        episode_match = re.search(r'S\d+E\d+', pc_claim.get('key') or '', re.I)
+        terminal = last.get('stage') in {
+            'manifest_verified', 'registered', 'verified', 'indexed',
+            'download_stage_failed', 'upload_failed', 'closed', 'cancelled',
+        }
         progress_matches_claim = pc_item.get('run') == ident
         heartbeat = gha_state.hb_state(ident)
         labels = {'fresh':'心跳正常','stale':'心跳过期','missing':'心跳缺失'}
@@ -542,24 +566,33 @@ def report(database,params):
         }.get(pc_reason)
         if not pc_phase and task_state == 'downloading' and task_op == 'upload':
             pc_phase = ('上传中', '任务状态')
-        pc_label = pc_phase[0] if pc_phase and heartbeat == 'fresh' else ('上传中' if heartbeat == 'fresh' and total else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'))
-        pc_phase_text = pc_phase[0] if pc_phase else ('上传中（分片进度）' if total and done < total else last.get('label') or '已领取，等待上传')
-        pc_source = pc_phase[1] if pc_phase else ('上传清单' if total else '心跳与领取记录')
-        pc_code = {'pc-uploading':'uploading','pc-downloading':'downloading','pc-scanning':'pc-scanning'}.get(pc_reason)
-        pc_item.update(state='running' if heartbeat == 'fresh' else 'attention',
+        pc_label = '已完成，领取记录待清理' if terminal else (
+            pc_phase[0] if pc_phase and heartbeat == 'fresh'
+            else ('上传中' if heartbeat == 'fresh' and total
+                  else ('执行中' if heartbeat == 'fresh' else '任务异常待核对')))
+        pc_phase_text = (last.get('label') or '已完成') if terminal else (
+            pc_phase[0] if pc_phase
+            else ('上传中（分片进度）' if total and done < total
+                  else last.get('label') or '已领取，等待上传'))
+        pc_source = '事件账本' if terminal else (
+            pc_phase[1] if pc_phase else ('上传清单' if total else '心跳与领取记录'))
+        pc_code = last.get('stage') if terminal else (
+            {'pc-uploading':'uploading','pc-downloading':'downloading','pc-scanning':'pc-scanning'}.get(pc_reason))
+        pc_item.update(state='cleanup' if terminal else ('running' if heartbeat == 'fresh' else 'attention'),
                        state_label=pc_label,
                        phase=pc_phase_text,
                        phase_code=pc_code or last.get('stage') or pc_reason or 'claimed', phase_source=pc_source,
                        run=ident,
                        title=(pc_item.get('title') if progress_matches_claim else '')
-                             or job.get('title') or 'PC bot 任务',
+                             or job.get('title') or claim_title(database, pc_claim.get('key')) or 'PC bot 任务',
                        episode=(pc_item.get('episode') if progress_matches_claim else '')
-                               or job.get('episode') or '',
+                               or job.get('episode') or (episode_match[0] if episode_match else ''),
                        heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
                        heartbeat_updated=heartbeat_updated,
                        lease_expires=int(expires), lease_seconds=remaining, done=done, total=total,
                        updated=job.get('updated') or pc_item.get('updated') or 0, stages=stages,
-                       evidence=('独立 pc-bot claim · '+labels.get(heartbeat, heartbeat)
+                       evidence=(('独立 pc-bot · 阶段已到终态，需清理' if terminal
+                                  else '独立 pc-bot claim · '+labels.get(heartbeat, heartbeat))
                                  + (' · 上传初始化，首个分片尚未落地' if total and not done else '')))
     slots.append(pc_item)
     entries = events(run) if run else []

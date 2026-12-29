@@ -501,7 +501,10 @@ def _release_stale_task(item: Mapping[str, Any]) -> tuple[bool, str]:
         payload = {}
     if completed.returncode == 0 and payload.get("ok") is True:
         released = str(payload.get("released") or "")[:80]
-        return True, f"已释放停滞领取 {released}".strip()
+        detail = f"已释放停滞领取 {run}"
+        if released and released != run:
+            detail += f"（执行记录 {released}）"
+        return True, detail
     detail = completed.stderr or completed.stdout or "受控释放被拒绝"
     return False, str(detail).strip()[:300]
 
