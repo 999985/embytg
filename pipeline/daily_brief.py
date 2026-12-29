@@ -116,8 +116,13 @@ def emby_log():
     tail = sh("docker exec emby sh -c \"grep -aE '\\[ERR\\]|database is locked|Permission denied' %s 2>/dev/null | tail -3\"" % f)
     for t in (tail or "").splitlines()[:3]:
         line("   ! %s" % t[:110])
-    trans = sh("docker exec emby sh -c \"grep -ac 'Transcode.*fail\\|Error processing request' %s 2>/dev/null\"" % f)
-    line("  转码失败相关: %s 行" % (trans or "0"))
+    trans = sh("docker exec emby sh -c \"grep -ac 'Transcode.*fail' %s 2>/dev/null\"" % f)
+    line("  转码失败: %s 行" % (trans or "0"))
+    # 2026-12-29：原来把 'Error processing request' 也算进「转码失败相关」，
+    # 结果 pertitle_c1_gate 对 1308 条已删 pending item 逐条 404 的 6.6 万行
+    # 被当成转码失败。两个指标分开报，谁涨一眼看得出。
+    errreq = sh("docker exec emby sh -c \"grep -ac 'Error processing request' %s 2>/dev/null\"" % f)
+    line("  请求处理报错(Error processing request): %s 行" % (errreq or "0"))
     return int(cnt or 0)
 
 

@@ -118,7 +118,20 @@ RUN_HB_PIDS=()
 mkdir -p "$BASE/work" "$TG_MANIFEST_DIR" "$TG_PARTIAL_DIR" "$MEDIA_DIR"
 
 exec 9>"/run/lock/embytg-runner-slot${SLOT}.lock"
-flock -n 9 || { echo "runner slot $SLOT already active"; exit 0; }
+if ! flock -n 9; then
+  # 2026-12-29：FINISH_QUEUED_BACKGROUND 之后 finish_async 继承 fd9 继续持锁
+  # （这是设计：收尾期间不许新单踩同一 slot）。旧代码只会每 20s 打一行
+  # 「already active」，timer_audit 把它当「slot 锁泄漏」→ 12-29 08:05 报
+  # P1「抢锁空转 +243 次」的假警。带新鲜心跳的后台收尾打 busy 行，只有
+  # 真·无心跳的持锁才打 already active（那才是需要告警的指纹）。
+  _hb=$(ls -t "$BASE"/run/*slot${SLOT}*.hb 2>/dev/null | head -1)
+  if [ -n "$_hb" ] && [ -f "$_hb" ] && [ $(( $(date +%s) - $(stat -c %Y "$_hb" 2>/dev/null || echo 0) )) -le 120 ]; then
+    echo "runner slot $SLOT busy: background finish $(basename "$_hb" .hb)"
+  else
+    echo "runner slot $SLOT already active"
+  fi
+  exit 0
+fi
 
 # 2026-11-14（E082）：自动判定「是否在控制面本机运行」。
 # 是 → ssh_o 直接本地执行，消除 SSH 失败吞错的僵尸 claim。

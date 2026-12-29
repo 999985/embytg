@@ -83,32 +83,39 @@ def cleanup_pending_paths():
         import embytg_conf as C
         base = (C.cfg("emby_url", "http://127.0.0.1:8096") or "http://127.0.0.1:8096").rstrip("/")
         token = C.cfg("emby_api_key") or C.cfg("emby_token") or ""
-        req = urllib.request.Request(base + "/Users?api_key=" + urllib.parse.quote(token),
-                                     headers={"X-Emby-Token": token})
-        with urllib.request.urlopen(req, timeout=30) as fh:
-            users = json.loads(fh.read().decode())
     except Exception:
         return set()
     matched = set()
-    for uid in users or []:
-        user_id = uid.get("Id") if isinstance(uid, dict) else None
-        if not user_id:
+    # 2026-12-29：原来对「每条 pending × 每个用户」逐个 GET
+    # /Users/{uid}/Items/{id} —— 1308 条 × 2 用户 = 2616 次请求，且这些
+    # item_id 早已被删（404），Emby 日志被刷 6.6 万行「Error processing
+    # request」，日报又把这堆行算进「转码失败相关」。Path/ProviderIds 与用户
+    # 无关：去重后按块批量 /Items?Ids=a,b,c 取，一次拿回整批。
+    seen = {}
+    for item_id, path, tmdb in pending:
+        seen[item_id] = (path, tmdb)
+    ids = list(seen.keys())
+    CHUNK = 100
+    for i in range(0, len(ids), CHUNK):
+        part = ids[i:i + CHUNK]
+        try:
+            params = urllib.parse.urlencode({"Ids": ",".join(part),
+                                             "Fields": "Path,ProviderIds"})
+            url = "%s/Items?%s&api_key=%s" % (base, params, urllib.parse.quote(token))
+            req = urllib.request.Request(url, headers={"X-Emby-Token": token})
+            with urllib.request.urlopen(req, timeout=30) as fh:
+                data = json.loads(fh.read().decode())
+        except Exception:
             continue
-        for item_id, path, tmdb in pending:
-            try:
-                params = urllib.parse.urlencode({"Fields": "Path,ProviderIds"})
-                url = "%s/Users/%s/Items/%s?%s&api_key=%s" % (
-                    base, urllib.parse.quote(str(user_id)), urllib.parse.quote(item_id),
-                    params, urllib.parse.quote(token))
-                req = urllib.request.Request(url, headers={"X-Emby-Token": token})
-                with urllib.request.urlopen(req, timeout=30) as fh:
-                    item = json.loads(fh.read().decode())
-                got_path = IC.norm(str(item.get("Path") or ""))
-                got_tmdb = str((item.get("ProviderIds") or {}).get("Tmdb") or "")
-                if got_path == path and got_tmdb == tmdb:
-                    matched.add(path)
-            except Exception:
+        for item in (data.get("Items") or []):
+            iid = str(item.get("Id") or "")
+            if iid not in seen:
                 continue
+            path, tmdb = seen[iid]
+            got_path = IC.norm(str(item.get("Path") or ""))
+            got_tmdb = str((item.get("ProviderIds") or {}).get("Tmdb") or "")
+            if got_path == path and got_tmdb == tmdb:
+                matched.add(path)
     return matched
 
 
