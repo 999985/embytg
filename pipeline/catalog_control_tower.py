@@ -217,6 +217,7 @@ def collect(database, now=None):
     now = int(time.time() if now is None else now)
     import catalog_controls
     import catalog_infra
+    import catalog_tasks
     import catalog_v2
 
     snapshots = {}
@@ -229,20 +230,27 @@ def collect(database, now=None):
     capture('overview', lambda: catalog_v2.query(database, 'overview', {}))
 
     def task_summary():
-        with contextlib.closing(sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=1)) as connection:
-            connection.row_factory = sqlite3.Row
-            jobs = catalog_v2.active_jobs(connection, now)
-            workers = catalog_v2.rows(connection, '''select worker from worker_stat where worker<>?
-                union select worker from job_claim where ts+ttl>? and worker<>?''', ('local', now, 'local'))
-        states = catalog_controls.snapshot('worker')[0]
-        active = {job.get('worker') for job in jobs}
-        names = {row['worker'] for row in workers if row['worker'] and row['worker'] != 'local'}
-        names.update(worker for worker in active if worker and worker != 'local')
-        names.update(worker for worker in states if worker and worker != 'local')
-        channels = [dict(name=name, busy=name in active,
-                         paused=states.get(name, {}).get('action') == 'pause')
-                    for name in sorted(names)]
-        return dict(jobs=jobs, channels=channels, timestamp=now)
+        # The task-center report is the authoritative read model for the
+        # workspace snapshot.  ``catalog_v2.query('tasks')`` is only telemetry
+        # (and older deployments returned just channels/jobs/timestamp), so it
+        # must never replace the report or erase its legacy fields.
+        report = catalog_tasks.report(database, {})
+        payload = dict(report) if isinstance(report, dict) else {}
+        telemetry = catalog_v2.query(database, 'tasks', {})
+        if isinstance(telemetry, dict):
+            # Add fields the task-center report does not expose and let the
+            # live telemetry replace only its two fast-changing projections.
+            # Existing report fields (slots, nodes, gates, pending, lines,
+            # scan, and any future additions) remain authoritative.
+            for key, value in telemetry.items():
+                if key in ('jobs', 'channels') or key not in payload:
+                    payload[key] = value
+        payload.setdefault('timestamp', now)
+        for key in ('jobs', 'workers', 'channels', 'changes', 'history',
+                    'failures', 'resolutions'):
+            if not isinstance(payload.get(key), list):
+                payload[key] = []
+        return payload
     capture('tasks', task_summary)
     capture('infra', lambda: dict(catalog_infra.report(database, {'summary': ['1']}), ts=now))
 
