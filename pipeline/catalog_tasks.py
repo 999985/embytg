@@ -327,6 +327,7 @@ def report(database,params):
             task_attempts = 0
             task_detail = ''
             observed_phase = ''
+            observed_ts = 0
             try:
                 # ``task`` belongs to the operational database opened by
                 # reader(), while ``connection`` is the journal used for
@@ -339,23 +340,24 @@ def report(database,params):
                         'select state,op,source_label,size,mbps,attempts,detail '
                         'from task where run_id=? order by updated_at desc limit 1',
                         (ident,)).fetchone()
-                if task_row:
-                    task_state, task_op = str(task_row['state'] or ''), str(task_row['op'] or '')
-                    task_source = str(task_row['source_label'] or '')
-                    task_size = task_row['size'] or 0
-                    task_mbps = task_row['mbps'] or 0
-                    task_attempts = task_row['attempts'] or 0
-                    task_detail = str(task_row['detail'] or '')
+                    if task_row:
+                        task_state, task_op = str(task_row['state'] or ''), str(task_row['op'] or '')
+                        task_source = str(task_row['source_label'] or '')
+                        task_size = task_row['size'] or 0
+                        task_mbps = task_row['mbps'] or 0
+                        task_attempts = task_row['attempts'] or 0
+                        task_detail = str(task_row['detail'] or '')
                     # Runner execution phases are append-only observations,
-                    # since "uploading" is not a lifecycle state. Use the
-                    # latest observation for this run to distinguish an
-                    # active Telegram upload from source acquisition.
+                    # since "uploading" is not a lifecycle state. Read the
+                    # latest observation even when the legacy task row is
+                    # missing.
                     try:
                         observation = task_db.execute(
-                            'select stage,payload from task_observation where run_id=? '
+                            'select stage,ts from task_observation where run_id=? '
                             'order by ts desc,rowid desc limit 1', (ident,)).fetchone()
                         if observation:
                             observed_phase = str(observation['stage'] or '')
+                            observed_ts = int(float(observation['ts'] or 0))
                     except sqlite3.Error:
                         observed_phase = ''
             except sqlite3.Error:
@@ -424,6 +426,7 @@ def report(database,params):
                         done=job.get('done') or 0, total=job.get('total') or 0,
                         speed=job.get('speed') or 0, eta=job.get('eta'),
                         updated=job.get('updated') or 0, stages=stages,
+                        observed_phase=observed_phase, observed_ts=observed_ts,
                         source_label=task_source, source_size=task_size, source_mbps=task_mbps,
                         source_attempts=task_attempts, source_detail=task_detail,
                         evidence=('领取仍有效 · 阶段已到终态，需清理' if terminal else '有效 job_claim · '+labels.get(heartbeat, heartbeat)))
@@ -548,12 +551,23 @@ def report(database,params):
         # real upload reported as merely waiting for a task.
         task_state = ''
         task_op = ''
+        pc_observed_phase = ''
+        pc_observed_ts = 0
         try:
             with reader(database) as task_source:
                 task_source.row_factory = sqlite3.Row
                 task_row = task_source.execute(
                     'select state,op from task where run_id=? order by updated_at desc limit 1',
                     (ident,)).fetchone()
+                try:
+                    pc_observation = task_source.execute(
+                        'select stage,ts from task_observation where run_id=? '
+                        'order by ts desc,rowid desc limit 1', (ident,)).fetchone()
+                    if pc_observation:
+                        pc_observed_phase = str(pc_observation['stage'] or '')
+                        pc_observed_ts = int(float(pc_observation['ts'] or 0))
+                except sqlite3.Error:
+                    pc_observed_phase = ''
             if task_row:
                 task_state = str(task_row['state'] or '')
                 task_op = str(task_row['op'] or '')
@@ -591,6 +605,7 @@ def report(database,params):
                        heartbeat_updated=heartbeat_updated,
                        lease_expires=int(expires), lease_seconds=remaining, done=done, total=total,
                        updated=job.get('updated') or pc_item.get('updated') or 0, stages=stages,
+                       observed_phase=pc_observed_phase, observed_ts=pc_observed_ts,
                        evidence=(('独立 pc-bot · 阶段已到终态，需清理' if terminal
                                   else '独立 pc-bot claim · '+labels.get(heartbeat, heartbeat))
                                  + (' · 上传初始化，首个分片尚未落地' if total and not done else '')))

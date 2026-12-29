@@ -71,6 +71,9 @@ def _job_projection(job, now):
     heartbeat_updated = job.get('heartbeat_updated')
     heartbeat_age = max(0, int(now - heartbeat_updated)) if isinstance(heartbeat_updated, (int, float)) and heartbeat_updated > 0 else None
     heartbeat_fresh = job.get('heartbeat') == 'fresh' and heartbeat_age is not None and heartbeat_age <= 180
+    phase_updated = job.get('latest_phase_ts') or job.get('observed_ts')
+    phase_age = max(0, int(now - phase_updated)) if isinstance(phase_updated, (int, float)) and phase_updated > 0 else None
+    phase_fresh = phase_age is not None and phase_age <= 180
     stages = job.get('stages') or []
     latest = max((stage for stage in stages if isinstance(stage, dict)),
                  key=lambda stage: stage.get('ts') or 0, default={})
@@ -89,9 +92,11 @@ def _job_projection(job, now):
     result.update(stage=latest.get('label'), updated=updated, age_seconds=age,
                   terminal=terminal, heartbeat=job.get('heartbeat'), heartbeat_updated=heartbeat_updated,
                   heartbeat_age_seconds=heartbeat_age, heartbeat_fresh=heartbeat_fresh,
+                  phase_age_seconds=phase_age, phase_fresh=phase_fresh,
                   progress_stale=bool(
                       not terminal and (
-                          age > STALE_AFTER if age is not None else not heartbeat_fresh
+                          (age is not None and age > STALE_AFTER and not phase_fresh)
+                          or (age is None and not phase_fresh)
                       )
                   ))
     if heartbeat_fresh:
@@ -118,6 +123,8 @@ def _merge_task_slot_identity(payload, report):
         if not job.get('heartbeat_updated'):
             for key in ('heartbeat', 'heartbeat_updated'):
                 job[key] = slot.get(key)
+        if slot.get('observed_ts'):
+            job['latest_phase_ts'] = slot['observed_ts']
     return payload
 
 
