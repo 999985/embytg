@@ -131,6 +131,42 @@ def _backup_check(path: Path) -> dict[str, Any]:
         return {"status": "degraded", "manifest_present": True, "error": type(error).__name__}
 
 
+def public_listener_summary(raw: str) -> dict[str, Any]:
+    required = {80, 443, 22323, 44771}
+    review = {888, 2096, 3306, 30549, 51413, 59583, 9635}
+    public = []
+    for line in raw.splitlines():
+        if not re.search(r"\bLISTEN\b", line) or "127.0.0.1:" in line or "[::1]:" in line:
+            continue
+        match = re.search(r"(?:0\.0\.0\.0|\*|\[::\]):(\d+)", line)
+        if match:
+            public.append(int(match.group(1)))
+    unique = sorted(set(public))
+    return {"public_count": len(unique), "public_ports": unique,
+            "required_ports": [port for port in unique if port in required],
+            "review_ports": [port for port in unique if port in review],
+            "unknown_ports": [port for port in unique if port not in required and port not in review]}
+
+
+def group_disk_usage(root: Path, *, run: Callable[..., tuple[int, str]] = command) -> dict[str, dict[str, Any]]:
+    paths = {"backup": root / "backup", "cache": root / "cache", "pipeline": root / "pipeline",
+             "logs": root / "logs", "runner_keep": root / "../embytg-runner" / "_keep",
+             "test_data": root / "test_embydata"}
+    result = {}
+    for name, path in paths.items():
+        if not path.exists():
+            result[name] = {"status": "missing", "path": str(path), "bytes": 0}
+            continue
+        rc, output = run(["du", "-sk", str(path)])
+        try:
+            kib = int(output.split()[0])
+            result[name] = {"status": "observed" if rc == 0 else "degraded", "path": str(path),
+                            "bytes": kib * 1024}
+        except (ValueError, IndexError):
+            result[name] = {"status": "degraded", "path": str(path), "bytes": None}
+    return result
+
+
 def collect(root: Path | None, now: float | None = None, *, run: Callable[..., tuple[int, str]] = command,
             stat: dict[str, Any] | None = None) -> dict[str, Any]:
     observed = int(time.time() if now is None else now)
@@ -177,6 +213,9 @@ def collect(root: Path | None, now: float | None = None, *, run: Callable[..., t
         errors.append({"check": "mount", "rc": rc})
     rc, listeners = run(["ss", "-lntup"])
     checks["edge"]["listeners"] = len(listeners.splitlines()) if rc == 0 else None
+    checks["edge"]["public"] = public_listener_summary(listeners) if rc == 0 else {"status": "unknown"}
+    if rc == 0 and checks["edge"]["public"].get("review_ports"):
+        checks["edge"]["status"] = "degraded"
     if rc != 0:
         errors.append({"check": "listeners", "rc": rc})
     if root is not None:
@@ -190,6 +229,7 @@ def collect(root: Path | None, now: float | None = None, *, run: Callable[..., t
     checks["control"]["queue"] = {"status": "healthy" if rc == 0 else "degraded", "pending": _parse_pending(status_output)}
     backup = (root / "backup") if root is not None else Path("/opt/embytg/backup")
     checks["backup"] = _backup_check(backup)
+    checks["disk"]["groups"] = group_disk_usage(root) if root is not None else {}
     checks["r2"] = {"status": "healthy" if (backup / "recovery_LATEST.json").is_file() else "unknown",
                      "manifest_present": (backup / "recovery_LATEST.json").is_file()}
     return redact({"schema": 1, "observed_at": observed, "status": aggregate(checks),

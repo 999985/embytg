@@ -5,10 +5,12 @@
   "agent_log.py",
   "alert_drain.py",
   "autofix_watch.py",
+  "backup_prune.py",
   "cron_audit.py",
   "cron_lint.py",
   "cspt_watch.py",
   "daily_ops.py",
+  "disk_autotrim.py",
   "docs_lint.py",
   "env_guard.py",
   "gateway_watch.py",
@@ -34,8 +36,7 @@
   "teldrive_session_guard.py",
   "telemetry_snapshot.py",
   "verify_improvements.py",
-  "wake_check.py",
-  "backup_prune.py"
+  "wake_check.py"
  ],
  "generated": "2026-12-10",
  "legacy": [
