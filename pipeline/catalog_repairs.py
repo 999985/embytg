@@ -357,13 +357,21 @@ def report(database, params):
         item['evidence'] = {}
         output.append(item)
     payload['items'] = output
-    payload['summary'] = {
-        key: sum(item['status'] == key for item in output)
-        for key in ('decision', 'ready', 'working', 'waiting')
-    }
     try:
         import catalog_selfheal
         payload['items'] = catalog_selfheal.annotate_repairs(database, output)
     except (ImportError, OSError, sqlite3.Error, TypeError, ValueError):
         pass
+    buckets = []
+    for item in payload['items']:
+        if item.get('operation') == 'verify' and item.get('cause') == '尚未读回':
+            buckets.append('automatic')
+        elif (item.get('self_heal') or {}).get('status') == 'escalated':
+            buckets.append('agent')
+        else:
+            buckets.append(item.get('status') or _workflow_status(item))
+    payload['summary'] = {
+        key: buckets.count(key)
+        for key in ('decision', 'ready', 'working', 'waiting', 'automatic', 'agent')
+    }
     return payload

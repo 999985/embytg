@@ -196,6 +196,7 @@
     "catalog_repairs.py",
     "catalog_sync.py",
     "catalog_tasks.py",
+    "catalog_upload_stats.py",
     "catalog_v2.py",
     "channel_fill.py",
     "check_caps.py",
