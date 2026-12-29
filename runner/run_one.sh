@@ -1039,6 +1039,10 @@ task_gate finish
 if [ "${TG_FINISH_ASYNC:-0}" = "1" ]; then
   TARGET_REL=$($VENV -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); j=d.get("job") if d.get("ok") else d; print(j.get("target_rel") or "")' "$JOB" 2>/dev/null || echo "")
   TARGET_B64=$(printf '%s' "$TARGET_REL" | base64 -w0 2>/dev/null || printf '%s' "$TARGET_REL" | base64 | tr -d '\n')
+  # The upload lock belongs to the claim/upload phase. Do not let the
+  # background finish inherit fd9: a slow gha_finish must never block the next
+  # upload on this lane after all Telegram parts are already complete.
+  exec 9>&-
   nohup /opt/embytg-runner/finish_async.sh "$RUN_KEY" "$WORK" "$TARGET_B64" >/dev/null 2>&1 < /dev/null &
   log "FINISH_QUEUED_BACKGROUND run=$RUN_KEY pid=$!"
   CLAIM_ACTIVE=0

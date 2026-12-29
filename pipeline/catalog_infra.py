@@ -177,7 +177,11 @@ def safe_log_message(value):
         r'session(?:[_-]?id)?|authorization)\b(\s*[:=]\s*)([^\s,;&]+)',
         r'\1\2[redacted]', text)
     text = re.sub(r'(https?://)[^/\s@]+@', r'\1[redacted]@', text)
-    text = re.sub(r'\b\d{6,12}:[A-Za-z0-9_-]{20,}\b', '[redacted]', text)
+    text = re.sub(
+        r'(?i)(?<![A-Za-z0-9_])(?:bot)?\d{6,12}:[A-Za-z0-9_-]{20,}',
+        '[redacted]',
+        text,
+    )
     text = re.sub(r'\s+', ' ', text).strip()
     return text[:240] or '无摘要'
 
