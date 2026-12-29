@@ -34,6 +34,19 @@ def identity(key):
     return tuple(map(int, short.groups())) if short else gha_state.parse_ep_identity(key)
 
 
+def _health_issues(database):
+    """Read every health issue instead of only the first UI page."""
+    rows = []
+    total = 0
+    for page in range(50):
+        report = health.report(database, {'tab': ['issues'], 'page': [str(page)]})
+        rows.extend(report.get('items') or [])
+        total = int((report.get('counts') or {}).get('issues') or 0)
+        if len(rows) >= total or len(report.get('items') or []) < 30:
+            break
+    return rows
+
+
 def candidates(database):
     items = {}
 
@@ -89,9 +102,8 @@ def candidates(database):
             if version:
                 add(entry['name'], '登记后缺索引', 'rescan', dict(
                     run=run, revision=target[1], rel=target[0], token=version[0]), '#upload')
-    report = health.report(database, {})
     review_states = catalog_controls.snapshot('review')[0]
-    for item in report['items']:
+    for item in _health_issues(database):
         name = Path(item['rel']).name
         key = dict(token=item['target'], rel=item['rel'])
         if item['state'] in (1, 2):

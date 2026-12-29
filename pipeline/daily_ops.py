@@ -4,8 +4,8 @@
 
 对应 `docs/OPS_HANDBOOK.md §1.1`：开工 5 分钟内回答「今天能不能开工」。
 
-    python3 daily_ops.py            # 全量巡检（约 20–40s）
-    python3 daily_ops.py --quick    # 跳过 naming_health / lib_reconcile（各约 10s）
+    python3 daily_ops.py            # 完整巡检（含回归套件，耗时随套件增长）
+    python3 daily_ops.py --quick    # 跳过命名深检和回归套件；其余检查仍需数分钟
 输出：分区块 PASS/FAIL + 末尾「今日建议」，可直接贴到 AgentCommunication.log。
 """
 import argparse
@@ -2310,6 +2310,7 @@ select count(*) from tree
             if _m:
                 _by.setdefault(_m.group(1), []).append(str(_i))
         _dup = [(t, len(v), ",".join(v)) for t, v in _by.items() if len(v) > 1]
+        _duplicate_tmdb_ids = {t for t, _n, _ids in _dup}
         line(not _dup, "重复剧(tmdb)",
              ("同 tmdb 多 Series %d 组：%s → 处理见 ERRORS E433"
               % (len(_dup), ";".join("tmdb=%s[%s]" % (r[0], r[2]) for r in _dup[:4])))
@@ -2329,14 +2330,17 @@ select count(*) from tree
         _c = sqlite3.connect("file:%s?mode=ro" % _ldb, uri=True, timeout=15)
         try:
             _es = _c.execute(
-                "select s.Id,s.Name,s.Path from MediaItems s where s.type=6 "
+                "select s.Id,s.Name,s.Path,s.ProviderIds from MediaItems s where s.type=6 "
                 "and not exists (select 1 from MediaItems se join MediaItems e "
                 "on e.ParentId=se.Id where se.ParentId=s.Id and se.type=7 and e.type=8)"
             ).fetchall()
         finally:
             _c.close()
         _old = []
-        for _i, _n, _p in _es:
+        for _i, _n, _p, _pv in _es:
+            _tm = re.search(r"Tmdb=(\d+)", _pv or "")
+            if _tm and _tm.group(1) in locals().get("_duplicate_tmdb_ids", set()):
+                continue
             _hp = _mnt + "/" + (_p or "").replace("/mnt/embytg/", "", 1)
             try:
                 _age_h = (time.time() - os.path.getmtime(_hp)) / 3600.0

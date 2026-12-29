@@ -216,6 +216,45 @@ cancel_claim() {
   printf '%s %s %s\n' "$(date '+%F %T')" "$RUN_KEY" "$reason" >>"$BASE/logs/cancel_failed.log" 2>/dev/null || true
   return 1
 }
+task_gate() {
+  local phase="$1" answer="" errors=0
+  while :; do
+    if answer=$(ssh_o "cd /opt/embytg/pipeline && python3 catalog_tasks.py '$RUN_KEY' '$phase'" 2>>"$BASE/logs/task_gate.err"); then
+      case "$answer" in
+        go)
+          return 0
+          ;;
+        wait)
+          log "TASK_GATE_PAUSED phase=$phase run=$RUN_KEY"
+          sleep 5
+          ;;
+        cancel)
+          log "TASK_GATE_CANCELLED phase=$phase run=$RUN_KEY"
+          CLAIM_ACTIVE=0
+          cancel_claim task_control_cancelled || KEEP_CLAIM=1
+          exit 0
+          ;;
+        stale)
+          log "TASK_GATE_STALE phase=$phase run=$RUN_KEY"
+          CLAIM_ACTIVE=0
+          exit 1
+          ;;
+        *)
+          log "TASK_GATE_UNEXPECTED phase=$phase answer=$answer"
+          return 0
+          ;;
+      esac
+    else
+      errors=$((errors + 1))
+      log "TASK_GATE_RETRY phase=$phase attempt=$errors/5"
+      if [ "$errors" -ge 5 ]; then
+        log "TASK_GATE_UNAVAILABLE phase=$phase; continuing with observable mode"
+        return 0
+      fi
+      sleep 3
+    fi
+  done
+}
 policy() {
   "$VENV" "$POLICY" "$@" >/dev/null 2>&1 || true
 }
@@ -308,6 +347,7 @@ if [ "$SLOT" = "1" ]; then
       exit 0
     fi
     log "RESUME_FINISH cycle $RESUME_CYCLES/$MAX_RESUME_CYCLES"
+    task_gate finish
     : >"$BASE/work/$CLAIM_RUN/resume.log"
     for attempt in 1 2; do
       printf '\n=== resume finish attempt %s ===\n' "$attempt" >>"$BASE/work/$CLAIM_RUN/resume.log"
@@ -784,6 +824,7 @@ fi
 # Lifecycle can race with claim cleanup (especially external ready_fill/old selectors).
 # A clear Inactive run must stop before download; otherwise the same _keep file is
 # reclaimed in a tight loop and wastes a whole slot.
+task_gate download
 REPORT_DOWNLOADING_OUT=""
 if ! REPORT_DOWNLOADING_OUT=$(ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' downloading" 2>&1); then
   printf '%s\\n' "$REPORT_DOWNLOADING_OUT" >>"$WORK/next.err"
@@ -842,6 +883,7 @@ fi
 # Download has completed and the local media file is ready. Publish the
 # upload phase before starting Telegram workers so remote node cards do not
 # remain stuck at “获取来源（下载中）” for the whole upload.
+task_gate upload
 ssh_o "cd /opt/embytg/pipeline && python3 platform_ops.py report '$RUN_KEY' uploading" >>"$WORK/next.err" 2>&1 || log "PLATFORM_UPLOAD_REPORT_FAILED run=$RUN_KEY"
 # Keep the latest execution phase fresh for the task center during long uploads.
 # The first report above is immediate; this loop repeats it every two minutes
@@ -892,6 +934,7 @@ if [ -n "${MEDIA_NAME:-}" ] && [ -f "$MEDIA_DIR/$MEDIA_NAME" ]; then
 fi
 for attempt in 1 2; do
   printf '\n=== upload attempt %s ===\n' "$attempt" >>"$WORK/upload.log"
+  [ "$attempt" -gt 1 ] && task_gate retry
   timeout "$UPLOAD_OUTER_TIMEOUT" "$VENV" "$BASE/gha_upload.py" --job "$JOB" --media-dir "$MEDIA_DIR" --manifest-out "$WORK/manifest.path" >>"$WORK/upload.log" 2>&1
   UPLOAD_RC=$?
   if [ "$UPLOAD_RC" -eq 0 ]; then
@@ -980,6 +1023,7 @@ if [ "$MANIFEST_SENT" != "1" ]; then
   exit 1
 fi
 
+task_gate finish
 if [ "${TG_FINISH_ASYNC:-0}" = "1" ]; then
   TARGET_REL=$($VENV -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); j=d.get("job") if d.get("ok") else d; print(j.get("target_rel") or "")' "$JOB" 2>/dev/null || echo "")
   TARGET_B64=$(printf '%s' "$TARGET_REL" | base64 -w0 2>/dev/null || printf '%s' "$TARGET_REL" | base64 | tr -d '\n')

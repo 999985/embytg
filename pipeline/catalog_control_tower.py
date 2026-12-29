@@ -68,6 +68,9 @@ def _source(key, payload, generated_at, now, stale_after, error=None):
 def _job_projection(job, now):
     updated = job.get('updated')
     age = max(0, int(now - updated)) if isinstance(updated, (int, float)) else None
+    heartbeat_updated = job.get('heartbeat_updated')
+    heartbeat_age = max(0, int(now - heartbeat_updated)) if isinstance(heartbeat_updated, (int, float)) and heartbeat_updated > 0 else None
+    heartbeat_fresh = job.get('heartbeat') == 'fresh' and heartbeat_age is not None and heartbeat_age <= 180
     stages = job.get('stages') or []
     latest = max((stage for stage in stages if isinstance(stage, dict)),
                  key=lambda stage: stage.get('ts') or 0, default={})
@@ -76,7 +79,11 @@ def _job_projection(job, now):
     result = {key: job.get(key) for key in ('taskId', 'title', 'worker', 'episode', 'tmdb', 'kind',
                                              'done', 'total', 'eta')}
     result.update(stage=latest.get('label'), updated=updated, age_seconds=age,
-                  terminal=terminal, progress_stale=False if terminal else age is None or age > STALE_AFTER)
+                  terminal=terminal, heartbeat=job.get('heartbeat'), heartbeat_updated=heartbeat_updated,
+                  heartbeat_age_seconds=heartbeat_age, heartbeat_fresh=heartbeat_fresh,
+                  progress_stale=bool(not terminal and not heartbeat_fresh and (age is None or age > STALE_AFTER)))
+    if heartbeat_fresh:
+        result['stage']=result['stage'] or '执行器心跳正常'
     return result
 
 
@@ -256,6 +263,18 @@ def collect(database, now=None):
             for key, value in telemetry.items():
                 if key in ('jobs', 'channels') or key not in payload:
                     payload[key] = value
+        slot_heartbeats = {
+            str(slot.get('run')): slot
+            for slot in report.get('slots', [])
+            if isinstance(slot, dict) and slot.get('run')
+        }
+        for job in payload.get('jobs', []):
+            if not isinstance(job, dict):
+                continue
+            slot = slot_heartbeats.get(str(job.get('taskId') or ''))
+            if slot and not job.get('heartbeat_updated'):
+                for key in ('heartbeat', 'heartbeat_updated'):
+                    job[key] = slot.get(key)
         payload.setdefault('timestamp', now)
         for key in ('jobs', 'workers', 'channels', 'changes', 'history',
                     'failures', 'resolutions'):

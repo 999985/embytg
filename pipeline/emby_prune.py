@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Remove Emby records whose media file is confirmed absent.
+
+The storage remains the source of truth.  This tool only deletes metadata for
+video items that are absent from ``resource_state`` and also fail two direct
+filesystem checks.  Large divergence aborts so a transient rclone failure
+cannot turn into a library-wide prune.
+"""
+
+import argparse
+import json
+import os
+import sqlite3
+import time
+import urllib.parse
+from pathlib import Path
+
+
+VIDEO_EXTENSIONS = {'.mp4', '.mkv', '.avi', '.m4v', '.ts', '.mov'}
+DEFAULT_DATABASE = '/opt/embytg/pipeline/tg.db'
+DEFAULT_MOUNT = '/opt/embytg/mnt/embytg'
+
+
+def plan(ledger, inventory):
+    """Return video inventory rows that have no current storage-ledger row."""
+    return sorted(
+        (rel, item) for rel, item in inventory.items()
+        if rel not in ledger and Path(rel).suffix.lower() in VIDEO_EXTENSIONS
+    )
+
+
+def guard_count(count, inventory_size, limit=100, max_ratio=0.2):
+    """Reject divergence that is too large to be routine stale metadata."""
+    if count > limit:
+        raise ValueError(f'candidate count {count} exceeds automatic limit {limit}')
+    if inventory_size and count / inventory_size > max_ratio:
+        raise ValueError(
+            f'candidate ratio {count}/{inventory_size} exceeds {max_ratio:.0%}'
+        )
+
+
+def _stable_missing(host_path):
+    for attempt in range(2):
+        try:
+            os.stat(host_path)
+            return False
+        except FileNotFoundError:
+            if attempt == 0:
+                time.sleep(.25)
+        except OSError:
+            return False
+    return True
+
+
+def _health_snapshot(database):
+    """Materialize a completed compare run after metadata cleanup."""
+    import catalog_admin
+    import catalog_health
+
+    with catalog_admin.journal(database) as journal:
+        catalog_health.prepare(journal)
+        number = journal.execute(
+            """insert into health_runs(action,started,finished,total,done,failed,status)
+               values('compare',unixepoch(),null,0,0,0,'执行中')"""
+        ).lastrowid
+    catalog_health.run(database, number, [])
+    return number
+
+
+def run(database=DEFAULT_DATABASE, mount=DEFAULT_MOUNT, apply=False,
+        limit=100, max_ratio=.2):
+    if not os.path.ismount(mount):
+        raise RuntimeError(f'storage mount is unavailable: {mount}')
+
+    import emby_reconcile
+    import emby_scan
+
+    with sqlite3.connect(f'file:{database}?mode=ro', uri=True, timeout=10) as connection:
+        ledger = {row[0] for row in connection.execute('select distinct rel from resource_state')}
+
+    inventory = {
+        emby_reconcile.rel_of(path): str(item)
+        for path, item in emby_reconcile.emby_items().items()
+        if path.startswith(('/mnt/embytg/', '/opt/embytg/mnt/embytg/')) and item
+    }
+    candidates = plan(ledger, inventory)
+    guard_count(len(candidates), len(inventory), limit=limit, max_ratio=max_ratio)
+
+    confirmed = []
+    for rel, item in candidates:
+        host_path = emby_scan.to_host_path(rel)
+        if _stable_missing(host_path):
+            confirmed.append((rel, item))
+
+    result = {
+        'mode': 'apply' if apply else 'dry-run',
+        'inventory': len(inventory),
+        'ledger': len(ledger),
+        'candidates': len(candidates),
+        'confirmed_missing': len(confirmed),
+        'deleted': 0,
+        'failed': [],
+    }
+    if not apply:
+        result['items'] = [rel for rel, _item in confirmed]
+        return result
+
+    for rel, item in confirmed:
+        try:
+            emby_scan._req(
+                '/Items/' + urllib.parse.quote(item, safe=''),
+                'DELETE',
+                timeout=60,
+            )
+            query = urllib.parse.urlencode({'Ids': item, 'Fields': 'Path'})
+            remaining = (emby_scan._req('/Items?' + query, timeout=30) or {}).get('Items') or []
+            if remaining:
+                raise RuntimeError('Emby item still exists after delete')
+            result['deleted'] += 1
+        except Exception as error:  # noqa: BLE001 - continue auditing other rows
+            result['failed'].append({'rel': rel, 'error': type(error).__name__})
+
+    result['health_run'] = _health_snapshot(database)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--database', default=DEFAULT_DATABASE)
+    parser.add_argument('--mount', default=DEFAULT_MOUNT)
+    parser.add_argument('--limit', type=int, default=100)
+    parser.add_argument('--max-ratio', type=float, default=.2)
+    parser.add_argument('--apply', action='store_true')
+    arguments = parser.parse_args()
+    result = run(
+        database=arguments.database,
+        mount=arguments.mount,
+        apply=arguments.apply,
+        limit=max(1, arguments.limit),
+        max_ratio=max(0, min(1, arguments.max_ratio)),
+    )
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 1 if result['failed'] else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -228,6 +228,7 @@ def unresolved(database):
 
 
 def report(database,params):
+    import os
     run = params.get('id',[''])[0][:150]
     jobs_by_run = {}
     slot_stage_map = {}
@@ -336,6 +337,11 @@ def report(database,params):
                 pass
             heartbeat = gha_state.hb_state(ident)
             labels = {'fresh':'心跳正常','stale':'心跳过期','missing':'心跳缺失'}
+            heartbeat_updated = 0
+            try:
+                heartbeat_updated = int(os.path.getmtime(str(Path('/opt/embytg-runner/run') / (ident + '.hb'))))
+            except OSError:
+                pass
             remaining = max(0, int(expires-now))
             # finish_async removes the runner heartbeat before the control
             # plane finishes its manifest verification and registration.  A
@@ -394,6 +400,7 @@ def report(database,params):
                         phase_code=inferred_code or 'claimed', run=ident,
                         title=title or (f'TMDB {ident_tmdb}' if ident_tmdb else '任务'), episode=job.get('episode') or (episode_match[0] if episode_match else ''),
                         heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
+                        heartbeat_updated=heartbeat_updated,
                         lease_expires=int(expires), lease_seconds=remaining,
                         done=job.get('done') or 0, total=job.get('total') or 0,
                         speed=job.get('speed') or 0, eta=job.get('eta'),
@@ -477,6 +484,11 @@ def report(database,params):
         last = stages[-1] if stages else {}
         heartbeat = gha_state.hb_state(ident)
         labels = {'fresh':'心跳正常','stale':'心跳过期','missing':'心跳缺失'}
+        heartbeat_updated = 0
+        try:
+            heartbeat_updated = int(os.path.getmtime(str(Path('/opt/embytg-runner/run') / (ident + '.hb'))))
+        except OSError:
+            pass
         remaining = max(0, int(expires-now))
         done, total = job.get('done') or 0, job.get('total') or 0
         # The PC worker's manifest/log lives on the Windows side, so the
@@ -535,6 +547,7 @@ def report(database,params):
                        phase_code=pc_code or last.get('stage') or pc_reason or 'claimed', phase_source=pc_source,
                        run=ident, title=job.get('title') or pc_item.get('title') or 'PC bot 任务', episode=job.get('episode') or pc_item.get('episode') or '',
                        heartbeat=heartbeat, heartbeat_label=labels.get(heartbeat, heartbeat),
+                       heartbeat_updated=heartbeat_updated,
                        lease_expires=int(expires), lease_seconds=remaining, done=done, total=total,
                        updated=job.get('updated') or pc_item.get('updated') or 0, stages=stages,
                        evidence=('独立 pc-bot claim · '+labels.get(heartbeat, heartbeat)
@@ -542,6 +555,15 @@ def report(database,params):
     slots.append(pc_item)
     entries = events(run) if run else []
     target = pending(database,run,entries) if entries else None
+    heartbeat = {}
+    if run:
+        path = Path('/opt/embytg-runner/run') / (run + '.hb')
+        try:
+            stamp = int(os.path.getmtime(path))
+            heartbeat = dict(state=gha_state.hb_state(run), updated=stamp,
+                             age_seconds=max(0, int(time.time()) - stamp))
+        except OSError:
+            heartbeat = dict(state='missing', updated=None, age_seconds=None)
     for entry in entries:
         data = json.loads(entry.get('payload') or '{}')
         source = str(data.get('source_label') or '')
@@ -555,7 +577,9 @@ def report(database,params):
         budget = {key:recent.get(key) for key in ('ts','daily_gb','remaining_eff_gb','reason','wait_sec')}
     except (OSError,ValueError):
         pass
-    return dict(nodes=nodes,slots=slots,budget=budget,gates=gates,pending=unresolved(database),lines=sorted(lines,key=lambda line:line['ts']),scan=target and target[1])
+    return dict(nodes=nodes,slots=slots,budget=budget,gates=gates,
+                pending=unresolved(database),lines=sorted(lines,key=lambda line:line['ts']),
+                scan=target and target[1],heartbeat=heartbeat)
 
 
 if __name__=='__main__':
