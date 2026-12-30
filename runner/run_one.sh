@@ -570,7 +570,7 @@ for L in $LANES_ORDER; do
     # Slot2 is rate-limited to 0.15GB uploads; scanning the regular 0.25GB
     # floor can never produce work and holds the shared fill lock for minutes.
     export EMBYTG_MIN_VIABLE_JOB_GB=0.05
-    MAX_ATTEMPTS="${EMBYTG_SLOT2_FILL_MAX_ATTEMPTS:-120}"
+    MAX_ATTEMPTS="${EMBYTG_SLOT2_FILL_MAX_ATTEMPTS:-240}"
   fi
   [ "$L" = "upgrade2" ] && MAX_ATTEMPTS=300
   SOURCE_ARG=""
@@ -708,8 +708,11 @@ PYKEEP
       # occupy the shared source selectors while fill has not had a chance to
       # retry.  End this round and let runner_loop retry fill shortly.
       if [ "$L" = "fill" ]; then
-        log "SCAN_PENDING_FILL_STOP remaining_lanes_skipped=1"
-        break
+        # Keep this runner productive: fill can be pending while upgrade/new
+        # still has claimable work. Retry fill on the next round without
+        # abandoning the other lanes in this round.
+        log "SCAN_PENDING_FILL_CONTINUE remaining_lanes_skipped=0"
+        continue
       fi
       ;;
     session_too_slow|source_budget|worker_probation)
