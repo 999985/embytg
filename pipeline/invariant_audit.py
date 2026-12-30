@@ -80,15 +80,28 @@ def norm_key(rel):
     rel 字符串变了但文件没变 —— 直接用 rel 做差集就会把搬迁报成「新增脏数据」
     （实测 A2 新增 3 / 已修 3 精确互换，全是 11-08 的老片子）。
     规则：父目录名与文件 stem 相同（或 stem = 父目录 + " - 版本"）时，折叠成父目录形式。
+
+    2026-12-30：movie_root 迁移又把 `Movies/<类型>/X` 搬到 `Movies/X`（去掉类型目录），
+    12-26 起每天 1~3 部老片被搬一次，日检就天天报「新增 3 已修 3」P1 假告警
+    （记忆大师 12-25 搬→12-26 报；小鹿斑比/旁观者 12-27 搬→12-28 报；武侠/消失的她
+    12-28 搬→12-29 报；好东西/安德烈/绿皮书 12-29 搬→12-30 报，8 部全是 11-08 老片）。
+    规则：电影库第二段不是 per-title 目录（不含 `{tmdb=`）时，它就是「类型目录」——
+    折掉这一层，再折叠 per-title 目录。这样
+      `Movies/剧情片/旁观者 (2025) {tmdb=N} - 2160p.mp4`
+      `Movies/剧情片/旁观者 (2025) {tmdb=N}/旁观者 (2025) {tmdb=N} - 2160p.mp4`
+      `Movies/旁观者 (2025) {tmdb=N}/旁观者 (2025) {tmdb=N} - 2160p.mp4`
+    三者得到同一个键 `Movies/旁观者 (2025) {tmdb=N} - 2160p.mp4`，搬家≠新脏数据。
     """
     parts = rel.split("/")
+    if len(parts) >= 3 and parts[0] == "Movies" and "{tmdb=" not in parts[1]:
+        parts = [parts[0]] + parts[2:]          # 折掉类型目录 Movies/<类型>/
     if len(parts) >= 3:
         fname = parts[-1]
         stem = os.path.splitext(fname)[0]
         parent = parts[-2]
         if stem == parent or stem.startswith(parent + " - ") or re.sub(r" - .+$", "", stem) == parent:
             return "/".join(parts[:-2] + [fname])
-    return rel
+    return "/".join(parts)
 
 
 def identity_key(rel, kind, tmdb):
