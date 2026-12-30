@@ -383,7 +383,22 @@ def detail(database, work_id):
             seasons.append({'season_number': number, 'episode_count': len(values), 'date_air': dates[0] if dates else ''})
         if not seasons:
             seasons = [dict(value) for value in con.execute('select season_number,episode_count,date_air from work_season where work_id=? order by season_number', (work_id,))]
+        metadata_sync = {'available': False, 'index_at': 0, 'structure_at': 0, 'state': '', 'attempts': 0, 'retry_after': 0, 'error': '', 'updated': 0}
+        structure_state = 'unknown'
+        try:
+            sync = con.execute('select index_at,structure_at,state,attempts,retry_after,error,updated from work_metadata_sync where work_id=?', (work_id,)).fetchone()
+        except sqlite3.OperationalError:
+            sync = None
+        if sync:
+            metadata_sync.update({'available': True, 'index_at': int(sync['index_at'] or 0), 'structure_at': int(sync['structure_at'] or 0), 'state': str(sync['state'] or ''), 'attempts': int(sync['attempts'] or 0), 'retry_after': int(sync['retry_after'] or 0), 'error': str(sync['error'] or ''), 'updated': int(sync['updated'] or 0)})
+            raw_state = metadata_sync['state']
+            if metadata_sync['structure_at']: structure_state = 'complete'
+            elif raw_state in {'retry', 'failed'}: structure_state = 'retry'
+            elif raw_state in {'indexed', 'pending', 'running'}: structure_state = 'pending'
+            elif raw_state in {'empty', 'no_structure'}: structure_state = 'empty'
+            elif raw_state: structure_state = raw_state
         item.update(work_id=work_id, tmdb=tmdb_id, todb_id=0, detailId=work_id, files=[], attempts=[], fills={}, upgrades={}, new_rules={})
+        item.update(metadata_sync=metadata_sync, structure_state=structure_state)
         # Work based detail routes must expose the same current series rules as
         # TMDB based routes, otherwise the UI submits revision 0 and a valid
         # existing priority rule is rejected as a stale write.

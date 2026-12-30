@@ -17,26 +17,6 @@ DB = os.path.join(HERE, 'tg.db')
 API = 'https://theotherdb.org/api'
 
 
-def structure_verdict(seasons, episodes):
-    """Return ok/empty/retry; S0 specials do not make a TV structure incomplete."""
-    if not seasons:
-        return "empty", []
-    expected = {
-        int(item.get('season_number') or 0): int(item.get('episode_count') or 0)
-        for item in seasons
-        if int(item.get('season_number') or 0) > 0
-    }
-    actual = {}
-    for episode in episodes:
-        season = int(episode.get('season_number') or 0)
-        number = int(episode.get('episode_number') or 0)
-        if season > 0 and number > 0:
-            actual.setdefault(season, set()).add(number)
-    incomplete = [season for season, count in expected.items()
-                  if count > 0 and len(actual.get(season, set())) < count]
-    return ("retry" if incomplete else "ok"), incomplete
-
-
 def request(path, timeout=30):
     req = urllib.request.Request(API + path, headers={
         'accept': 'application/json', 'user-agent': 'EmbyTG-Work-Catalog/1.0'})
@@ -128,14 +108,12 @@ def import_tv_structure(con, limit, workers=12, only_work_ids=None):
                       where kind='episode' and tmdb>0 group by tmdb) resources
               on resources.tmdb=w.tmdb_id
             where w.kind='tv'
-              and ((s.state='empty' and coalesce(s.retry_after,0) < ?)
-                   or (coalesce(s.state,'') <> 'empty'
-                       and (s.structure_at is null or s.state='retry'
-                            or coalesce(local_ep.episode_count,0) != coalesce(w.eps_total,0)
-                            or coalesce(resources.resource_count,0) > coalesce(local_ep.episode_count,0))))
+              and (s.structure_at is null or s.state='retry'
+                   or coalesce(local_ep.episode_count,0) != coalesce(w.eps_total,0)
+                   or coalesce(resources.resource_count,0) > coalesce(local_ep.episode_count,0))
               and coalesce(s.retry_after,0) < ?
             order by exists(select 1 from catalog c where c.todb_id=w.work_id) desc,
-                     coalesce(resources.resource_count,0) desc,w.work_id desc limit ?""", (now, now, limit)).fetchall()
+                     coalesce(resources.resource_count,0) desc,w.work_id desc limit ?""", (now, limit)).fetchall()
     def fetch_one(vid):
         try:
             seasons = request(f'/video/{vid}/season/all')
@@ -146,12 +124,14 @@ def import_tv_structure(con, limit, workers=12, only_work_ids=None):
                 result = request(f'/video/{vid}/season/{number}/episode/all')
                 if not isinstance(result, list): raise ValueError(f'S{number} episode response is not a list')
                 episodes.extend(result)
-            verdict, incomplete = structure_verdict(seasons, episodes)
-            if verdict == 'empty':
-                return vid, seasons, episodes, ValueError('empty structure response')
-            if verdict == 'retry':
-                return vid, None, None, ValueError(
-                    f'incomplete structure response seasons={len(seasons)} incomplete={incomplete}')
+            expected = {int(s.get('season_number') or 0): int(s.get('episode_count') or 0) for s in seasons}
+            actual = {}
+            for episode in episodes:
+                season = int(episode.get('season_number') or 0)
+                number = int(episode.get('episode_number') or 0)
+                if season > 0 and number > 0: actual.setdefault(season, set()).add(number)
+            incomplete = [season for season, count in expected.items() if count > 0 and len(actual.get(season, set())) < count]
+            if not seasons or incomplete: raise ValueError(f'incomplete structure response seasons={len(seasons)} incomplete={incomplete}')
             return vid, seasons, episodes, None
         except Exception as exc:
             return vid, None, None, exc
@@ -165,15 +145,12 @@ def import_tv_structure(con, limit, workers=12, only_work_ids=None):
             stamp = int(time.time())
             if error is not None:
                 errors += 1
-                is_empty = str(error) == 'empty structure response'
                 with con:
                     con.execute("""insert into work_metadata_sync(work_id,state,attempts,retry_after,error,updated)
-                        values(?, ?, 1, ?, ?, ?) on conflict(work_id) do update set state=excluded.state,
+                        values(?,'retry',1,?,?,?) on conflict(work_id) do update set state='retry',
                         attempts=work_metadata_sync.attempts+1,retry_after=excluded.retry_after,
                         error=excluded.error,updated=excluded.updated""",
-                        (vid, 'empty' if is_empty else 'retry',
-                         stamp + (30 * 86400 if is_empty else min(86400, 300 * 2 ** min(errors, 8))),
-                         str(error)[:240], stamp))
+                        (vid, stamp + min(86400, 300 * 2 ** min(errors, 8)), str(error)[:240], stamp))
             else:
                 with con:
                     con.execute('delete from work_season where work_id=?', (vid,))
