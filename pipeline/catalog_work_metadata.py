@@ -15,6 +15,29 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, 'tg.db')
 API = 'https://theotherdb.org/api'
+EMPTY_RETRY_SECONDS = 30 * 86400
+
+
+def structure_verdict(seasons, episodes):
+    """Validate regular seasons while allowing an independent S00 special season."""
+    if not seasons:
+        return 'empty', []
+    expected = {
+        int(item.get('season_number') or 0): int(item.get('episode_count') or 0)
+        for item in seasons
+        if int(item.get('season_number') or 0) > 0
+    }
+    if not expected:
+        return 'empty', []
+    actual = {}
+    for episode in episodes:
+        season = int(episode.get('season_number') or 0)
+        number = int(episode.get('episode_number') or 0)
+        if season > 0 and number > 0:
+            actual.setdefault(season, set()).add(number)
+    incomplete = [season for season, count in expected.items()
+                  if count > 0 and len(actual.get(season, set())) < count]
+    return ('retry' if incomplete else 'ok'), incomplete
 
 
 def request(path, timeout=30):
@@ -104,12 +127,15 @@ def import_tv_structure(con, limit, workers=12, only_work_ids=None):
             left join (select work_id,count(*) episode_count from work_episode
                       where season_number>0 and episode_number>0 group by work_id) local_ep
               on local_ep.work_id=w.work_id
+            left join (select work_id,sum(episode_count) episode_count from work_season
+                      where season_number>0 group by work_id) regular_season
+              on regular_season.work_id=w.work_id
             left join (select tmdb,count(*) resource_count from resource_state
                       where kind='episode' and tmdb>0 group by tmdb) resources
               on resources.tmdb=w.tmdb_id
             where w.kind='tv'
               and (s.structure_at is null or s.state='retry'
-                   or coalesce(local_ep.episode_count,0) != coalesce(w.eps_total,0)
+                   or coalesce(local_ep.episode_count,0) != coalesce(regular_season.episode_count,0)
                    or coalesce(resources.resource_count,0) > coalesce(local_ep.episode_count,0))
               and coalesce(s.retry_after,0) < ?
             order by exists(select 1 from catalog c where c.todb_id=w.work_id) desc,
@@ -124,18 +150,11 @@ def import_tv_structure(con, limit, workers=12, only_work_ids=None):
                 result = request(f'/video/{vid}/season/{number}/episode/all')
                 if not isinstance(result, list): raise ValueError(f'S{number} episode response is not a list')
                 episodes.extend(result)
-            expected = {int(s.get('season_number') or 0): int(s.get('episode_count') or 0) for s in seasons}
-            actual = {}
-            for episode in episodes:
-                season = int(episode.get('season_number') or 0)
-                number = int(episode.get('episode_number') or 0)
-                if season > 0 and number > 0: actual.setdefault(season, set()).add(number)
-            # season 0 = 特别篇：actual 只收 season>0 的集（见上），所以 expected 里
-            # season 0 永远凑不齐 → 每轮都判 incomplete 永久 retry（实测 3893 部 × 520 次，
-            # 每 10 分钟白烧 2000 次 TODB 请求）。校验只看正片季（E715）。
-            incomplete = [season for season, count in expected.items()
-                          if season > 0 and count > 0 and len(actual.get(season, set())) < count]
-            if not seasons or incomplete: raise ValueError(f'incomplete structure response seasons={len(seasons)} incomplete={incomplete}')
+            verdict, incomplete = structure_verdict(seasons, episodes)
+            if verdict == 'empty':
+                return vid, seasons, episodes, ValueError('empty structure response')
+            if verdict == 'retry':
+                raise ValueError(f'incomplete structure response seasons={len(seasons)} incomplete={incomplete}')
             return vid, seasons, episodes, None
         except Exception as exc:
             return vid, None, None, exc
@@ -149,12 +168,15 @@ def import_tv_structure(con, limit, workers=12, only_work_ids=None):
             stamp = int(time.time())
             if error is not None:
                 errors += 1
+                is_empty = str(error) == 'empty structure response'
                 with con:
                     con.execute("""insert into work_metadata_sync(work_id,state,attempts,retry_after,error,updated)
-                        values(?,'retry',1,?,?,?) on conflict(work_id) do update set state='retry',
+                        values(?, ?, 1, ?, ?, ?) on conflict(work_id) do update set state=excluded.state,
                         attempts=work_metadata_sync.attempts+1,retry_after=excluded.retry_after,
                         error=excluded.error,updated=excluded.updated""",
-                        (vid, stamp + min(86400, 300 * 2 ** min(errors, 8)), str(error)[:240], stamp))
+                        (vid, 'empty' if is_empty else 'retry',
+                         stamp + (EMPTY_RETRY_SECONDS if is_empty else min(86400, 300 * 2 ** min(errors, 8))),
+                         str(error)[:240], stamp))
             else:
                 with con:
                     con.execute('delete from work_season where work_id=?', (vid,))
