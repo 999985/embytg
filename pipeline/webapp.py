@@ -351,6 +351,24 @@ def api_title(qs):
     kind = (qs.get("kind") or ["movie"])[0]
     idx = resource_index()
     con = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=20)
+    # Coverage rows can originate from the new work_catalog model before a
+    # legacy catalog row exists. Fall back to the canonical work detail so
+    # tmdb-only links (including Season 0 specials) remain resolvable.
+    legacy_exists = con.execute(
+        "select 1 from catalog where tmdb_id=? and kind=? limit 1", (tid, kind)
+    ).fetchone()
+    if not legacy_exists:
+        work = con.execute(
+            "select work_id from work_catalog where tmdb_id=? and kind=? order by work_id limit 1",
+            (tid, kind),
+        ).fetchone()
+        con.close()
+        if work:
+            detail = catalog_library.detail(DB, int(work[0]))
+            if isinstance(detail, dict):
+                detail.setdefault("ok", True)
+            return detail
+        return {"ok": False}
     r = con.execute("select title,date,poster,overview,genres,vote,runtime,seasons,eps_total,status,lang,tagline,"
                     "coalesce(backdrop,''),coalesce(todb_id,0) from catalog where tmdb_id=? and kind=?", (tid, kind)).fetchone()
     if not r:
