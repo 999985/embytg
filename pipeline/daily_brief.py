@@ -342,7 +342,14 @@ def main():
 
     line("")
     line("—— 今日 %d 条入库 / 磁盘 %d%% / 优化动作 %d 项 ——" % (n_in, worst, n_opt))
-    print("\n".join(OUT))
+    # 用户 2026-12-30：定时任务统一简短格式——发消息原因 / 结果 放最前
+    head = [
+        "发消息原因：每日 09:00 定时简报",
+        "结果：入库 %d 条 / 磁盘 %d%% / 待处置告警 %d 条 / 契约 %s"
+        % (n_in, worst, pend + esc,
+           "PASS" if ok else ("FAIL" if ok is False else "未知")),
+    ]
+    print("\n".join(head) + "\n\n" + "\n".join(OUT))
     return 0
 
 

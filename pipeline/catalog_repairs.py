@@ -176,7 +176,7 @@ def check(source, row):
             'select emby_at from resource_state where rel=? and token(rel,size,landed_at)=?',
             (details['rel'], details['token'])).fetchone()
         if not found:
-            return '文件版本已变化，请核对'
+            return '文件版本已变化，自动补扫已跳过并等待最新状态。'
         return '已同步' if found[0] else '待同步'
     ident, season, episode = map(int, details['key'].split(':'))
     synced = source.execute(
@@ -393,17 +393,15 @@ def _recommendation(item):
     if cause == '缺少 TMDB 编号':
         return 'TMDB 编号尚未匹配；系统保留缺失记录并持续跟踪匹配状态。'
     if operation == 'fill':
-        return '安排缺集，系统会进入补集队列并按来源、预算和节点条件领取。'
+        return '安全的补集候选由自动运维按来源、预算和节点状态调度；已入库后自动跳过。'
     if operation == 'upgrade':
-        return '优先升级本集，已有版本保留，出现更高画质候选后再替换。'
+        return '安全升级候选由自动运维调度；已有版本保留，候选达标后再替换。'
     if operation == 'verify':
         return '系统自动读取文件头、中段和尾部；资源繁忙时自动延后重试。'
     if operation == 'rescan':
-        return '提交单集补扫，让 Emby 重新发现已经落盘的文件。'
+        return '自动运维会在候选可用时补扫当前已落盘文件。'
     if operation == 'scan':
         return '自动运维会提交文件路径补扫，让 Emby 重建缺失的媒体索引。'
-    if cause in ('画质检查', '媒体库同步'):
-        return '已有文件，请先确认是否接受当前版本；需要更高画质时重新打开并升级。'
     if operation == 'manual':
         return '系统持续跟踪资源健康状态；无法安全闭合时交给自动代理。'
     return '自动运维持续跟踪当前状态。'
