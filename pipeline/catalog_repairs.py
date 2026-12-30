@@ -141,10 +141,11 @@ def candidates(database):
                 continue
             state = review_states.get(catalog_v2.identity_key(row), {}) if row else {}
             if state.get('action') != 'ignore':
-                add(name, '缺少 TMDB 编号', 'scan', key,
-                    '#review',
-                    '系统会自动补齐编号并复核')
-                items[next(reversed(items))]['state'] = state
+                # A path scan can repair the Emby index; it cannot assign a
+                # TMDB identity. Keep the actual mismatch in health reporting,
+                # and omit it from the automatic scan queue to avoid claiming
+                # that an unsupported identity repair will happen.
+                continue
         elif item['difference'] == 1:
             add(name, '缺少 Emby 索引', 'scan', key, '#health')
         elif not item['synced'] or item['difference'] or item['incomplete']:

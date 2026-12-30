@@ -1395,7 +1395,27 @@ def eligible_sources(labels, leased=None, load=None, egress=None):
                 else:
                     recent_rate = recent * (3600.0 / win)
                     if allowed_rate > 0 and recent_rate > allowed_rate * 2.5:
-                        labels_sorted = []
+                        # Source-level backpressure: a busy source must not
+                        # starve every quiet source in the same queue. Keep one
+                        # hard-eligible source with no recent request as a
+                        # low-frequency probe; all normal cooldown/cap/egress
+                        # filters already ran above. Prefer a source with a
+                        # successful history when several are quiet. If every
+                        # source has recent traffic, retain the full stop.
+                        _quiet = []
+                        for _lab in labels_sorted:
+                            _rec = _source_record(d, _lab, now)
+                            if not any(now - float(_x) <= win
+                                       for _x in (_rec.get("events") or [])):
+                                _quiet.append(_lab)
+                        if _quiet:
+                            _proven = [
+                                _lab for _lab in _quiet
+                                if int((_source_record(d, _lab, now).get("ok") or 0)) > 0
+                            ]
+                            labels_sorted = (_proven or _quiet)[:1]
+                        else:
+                            labels_sorted = []
                     elif allowed_rate > 0 and recent_rate > allowed_rate * 1.2:
                         # 2026-11-14（第八版）：**放行时不再只给 1 个源**。
                         # 实测：放行那一轮只给 1 个源，而那个源的条目恰好全在冷却中

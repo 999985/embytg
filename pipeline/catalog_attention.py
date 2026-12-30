@@ -219,8 +219,8 @@ def from_tower(tower: Mapping[str, Any], now: int | float | None = None) -> dict
                        if isinstance(value, int) and value > 0) if isinstance(review, Mapping) else 0
     if review_total and "identity-review" not in blocker_ids:
         items.append(_item(
-            object_kind="review", object_key="identity", title="资源等待自动补齐编号", severity="info",
-            state="waiting", blocker="identity_review", detail=f"有 {review_total} 项资源缺少 TMDB 编号，系统会自动补齐并复核。",
+            object_kind="review", object_key="identity", title="资源存在未匹配编号", severity="info",
+            state="waiting", blocker="identity_review", detail=f"有 {review_total} 项资源缺少 TMDB 编号；系统持续跟踪匹配状态，无法安全匹配时会交给自动代理。",
             evidence=[_evidence("review", review.get("timestamp"), current, count=review_total)], now=current,
             next_action={"label": "查看异常总览", "href": "#review"}, priority=25,
         ))
