@@ -374,7 +374,7 @@ def report(database,params):
             # plane finishes its manifest verification and registration.  A
             # terminal ledger stage is stronger evidence than the missing
             # heartbeat here; otherwise a successful upload briefly appeared
-            # as “任务异常待核对” while gha_finish was still running.
+            # as “心跳异常，自动恢复中” while gha_finish was still running.
             terminal = last.get('stage') in {'manifest_verified','registered','verified','indexed',
                                              'download_stage_failed','upload_failed','closed','cancelled'}
             state = 'cleanup' if terminal else ('running' if heartbeat == 'fresh' else 'attention')
@@ -416,7 +416,7 @@ def report(database,params):
                 # more specific current execution fact for this same run.
                 inferred_phase, inferred_code, phase_source = '上传中（Telegram 分片）', 'uploading', '任务阶段上报'
             item.update(state=state,
-                        state_label='已完成，领取记录待清理' if terminal else ('执行中' if heartbeat == 'fresh' else '任务异常待核对'),
+                        state_label='已完成，领取记录待清理' if terminal else ('执行中' if heartbeat == 'fresh' else '心跳异常，自动恢复中'),
                         phase=inferred_phase or '已领取，尚未上报阶段', phase_source=phase_source,
                         phase_code=inferred_code or 'claimed', run=ident,
                         title=title or (f'TMDB {ident_tmdb}' if ident_tmdb else '任务'), episode=job.get('episode') or (episode_match[0] if episode_match else ''),
@@ -583,7 +583,7 @@ def report(database,params):
         pc_label = '已完成，领取记录待清理' if terminal else (
             pc_phase[0] if pc_phase and heartbeat == 'fresh'
             else ('上传中' if heartbeat == 'fresh' and total
-                  else ('执行中' if heartbeat == 'fresh' else '任务异常待核对')))
+                  else ('执行中' if heartbeat == 'fresh' else '心跳异常，自动恢复中')))
         pc_phase_text = (last.get('label') or '已完成') if terminal else (
             pc_phase[0] if pc_phase
             else ('上传中（分片进度）' if total and done < total
@@ -647,4 +647,5 @@ def report(database,params):
 
 if __name__=='__main__':
     print(checkpoint(Path(__file__).with_name('tg.db'),*sys.argv[1:]))
+
 
