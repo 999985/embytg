@@ -60,6 +60,35 @@ ORPHAN_CLAIM_MIN = 90         # 同 lane 有更新 claim 且旧记录超过 90mi
 REQ_PER_EP = float(os.environ.get("TG_REQ_PER_EP") or 5.5)   # 实测每集约 5.5 次源请求
 
 
+def summarize_worker_progress(rows, now=None, max_age=300):
+    """Return fresh upload progress rows for the administrator report."""
+    now = time.time() if now is None else float(now)
+    out = []
+    for row in rows or ():
+        try:
+            stamp = float(row.get('last_ts') or 0)
+            done = int(row.get('progress_done') or 0)
+            total = int(row.get('progress_total') or 0)
+        except (TypeError, ValueError):
+            continue
+        if stamp <= 0 or now - stamp > float(max_age) or total <= 0 or done < 0 or done >= total:
+            continue
+        out.append({
+            'worker': str(row.get('worker') or ''),
+            'run_id': str(row.get('run_id') or ''),
+            'updated_ts': stamp,
+            'age_sec': round(max(0.0, now - stamp), 1),
+            'progress_done': done,
+            'progress_total': total,
+            'progress_pct': round(100.0 * done / total, 2),
+            'progress_speed': row.get('progress_speed'),
+            'progress_eta': row.get('progress_eta'),
+            'title': str(row.get('progress_title') or ''),
+            'episode': str(row.get('progress_episode') or ''),
+        })
+    return sorted(out, key=lambda item: (item['worker'], item['run_id']))
+
+
 def emby_episodes():
     q = urllib.parse.urlencode({"Recursive": "true", "IncludeItemTypes": "Episode",
                                 "Limit": "1", "EnableTotalRecordCount": "true"})
@@ -736,6 +765,20 @@ def main():
 
     rep = {"ts": datetime.datetime.now().strftime("%F %T")}  # type: dict[str, object]
 
+    # 0.5) 当前上传进度（只读 worker_stat；不影响 verdict）。
+    rep['active_progress'] = []
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % os.path.join(HERE, "tg.db"), uri=True, timeout=10)
+        con.row_factory = sqlite3.Row
+        cols = {row[1] for row in con.execute('pragma table_info(worker_stat)')}
+        needed = {'worker', 'last_ts', 'run_id', 'progress_done', 'progress_total'}
+        if needed.issubset(cols):
+            rows = [dict(row) for row in con.execute('select * from worker_stat where progress_total is not null')]
+            rep['active_progress'] = summarize_worker_progress(rows)
+        con.close()
+    except Exception:
+        rep['active_progress'] = []
+
     # 1) 完成量
     # 2026-11-14 修：`done_today` 原来数的是 `.gha_new_done.json` 里**剧级完成/冷却**的记录，
     # 不是集数。实测 11-13 真实落地 287 集，而它报 249 —— 两个不同量纲混在一个名字下，
@@ -1037,6 +1080,8 @@ def main():
     if not a.json:
         print("  [queue] new 队列 %d 条，其中 %d 条在 new_done 冷却中（7 天内不再扫），实际待扫 %d 条"
               % (total, cold, max(0, total - cold)))
+    if rep.get('active_progress'):
+        notes.append('当前有 %d 个上传任务正在落分片（见 active_progress）' % len(rep['active_progress']))
     if rep["stale_claims"]:
         problems.append("%d 个 claim 超过 %d 分钟待核对（年龄不是卡单证据；先查对应远端 job/manifest，不自动清理）"
                         % (len(rep["stale_claims"]), STALE_CLAIM_MIN))
