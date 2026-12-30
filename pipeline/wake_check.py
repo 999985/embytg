@@ -33,6 +33,7 @@ MOUNT_HINT = "/opt/embytg/mnt/embytg"
 # 叫醒一次。所以只落一条带时间戳的日志（状态文件去重，同一批只记一次），输出保持不动。
 BENIGN_STATE = os.environ.get("WAKE_BENIGN_STATE", os.path.join(HERE, "state", "wake_benign.json"))
 BENIGN_LOG = os.environ.get("WAKE_BENIGN_LOG", os.path.join(HERE, "logs", "wake_benign.log"))
+TIMER_HEAL_LOG = os.environ.get("WAKE_TIMER_HEAL_LOG", os.path.join(HERE, "logs", "timer_heal.log"))
 
 # E298 的 SIGTERM 判据只有一份实现（timer_audit）。这里**引用**它，不再抄一遍：
 # 抄一份的后果就是今天这次误唤醒 —— timer_audit 认得 `status=15/TERM` 是「故意的停」，
@@ -372,6 +373,51 @@ def note_benign(benign, state=None, log=None):
     return True
 
 
+def enabled_embytg_timers():
+    out = sh("systemctl list-unit-files --type=timer --state=enabled --no-legend --plain 2>/dev/null", 8)
+    names = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if parts and parts[0].startswith("embytg-") and parts[0].endswith(".timer"):
+            names.add(parts[0])
+    return sorted(names)
+
+
+def timer_is_active(name):
+    return (sh("systemctl is-active %s 2>/dev/null" % shlex.quote(name), 6) or "").strip() == "active"
+
+
+def heal_enabled_timers(timers_fn=None, active_fn=None, start_fn=None, log=None):
+    """E715：enabled 但被 stop 掉的 embytg-*.timer 拉回来（enabled = 期望它在等下一次）。
+
+    2026-12-30 22:53 现场：有人手工 `systemctl stop embytg-work-metadata` 让上传优先，
+    timer 一起停了、oneshot 吃 SIGTERM 变 failed → wake_check 叫醒。只 reset-failed 不启
+    timer，预加载就静默停摆（03:22 那次停了 19 小时没人发现）。
+    这里 start 回来并落一行日志；timer 活了以后 failed 的 oneshot 由 benign_oneshot_sigterm 判良性。
+    """
+    timers_fn = timers_fn or enabled_embytg_timers
+    active_fn = active_fn or timer_is_active
+    start_fn = start_fn or (lambda t: sh("systemctl start %s 2>/dev/null" % shlex.quote(t), 10))
+    log = log or TIMER_HEAL_LOG
+    healed = []
+    for t in timers_fn():
+        try:
+            if active_fn(t):
+                continue
+            start_fn(t)
+            healed.append(t)
+        except Exception:                                      # noqa: BLE001
+            continue
+    if healed:
+        try:
+            os.makedirs(os.path.dirname(log), exist_ok=True)
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("%s healed_timers=%s\n" % (time.strftime("%F %T"), ",".join(healed)))
+        except Exception:                                      # noqa: BLE001
+            pass
+    return healed
+
+
 def main(state=None, log=None):
     a = unhandled_alerts()
     _codes = urgent_alert_codes()
@@ -393,4 +439,5 @@ def main(state=None, log=None):
     return 0
 
 if __name__ == "__main__":
+    heal_enabled_timers()
     sys.exit(main())

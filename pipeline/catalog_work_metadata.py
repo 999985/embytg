@@ -130,7 +130,11 @@ def import_tv_structure(con, limit, workers=12, only_work_ids=None):
                 season = int(episode.get('season_number') or 0)
                 number = int(episode.get('episode_number') or 0)
                 if season > 0 and number > 0: actual.setdefault(season, set()).add(number)
-            incomplete = [season for season, count in expected.items() if count > 0 and len(actual.get(season, set())) < count]
+            # season 0 = 特别篇：actual 只收 season>0 的集（见上），所以 expected 里
+            # season 0 永远凑不齐 → 每轮都判 incomplete 永久 retry（实测 3893 部 × 520 次，
+            # 每 10 分钟白烧 2000 次 TODB 请求）。校验只看正片季（E715）。
+            incomplete = [season for season, count in expected.items()
+                          if season > 0 and count > 0 and len(actual.get(season, set())) < count]
             if not seasons or incomplete: raise ValueError(f'incomplete structure response seasons={len(seasons)} incomplete={incomplete}')
             return vid, seasons, episodes, None
         except Exception as exc:
