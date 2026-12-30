@@ -561,6 +561,11 @@ for L in $LANES_ORDER; do
   [ "$L" = "new4" ] && MAX_ATTEMPTS="${EMBYTG_NEW_MAX_ATTEMPTS:-8}"
   [ "$L" = "new5" ] && MAX_ATTEMPTS="${EMBYTG_NEW_MAX_ATTEMPTS:-8}"
   [ "$L" = "fill" ] && MAX_ATTEMPTS="${EMBYTG_FILL_MAX_ATTEMPTS:-120}"
+  if [ "$L" = "fill" ] && [ "$SLOT" = "1" ]; then
+    # Slot1 repeatedly exhausted 120 candidates while the queue still had
+    # unscanned non-cooled work; use a larger bounded sweep for this lane.
+    MAX_ATTEMPTS="${EMBYTG_IDLE_FILL_SCAN_ATTEMPTS:-240}"
+  fi
   if [ "$SLOT" = "2" ] && [ "$L" = "fill" ]; then
     # Slot2 is rate-limited to 0.15GB uploads; scanning the regular 0.25GB
     # floor can never produce work and holds the shared fill lock for minutes.
@@ -616,7 +621,7 @@ PYKEEP
       break
     fi
   fi
-  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_MIN_VIABLE_JOB_GB=${EMBYTG_MIN_VIABLE_JOB_GB:-0.25} EMBYTG_EXTERNAL=$EXTERNAL_CLAIM EMBYTG_WORKER='$WORKER_ID' EMBYTG_RUN_SLOT=$SLOT python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 900 $SOURCE_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
+  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_MIN_VIABLE_JOB_GB=${EMBYTG_MIN_VIABLE_JOB_GB:-0.25} EMBYTG_EXTERNAL=$EXTERNAL_CLAIM EMBYTG_WORKER='$WORKER_ID' EMBYTG_RUN_SLOT=$SLOT GHA_SWEEP_MAX_ATTEMPTS=$MAX_ATTEMPTS python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 900 $SOURCE_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
     if [ "$L" = "new" ] && [ "${FAIR_NEW_FIRST:-0}" = "1" ]; then
       fair_window_consume_new "$BASE" "$SLOT" || true
       FAIR_NEW_FIRST=0

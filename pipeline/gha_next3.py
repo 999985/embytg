@@ -5417,7 +5417,14 @@ UPLOAD_BUDGET_MARGIN = float(os.getenv("EMBYTG_UPLOAD_BUDGET_MARGIN", "0.8"))
 # scans. Keep the global margin unchanged and widen only this lane slightly.
 def upload_budget_margin_for_slot(slot):
     try:
-        return 0.88 if int(slot or 0) == 2 else UPLOAD_BUDGET_MARGIN
+        value = int(slot or 0)
+        # Oracle slot1's 113.6 MB upload took 3543s at ~0.032 MB/s;
+        # a 164.6 MB ready file projects to about 5140s within the 6000s budget.
+        if value == 1:
+            return 0.92
+        if value == 2:
+            return 0.88
+        return UPLOAD_BUDGET_MARGIN
     except (TypeError, ValueError):
         return UPLOAD_BUDGET_MARGIN
 
