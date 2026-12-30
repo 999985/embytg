@@ -621,7 +621,7 @@ PYKEEP
       break
     fi
   fi
-  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_MIN_VIABLE_JOB_GB=${EMBYTG_MIN_VIABLE_JOB_GB:-0.25} EMBYTG_EXTERNAL=$EXTERNAL_CLAIM EMBYTG_WORKER='$WORKER_ID' EMBYTG_RUN_SLOT=$SLOT GHA_SWEEP_MAX_ATTEMPTS=$MAX_ATTEMPTS python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait 900 $SOURCE_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
+  if ! ssh_o "cd /opt/embytg/pipeline && EMBYTG_MIN_VIABLE_JOB_GB=${EMBYTG_MIN_VIABLE_JOB_GB:-0.25} EMBYTG_EXTERNAL=$EXTERNAL_CLAIM EMBYTG_WORKER='$WORKER_ID' EMBYTG_RUN_SLOT=$SLOT GHA_SWEEP_MAX_ATTEMPTS=$MAX_ATTEMPTS python3 gha_next3.py --lane '$L' --run-id '$RUN_KEY' --max-attempts $MAX_ATTEMPTS --max-active $MAX_ACTIVE --lock-wait ${EMBYTG_SELECTOR_LOCK_WAIT:-45} $SOURCE_ARG $KEEP_ARG" >"$JOB" 2>"$WORK/next.err"; then
     if [ "$L" = "new" ] && [ "${FAIR_NEW_FIRST:-0}" = "1" ]; then
       fair_window_consume_new "$BASE" "$SLOT" || true
       FAIR_NEW_FIRST=0
@@ -684,9 +684,13 @@ PYKEEP
       log "LANE_BUSY lane=$L"
       ;;
     busy|autoingest_busy)
-      log "GLOBAL_STOP lane=$L reason=$REASON"
-      ERRORS=1
-      break
+      if [ "$REASON" = "busy" ]; then
+        log "BACKPRESSURE lane=$L reason=busy; short retry"
+      else
+        log "GLOBAL_STOP lane=$L reason=$REASON"
+        ERRORS=1
+        break
+      fi
       ;;
     max_active)
       log "CAPACITY_FULL lane=$L active=$($VENV -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("active","?"))' "$JOB" 2>/dev/null || echo ?)"

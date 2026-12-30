@@ -361,6 +361,20 @@ def _verify_resource(rel, c=None, rotate=False, contended=False):
         ok, err, via = _probe("all")
         if ok:
             err = ""
+    if not ok and via == "api" and _is_contention_err(err):
+        # API 路径的 timed out/Timeout 是传输层瞬时失败，不是「这条坏了」的证据
+        # （E456 同理：此刻读不动 ≠ 字节没了）。2026-12-30 大王别慌张 S01E22 就是
+        # 1 分钟前刚「读回通过」，又被一次 api 头: timed out 翻成 fail_at → 健康
+        # 页 state=2 → 自愈 P1。复探一次；仍失败就退回挂载探针确认，挂载也读不出才记账。
+        ok2, err2, _via2 = _probe("all")
+        if ok2:
+            ok, err = True, ""
+        else:
+            ok3, err3 = _probe_once(p, "all", factor)
+            if ok3:
+                ok, err = True, ""
+            else:
+                err = (err2 or err3 or err)[:80]
     if not ok and via == "mount" and (_is_mount_err(err) or _is_eio(err)):
         # E376：挂载重挂是秒级事件（05:00:05 stop → 05:00:11 起来）。等一小会儿
         # 再探，最多 3 次；仍挂死才记账（那种情况 mount 单元/daily_ops 会报）。

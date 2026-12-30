@@ -109,6 +109,10 @@ def policy_for(item: Mapping[str, Any]) -> str:
         return "observe_task"
     if kind == "repair" and blocker in {"请核对资源健康记录", "索引或媒体信息异常"}:
         return "health_compare"
+    if kind == "repair" and blocker == "读回失败":
+        # 单次读回失败常是传输层瞬时超时；自动修复循环每 5 分钟会重验，
+        # 先观察一个窗口（GENERAL_ESCALATE_AFTER），别立刻 P1 叫人。
+        return "observe"
     if kind == "health" and blocker == "health_failed":
         return "health_compare"
     if kind == "health" and blocker == "waiting":

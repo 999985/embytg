@@ -203,7 +203,7 @@ def report(database, params):
             if row['result'] == 'submitted':
                 record['result'] = check(source, row)
             elif row['result'] in ('排队中', '执行中', '等待重试') and database not in health.ACTIVE:
-                record['result'] = '服务中断，请复核后重试'
+                record['result'] = '等待自动运维重新接管'
             record.pop('evidence')
             history.append(record)
     return dict(
@@ -333,6 +333,10 @@ def automatic_once(database):
         for target, result, updated in journal.execute(
                 '''select target,result,updated from repairs
                 where updated>unixepoch()-86400'''):
+            if result == '读回通过':
+                # A later read failure is new evidence and must be eligible
+                # for a fresh probe even when the previous probe succeeded.
+                continue
             cooldown = 300 if result in retryable else 86400
             if now - int(updated or 0) < cooldown:
                 recent.add(target)
@@ -371,6 +375,8 @@ _legacy_report = report
 def _workflow_status(item):
     action = (item.get('state') or {}).get('action')
     block = item.get('block') or ''
+    if item.get('cause') == '缺少 TMDB 编号':
+        return 'waiting'
     if action == 'working' or block in (
             '执行器已领取', '正在处理', '正在人工处理', '刚执行过，5 分钟内不重复提交'):
         return 'working'
@@ -385,7 +391,7 @@ def _recommendation(item):
     cause = item.get('cause')
     operation = item.get('operation')
     if cause == '缺少 TMDB 编号':
-        return '系统会自动补齐候选 TMDB 编号并写回台账。'
+        return 'TMDB 编号尚未匹配；系统保留缺失记录并持续跟踪匹配状态。'
     if operation == 'fill':
         return '安排缺集，系统会进入补集队列并按来源、预算和节点条件领取。'
     if operation == 'upgrade':
@@ -395,10 +401,12 @@ def _recommendation(item):
     if operation == 'rescan':
         return '提交单集补扫，让 Emby 重新发现已经落盘的文件。'
     if operation == 'scan':
-        return '提交文件路径补扫，让 Emby 重建缺失的媒体索引。'
+        return '自动运维会提交文件路径补扫，让 Emby 重建缺失的媒体索引。'
     if cause in ('画质检查', '媒体库同步'):
         return '已有文件，请先确认是否接受当前版本；需要更高画质时重新打开并升级。'
-    return (item.get('block') or '打开详情核对资源状态，再选择处理方式。') + '。'
+    if operation == 'manual':
+        return '系统持续跟踪资源健康状态；无法安全闭合时交给自动代理。'
+    return '自动运维持续跟踪当前状态。'
 
 
 def report(database, params):
