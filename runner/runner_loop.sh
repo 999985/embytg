@@ -98,6 +98,8 @@ while true; do
     first=1
     cfg=0
     if grep -qE '(^|[^A-Za-z])bad RUNNER_SLOT|no session for slot|(^|[^A-Za-z])BAD_LANE' "$OUT" 2>/dev/null; then cfg=1; fi
+    SCAN_PENDING_RESULT=0
+    if grep -q 'SCAN_PENDING lane=' "$OUT" 2>/dev/null; then SCAN_PENDING_RESULT=1; fi
     rm -f -- "$OUT"
 
     # E393：rc=2 = 槽位/配置错误（无 session、非法槽号、坏 lane 名）。进程内重试
@@ -126,6 +128,14 @@ while true; do
         continue
     fi
     drift=0
+    # scan_pending is a bounded selector result, not proof that the lane is empty.
+    # Retry it on the short cadence so a long fill sweep cannot push this slot
+    # into the normal idle backoff window.
+    if [ "${SCAN_PENDING_RESULT:-0}" -eq 1 ]; then
+        echo "$(date '+%F %T') [loop] scan_pending result -> short retry" >>"$LOG"
+        sleep "$IDLE_MIN"
+        continue
+    fi
     # E393：0=干完/没活，1=本单失败（下一轮再来）是仅有的「可继续」返回码。
     # 其它（127 脚本缺失、126 无执行权、137 被 OOM/杀、未来新增的错误码）
     # 说明这一轮**根本没跑起来**，在循环里重试只会每 300s 刷一条 idle 日志，

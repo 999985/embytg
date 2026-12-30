@@ -439,7 +439,7 @@ else
   done
 fi
 # 2026-11-22: PC lane 只做升级画质/补集，不上新（用户口径）
-if [ "${EMBYTG_NO_NEW:-0}" = "1" ]; then
+if [ "$EMBYTG_NO_NEW" = "1" ] && [ "$SLOT" != "1" ] && [ "$SLOT" != "2" ]; then
   _keep=""
   for _l in $LANES_ORDER; do [ "$_l" = "new" ] || _keep="$_keep $_l"; done
   LANES_ORDER="${_keep# }"

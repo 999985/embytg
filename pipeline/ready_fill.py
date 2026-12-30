@@ -194,6 +194,28 @@ def playback_hold(base, number, stage, payload):
     return 'playback_hold'
 
 
+def slot_runner_busy(number):
+    """Normal upload runner owns the slot lock; optional prefetch must yield."""
+    try:
+        import fcntl
+        lock = Path('/run/lock') / ('embytg-runner-slot%d.lock' % int(number))
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        with lock.open('a+') as stream:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            finally:
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    except (OSError, TypeError, ValueError):
+        # A missing lock or an unavailable probe must not stop optional prefetch.
+        return False
+    return False
+
+
 def prepare(number):
     configured_base = os.environ.get('EMBYTG_RUNNER_BASE')
     base = Path(configured_base) if configured_base else (Path(f'{ROOT}-{number}') if number > 2 else ROOT)
@@ -202,6 +224,11 @@ def prepare(number):
     remote = base != ROOT or os.environ.get('EMBYTG_PREFETCH_CONTROL_REMOTE') == '1'
     keep = base / '_keep'
     keep.mkdir(exist_ok=True)
+    # Prefetch is optional work. A normal uploader (or its background finish)
+    # owns the slot lock and always gets the fill selector first.
+    if int(number) == 2 and slot_runner_busy(number):
+        print('prefetch slot=2 runner_busy; yield to upload lane', flush=True)
+        return 'runner_busy'
     # Keep a small warm buffer per upload slot.  A single prefetched file is
     # easily mismatched with the next queue decision, leaving the slot to
     # claim another episode and wait on the source again.  Refill immediately
@@ -269,7 +296,9 @@ def prepare(number):
                # choosing or releasing a claim.  Waiting here keeps the
                # prefetch pipeline alive; returning `busy` after two seconds
                # left every slot with a single stale _keep file.
-               '--lock-wait', '30' if os.environ.get('EMBYTG_PREFETCH_CONTROL_REMOTE') == '1' else '900',
+               # Local prefetch must never queue behind the normal upload
+               # lane for 15 minutes; a race is retried on the next short tick.
+               '--lock-wait', '30',
                '--max-attempts', ('120' if number == 2 else '120'),
                '--claim-ttl', '3600', '--max-size-gb', f'{cap:.3f}']
     # Recheck immediately before the optional prefetch claim.  This closes the
@@ -277,6 +306,12 @@ def prepare(number):
     allowed, gate_payload = playback_gate()
     if not allowed:
         return playback_hold(base, number, 'before_claim', gate_payload)
+    # Recheck after slow-slot and budget probes. A normal runner can start
+    # during those probes; never let the optional prefetch claim the fill lock
+    # after the upload lane has become active.
+    if int(number) == 2 and slot_runner_busy(number):
+        print('prefetch slot=2 runner_busy_before_claim; yield to upload lane', flush=True)
+        return 'runner_busy'
     payload = {}
     try:
         payload = last_json(control(command, remote))
@@ -369,7 +404,7 @@ if __name__ == '__main__':
             print(time.strftime('%F %T'), options.slot, result, flush=True)
             # Refill a consumed warm file promptly.  Playback holds retry at
             # the same 45-second cadence as the normal upload gate.
-            if result == 'playback_hold':
+            if result == 'playback_hold' or result == 'runner_busy':
                 time.sleep(45)
             elif result == 'ready' or result.startswith('ready_') or result.startswith('stocked_'):
                 time.sleep(30)
