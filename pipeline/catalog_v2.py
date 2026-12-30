@@ -401,7 +401,7 @@ def followup(connection, now):
         item['reconciled'] = bool(copies and all(copies))
         if item['reconciled']:
             item['reconciled_note'] = '已检测到登记并同步的资源，失败记录自动核销'
-        if item['queue']=='upgrade' and re.fullmatch(r'[1-9]\d*:[1-9]\d*:[1-9]\d*',key):
+        if item['queue']=='upgrade' and re.fullmatch(r'[1-9]\d*:(?:0|[1-9]\d*):[1-9]\d*',key):
             item.update(upgradeKey=key,upgrade=upgrades.get(key),paused=upgrades.get(str(item['tmdb']),{}).get('action')=='pause')
         elif not copies and item['queue']!='upgrade' and catalog_controls.fill_item(connection,key):
             item.update(fillKey=key,fill=fills.get(key),paused=fills.get(str(item['tmdb']),{}).get('action')=='pause')
@@ -697,7 +697,7 @@ def control_action(database, body):
         raise ValueError
     if lane in ('new','fill') and ':' in target:
         if lane=='new':
-            if not re.fullmatch(r'[1-9]\d*:[1-9]\d*:[1-9]\d*',target) or action not in ('priority','reset'):
+            if not re.fullmatch(r'[1-9]\d*:(?:0|[1-9]\d*):[1-9]\d*',target) or action not in ('priority','reset'):
                 raise ValueError
             if action=='reset':
                 title = catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
@@ -721,7 +721,7 @@ def control_action(database, body):
     elif lane=='upgrade' and ':' in target:
         if action=='reset':
             title = catalog_controls.snapshot(lane)[0].get(target,{}).get('title')
-        elif action=='priority' and re.fullmatch(r'[1-9]\d*:[1-9]\d*:[1-9]\d*',target):
+        elif action=='priority' and re.fullmatch(r'[1-9]\d*:(?:0|[1-9]\d*):[1-9]\d*',target):
             tmdb,season,episode = target.split(':')
             if body.get('failure'):
                 if not database:

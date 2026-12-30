@@ -56,7 +56,7 @@ def record(lane, target, title, action, note, revision):
 
 
 def fill_item(connection, target):
-    if not re.fullmatch(r'[1-9]\d{0,9}:[1-9]\d{0,2}:[1-9]\d{0,2}',target):
+    if not re.fullmatch(r'[1-9]\d{0,9}:(?:0|[1-9]\d{0,2}):[1-9]\d{0,2}',target):
         raise ValueError
     tmdb, season, episode = map(int,target.split(':'))
     dates = connection.execute('''select air_date from catalog_ep where tmdb_id=? and season=? and ep=?
@@ -162,7 +162,7 @@ def requested_series_priorities(states):
 
 def episode_present(connection, target):
     """Whether a targeted episode is already registered in the local ledger."""
-    if not re.fullmatch(r'[1-9]\d{0,9}:[1-9]\d{0,2}:[1-9]\d{0,2}', target):
+    if not re.fullmatch(r'[1-9]\d{0,9}:(?:0|[1-9]\d{0,2}):[1-9]\d{0,2}', target):
         return False
     tmdb, season, episode = map(int, target.split(':'))
     try:
@@ -254,7 +254,7 @@ def requested_upgrades(states):
                 from resource_state r join catalog c on c.tmdb_id=r.tmdb and c.kind='tv'
                 where r.tmdb=? and r.kind='episode' order by r.landed_at desc''', (tmdb,)).fetchall()
             row=next((candidate for candidate in row
-                      if re.search(rf'S\d+E0*{ep}(?!\d)', Path(candidate['rel'] or '').name, re.I)), None)
+                      if re.search(rf'S0*{season}E0*{ep}(?!\d)', Path(candidate['rel'] or '').name, re.I)), None)
             if not row: continue
             q='2160p' if int(row['width'] or 0)>=3000 or int(row['height'] or 0)>=1800 else '1080p'
             out.append(dict(lane='upgrade',tmdb=tmdb,season=season,ep=ep,lib=str(row['lib'] or '').split('/')[-1],dir=row['dirname'] or '',series=(row['title'] or str(tmdb)).split(' (')[0],
