@@ -219,10 +219,10 @@ def from_tower(tower: Mapping[str, Any], now: int | float | None = None) -> dict
                        if isinstance(value, int) and value > 0) if isinstance(review, Mapping) else 0
     if review_total and "identity-review" not in blocker_ids:
         items.append(_item(
-            object_kind="review", object_key="identity", title="资源等待认片核验", severity="warning",
-            state="detected", blocker="identity_review", detail=f"有 {review_total} 项资源缺少可确认的 TMDB 编号。",
+            object_kind="review", object_key="identity", title="资源等待自动补齐编号", severity="info",
+            state="waiting", blocker="identity_review", detail=f"有 {review_total} 项资源缺少 TMDB 编号，系统会自动补齐并复核。",
             evidence=[_evidence("review", review.get("timestamp"), current, count=review_total)], now=current,
-            next_action={"label": "打开认片核验", "href": "#review?panel=identity"}, priority=25,
+            next_action={"label": "查看异常总览", "href": "#review"}, priority=25,
         ))
 
     def sort_key(row: Mapping[str, Any]) -> tuple[Any, ...]:

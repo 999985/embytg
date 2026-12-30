@@ -33,7 +33,7 @@ STATUS_LABELS = {
     "repairing": "自愈执行中",
     "escalated": "已进入代理队列",
     "failed": "自愈未成功",
-    "manual": "需要人工处理",
+    "manual": "自动处理队列",
     "healed": "已恢复",
 }
 
@@ -43,7 +43,7 @@ PERSISTENT_REPAIR_BLOCKS = (
     "本集仍在冷却",
     "整剧已暂停",
     "执行器已领取",
-    "正在人工处理",
+    "正在处理",
     "刚执行过，5 分钟内不重复提交",
 )
 
@@ -588,7 +588,7 @@ def run_once(
                 "next_action": {
                     "label": "查看详情",
                     "href": repair.get("link") or (
-                        "#review?panel=identity" if repair.get("operation") == "manual"
+                        "#review" if repair.get("operation") == "manual"
                         else "#review"),
                 },
             })

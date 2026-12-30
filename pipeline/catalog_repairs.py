@@ -94,7 +94,7 @@ def candidates(database):
         rule = item.get(lane) or {}
         block = ''
         if not key:
-            block = '已有资源，请核对版本' if item['copies'] else '需人工确认来源或播出日期'
+            block = '已有资源，请核对版本' if item['copies'] else '等待系统确认来源或播出日期'
         elif lane == 'upgrade' and item['copies'] != 1:
             block = '已有多个版本，请核对画质' if item['copies'] else '缺少升级前的版本'
         elif lane == 'upgrade' and (not item['synced'] or item['category'] == '媒体库同步'):
@@ -108,7 +108,7 @@ def candidates(database):
         elif episode in delays.get((ident, season), {}):
             block = '本集仍在冷却'
         elif (item['state'] or {}).get('action') == 'working':
-            block = '正在人工处理'
+            block = '正在处理'
         add(title, item['category'], lane if key else 'manual', dict(
             key=key, failure=item['target'], revision=rule.get('revision', 0)),
             '#upload?result=fail', block)
@@ -141,9 +141,9 @@ def candidates(database):
                 continue
             state = review_states.get(catalog_v2.identity_key(row), {}) if row else {}
             if state.get('action') != 'ignore':
-                add(name, '缺少 TMDB 编号', 'manual', key,
-                    '#review?panel=identity&q=' + quote(name),
-                    '请核对候选，或标记待补编号')
+                add(name, '缺少 TMDB 编号', 'scan', key,
+                    '#review',
+                    '系统会自动补齐编号并复核')
                 items[next(reversed(items))]['state'] = state
         elif item['difference'] == 1:
             add(name, '缺少 Emby 索引', 'scan', key, '#health')
@@ -371,7 +371,7 @@ def _workflow_status(item):
     action = (item.get('state') or {}).get('action')
     block = item.get('block') or ''
     if action == 'working' or block in (
-            '执行器已领取', '正在人工处理', '刚执行过，5 分钟内不重复提交'):
+            '执行器已领取', '正在处理', '正在人工处理', '刚执行过，5 分钟内不重复提交'):
         return 'working'
     if not block:
         return 'ready'
@@ -384,7 +384,7 @@ def _recommendation(item):
     cause = item.get('cause')
     operation = item.get('operation')
     if cause == '缺少 TMDB 编号':
-        return '进入认片核验，确认候选 TMDB 后写回台账。'
+        return '系统会自动补齐候选 TMDB 编号并写回台账。'
     if operation == 'fill':
         return '安排缺集，系统会进入补集队列并按来源、预算和节点条件领取。'
     if operation == 'upgrade':

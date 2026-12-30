@@ -212,9 +212,9 @@ def aggregate(snapshots, now=None, stale_after=STALE_AFTER):
     review_total = sum(value for value in (review.get('movies'), review.get('episodes'))
                        if isinstance(value, int) and value > 0)
     if review_total:
-        blocker('identity-review', 'warning', '资源等待认片核验',
-                f'有 {review_total} 项资源缺少可确认的 TMDB 编号。',
-                review_total, 'review', '#review?panel=identity')
+        blocker('identity-review', 'info', '资源等待自动补齐编号',
+                f'有 {review_total} 项资源缺少 TMDB 编号，系统会自动补齐并复核。',
+                review_total, 'review', '#review')
 
     result = dict(generated_at=now, stale_after=STALE_AFTER, sources=sources,
                   sections=sections, jobs=jobs, active_jobs=jobs,
