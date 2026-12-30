@@ -747,6 +747,14 @@ if [ "$SELECTED" != "1" ]; then
     # 真正的"没活可干"（no_job / 队列空）才值得睡久一点。
     if [ "$CAPACITY" = "1" ]; then
       sleep 20
+    elif [ "$REASON" = "scan_pending" ]; then
+      # A bounded candidate sweep found no claim yet; keep retry cadence short.
+      log "IDLE_SCAN_PENDING wait=30s"
+      sleep 30
+    elif [ "$REASON" = "no_session" ]; then
+      # Session leases/cooling are transient. Recheck without waiting a full no-job interval.
+      log "IDLE_NO_SESSION wait=120s"
+      sleep 120
     elif [ "$REASON" = "session_too_slow" ] && [ "$SLOT" = "2" ]; then
       # Telegram rate-limits slot2. Avoid restarting it every minute while
       # the session is cooling down and paying the full scan/SSH startup cost.
@@ -773,8 +781,8 @@ if [ "$SELECTED" != "1" ]; then
       # 改成 case 前缀匹配，new/new2/new3/new4/new5 一次覆盖；
       # 且 no_job 多半是临时状态（series_active / cooldown），180 秒就够。
       case "$MODE" in
-        new|new2|new3|new4|new5) sleep "${EMBYTG_IDLE_NOJOB_SEC:-180}" ;;
-        *) sleep "${EMBYTG_IDLE_NOJOB_SEC:-900}" ;;
+        new|new2|new3|new4|new5|fill) sleep "${EMBYTG_IDLE_NOJOB_SEC:-180}" ;;
+        *) sleep "${EMBYTG_IDLE_NOJOB_SEC:-180}" ;;
       esac
     fi
     exit 0
