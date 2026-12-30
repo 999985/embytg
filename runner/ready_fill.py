@@ -32,6 +32,53 @@ def fresh_keep_files(keep):
     return result
 
 
+def unlanded_keep_files(keep, files, remote=False):
+    """Exclude ready-cache files already landed on the control plane.
+
+    The consumed ledger is local to a runner; another slot can upload a file
+    without updating this copy. Match only current files by exact basename and
+    byte size. Ambiguous or unavailable control state stays counted.
+    """
+    if not files:
+        return files
+    try:
+        pairs = [(entry.name, entry.stat().st_size) for entry in files]
+        if remote:
+            query = """import json,sqlite3,sys
+pairs=json.loads(sys.argv[1]); c=sqlite3.connect('file:/opt/embytg/pipeline/tg.db?mode=ro',uri=True,timeout=2)
+out=[]
+for name,size in pairs:
+ suffix='/'+name
+ row=c.execute("select count(*) from task t join resource_state r on r.rel=t.target_rel where t.state in ('indexed','verified') and r.stage='emby' and r.emby_item is not null and t.size=? and r.size=? and substr(t.target_rel,-length(?))=?",(size,size,suffix,suffix)).fetchone()
+ if row and int(row[0])==1: out.append([name,size])
+c.close(); print(json.dumps(out,ensure_ascii=False))"""
+            raw = control(['python3', '-c', query,
+                           json.dumps(pairs, ensure_ascii=False)], True)
+            landed = {tuple(item) for item in json.loads(raw.decode('utf-8'))}
+        else:
+            uri = 'file:%s?mode=ro' % str(PIPE / 'tg.db')
+            landed = set()
+            with sqlite3.connect(uri, uri=True, timeout=2) as db:
+                for name, size in pairs:
+                    suffix = '/' + name
+                    row = db.execute(
+                        "select count(*) from task t "
+                        "join resource_state r on r.rel=t.target_rel "
+                        "where t.state in ('indexed','verified') "
+                        "and r.stage='emby' and r.emby_item is not null "
+                        "and t.size=? and r.size=? "
+                        "and substr(t.target_rel, -length(?))=?",
+                        (size, size, suffix, suffix),
+                    ).fetchone()
+                    if row and int(row[0]) == 1:
+                        landed.add((name, size))
+        return [entry for entry in files
+                if (entry.name, entry.stat().st_size) not in landed]
+    except (OSError, sqlite3.Error, ValueError, TypeError,
+            RuntimeError, subprocess.SubprocessError):
+        return files
+
+
 def release(run):
     import gha_state
     if not re.fullmatch(r'ready-[1-7]-[a-f0-9]{16}', run):
@@ -104,7 +151,7 @@ def prepare(number):
     # claim another episode and wait on the source again.  Refill immediately
     # after one file is consumed so ordinary claims can choose a local file.
     target = max(1, int(os.environ.get('READY_PREFETCH_TARGET', '3')))
-    ready_files = fresh_keep_files(keep)
+    ready_files = unlanded_keep_files(keep, fresh_keep_files(keep), remote=remote)
     # The measured slow Oracle slot can only finish sub-150MB jobs.  Large
     # retry caches remain available to exact upload retries, but must not make
     # its prefetch buffer look full and prevent finding a small executable job.
