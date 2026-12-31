@@ -58,6 +58,33 @@ for attempt in 1 2; do
   [ "$attempt" -eq 1 ] && sleep 30
 done
 if [ "$ok" != "1" ]; then
+  # Upload bytes and Telegram registration are complete before Emby indexing.
+  # INDEX_PENDING belongs to background reconcile and must not occupy an upload slot.
+  # Playback deferrals and all other finish errors still keep the claim for recovery.
+  _pending_log=$(tail -n +$((before_lines + 1)) "$LOG" 2>/dev/null || true)
+  if [ -n "$TARGET_REL" ] \
+     && [ -f "$WORK/job.json" ] \
+     && [ -s "$WORK/manifest.path" ] \
+     && [ -f "$PIPELINE_DIR/_gha_manifests/$RUN_KEY.json" ] \
+     && printf '%s\n' "$_pending_log" | grep -q 'INDEX_PENDING' \
+     && ! printf '%s\n' "$_pending_log" | grep -q 'PLAYBACK_SCAN_PENDING' \
+     && printf '%s\n' "$_pending_log" | grep -Eq '"action"[[:space:]]*:[[:space:]]*"(create|update)"'; then
+    _local_manifest=$(cat "$WORK/manifest.path" 2>/dev/null || true)
+    if [ -n "$_local_manifest" ] && [ -s "$_local_manifest" ] \
+       && remote "test -s '$PIPELINE_DIR/_gha_manifests/$RUN_KEY.json'"; then
+      if remote "cd '$PIPELINE_DIR' && python3 platform_ops.py report '$RUN_KEY' uploaded '$TARGET_REL'" >>"$LOG" 2>&1; then
+        echo "UPLOAD_RELEASED_INDEX_PENDING run=$RUN_KEY" >>"$LOG"
+        if [ -n "$FAIR_SLOT" ] && [ -n "$FAIR_WINDOW" ] && [ -f "$FAIR_WINDOW" ]; then
+          fair_window_mark_fill "$BASE" "$FAIR_SLOT" "$(printf '%s' "$RUN_KEY" | sed -n 's/.*slot[0-9][0-9]*-\\([^ -]*\\).*/\\1/p')" || true
+        fi
+        rm -f "$WORK/finish.failed"
+        touch "$WORK/finish.done"
+        printf '%s [slot%s] DONE_INDEX_PENDING run=%s\\n' "$(date '+%F %T')" "$FAIR_SLOT" "$RUN_KEY" >>"$BASE/logs/runner.log"
+        exit 0
+      fi
+      echo "UPLOAD_RELEASE_INDEX_PENDING_REPORT_FAILED run=$RUN_KEY" >>"$LOG"
+    fi
+  fi
   echo "BACKGROUND_FINISH_FAILED run=$RUN_KEY" >>"$LOG"
   # E###：后台收尾的终态必须写回 runner.log —— client_probe 只认那里的
   # `DONE` / `FINISH failed`，否则 done 恒 0、failed_since_done 永不清零
