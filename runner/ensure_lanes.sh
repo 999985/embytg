@@ -128,5 +128,5 @@ done
 echo "$(date '+%F %T') templated instances=$N" >> "$LOG"
 
 # E157：上传失败留下的 _keep 源文件缓存必须有界（TTL 24h / 上限 16GiB 且不超过「余量−20GB」）
-/usr/bin/python3 /opt/embytg-runner/keep_cleanup.py >> "$LOG" 2>&1 || true
+TG_KEEP_CAP_GB="${TG_KEEP_CAP_GB:-16}" TG_KEEP_TTL_H="${TG_KEEP_TTL_H:-72}" /usr/bin/python3 /opt/embytg-runner/keep_cleanup.py >> "$LOG" 2>&1 || true
 
