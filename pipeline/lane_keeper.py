@@ -31,6 +31,10 @@ claim 被 cancel（source_download_failed）→ 每 5 分钟烧一次在飞的�
   · **master 清单来自 nodes.json 的 lane_masters**（目录 → 覆盖的槽），没写的
     节点退回「每个槽目录各一个 master」的旧行为。多槽 master 只会在自己的目录里
     被拉起一次，不会再对 runner-3/runner-5 各拉一份。
+
+退出码（2026-12-31）：自愈成功（已补齐农场 / 已拉起 master）→ 0，不把单元标 failed；
+只有没修好的阻塞（补齐失败 / 目录不存在 / 多 master 待收敛）才 2，读不到 nodes.json 为 1。
+systemd oneshot 的非 0 = failed，wake_check 会据此叫醒代理——自愈不是故障，别叫醒。
 """
 from __future__ import annotations
 
@@ -198,13 +202,44 @@ def remote_node(node):
     return lines
 
 
+KEEPER_LOG = os.path.join(PIPE, "logs", "lane_keeper.log")
+
+# 自愈成功 = 这不是故障（不该让 systemd 把单元标 failed、不该叫醒代理）。
+# 只有不在这个清单里的输出（补齐失败/目录不存在/多 master 待收敛）才是阻塞。
+SELFHEAL_MARKS = ("已补齐", "拉起(原本 0 个根)")
+
+
+def is_blocker(line):
+    """这条输出是「保活已自愈」还是「要人收敛」。
+
+    2026-12-31 15:15 现场：node2 runner-4 的 master 死了，lane_keeper 正确拉起，
+    却因 main() 把「做了事」当 rc=2 → systemd 单元 failed → wake_check 的
+    failed_unit 闸把代理叫醒。保活自愈是它的本职，成功自愈必须 exit 0。
+    """
+    return not any(k in (line or "") for k in SELFHEAL_MARKS)
+
+
+def note(lines):
+    """把本轮有动作/有阻塞的行追加进 logs/lane_keeper.log（journal 之外留一份取证）。"""
+    if not lines:
+        return
+    try:
+        os.makedirs(os.path.dirname(KEEPER_LOG), exist_ok=True)
+        with open(KEEPER_LOG, "a", encoding="utf-8") as f:
+            ts = __import__("time").strftime("%F %T")
+            for ln in lines:
+                f.write("%s %s\n" % (ts, ln))
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
 def main():
     try:
         d = json.load(open(NODES, encoding="utf-8"))
     except Exception as e:                                     # noqa: BLE001
         print("读不到 nodes.json：%s" % e)
         return 1
-    bad = []
+    bad, seen = [], []
     for n in d.get("nodes", []):
         if n.get("local"):
             continue
@@ -212,7 +247,10 @@ def main():
             continue
         for ln in remote_node(n):
             print(ln)
-            bad.append(ln)
+            seen.append(ln)
+            if is_blocker(ln):
+                bad.append(ln)
+    note(seen)
     if bad:
         return 2
     return 0

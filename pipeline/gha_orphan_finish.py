@@ -1184,7 +1184,21 @@ def recover(item):
            "tmdb": tmdb, "season": item["season"], "ep": item["ep"],
            "size": job["size"]}
     with F.finish_lock(600):
-        fid = F.register_from_manifest(job, d)
+        try:
+            fid = F.register_from_manifest(job, d)
+        except Exception as e:                                 # noqa: BLE001
+            # 2026-12-31：pc_register 读回失败（rc=3）时 files/file_parts 行已经写进 PG，
+            # 以前直接抛出 → 行留在 teldrive(active) + read_verify 常红 + P1 每 10 分钟
+            # 一条，要等 01:40 的 deadrequeue 才退（风雨送春归 S01E21 实测挂 1h50m）。
+            # 与探测失败同口径：只回滚「自己刚建、台账里还没有」的那一行，软删不动字节。
+            if "登记失败 rc=3" in str(e):
+                try:
+                    _fid = F.td_file_id(rel, force=True)
+                    if _fid and not F._ledger_has(rel):
+                        rollback_file_row(_fid)
+                except Exception:                              # noqa: BLE001
+                    pass
+            raise
         res["file_id"] = fid
         log("  REGISTERED %s file_id=%s" % (name, fid))
         import tdprobe
