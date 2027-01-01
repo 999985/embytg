@@ -22,6 +22,7 @@ import argparse
 import asyncio
 import atexit
 import datetime
+import http.client
 import json
 import os
 import re
@@ -43,6 +44,14 @@ UA = "Hills Windows/1.5.1 (windows; 19041.vb_release.191206-1406)"
 HERE = os.path.dirname(os.path.abspath(__file__))
 USER, PW = "enic", "enic"
 
+# E715：源站偶发 5xx（2027-01-02 02:10 实测 `/Shows/vl-1159/Episodes` 返回 500，
+# 同一请求 2 分钟后正常 1174 集）是瞬时故障，旧代码直接抛出 → emos_night 整轮 rc=1
+# → systemd 单元 failed → wake_check 每 5 分钟叫醒。瞬时错误在请求层有界重试，
+# 真持续故障仍按原样抛出（不掩盖）。
+RETRY_HTTP_CODES = (500, 502, 503, 504)
+RETRY_BACKOFF = (3, 10, 30)        # 首次 + 最多 3 次重试，共 4 次尝试
+_sleep = time.sleep               # 测试可替换
+
 
 class Emos:
     def __init__(self):
@@ -50,7 +59,7 @@ class Emos:
         self.uid = None
 
     def _req(self, path, q=None, data=None, method="GET", timeout=60, stream=False,
-             _relogin=True):
+             _relogin=True, _retry=0):
         url = BASE + path + ("?" + urllib.parse.urlencode(q) if q else "")
         if self.tok:
             url += ("&" if q or "?" in path else "?") + "api_key=" + self.tok
@@ -73,7 +82,25 @@ class Emos:
             # 直接 401 报废（2026-11-22 E20）。401 时重登一次再重试，过期时长无关。
             if ex.code == 401 and _relogin:
                 self.login()
-                return self._req(path, q, data, method, timeout, stream, _relogin=False)
+                return self._req(path, q, data, method, timeout, stream, _relogin=False,
+                                 _retry=_retry)
+            if ex.code in RETRY_HTTP_CODES and not stream and _retry < len(RETRY_BACKOFF):
+                wait = RETRY_BACKOFF[_retry]
+                print("  源站 %d %s（第 %d 次），%ds 后重试" % (
+                    ex.code, path, _retry + 1, wait), flush=True)
+                _sleep(wait)
+                return self._req(path, q, data, method, timeout, stream, _relogin=_relogin,
+                                 _retry=_retry + 1)
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError,
+                http.client.HTTPException) as ex:
+            if not stream and _retry < len(RETRY_BACKOFF):
+                wait = RETRY_BACKOFF[_retry]
+                print("  源站请求异常 %s（第 %d 次）%s，%ds 后重试" % (
+                    path, _retry + 1, str(ex)[:80], wait), flush=True)
+                _sleep(wait)
+                return self._req(path, q, data, method, timeout, stream, _relogin=_relogin,
+                                 _retry=_retry + 1)
             raise
 
     def login(self):
