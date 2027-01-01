@@ -139,15 +139,38 @@ def normalize_movie_rel(rel):
 
 
 def replace_target_current(rel):
-    try:
-        con = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=15)
+    """目标 rel 是否仍在 resource_state。
+
+    2027-01-01：原实现任何 sqlite3.Error 都当「目标被移走」→ 并发 --scan 时库被锁，
+    下载完 5.5GB 后误判并丢弃。现在锁冲突重试；仍失败则回退看盘上文件是否还在。
+    """
+    last = None
+    missing = 0
+    for _ in range(8):
         try:
-            row = con.execute("select 1 from resource_state where kind=\"movie\" and rel=?", (rel,)).fetchone()
-        finally:
-            con.close()
-        return bool(row)
-    except sqlite3.Error:
-        return False
+            con = sqlite3.connect("file:%s?mode=ro" % TGDB, uri=True, timeout=30)
+            try:
+                row = con.execute("select 1 from resource_state where kind=\"movie\" and rel=?", (rel,)).fetchone()
+            finally:
+                con.close()
+            if row:
+                return True
+            missing += 1
+            if missing >= 3:
+                return False
+            time.sleep(2)
+            continue
+        except sqlite3.OperationalError as e:      # database is locked / busy
+            last = e
+            time.sleep(2)
+        except sqlite3.Error as e:
+            last = e
+            break
+    print("  ⚠ 目标状态读库异常（不当作被移走）：%s" % last, flush=True)
+    try:
+        return os.path.exists(os.path.join(MNT, rel.lstrip("/")))
+    except OSError:
+        return True
 
 
 def _psql(sql):

@@ -36,6 +36,28 @@ def lease(database, run):
         return row[0] if row else 0
 
 
+def live_lease(database, run):
+    """job_claim 租约剩余到期的绝对时间；租约到期但 runner 心跳仍新鲜时按活着算。
+
+    2027-01-02：slot5 多数欠 S01E02 165/165 段传完（1.38GB，4h44m），finish 闸门
+    因 job_claim ttl=4h 到期被判 stale → exit 1，已上传内容只能等 orphan 清扫；
+    当时 slot4 同类长单（0.03MB/s × 1.13GB，>5h）也在跑。慢槽单集上传 4~6h 是
+    常态，claim TTL 是固定 4h —— 存活真源是心跳（run_one.sh 每 30-60s 写
+    /opt/embytg-runner/run/<run>.hb，E146），只要心跳还新鲜就不能当死单杀掉。
+    真死（心跳停 ≥180s 或没有心跳文件）仍返回 0 → stale。
+    """
+    expires = lease(database, run)
+    if expires:
+        return expires
+    try:
+        import gha_state
+        if gha_state.hb_state(run) == 'fresh':
+            return int(time.time()) + 300
+    except Exception:                                   # noqa: BLE001
+        pass
+    return 0
+
+
 def log(connection, run, label):
     connection.execute('insert into task_log values(?,unixepoch(),?)', (run, label))
 
@@ -120,7 +142,7 @@ VERBS = {'pause':'请求暂停', 'resume':'请求继续', 'cancel':'请求取消
 
 def checkpoint(database, run, phase, budget='', disk='', load=''):
     with store(database, True) as connection:
-        expires = lease(database, run)
+        expires = live_lease(database, run)
         if not expires:
             return 'stale'
         now = int(time.time())
@@ -161,7 +183,7 @@ def command(database, body):
         row = connection.execute('select * from gates where run=? and revision=?',(run,revision)).fetchone()
         if not row or row['state'] not in ('running','pause','paused'):
             raise LookupError
-        remaining = lease(database,run)-time.time()
+        remaining = live_lease(database,run)-time.time()
         if remaining<=0 or (action=='pause' and (remaining<=600 or row['state']!='running')):
             raise LookupError
         if action=='resume' and row['state']=='running':
