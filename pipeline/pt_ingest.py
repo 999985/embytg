@@ -286,6 +286,8 @@ def main():
                     help="低于 FLOOR 也入库（仅在「所有源都没有更好版本」时用，会写进备注）")
     ap.add_argument("--force", action="store_true",
                     help="忽略出口预算（默认预算不够就拒绝）")
+    ap.add_argument("--allow-cam", action="store_true",
+                    help="枪版闸门放行（仅确认不是枪版/抢先版时用）")
     a = ap.parse_args()
 
     if a.folder.strip('/').startswith('Movies/'):
@@ -303,6 +305,29 @@ def main():
         raise SystemExit("画质低于 FLOOR，不入库（确认过没有更好版本时加 --allow-below-floor）")
     if not ok:
         print("  ⚠ 低于地板线但按「无替代」放行：%s" % why)
+    # 枪版闸门（2027-01-01）：电影入库前查「上映窗口/时长/宽高/码率」，枪版不是低画质而是内容不对
+    if a.folder.strip('/').startswith('Movies/') and not a.allow_cam:
+        try:
+            import sqlite3
+            import cam_guard as CG
+            rec = {"dur_sec": info.get("dur"), "width": info.get("width"),
+                   "height": info.get("height"), "size": info.get("size"),
+                   "mbps": info.get("mbps"), "landed_at": time.time()}
+            mt = re.search(r"tmdb=(\d+)", a.folder + " " + a.name)
+            if mt:
+                row = sqlite3.connect("file:%s?mode=ro" % os.path.join(HERE, "tg.db"),
+                                      uri=True).execute(
+                    "select date, runtime, status from catalog where tmdb_id=? and kind='movie'",
+                    (int(mt.group(1)),)).fetchone()
+                if row:
+                    rec.update({"release_date": row[0], "runtime": row[1], "status": row[2]})
+            ok_cam, why_cam = CG.admit(rec)
+            if not ok_cam:
+                raise SystemExit("枪版闸门拒绝：%s（确认不是枪版可加 --allow-cam）" % why_cam)
+        except SystemExit:
+            raise
+        except Exception as _e:  # noqa: BLE001
+            print("  ⚠ 枪版闸门不可用（放行）：%s" % _e)
     name = lib_quality_name(a.name, info.get("width"), info.get("height"))
     if name != a.name:
         print("  文件名画质词校正：%s → %s" % (a.name, name))
