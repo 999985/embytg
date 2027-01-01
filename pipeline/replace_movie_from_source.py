@@ -135,6 +135,12 @@ def normalize_movie_rel(rel):
         target_rows.close()
     if any(int(r[0] or 0) != tmdb for r in conflicts):
         raise ValueError("root movie target TMDB conflict: %s" % normalized)
+    if not conflicts:
+        # 2027-01-02：搬家（movie_root 迁移）没做/被用户数据挡住的片，根路径在台账里没有行。
+        # 原来这里直接返回根路径 → 换片校验查不到行 → 误判「目标被移走」白下一遍。
+        # 根路径没行就沿用旧路径（迁移完成后自然走根路径）。
+        print("  ℹ 目标尚未搬到根目录（无根台账行），按旧路径换片：%s" % rel, flush=True)
+        return rel
     return normalized
 
 
