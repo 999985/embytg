@@ -187,15 +187,20 @@ def main():
             print("   dry rc=%d %s" % (r.returncode, (r.stdout or r.stderr or "")[-200:].replace("\n", " ")))
             done += 1
             continue
+        if os.environ.get("CAM_REPLACE_REUSE") == "1":
+            cmd.append("--reuse-local")
         t0 = time.time()
         env = dict(os.environ)
         env.setdefault("REPLACE_SLOT_WAIT_S", "1800")   # 等空闲上传号再下，别 0 秒失败
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=14400, env=env)
         ok = r.returncode == 0
+        out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+        with open(os.path.join(HERE, "logs", "cam_replace_last.log"), "w", encoding="utf-8") as f:
+            f.write(out[-20000:])
         st[it["rel"]] = {"status": "done" if ok else "failed", "ts": int(time.time()),
                          "tmdb": it["tmdb"], "src": pick.get("source"),
                          "src_id": pick.get("id"), "mbps": pick.get("mbps"),
-                         "tail": (r.stdout or r.stderr or "")[-300:]}
+                         "tail": out[-300:]}
         save_state(st)
         print("   %s %.0fs %s" % ("✓" if ok else "✗", time.time() - t0,
                                   (r.stdout or r.stderr or "")[-160:].replace("\n", " ")))
