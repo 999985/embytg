@@ -159,7 +159,20 @@ def scan_library():
            where r.kind='movie'"""
     )
     out = []
+    # 已换成正版的（cam_replace.py 状态 done）不再报，否则 4K 正版也会被「上映窗口」软信号打到
+    done_tmdb = set()
+    try:
+        import os
+        p = "/opt/embytg/pipeline/logs/cam_replace_state.json"
+        if os.path.exists(p):
+            for _rel, _s in json.load(open(p, encoding="utf-8")).items():
+                if isinstance(_s, dict) and _s.get("status") == "done" and _s.get("tmdb"):
+                    done_tmdb.add(int(_s["tmdb"]))
+    except Exception:  # noqa: BLE001
+        done_tmdb = set()
     for (title, tmdb, size, landed, dur, w, h, ac, date, rt, st, kind) in rows:
+        if tmdb in done_tmdb:
+            continue
         rec = {
             "title": title, "tmdb": tmdb, "size": size, "landed_at": landed,
             "dur_sec": dur, "width": w, "height": h, "release_date": date,

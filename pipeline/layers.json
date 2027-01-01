@@ -7,6 +7,7 @@
   "autofix_watch.py",
   "backup_prune.py",
   "cam_guard.py",
+  "cam_replace.py",
   "cron_audit.py",
   "cron_lint.py",
   "cspt_watch.py",
