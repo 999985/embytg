@@ -1214,6 +1214,29 @@ def quality_of(episode):
     }
 
 
+def _est_size_from_bitrate(label, quality):
+    """2027-01-01：strm 聚合源（orrin.20031104.xyz）的 PlaybackInfo 不带 Size，
+    但带 Bitrate + RunTimeTicks。策略里 size_from_bitrate=true 时按 码率×时长 估体积，
+    否则 size=0 会被 E132b 的「size<=0 直接 continue」整源丢掉（候选永远进不了队）。
+    真实大小下载后由 gha_next3 的 job["size"]=actual_size 覆盖。"""
+    if int(quality.get("size") or 0) > 0:
+        return quality
+    if not quality.get("bitrate") or not quality.get("runtime_ticks"):
+        return quality
+    try:
+        import source_policy as _SPsz
+        on = bool(_SPsz.get(label).get("size_from_bitrate"))
+    except Exception:                                          # noqa: BLE001
+        on = False
+    if not on:
+        return quality
+    est = int(int(quality["bitrate"]) * (int(quality["runtime_ticks"]) / 1e7) / 8)
+    if est > 0:
+        quality["size"] = est
+        quality["size_est"] = True
+    return quality
+
+
 def title_variants(series):
     """片名尾部的 - / — / 全角括号等在源站很常见；只做保守归一化。"""
     s = (series or "").strip()
@@ -1642,7 +1665,7 @@ def resolve_candidates(g, series, season, ep, exclude=None, max_hosts=0, year=0,
             _empty += 1
             continue
         e = _best_episode_version(hit, tmdb, season, ep, label=st.label)
-        quality = quality_of(e)
+        quality = _est_size_from_bitrate(st.label, quality_of(e))
         # 2026-11-15（E132b）：**size=0 的候选既不能用、也不该占源名额。**
         # 实测 ibukifuko.tech / xqd 的 Episodes 不带 MediaSources（返回空数组），
         # 于是 quality.size=0 —— 这种候选永远过不了 fill_target 的 min_bytes，
