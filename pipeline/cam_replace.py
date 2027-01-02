@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -142,6 +143,97 @@ def cam_items(rel_filter=""):
     return out
 
 
+def _psql(sql):
+    r = subprocess.run(["docker", "exec", "-i", "teldrive-postgres", "psql", "-U", "teldrive",
+                        "-d", "teldrive", "-Atq", "-c", sql], capture_output=True, text=True)
+    return (r.stdout or "").strip()
+
+
+def heal_cascade(rel):
+    """Emby 删旧条目会按 base name 级联软删新文件、甚至整目录（E309 同款）。
+    这里回读该片目录下的行，发现 trashed 就恢复 active 并刷新 VFS。"""
+    folder = os.path.basename(os.path.dirname(rel))
+    q = "'" + folder.replace("'", "''") + "'"
+    before = _psql("select count(*) from files where name like %s || '%%' and status<>'active'" % q)
+    if before in ("0", ""):
+        return True
+    _psql("update files set status='active', deleted_at=null where name like %s || '%%' and status<>'active'" % q)
+    subprocess.run(["rclone", "rc", "vfs/forget", "--config", "/opt/embytg/config/rclone.conf",
+                    "dir=" + os.path.dirname(rel)], capture_output=True)
+    subprocess.run(["rclone", "rc", "vfs/refresh", "--config", "/opt/embytg/config/rclone.conf",
+                    "dir=" + os.path.dirname(rel), "recursive=true"], capture_output=True)
+    print("   ⚠ 级联软删已恢复：%s 下 %s 行（原 trashed）" % (folder, before))
+    return True
+
+
+def _lease_holder(slot):
+    import replace_movie_from_source as R
+    return R._slot_lease_holder(slot)
+
+
+LOCAL_SLOTS = (1, 2)
+MIN_SLOT_MBPS = 0.15          # 实测 <0.15MB/s 的号传 6GB 要 11h+，宁可不换
+
+
+def _pool_mbps():
+    """本机 slot1/2 最近实测吞吐（tg_pool.json），用来挑更快的上传号。"""
+    try:
+        d = json.load(open("/opt/embytg-runner/config/tg_pool.json"))
+        return {int(k): float(v.get("mbps") or 0) for k, v in (d.get("nodes") or {}).items()}
+    except Exception:
+        return {}
+
+
+def _ready_fill_pid(slot):
+    out = subprocess.run(["pgrep", "-f", "ready_fill.py --slot %d" % slot],
+                         capture_output=True, text=True).stdout.split()
+    return int(out[0]) if out else 0
+
+
+def _ensure_free_slot(stopped, wait_s=3 * 3600):
+    """本机 slot1/2 被 ready_fill 连续占着（一个传完立刻领下一个），干等永远等不到。
+    先看有没有空闲号；没有就挑最近实测最快的那个号，SIGSTOP 它的 ready_fill，
+    让当前这集传完后不再领新活，等租约释放（最长 wait_s）再交给换片。
+    pid 记进 stopped，调用方 finally 里 SIGCONT 恢复。"""
+    if os.environ.get("REPLACE_SLOT"):
+        return None, True
+    mb = _pool_mbps()
+    free = [s for s in LOCAL_SLOTS if not _lease_holder(s) and mb.get(s, 0) >= MIN_SLOT_MBPS]
+    if free:
+        return max(free, key=lambda s: mb.get(s, 0)), True
+    # 没有「够快又空闲」的号：挑实测最快的号，把它的 ready_fill 停住，等当前这集传完
+    slot = max(LOCAL_SLOTS, key=lambda s: mb.get(s, 0))
+    if mb.get(slot, 0) < MIN_SLOT_MBPS:
+        print("   ⚠ 两个上传号都太慢（slot1 %.2f / slot2 %.2f MB/s），本轮不换，避免白占半天"
+              % (mb.get(1, 0), mb.get(2, 0)))
+        return None, False
+    pid = _ready_fill_pid(slot)
+    if not pid:
+        return None, False
+    try:
+        os.kill(pid, signal.SIGSTOP)
+        stopped.append(pid)
+    except Exception:
+        return None, False
+    print("   ⏸ 暂停 ready_fill@%d（pid %d，实测 %.2fMB/s），等当前上传结束让出上传号"
+          % (slot, pid, mb.get(slot, 0)))
+    t0 = time.time()
+    while time.time() - t0 < wait_s:
+        if not _lease_holder(slot):
+            print("   ▶ 拿到上传号 slot%d（等了 %.0fs）" % (slot, time.time() - t0))
+            return slot, True
+        time.sleep(20)
+    return None, False
+
+
+def _resume_pids(pids):
+    for p in pids:
+        try:
+            os.kill(p, signal.SIGCONT)
+        except Exception:
+            pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=1)
@@ -192,11 +284,27 @@ def main():
         t0 = time.time()
         env = dict(os.environ)
         env.setdefault("REPLACE_SLOT_WAIT_S", "1800")   # 等空闲上传号再下，别 0 秒失败
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=14400, env=env)
+        env["REPLACE_COEXIST"] = "0"   # 用户 2027-01-02：有正版就把枪版删了（不留并存）
+        stopped = []
+        r = None
+        try:
+            slot, ok_slot = _ensure_free_slot(stopped)
+            if ok_slot:
+                if slot:
+                    env["REPLACE_SLOT"] = str(slot)
+                    env["REPLACE_SLOT_WAIT_S"] = "60"
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=43200, env=env)
+        finally:
+            _resume_pids(stopped)
+        if r is None:
+            print("   ⏭ 本轮跳过（没有够快的上传号）")
+            continue
         ok = r.returncode == 0
         out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
         with open(os.path.join(HERE, "logs", "cam_replace_last.log"), "w", encoding="utf-8") as f:
             f.write(out[-20000:])
+        if ok:
+            heal_cascade(it["rel"])
         st[it["rel"]] = {"status": "done" if ok else "failed", "ts": int(time.time()),
                          "tmdb": it["tmdb"], "src": pick.get("source"),
                          "src_id": pick.get("id"), "mbps": pick.get("mbps"),

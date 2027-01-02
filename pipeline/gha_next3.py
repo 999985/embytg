@@ -1076,6 +1076,37 @@ def pool_cooling(path=None, now=None):
     return out
 
 
+def pool_parked(path=None, now=None):
+    """运营停泊中的账号槽 → 剩余秒数（只看 park_until，不含自动冷却）。
+
+    2027-01-02：**停泊必须挡 fill lane。** `pool_cooling()` 把 park_until 与
+    cooldown_until 并成一个字典，而 session_slot 的钉死分支为了「fill 可以试
+    小片」把冷却槽整个放行 → 人工停泊也被一起放行。实测 slot1 昨天 12:30 停泊
+    12h，期间仍 CLAIMED 17 单（0.03MB/s 小片），限速窗口根本没等到过期；
+    slot4/5/6 同理。停泊是运营决定（等 TG 限速窗口过期/避让），与自动冷却
+    （fill 可试小片）语义不同，必须单独挡。
+    """
+    p = path or os.getenv("EMBYTG_TG_POOL", "/opt/embytg-runner/config/tg_pool.json")
+    t = time.time() if now is None else float(now)
+    out = {}
+    try:
+        with open(p, encoding="utf-8") as fh:
+            d = json.load(fh)
+    except Exception:                                       # noqa: BLE001
+        return out
+    for k, e in (d.get("nodes") or {}).items():
+        if not isinstance(e, dict):
+            continue
+        try:
+            left = float(e.get("park_until") or 0) - t
+            slot = int(k)
+        except (TypeError, ValueError):
+            continue
+        if left > 0 and slot > 0:
+            out[slot] = left
+    return out
+
+
 def filter_cooling(order, cooling):
     """去掉冷却中的槽；全在冷却 → 按剩余冷却从短到长（不停摆）。返回 (order, dropped)。"""
     if not cooling:
@@ -1205,6 +1236,17 @@ def session_slot(active, run_id=None):
             _cool0 = pool_cooling()
         except Exception:                                  # noqa: BLE001
             _cool0 = {}
+        try:
+            _parked0 = pool_parked()
+        except Exception:                                  # noqa: BLE001
+            _parked0 = {}
+        if _mine in _parked0:
+            # 2027-01-02：运营停泊优先于 fill 的「冷却试小片」旁路。停泊期间
+            # 任何 lane 都不许领活 —— 否则 12h 停泊窗口里照样 0.03MB/s 小片
+            # 不停传，TG 限速窗口永远不会过期（slot1 实测停泊 12h 仍 CLAIMED 17 单）。
+            print("session_slot: 自己的槽 slot%d 在运营停泊中（剩 %d 分），不派活"
+                  % (_mine, round(_parked0[_mine] / 60.0)), file=sys.stderr)
+            return 0
         if _mine in _cool0:
             # Upload priority: fill may use a cooled slow account for jobs
             # that the later rate gate proves can finish. Upgrade/new still
