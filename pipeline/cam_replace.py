@@ -149,20 +149,54 @@ def _psql(sql):
     return (r.stdout or "").strip()
 
 
-def heal_cascade(rel):
-    """Emby 删旧条目会按 base name 级联软删新文件、甚至整目录（E309 同款）。
-    这里回读该片目录下的行，发现 trashed 就恢复 active 并刷新 VFS。"""
+def refresh_dims(rel):
+    """换片后 resource_state 里的宽高常是旧值（换前 720p 的 1920x800），
+    从盘上 ffprobe 实测重写，后面的画质标签修正（embytg_qlabel）才能改成正确档位。"""
+    p = os.path.join("/opt/embytg/mnt/embytg", rel)
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                              "-show_entries", "stream=width,height", "-of", "csv=p=0", p],
+                             capture_output=True, text=True, timeout=180).stdout.strip()
+        w, h = [int(x) for x in out.split(",")[:2]]
+    except Exception:
+        return
+    import sqlite3
+    try:
+        c = sqlite3.connect(os.path.join(HERE, "tg.db"), timeout=30)
+        n = c.execute("update resource_state set width=?, height=? where rel=? and (width<>? or height<>?)",
+                      (w, h, rel, w, h)).rowcount
+        c.commit(); c.close()
+        if n:
+            print("   台账宽高按实测刷新：%dx%d" % (w, h))
+    except Exception as e:                                       # noqa: BLE001
+        print("   台账宽高刷新跳过：%s" % str(e)[:60])
+
+
+def heal_cascade(rel, rounds=4, gap=20):
+    """换片后 drop_old 删旧 Emby 条目会按 base name 级联软删整目录（E309 同款）。
+    级联是 teldrive 异步落地的（约 30s 后行才变 trashed），当场查往往还是 active，
+    所以这里轮询几轮：发现 trashed 就恢复 active + 刷 VFS；最后确认 Emby 有条目，缺了就重建。"""
     folder = os.path.basename(os.path.dirname(rel))
     q = "'" + folder.replace("'", "''") + "'"
-    before = _psql("select count(*) from files where name like %s || '%%' and status<>'active'" % q)
-    if before in ("0", ""):
-        return True
-    _psql("update files set status='active', deleted_at=null where name like %s || '%%' and status<>'active'" % q)
-    subprocess.run(["rclone", "rc", "vfs/forget", "--config", "/opt/embytg/config/rclone.conf",
-                    "dir=" + os.path.dirname(rel)], capture_output=True)
-    subprocess.run(["rclone", "rc", "vfs/refresh", "--config", "/opt/embytg/config/rclone.conf",
-                    "dir=" + os.path.dirname(rel), "recursive=true"], capture_output=True)
-    print("   ⚠ 级联软删已恢复：%s 下 %s 行（原 trashed）" % (folder, before))
+    d = os.path.dirname(rel)
+    for i in range(rounds):
+        time.sleep(5 if i == 0 else gap)
+        n = _psql("select count(*) from files where name like %s || '%%' and status='trashed'" % q)
+        if n not in ("0", ""):
+            _psql("update files set status='active', deleted_at=null "
+                  "where name like %s || '%%' and status='trashed'" % q)
+            subprocess.run(["rclone", "rc", "vfs/forget", "--config", "/opt/embytg/config/rclone.conf",
+                            "dir=" + d], capture_output=True)
+            subprocess.run(["rclone", "rc", "vfs/refresh", "--config", "/opt/embytg/config/rclone.conf",
+                            "dir=" + d, "recursive=true"], capture_output=True)
+            print("   ⚠ 级联软删已恢复：%s 下 %s 行（原 trashed）" % (folder, n))
+    try:
+        import emby_scan as ES
+        ES._SCAN_DEDUP_SEC = 0
+        r = ES.scan_paths([rel])
+        print("   送扫复核：%s" % {k: r.get(k) for k in ("Created", "Refreshed", "PathNotFound", "Failed")})
+    except Exception as e:                                       # noqa: BLE001
+        print("   送扫复核异常：%s" % str(e)[:80])
     return True
 
 
@@ -304,6 +338,7 @@ def main():
         with open(os.path.join(HERE, "logs", "cam_replace_last.log"), "w", encoding="utf-8") as f:
             f.write(out[-20000:])
         if ok:
+            refresh_dims(it["rel"])
             heal_cascade(it["rel"])
         st[it["rel"]] = {"status": "done" if ok else "failed", "ts": int(time.time()),
                          "tmdb": it["tmdb"], "src": pick.get("source"),
