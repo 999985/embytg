@@ -486,6 +486,17 @@ fi
 SELECTED=0
 BUDGET_PAUSE=0
 BUDGET_WAIT=600
+# 2027-01-02（E7xx）：凭据租约 / 预约旗被别的活进程占着（换片 pc_upload、夜窗预约）
+# → 不领活。否则照领 → 下完 1~2GB → 上传口才被 SESSION_LEASED_ELSEWHERE 打回 rc=9
+# （slot2 实测 11 次白下载 + claim_no_done P1 每 ~4 分钟一次）。等释放再领。
+if [ "${EMBYTG_CRED_LEASE_GATE:-1}" != "0" ] && [ -f "$PIPELINE_DIR/slot_lease.py" ]; then
+  LEASE_BUSY="$(ssh_o "cd /opt/embytg/pipeline && python3 slot_lease.py busy --slot $SLOT" 2>>"$BASE/logs/lease_gate.err")"
+  if [ -n "$LEASE_BUSY" ]; then
+    log "CRED_LEASE_BUSY slot=$SLOT holder=$LEASE_BUSY; 不领活，等释放"
+    sleep "${EMBYTG_CRED_LEASE_WAIT:-60}"
+    exit 0
+  fi
+fi
 for L in $LANES_ORDER; do
   # Recheck immediately before each claim to close the race where playback
   # starts after the runner-level gate but before a later lane is selected.

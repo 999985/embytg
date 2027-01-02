@@ -451,7 +451,7 @@ def main():
             continue
         for name in os.listdir(root):
             p2 = os.path.join(root, name)
-            if name.startswith("media.slot") or name.startswith("2026"):
+            if name.startswith("media.slot") or re.match(r"^\d{8}_\d{6}-", name):
                 try:
                     work_mtime = max(work_mtime, int(os.stat(p2).st_mtime))
                     if os.path.isdir(p2):

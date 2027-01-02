@@ -432,6 +432,48 @@ def listing():
              "since": r[4], "expires": r[5], "ttl_left": int(r[5] - now), "note": r[6]} for r in rows]
 
 
+def slot_busy(slot, now=None, c=None):
+    """该 slot 上有没有「活着的别人」占着凭据租约 / 预约旗。
+
+    2027-01-02（E7xx）：slot2 被换片 pc_upload 持 acct 租约 65 分钟期间，
+    embytg-runner@2 仍每 ~4 分钟领一次 fill → 下完 1.3GB → 上传口才被
+    SESSION_LEASED_ELSEWHERE 打回 rc=9（今天 11 次白下载 + claim_no_done P1）。
+    run_one 领活前必须问一次，口径与 pc_upload 的 lease_conflict 一致：
+    未过期 + 持有者活着（本机带 pid 才判死）就算占。
+    返回 (key, owner) / ("reserve", holder) / None。
+    """
+    now = time.time() if now is None else now
+    rsv = _reserve_holder(int(slot))
+    if rsv:
+        return ("reserve", rsv)
+    own = c is None
+    if own:
+        c = conn()
+    try:
+        try:
+            reap(c)
+        except Exception:                                      # noqa: BLE001
+            pass
+        rows = c.execute(
+            "select key, slot, owner, host, since, expires from cred_leases"
+        ).fetchall()
+    finally:
+        if own:
+            c.close()
+    for r in rows:
+        key, s, owner, exp = str(r[0] or ""), r[1], str(r[2] or ""), float(r[5] or 0)
+        if not (s == int(slot) or key == "slot:%d" % int(slot)
+                or key.startswith("slot:%d:" % int(slot))):
+            continue
+        if exp <= now:
+            continue
+        pid = owner_pid(owner)
+        if pid and owner_is_local(owner) and not pid_alive(pid):
+            continue
+        return (key, owner)
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -446,6 +488,8 @@ def main():
             p.add_argument("--note", default="")
     p = sub.add_parser("list")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("busy")
+    p.add_argument("--slot", type=int, required=True)
     sub.add_parser("reap")
     p = sub.add_parser("claim")
     p.add_argument("--owner", required=True)
@@ -473,6 +517,12 @@ def main():
         c = conn()
         print(json.dumps({"reaped": reap(c)}))
         c.close()
+        return 0
+    if a.cmd == "busy":
+        hit = slot_busy(a.slot)
+        if hit:
+            print("%s %s" % (hit[0], hit[1]))
+            return 1
         return 0
     rows = listing()
     if a.json:
