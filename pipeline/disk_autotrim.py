@@ -24,6 +24,8 @@ import time
 APPLY = "--apply" in sys.argv
 NOW = time.time()
 DAY = 86400
+BACKUP_BASE = os.environ.get("DISK_AUTOTRIM_BACKUP_BASE") or "/opt/embytg/backup"
+SRC_CACHE = os.environ.get("DISK_AUTOTRIM_SRC_CACHE") or "/opt/embytg/pipeline/.src_search_cache.db"
 LOG = []
 
 
@@ -88,43 +90,50 @@ def emby_logs():
             rm(p)
 
 
-# 2. runner/_keep
+# 2. runner/_keep → 统一走 keep_cleanup.py（唯一策略：TTL 72h / 上限 16GiB）
 def keep_prune():
-    d = "/opt/embytg-runner/_keep"
-    if not os.path.isdir(d):
+    """2027-01-02：这里原先自带「7 天 + 3GiB 硬上限」策略，与 keep_cleanup.py（ensure_lanes 每轮
+    以 TG_KEEP_TTL_H=72 / TG_KEEP_CAP_GB=16 调用）冲突：_keep 一过 3GiB，04:40 就按最旧删掉
+    还能续传（<72h）的文件 → 下一单只能回源重下，白烧源站配额。改为直接调唯一出口。"""
+    tool = "/opt/embytg-runner/keep_cleanup.py"
+    if not os.path.exists(tool):
+        log("keep_cleanup SKIP: %s 不存在" % tool)
         return
-    files = [os.path.join(d, f) for f in os.listdir(d) if os.path.isfile(os.path.join(d, f))]
-    for p in files:
-        if NOW - mtime(p) > 7 * DAY:
-            rm(p)
-    files = [p for p in files if os.path.exists(p)]
-    total = sum(os.path.getsize(p) for p in files)
-    cap = 3 * 2 ** 30
-    if total > cap:
-        for p in sorted(files, key=mtime):
-            if total <= cap:
-                break
-            total -= os.path.getsize(p)
-            rm(p)
+    env = dict(os.environ)
+    env.setdefault("TG_KEEP_TTL_H", "72")
+    env.setdefault("TG_KEEP_CAP_GB", "16")
+    cmd = [sys.executable, tool] + ([] if APPLY else ["--dry"])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
+        lines = [x for x in (r.stdout or "").splitlines() if x.strip()]
+        log("keep_cleanup: %s" % (lines[-1][:240] if lines else "no output"))
+        if r.returncode != 0:
+            log("keep_cleanup FAIL rc=%d %s" % (r.returncode, (r.stderr or "")[:200]))
+    except Exception as e:  # noqa: BLE001
+        log("keep_cleanup FAIL: %s" % e)
 
 
 # 3. src_search_cache
 def src_search_cache():
     import sqlite3
-    p = "/opt/embytg/pipeline/.src_search_cache.db"
+    p = SRC_CACHE
     if not os.path.exists(p):
         return
     try:
         con = sqlite3.connect(p, timeout=30)
+        if not APPLY:
+            # 2027-01-02：原来 dry 也 delete+commit（干跑会真删缓存行），改成只统计
+            n = con.execute("select count(*) from ep_cache where ts < ?", (NOW - 24 * 3600,)).fetchone()[0]
+            free = con.execute("pragma freelist_count").fetchone()[0]
+            log("DRY src_search_cache would delete=%d free=%d" % (n, free))
+            con.close()
+            return
         n = con.execute("delete from ep_cache where ts < ?", (NOW - 24 * 3600,)).rowcount
         con.commit()
         free = con.execute("pragma freelist_count").fetchone()[0]
         if free > 20000:
-            if APPLY:
-                con.execute("vacuum")
-                log("vacuum .src_search_cache.db (deleted=%d free=%d)" % (n, free))
-            else:
-                log("DRY vacuum .src_search_cache.db (deleted=%d free=%d)" % (n, free))
+            con.execute("vacuum")
+            log("vacuum .src_search_cache.db (deleted=%d free=%d)" % (n, free))
         else:
             log("src_search_cache deleted=%d free=%d" % (n, free))
         con.close()
@@ -133,8 +142,8 @@ def src_search_cache():
 
 
 # 4. /opt/embytg/backup 散落快照
-def backup_stray():
-    base = "/opt/embytg/backup"
+def backup_stray(base=None):
+    base = base or BACKUP_BASE
     if not os.path.isdir(base):
         return
     for n in os.listdir(base):
@@ -150,7 +159,10 @@ def backup_stray():
                 rm(p)
         elif n.startswith("tg.db.pre_daily_"):
             pass  # 单独按「只留最新 1 份」处理
-    dailies = sorted([n for n in os.listdir(base) if n.startswith("tg.db.pre_daily_")], key=mtime)
+    # 2027-01-02：原为 key=mtime（裸文件名按 cwd 解析 → 全部 OSError→0），顺序变成目录序，
+    # 04:40 把当天最新快照删了、留下最旧的。改为按绝对路径取 mtime。
+    dailies = sorted([n for n in os.listdir(base) if n.startswith("tg.db.pre_daily_")],
+                     key=lambda n: mtime(os.path.join(base, n)))
     for n in dailies[:-1]:
         rm(os.path.join(base, n))
     dbdir = os.path.join(base, "emby_db")
